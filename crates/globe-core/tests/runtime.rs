@@ -773,6 +773,53 @@ fn a_leftover_ends_only_while_its_id_is_still_its_own() {
     later.wait().expect("wait");
 }
 
+/// Everything that an agent tells which says what the recorded one did. It asks for
+/// nothing, because nobody answers.
+fn told(scenario: &str) -> Vec<Update> {
+    let dir = tempdir().expect("project");
+    let mut script = String::new();
+    for line in recording(scenario) {
+        if let Line::Out(text) = line
+            && !text.contains(r#""type":"control_request""#)
+        {
+            // `echo` would turn the `\\n` in a text into the end of the line.
+            let text = text.replace('\'', "'\\''");
+            script.push_str(&format!("printf '%s\\n' '{text}'\n"));
+        }
+    }
+    let (_runtime, updates) = start_claude(
+        executable(dir.path(), &script),
+        checked(dir.path()),
+        &Session::new(),
+        None,
+        Settings::default(),
+        Box::new(|_| ()),
+    );
+    std::iter::from_fn(|| updates.recv_blocking().ok()).collect()
+}
+
+/// Not from what a subagent said, a message that was cut off or one that the CLI
+/// made up for an error.
+#[test]
+fn a_session_can_go_on_from_each_whole_message_of_the_agent() {
+    for (scenario, places) in [
+        ("text", vec!["0031"]),
+        ("subagent", vec!["0010", "0031"]),
+        ("interrupt", vec![]),
+        ("usage-limit", vec![]),
+        ("api-error", vec![]),
+    ] {
+        let told = told(scenario)
+            .into_iter()
+            .filter_map(|update| match update {
+                Update::Reached(place) => Some(place),
+                _ => None,
+            });
+        let told: Vec<_> = told.map(|id| id[id.len() - 4..].to_owned()).collect();
+        assert_eq!(told, places, "{scenario}");
+    }
+}
+
 #[test]
 fn a_turn_tells_its_counts_and_the_plan_beside_its_events() {
     for (scenario, limits, spent) in [
@@ -785,26 +832,10 @@ fn a_turn_tells_its_counts_and_the_plan_beside_its_events() {
         // What a resumed session used before was counted then.
         ("session-edits-2", vec![], 1),
     ] {
-        let dir = tempdir().expect("project");
-        let lines = recording(scenario).into_iter();
-        let mut script = String::new();
-        for line in lines {
-            if let Line::Out(text) = line {
-                script.push_str(&format!("echo '{}'\n", text.replace('\'', "'\\''")));
-            }
-        }
-        let (_runtime, updates) = start_claude(
-            executable(dir.path(), &script),
-            checked(dir.path()),
-            &Session::new(),
-            None,
-            Settings::default(),
-            Box::new(|_| ()),
-        );
-        let (mut told, mut counted, mut over) = (Vec::new(), Vec::new(), false);
-        while let Ok(update) = updates.recv_blocking() {
+        let (mut limits_told, mut counted, mut over) = (Vec::new(), Vec::new(), false);
+        for update in told(scenario) {
             match update {
-                Update::Limits(limits) => told.push(limits.0),
+                Update::Limits(limits) => limits_told.push(limits.0),
                 Update::Spent(spent) => {
                     assert!(!over, "{scenario}: counted after the turn");
                     counted.push(spent.tokens);
@@ -813,7 +844,7 @@ fn a_turn_tells_its_counts_and_the_plan_beside_its_events() {
                 _ => {}
             }
         }
-        let told: Vec<Vec<_>> = told
+        let told: Vec<Vec<_>> = limits_told
             .iter()
             .map(|limits| limits.iter().map(|l| (&*l.name, l.used)).collect())
             .collect();

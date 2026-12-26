@@ -1,7 +1,7 @@
 use super::{
     Changes, Repository, Stop, Target, Unusable, Worktree,
     changes::status,
-    command::{error, git, git_long, run, text},
+    command::{LONG, Store, error, git, git_long, git_with, run, text},
 };
 use std::{
     collections::BTreeSet,
@@ -203,27 +203,30 @@ pub fn create(
         subdir: checkout.subdir.clone(),
         start: start.clone(),
     };
-    make(project, &checkout, root, tree, &start, stop)
+    make(project, &checkout, root, tree, &start, stop, None)
 }
 
 /// [`create`] for a thread that goes on from where another one was, at `head`. It
 /// has the same base, so what the other one had committed by then is its work too.
-pub(super) fn from_kept(
+/// The files are those of the tree in `files`, or else of that commit.
+pub(super) fn create_at(
     old: &Target,
     root: &Path,
     branch: &str,
     head: &str,
     stop: &Stop,
+    files: Option<(&str, &Store)>,
 ) -> Result<Worktree, String> {
     let tree = Worktree {
         branch: branch.to_owned(),
         ..old.tree.clone()
     };
     let checkout = Checkout::open(&old.project)?;
-    make(&old.project, &checkout, root, tree, head, stop)
+    make(&old.project, &checkout, root, tree, head, stop, files)
 }
 
-/// Makes the folder and the branch of `tree`, at the commit `head`.
+/// Makes the folder and the branch of `tree`, at the commit `head`. If this fails,
+/// neither is left.
 fn make(
     project: &Path,
     checkout: &Checkout,
@@ -231,6 +234,7 @@ fn make(
     tree: Worktree,
     head: &str,
     stop: &Stop,
+    files: Option<(&str, &Store)>,
 ) -> Result<Worktree, String> {
     let branch_name = tree.branch.as_str();
     if !root.is_absolute() || root.is_symlink() {
@@ -269,32 +273,32 @@ fn make(
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
     let branch_name = beside_globe(project, branch_name)?;
     let taken = tip(project, &branch_name)?.is_some();
-    add(
-        project,
-        root,
-        &["--no-track", "-b", &branch_name],
-        head,
-        stop,
-    )
-    .inspect_err(|_| {
-        // Git makes the branch before the folder, and a branch left behind
-        // would fail every later try. This removes it only as Git made it.
-        if !taken {
-            delete_branch(project, &branch_name, head);
-        }
-    })
-    .map_err(|why| {
-        if why.contains("cannot lock ref") && why.contains("' exists") {
-            format!("The name {branch_name} clashes with a branch you have. Choose another name.")
-        } else if why.contains("Permission denied") || why.contains("Read-only file system") {
-            format!(
-                "Globe can’t add a branch to {}. Allow changes to that folder, then try again.",
-                checkout.common.display()
-            )
-        } else {
-            why
-        }
-    })?;
+    let mut options = vec!["--no-track", "-b", &branch_name];
+    if files.is_some() {
+        options.push("--no-checkout");
+    }
+    add(project, root, &options, head, stop)
+        .inspect_err(|_| {
+            // Git makes the branch before the folder, and a branch left behind
+            // would fail every later try. This removes it only as Git made it.
+            if !taken {
+                delete_branch(project, &branch_name, head);
+            }
+        })
+        .map_err(|why| {
+            if why.contains("cannot lock ref") && why.contains("' exists") {
+                format!(
+                    "The name {branch_name} clashes with a branch you have. Choose another name."
+                )
+            } else if why.contains("Permission denied") || why.contains("Read-only file system") {
+                format!(
+                    "Globe can’t add a branch to {}. Allow changes to that folder, then try again.",
+                    checkout.common.display()
+                )
+            } else {
+                why
+            }
+        })?;
     let target = Target {
         project: project.to_owned(),
         root: root.to_owned(),
@@ -303,8 +307,30 @@ fn make(
             ..tree
         },
     };
-    validate(&target)?;
+    let filled = match files {
+        Some((files, store)) => fill(root, files, store, stop),
+        None => Ok(()),
+    };
+    let made = filled.and_then(|()| validate(&target).map_err(|why| why.to_string()));
+    made.inspect_err(|_| remove_new(&target, head))?;
     Ok(target.tree)
+}
+
+/// Puts the files of a tree into an empty worktree. None of them is staged.
+fn fill(root: &Path, files: &str, store: &Store, stop: &Stop) -> Result<(), String> {
+    let read = ["read-tree", "--reset", "-u", files].map(OsStr::new);
+    git_with(root, &read, Some(store), stop, LONG)?;
+    // Until here the index names what only the store has. The repository's own commit
+    // takes its place.
+    let reset = ["reset", "--mixed", "--quiet"].map(OsStr::new);
+    git_with(root, &reset, Some(store), stop, LONG).map(drop)
+}
+
+/// Removes a folder that was made a moment ago, with its branch, because nothing
+/// came of it.
+pub(super) fn remove_new(made: &Target, head: &str) {
+    unregister(&made.project, &made.root);
+    delete_branch(&made.project, &made.tree.branch, head);
 }
 
 /// Makes the folder of a thread again after somebody deleted it, on the branch

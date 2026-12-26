@@ -1447,7 +1447,9 @@ fn runs(thread: &ThreadHandle) -> usize {
 
 /// Makes a thread that goes on from there, and reads it as the desktop does.
 fn go_back(host: &Host, from: &ThreadHandle, turn: usize) -> Record {
-    let branch = from.read(|t| t.branch_off(turn, "Again".into())).unwrap();
+    let branch = from
+        .read(|t| t.branch_off(turn, &["Second".into()]))
+        .unwrap();
     let id = branch.make(&Stop::default()).unwrap();
     let archive = host.engine.archive().unwrap();
     let listing = archive.load(host.project(), Some(id.clone()));
@@ -1479,17 +1481,19 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
     let launches = || fs::read_to_string(launches.as_ref().unwrap()).unwrap();
 
     let record = go_back(&host, &old, 1);
-    assert_eq!((&*record.title, &*record.draft), ("Again", "Second"));
+    assert_eq!((&*record.title, &*record.draft), ("Second (2)", "Second"));
     assert_eq!(record.session.turns(), &session.turns()[..1]);
+    // An earlier build would go on in it, and the old thread with it.
+    assert!(record.sources[&0].session.is_none());
     let new = host.engine.adopt(record, Model::default());
     assert_ne!(branch(&new), branch(&old));
     assert_eq!((runs(&new), runs(&old)), (1, 3));
     submit(&new, "Something else");
     replied(&new, 2);
-    let source = &from.sources[&0];
-    let resumed = format!("--resume {}", source.session.as_ref().unwrap().as_str());
-    let place = source.reached.as_deref().unwrap();
-    let forked = format!("{resumed} --fork-session --resume-session-at {place}");
+    // The recorded session, and the only message in it.
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let resumed = format!("--resume {}", id(1));
+    let forked = format!("{resumed} --fork-session --resume-session-at {}", id(31));
     let said = launches();
     assert!(said.lines().last().unwrap().contains(&forked), "{said}");
     // From here on it is like any other.
@@ -1504,10 +1508,71 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
     assert_eq!((runs(&new), runs(&old)), (3, 3));
     assert_eq!(old.record().session.turns(), session.turns());
 
-    // Before the first prompt there is nothing to go on from.
-    let fresh = go_back(&host, &old, 0);
-    assert!(fresh.unsent() && fresh.worktree().is_none());
-    assert_eq!(fresh.heading(), "First");
+    // Its first own prompt was sent into the session of the old thread too.
+    let third = host.engine.adopt(go_back(&host, &new, 1), Model::default());
+    submit(&third, "A third way");
+    replied(&third, 2);
+    let said = launches();
+    assert!(said.lines().last().unwrap().contains(&forked), "{said}");
+}
+
+/// The project went on meanwhile, and maybe has the work of the first try.
+#[test]
+fn a_new_thread_from_the_first_prompt_begins_where_the_old_one_did() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    git(&host.project(), &["merge", "-q", &branch(&old)]);
+    fs::write(host.project().join("later"), "").unwrap();
+    git(&host.project(), &["add", "later"]);
+    git(&host.project(), &["commit", "-qm", "Later"]);
+    let record = go_back(&host, &old, 0);
+    assert!(record.unsent());
+    assert_eq!(record.heading(), "First");
+    let new = host.engine.adopt(record, Model::default());
+    let folder = new.read(|t| t.working_directory());
+    assert!(!folder.join("notes").exists() && !folder.join("later").exists());
+    submit(&new, "First, but better");
+    replied(&new, 1);
+    assert_eq!(runs(&new), 1);
+}
+
+#[test]
+fn a_new_thread_that_is_not_made_leaves_nothing_behind() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    submit(&old, "Second");
+    replied(&old, 2);
+    let trees = |host: &Host| {
+        let listed = Command::new("git")
+            .args(["worktree", "list"])
+            .current_dir(host.project())
+            .output();
+        String::from_utf8(listed.unwrap().stdout).unwrap()
+    };
+    let before = trees(&host);
+    let make = |stop: &Stop| {
+        let branch = old.read(|t| t.branch_off(1, &[])).unwrap();
+        branch.make(stop).unwrap_err()
+    };
+    let stop = Stop::default();
+    stop.now();
+    make(&stop);
+    assert_eq!(trees(&host), before);
+    // The copy is made, and then the thread can't be saved.
+    old.drain_saves();
+    let threads = host.dir.path().join("support/threads/v2");
+    let project = fs::read_dir(&threads).unwrap().next().unwrap().unwrap();
+    let away = host.dir.path().join("away");
+    fs::rename(project.path(), &away).unwrap();
+    fs::write(project.path(), "in the way").unwrap();
+    make(&Stop::default());
+    assert_eq!(trees(&host), before);
+    fs::remove_file(project.path()).unwrap();
+    fs::rename(&away, project.path()).unwrap();
 }
 
 /// The files of the time are gone, so the conversation would talk about others.
@@ -1522,6 +1587,9 @@ fn no_thread_begins_where_the_files_of_the_copy_were_not_kept() {
     assert_eq!(thread.read(|t| t.can_branch_off(1)), Ok(()));
     assert_eq!(thread.read(|t| t.can_branch_off(2)), Err(No::NotHere));
     thread.desk_with(|t| t.record_mut().sources.get_mut(&1).unwrap().kept = None);
-    assert_eq!(thread.read(|t| t.can_branch_off(1)), Err(No::NothingKept));
-    assert!(thread.read(|t| t.branch_off(1, "Again".into())).is_none());
+    assert_eq!(
+        thread.read(|t| t.can_branch_off(1)),
+        Err(No::NothingKept(None))
+    );
+    assert!(thread.read(|t| t.branch_off(1, &[])).is_none());
 }

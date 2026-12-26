@@ -538,8 +538,11 @@ impl Decoder {
             // See `Incoming::limits`, which reads the second.
             Wire::ControlResponse { .. } | Wire::RateLimitEvent { .. } => Vec::new(),
             Wire::Result(result) => {
-                let lost =
-                    result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                // The session is gone, or the place in it that a new one goes on from.
+                let lost = matches!(
+                    result.startup_failure_reason.as_deref(),
+                    Some("resume_target_not_found" | "resume_message_not_found")
+                );
                 let own = result
                     .origin
                     .as_ref()

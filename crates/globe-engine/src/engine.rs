@@ -33,7 +33,7 @@ use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
-    git::{self, Checked, Workspace},
+    git::{self, Checked, Stop, Workspace},
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
@@ -944,18 +944,18 @@ impl ThreadHandle {
         opened
     }
 
-    fn check(&self, workspace: Workspace, keep: Option<String>) {
+    fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {
         self.engine.wait_while_held();
         // The agent may be in a folder that only the user's shell knows.
         login_shell::wait();
-        let result = workspace.check();
         let kept = match (&workspace, keep) {
-            // Going back is a convenience, so a failure doesn't hold the prompt up.
-            (Workspace::Worktree(target), Some(name)) if result.is_ok() => {
-                git::keep(target, &name).ok()
+            // A prompt goes out also if this fails.
+            (Workspace::Worktree(target), Some((store, stop))) => {
+                Some(git::keep(target, &store, &stop))
             }
             _ => None,
         };
+        let result = workspace.check();
         self.act(By::Engine, |inner| {
             inner.thread.checked(&self.engine.catalog(), result, kept)
         });

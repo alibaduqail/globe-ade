@@ -3,7 +3,9 @@ use crate::{
     process::{Leftovers, Limit, capture},
 };
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -20,7 +22,7 @@ const QUICK: Duration = Duration::from_secs(90);
 
 /// For a large checkout, a first push, or a hook that runs a test suite. The
 /// person who waits has a Stop button, so this only ends what they forgot.
-const LONG: Duration = Duration::from_secs(60 * 60);
+pub(super) const LONG: Duration = Duration::from_secs(60 * 60);
 
 /// Lets one thread end the Git command that another one waits for.
 #[derive(Clone, Debug, Default)]
@@ -56,29 +58,94 @@ fn program() -> PathBuf {
     "/usr/bin/git".into()
 }
 
-pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, None, None)
+/// A folder of Git objects of Globe's own. What a repository has already is only
+/// read from there, and what is new goes into this folder.
+pub(super) struct Store {
+    objects: PathBuf,
+    lent: PathBuf,
+    index: Option<PathBuf>,
 }
 
-/// [`text`] with an index of its own, so that what is staged stays as it is.
-pub(super) fn with_index(dir: &Path, args: &[&OsStr], index: &Path) -> Result<String, String> {
-    let output = run_until(dir, args, None, Some(index))?;
-    line(succeeded(output, args)?)
+impl Store {
+    /// The store in `folder`, for the repository around `dir`.
+    pub fn new(dir: &Path, folder: &Path) -> Result<Self, String> {
+        let objects = folder.join("objects");
+        fs::create_dir_all(&objects).map_err(|e| e.to_string())?;
+        let lent = ["rev-parse", "--git-path", "objects"].map(OsStr::new);
+        let lent = dir.join(text(dir, &lent)?);
+        Ok(Self {
+            objects,
+            lent,
+            index: None,
+        })
+    }
+
+    /// Uses a copy of this index, so that Git reads only the files that changed and
+    /// what is staged stays as it is.
+    pub fn with_index(mut self, original: &Path) -> Result<Self, String> {
+        let copy = self.objects.with_file_name("index");
+        let copied = || {
+            fs::copy(original, &copy)?;
+            // A file that changed in the same moment as the index was written is read
+            // again. Git tells that by the time of the index.
+            let written = original.metadata()?.modified()?;
+            fs::File::open(&copy)?.set_modified(written)
+        };
+        copied().map_err(|e: std::io::Error| e.to_string())?;
+        // Git leaves this one if it is ended in the middle.
+        let _ = fs::remove_file(copy.with_extension("lock"));
+        self.index = Some(copy);
+        Ok(self)
+    }
+
+    fn lend(&self, cmd: &mut Command) {
+        // Several folders would have a colon between them, so one in a name is quoted.
+        let mut lent = OsString::from("\"");
+        let path = self.lent.as_os_str().as_bytes();
+        for byte in path {
+            if matches!(byte, b'"' | b'\\') {
+                lent.push("\\");
+            }
+            lent.push(OsStr::from_bytes(std::slice::from_ref(byte)));
+        }
+        lent.push("\"");
+        cmd.env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", lent);
+        if let Some(index) = &self.index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+    }
+}
+
+pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
+    run_until(dir, args, &Stop::default(), QUICK, None)
+}
+
+/// [`git`] over a store of Globe's own, for no longer than this.
+pub(super) fn git_with(
+    dir: &Path,
+    args: &[&OsStr],
+    store: Option<&Store>,
+    stop: &Stop,
+    within: Duration,
+) -> Result<Vec<u8>, String> {
+    succeeded(run_until(dir, args, stop, within, store)?, args)
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, Some(stop), None)
+    run_until(dir, args, stop, LONG, None)
 }
 
 fn run_until(
     dir: &Path,
     args: &[&OsStr],
-    stop: Option<&Stop>,
-    index: Option<&Path>,
+    stop: &Stop,
+    within: Duration,
+    store: Option<&Store>,
 ) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
-    if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore")) {
+    if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore" | "read-tree")) {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
         login_shell::wait();
     }
@@ -118,18 +185,14 @@ fn run_until(
     if matches!(command, Some("commit" | "merge")) {
         cmd.args(stand_in(dir));
     }
-    if command == Some("commit-tree") {
-        // Globe keeps this for itself, and nobody signs or reads it.
-        cmd.args(["-c", "user.name=Globe", "-c", "user.email=globe@localhost"]);
-    }
-    if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
+    if let Some(store) = store {
+        // Git would put a part of the copied index beside the real one, and refuse
+        // some line ends.
+        cmd.args(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
+        store.lend(&mut cmd);
     }
     cmd.args(args);
-    match stop {
-        None => bounded(&mut cmd, "Git", QUICK),
-        Some(stop) => stoppable(&mut cmd, "Git", LONG, stop),
-    }
+    stoppable(&mut cmd, "Git", within, stop)
 }
 
 /// The setting of a project that Globe made for someone whose name Git didn't
@@ -323,11 +386,7 @@ fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn text(dir: &Path, args: &[&OsStr]) -> Result<String, String> {
-    line(git(dir, args)?)
-}
-
-/// What a command that answers with one line said.
-fn line(mut bytes: Vec<u8>) -> Result<String, String> {
+    let mut bytes = git(dir, args)?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }

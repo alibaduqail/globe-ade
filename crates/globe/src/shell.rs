@@ -229,6 +229,8 @@ pub struct Shell {
     commands: Option<commands::Commands>,
     /// The search through all threads.
     recall: Option<recall::Open>,
+    /// Threads that go on from another one, while their copies are made.
+    making: Vec<branch::Making>,
     /// The thread that was open before the one that is.
     last: Option<WeakEntity<Chat>>,
     scan: Option<Task<()>>,
@@ -322,6 +324,7 @@ impl Shell {
             panel: None,
             commands: None,
             recall: None,
+            making: Vec::new(),
             last: None,
             scan: None,
             picker: None,
@@ -525,6 +528,9 @@ impl Shell {
             self.save();
         }
         self.saver.finish();
+        for making in self.making.drain(..) {
+            making.cancel();
+        }
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
         // A copy that is closed while it is linked closes the host's thread too,

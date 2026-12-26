@@ -832,7 +832,7 @@ fn the_menu_of_a_prompt_writes_it_again_or_begins_a_new_thread_there(cx: &mut Te
     assert_eq!(draft(&new, w), "And the logout");
     assert_eq!(draft(&old, w), "");
     let all = titles(&shell, w, |_| true);
-    assert_eq!(all, ["Fix the login", "Fix the login (2)"]);
+    assert_eq!(all, ["And the logout", "Fix the login"]);
     let turns = |chat: &Entity<Chat>, w: &VisualTestContext| {
         shell.read_with(w, |s, cx| {
             let thread = s.engine.thread(chat.read(cx).id()).unwrap();

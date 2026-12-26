@@ -202,15 +202,17 @@ impl Chat {
     }
 
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (index, last, lost, imported) = self.thread.read(|thread| {
+        let choice = self.thread.choice();
+        let (index, last, lost, imported, goes_on) = self.thread.read(|thread| {
             let record = thread.record();
+            let goes_on = record.resume(&choice).is_some();
             let (&index, last) = record.sources.last_key_value()?;
             let origin = record.origin.as_ref();
             let imported = origin.is_some_and(|origin| index < origin.turns);
-            (!thread.at_work()).then(|| (index, last.clone(), thread.session_lost(), imported))
+            let lost = thread.session_lost();
+            (!thread.at_work()).then(|| (index, last.clone(), lost, imported, goes_on))
         })?;
-        let choice = self.thread.choice();
-        if last.session.is_some() && last.model.same_provider(&choice) {
+        if goes_on {
             if !lost && !imported {
                 return None;
             }

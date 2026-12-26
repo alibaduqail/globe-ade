@@ -12,7 +12,7 @@ Right-click a thread to split, pin, rename or settle it without opening it.
 
 ### New thread from an earlier prompt
 
-In a Git project, send two prompts that each change a file. Right-click the second bubble (`live-prompt`) and choose **New thread from here**. A thread with the same name and **(2)** opens, with the first exchange, the second prompt in its composer and the file as it was after the first reply. Send something else and check that the agent knows the first exchange. The other thread, its files and its branch are unchanged. **Use again** puts the prompt into the composer, before what you typed. A thread from before this feature has the entry greyed out, with the reason. Run `cargo test --locked -p globe-engine --test engine goes_on_from`, `cargo test --locked -p globe --lib the_menu_of_a_prompt` and `cargo test --locked -p globe-core --lib git::keep`.
+In a Git project, send two prompts that each change a file. Right-click the second bubble (`live-prompt`) and choose **New thread from here**. A thread named after that prompt opens, with the first exchange, the second prompt in its composer and the file as it was after the first reply. Send something else and check that the agent knows the first exchange. The other thread, its files and its branch are unchanged. **Use again** puts the prompt into the composer, before what you typed. A thread from before this feature has the entry greyed out, with the reason. `git gc --prune=now` in the project must not change any of this, and `git log --all` there must show nothing of it. Run `cargo test --locked -p globe-engine --test engine goes_on_from`, `cargo test --locked -p globe --lib the_menu_of_a_prompt` and `cargo test --locked -p globe-core --lib git::keep`.
 
 ### Drafts and empty threads
 

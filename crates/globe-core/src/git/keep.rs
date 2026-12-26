@@ -1,121 +1,143 @@
 //! Keeps how a thread's copy was before a prompt, so that the user can go back to
 //! it in a new thread.
 //!
-//! Git holds the files, under a ref that belongs to the copy alone. Such a ref is in
-//! no list of branches, isn't pushed, and goes away with the copy.
+//! The files go into a store of Git objects that is Globe's own, one for each
+//! thread. The project's repository lends what it has already, and nothing is
+//! written there: nobody finds traces of this in its log, and `git gc` neither
+//! deletes what is kept nor trips over it.
 use super::{
     Stop, Target, Worktree,
-    command::{git, git_long, text, with_index},
-    worktree::{from_kept, validate},
+    command::{Store, git_with, text},
+    worktree::{create_at, remove_new, validate},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::Path,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
 mod tests;
 
-/// New files that Git doesn't know can be anything that the agent downloaded or
-/// built. More than this isn't kept, because each prompt would copy it.
+/// What changed can be anything that the agent downloaded or built. More than this
+/// isn't kept, because each prompt would wait for it.
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
 const MOST_FILES: usize = 5_000;
+/// All steps together. A prompt waits for them.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// A store that has grown to this size starts again, without what it had.
+const MOST_STORED: u64 = 1024 * 1024 * 1024;
 
-/// How a copy was: the commit it was on, and one that holds its files. They are the
-/// same if nothing was uncommitted.
+/// How a copy was: the commit it was on, and the tree of its files if anything
+/// wasn't committed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     head: String,
-    files: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<String>,
 }
 
-/// Writes down every file that Git would commit. It changes no file, no branch and
-/// nothing about what is staged. `name` is one for each prompt.
-pub fn keep(target: &Target, name: &str) -> Result<Kept, String> {
+/// Writes down every file that Git would commit, in the folder `store`. It changes
+/// no file, nothing about what is staged and nothing in the repository. An error is
+/// the reason why nothing was kept, for a menu.
+pub fn keep(target: &Target, store: &Path, stop: &Stop) -> Result<Kept, String> {
+    let until = Instant::now() + PATIENCE;
     let place = validate(target).map_err(|why| why.to_string())?;
     let (root, head) = (&place.root, place.head()?);
-    let new = git(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z"].map(OsStr::new),
-    )?;
-    small_enough(root, &new)?;
-    let index = text(root, &["rev-parse", "--git-path", "index"].map(OsStr::new))?;
-    // A copy of the real one, so that Git reads only the files that changed. It is
-    // beside the real one, in the folder that Git has for this worktree.
-    let index = root.join(index);
-    let copy = Copy::of(&index)?;
-    let step = |args: &[&str]| -> Result<String, String> {
+    let run = |args: &[&str], store: Option<&Store>| -> Result<Vec<u8>, String> {
         let args: Vec<_> = args.iter().map(OsStr::new).collect();
-        with_index(root, &args, &copy.0)
+        let left = until.saturating_duration_since(Instant::now());
+        git_with(root, &args, store, stop, left).map_err(|why| match left.is_zero() {
+            true => "It took too long.".into(),
+            false => why,
+        })
     };
-    step(&["add", "--all", "--", "."])?;
-    let tree = step(&["write-tree"])?;
-    let files = if tree == step(&["rev-parse", &format!("{head}^{{tree}}")])? {
-        head.clone()
-    } else {
-        step(&["commit-tree", &tree, "-p", &head, "-m", "Before a prompt"])?
-    };
-    step(&["update-ref", &format!("refs/worktree/globe/{name}"), &files])?;
-    Ok(Kept { head, files })
-}
-
-/// An index that is gone again when this is.
-struct Copy(PathBuf);
-
-impl Copy {
-    fn of(index: &Path) -> Result<Self, String> {
-        let copy = Self(index.with_file_name(format!("globe-index-{}", std::process::id())));
-        fs::copy(index, &copy.0).map_err(|e| e.to_string())?;
-        Ok(copy)
+    let line = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim_end().to_owned();
+    let changed = [
+        "ls-files",
+        "--modified",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ];
+    let changed = run(&changed, None)?;
+    small_enough(root, &changed)?;
+    if stored(&store.join("objects")) > MOST_STORED {
+        fs::remove_dir_all(store).map_err(|e| e.to_string())?;
     }
-}
-
-impl Drop for Copy {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-        // Git leaves this one if it is stopped.
-        let _ = fs::remove_file(self.0.with_extension("lock"));
+    let index = root.join(text(
+        root,
+        &["rev-parse", "--git-path", "index"].map(OsStr::new),
+    )?);
+    let own = Store::new(root, store)?.with_index(&index)?;
+    if !changed.is_empty() {
+        run(&["add", "--all", "--", "."], Some(&own))?;
     }
+    let files = line(run(&["write-tree"], Some(&own))?);
+    let committed = line(run(&["rev-parse", &format!("{head}^{{tree}}")], None)?);
+    Ok(Kept {
+        head,
+        files: (files != committed).then_some(files),
+    })
 }
 
 fn small_enough(root: &Path, names: &[u8]) -> Result<(), String> {
     let names = names.split(|b| *b == 0).filter(|name| !name.is_empty());
-    let (mut files, mut bytes) = (0, 0);
-    for name in names {
-        files += 1;
+    let names: BTreeSet<_> = names.collect();
+    // Git would write down a repository in the copy as nothing but a number.
+    if names.iter().any(|name| name.ends_with(b"/")) {
+        return Err("Another Git repository is in the copy.".into());
+    }
+    let size = |name: &&[u8]| {
         let path = root.join(OsStr::from_bytes(name));
-        bytes += path.symlink_metadata().map_or(0, |file| file.len());
-        if files > MOST_FILES || bytes > MOST_BYTES {
-            return Err("There are too many new files to keep.".into());
-        }
+        path.symlink_metadata().map_or(0, |file| file.len())
+    };
+    if names.len() > MOST_FILES || names.iter().map(size).sum::<u64>() > MOST_BYTES {
+        return Err("Too much was new or changed.".into());
     }
     Ok(())
 }
 
+/// The bytes in a folder of Git objects, which are two folders deep.
+fn stored(objects: &Path) -> u64 {
+    let list = |folder: &Path| fs::read_dir(folder).into_iter().flatten().flatten();
+    list(objects)
+        .flat_map(|folder| list(&folder.path()).collect::<Vec<_>>())
+        .filter_map(|file| file.metadata().ok())
+        .map(|file| file.len())
+        .sum()
+}
+
 /// Makes the folder of a new thread as the copy of `old` was then, on a new branch.
-/// What wasn't committed is there again and still isn't.
+/// What wasn't committed is there again and still isn't. If this fails, nothing of it
+/// is left.
 pub fn create_from(
     old: &Target,
     kept: &Kept,
+    store: &Path,
     root: &Path,
     branch: &str,
     stop: &Stop,
 ) -> Result<Worktree, String> {
-    let known = |commit: &str| {
-        let object = format!("{commit}^{{commit}}");
-        text(&old.project, &["cat-file", "-e", &object].map(OsStr::new)).is_ok()
+    let gone = "Git no longer has the files as they were then.";
+    let commit = format!("{}^{{commit}}", kept.head);
+    let known = ["cat-file", "-e", &commit].map(OsStr::new);
+    text(&old.project, &known).map_err(|_| gone)?;
+    let Some(files) = &kept.files else {
+        return create_at(old, root, branch, &kept.head, stop, None);
     };
-    if !known(&kept.head) || !known(&kept.files) {
-        return Err("Git no longer has the files as they were then.".into());
-    }
-    let tree = from_kept(old, root, branch, &kept.head, stop)?;
-    if kept.files != kept.head {
-        let source = format!("--source={}", kept.files);
-        let args = ["restore", &source, "--worktree", "--", "."].map(OsStr::new);
-        git_long(root, &args, stop)?;
-    }
-    Ok(tree)
+    let own = Store::new(&old.project, store)?;
+    let known = ["cat-file", "-e", files].map(OsStr::new);
+    git_with(&old.project, &known, Some(&own), stop, PATIENCE).map_err(|_| gone)?;
+    create_at(old, root, branch, &kept.head, stop, Some((files, &own)))
+}
+
+/// Takes back what [`create_from`] has just made, because the thread it was for
+/// couldn't be saved.
+pub fn remove_unused(made: &Target, kept: &Kept) {
+    remove_new(made, &kept.head);
 }

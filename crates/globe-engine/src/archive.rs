@@ -190,6 +190,11 @@ impl Archive {
         Unopened::of(&self.root, record)
     }
 
+    /// What Globe keeps of a thread's copy, to go back to.
+    pub(crate) fn kept_folder(&self, record: &Record) -> PathBuf {
+        self.root.join("kept").join(&record.id)
+    }
+
     pub(crate) fn pictures_folder(&self, record: &Record) -> PathBuf {
         History::new(self.root.clone()).pictures_folder(record)
     }

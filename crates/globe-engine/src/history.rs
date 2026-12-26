@@ -147,6 +147,21 @@ pub struct Source {
     /// How the thread's copy was before the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Kept>,
+    /// Why there is no `kept`, if Globe tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<String>,
+}
+
+/// The session of another thread that a new one goes on from. The first turn of its
+/// own gives the new one a session of its own. Until then, this isn't in
+/// [`Source::session`]: an earlier build would go on in it, and change the other thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fork {
+    /// How many turns are from the other thread.
+    pub turns: usize,
+    pub session: SessionId,
+    /// See [`Source::reached`].
+    pub from: String,
 }
 
 /// A change that a remote client asked for, kept so that asking again does not
@@ -270,10 +285,8 @@ pub struct Record {
     pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
-    /// So many turns are from the thread that this one was branched off. The
-    /// provider's session of those is still that thread's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branched: Option<usize>,
+    pub(crate) fork: Option<Fork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// When the file of an earlier build was written that this is a copy of.
@@ -306,7 +319,7 @@ impl Record {
             effort: None,
             permissions: Permissions::default(),
             sources: BTreeMap::new(),
-            branched: None,
+            fork: None,
             deliveries: Vec::new(),
             copied_ms: None,
             saved: false,
@@ -315,16 +328,17 @@ impl Record {
 
     pub fn resume(&self, model: &Model) -> Option<Resume> {
         let (&turn, source) = self.sources.last_key_value()?;
-        let session = source.session.clone()?;
         if !source.model.same_provider(model) {
             return None;
         }
-        // The first turn of its own gives it a session of its own.
-        let from = match self.branched {
-            Some(turns) if turn < turns => Some(source.reached.clone()?),
-            _ => None,
-        };
-        Some(Resume { session, from })
+        if let Some(session) = &source.session {
+            return Some(session.clone().into());
+        }
+        let fork = self.fork.as_ref().filter(|fork| turn < fork.turns)?;
+        Some(Resume {
+            session: fork.session.clone(),
+            from: Some(fork.from.clone()),
+        })
     }
 
     pub fn worktree(&self) -> Option<&Worktree> {
@@ -515,7 +529,7 @@ impl Record {
             effort,
             permissions,
             sources,
-            branched,
+            fork,
             deliveries,
             copied_ms,
             saved: _,
@@ -537,7 +551,7 @@ impl Record {
             && *effort == other.effort
             && *permissions == other.permissions
             && *sources == other.sources
-            && *branched == other.branched
+            && *fork == other.fork
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
     }

@@ -1,6 +1,7 @@
 //! What a right click on a prompt offers: to write it again here, or to go on from
 //! there in a new thread.
 use super::{Chat, resend::prompt};
+use crate::usage;
 use globe_engine::{
     branch::{Branch, No},
     thread::Action,
@@ -33,15 +34,28 @@ impl Chat {
         let menu = menu.separator().item(again);
         let from_here = match this.thread.read(|thread| thread.can_branch_off(turn)) {
             Err(No::NotHere) => return menu,
-            Err(No::NothingKept) => {
-                PopupMenuItem::new("New thread from here (its files weren’t kept)").disabled(true)
+            Err(No::NothingKept(why)) => {
+                let why = why.unwrap_or_else(|| "Its files weren’t kept.".into());
+                let why = why.trim_end_matches('.');
+                PopupMenuItem::new(format!("New thread from here · {why}")).disabled(true)
             }
             Ok(()) => PopupMenuItem::new("New thread from here").disabled(this.branching),
         };
         let chat = chat.clone();
-        menu.item(from_here.on_click(move |_, _, cx| {
+        let menu = menu.item(from_here.on_click(move |_, _, cx| {
             let _ = chat.update(cx, |_, cx| cx.emit(BranchOff(turn)));
-        }))
+        }));
+        let sent = this.thread.read(|thread| {
+            let from = thread.record().sources.get(&turn);
+            from.and_then(|from| from.at_ms)
+        });
+        match sent.and_then(|at| usage::past(at, cx)) {
+            Some(at) => {
+                let sent = PopupMenuItem::new(format!("Sent {at}")).disabled(true);
+                menu.separator().item(sent)
+            }
+            None => menu,
+        }
     }
 
     /// Puts an earlier prompt in the composer, before anything typed since.
@@ -56,8 +70,8 @@ impl Chat {
     }
 
     /// See [`globe_engine::thread::Thread::branch_off`].
-    pub(crate) fn branch_off(&self, turn: usize, name: String) -> Option<Branch> {
-        self.thread.read(|thread| thread.branch_off(turn, name))
+    pub(crate) fn branch_off(&self, turn: usize, taken: &[String]) -> Option<Branch> {
+        self.thread.read(|thread| thread.branch_off(turn, taken))
     }
 
     /// Says that a new thread is being made from this one.

@@ -15,7 +15,7 @@ use crate::{
 };
 use checkout::Purpose;
 use globe_core::{
-    git::{Checked, Kept, Workspace, Worktree},
+    git::{Checked, Kept, Stop, Workspace, Worktree},
     readable,
     runtime::{ACCOUNTS, Runtime, Settings, Update},
     session::{
@@ -47,6 +47,7 @@ mod submission;
 
 pub use action::{Acted, Action, Done};
 use checkout::Preparation;
+pub(crate) use checkout::branch_name;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
@@ -262,11 +263,12 @@ pub enum Effect {
     Open(Archive, Unopened),
     /// The transcript is here now, or an error says why not.
     Opened,
-    /// Run [`Workspace::check`] off the owner's thread, and then [`git::keep`] under
-    /// this name if there is one. Then call [`Thread::checked`].
+    /// Off the owner's thread, run [`git::keep`] with this folder if there is one, and
+    /// then [`Workspace::check`], because a program starts there next. Then call
+    /// [`Thread::checked`].
     ///
     /// [`git::keep`]: globe_core::git::keep
-    Check(Workspace, Option<String>),
+    Check(Workspace, Option<(PathBuf, Stop)>),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
     Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
@@ -352,8 +354,8 @@ pub struct Thread {
     lost: bool,
     /// The events applied since a linked window last heard, while one does.
     tap: Option<Vec<Event>>,
-    /// How the copy was before the prompt that is on its way.
-    kept: Option<Kept>,
+    /// How the copy was before the prompt that is on its way, or why nobody knows.
+    kept: Option<Result<Kept, String>>,
 }
 
 // An owner on any OS thread can hold one.
@@ -872,6 +874,14 @@ impl Thread {
         }
     }
 
+    /// The provider's session can go on from here.
+    fn reached(&mut self, place: String) {
+        if let Some(source) = self.record.sources.values_mut().next_back() {
+            source.reached = Some(place);
+            self.dirty = true;
+        }
+    }
+
     fn record_event(&mut self, event: Event, model: &Model) {
         if let Event::TurnStarted {
             session,
@@ -888,6 +898,11 @@ impl Thread {
                 .unwrap_or(self.record.session.turns().len());
             // The CLI can say twice that a turn begins.
             let before = self.record.sources.remove(&index).unwrap_or_default();
+            let (kept, not_kept) = match self.kept.take() {
+                Some(Ok(kept)) => (Some(kept), None),
+                Some(Err(why)) => (None, Some(why)),
+                None => (before.kept, before.not_kept),
+            };
             self.record.sources.insert(
                 index,
                 Source {
@@ -896,7 +911,8 @@ impl Thread {
                     resolved: resolved.clone(),
                     at_ms: before.at_ms.or(Some(millis(SystemTime::now()))),
                     reached: before.reached,
-                    kept: self.kept.take().or(before.kept),
+                    kept,
+                    not_kept,
                 },
             );
         }
@@ -1138,9 +1154,7 @@ impl Thread {
                 }
                 Update::Event(event) => event,
                 Update::Reached(place) => {
-                    if let Some(source) = self.record.sources.values_mut().next_back() {
-                        source.reached = Some(place);
-                    }
+                    self.reached(place);
                     continue;
                 }
                 // Neither is about this thread, so nothing in it needs drawing.
@@ -1315,6 +1329,8 @@ impl Thread {
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Spent(spent) = update {
                     self.count(spent, &agent.model);
+                } else if let Update::Reached(place) = update {
+                    self.reached(place);
                 } else if let Update::Event(event) = update {
                     if let Event::Sent(Command::Prompt(text)) = &event {
                         let prompt = self.prompt(text);

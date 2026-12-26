@@ -3,19 +3,32 @@ use super::Shell;
 use crate::chat::Chat;
 use globe_core::git::Stop;
 use gpui::*;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
-/// A name of its own for a thread that begins as another one did: "Fix the login"
-/// gives "Fix the login (2)", or the next number that no thread has.
-fn free_name(title: &str, taken: &[String]) -> String {
-    let numbered = title.strip_suffix(')').and_then(|rest| {
-        let (name, number) = rest.rsplit_once(" (")?;
-        number.parse::<u32>().is_ok().then_some(name)
-    });
-    let name = numbered.unwrap_or(title);
-    (2u32..)
-        .map(|n| format!("{name} ({n})"))
-        .find(|name| !taken.contains(name))
-        .unwrap_or_default()
+/// How long Globe waits before it quits, so that no half of a copy stays behind.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// A thread that is being made.
+#[derive(Clone, Default)]
+pub(super) struct Making {
+    stop: Stop,
+    running: Arc<AtomicBool>,
+}
+
+impl Making {
+    pub fn cancel(&self) {
+        self.stop.now();
+        let until = Instant::now() + PATIENCE;
+        while self.running.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 impl Shell {
@@ -36,17 +49,22 @@ impl Shell {
         let taken: Vec<_> = threads
             .map(|chat| chat.read(cx).summary().title.to_string())
             .collect();
-        let from = chat.read(cx);
-        let name = free_name(&from.summary().title, &taken);
-        let branch = from.branch_off(turn, name);
+        let branch = chat.read(cx).branch_off(turn, &taken);
         let (Some(branch), Some(archive)) = (branch, self.engine.archive()) else {
             return;
         };
         let project = space.project.root.clone();
         let read = project.clone();
+        let making = Making::default();
+        self.making
+            .retain(|old| Arc::strong_count(&old.running) > 1);
+        self.making.push(making.clone());
         // It can copy a whole project.
         let made = cx.background_spawn(async move {
-            let id = branch.make(&Stop::default())?;
+            making.running.store(true, Ordering::Release);
+            let id = branch.make(&making.stop);
+            making.running.store(false, Ordering::Release);
+            let id = id?;
             let listing = archive.load(read, Some(id.clone())).recv().await;
             let listing = listing.map_err(|_| "Globe storage stopped.")??;
             let mut records = listing.records.into_iter();
@@ -69,18 +87,5 @@ impl Shell {
             });
         })
         .detach();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::free_name;
-
-    #[test]
-    fn a_thread_that_begins_as_another_did_has_a_number() {
-        let taken = ["Fix it".into(), "Fix it (2)".into(), "Plan (old)".into()];
-        assert_eq!(free_name("Fix it", &taken), "Fix it (3)");
-        assert_eq!(free_name("Fix it (2)", &taken), "Fix it (3)");
-        assert_eq!(free_name("Plan (old)", &taken), "Plan (old) (2)");
     }
 }

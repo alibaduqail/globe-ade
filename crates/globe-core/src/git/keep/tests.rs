@@ -1,4 +1,4 @@
-use super::{super::worktree::create, Kept, create_from, keep};
+use super::{super::worktree::create, Kept, create_from};
 use crate::git::{Stop, Target, changes, command::text};
 use std::{
     ffi::OsStr,
@@ -39,18 +39,43 @@ fn thread(temp: &Path) -> Target {
     }
 }
 
-fn go_back(old: &Target, kept: &Kept, name: &str) -> Target {
+/// Globe's own folder for what it keeps of the thread.
+fn store(old: &Target) -> PathBuf {
+    old.root.with_file_name("kept: \"store\"")
+}
+
+fn keep(old: &Target) -> Result<Kept, String> {
+    super::keep(old, &store(old), &Stop::default())
+}
+
+fn go_back(old: &Target, kept: &Kept, name: &str) -> Result<Target, String> {
     let root = old.root.with_file_name(name);
-    let tree = create_from(old, kept, &root, name, &Stop::default()).expect("go back");
-    Target {
+    let tree = create_from(old, kept, &store(old), &root, name, &Stop::default())?;
+    Ok(Target {
         project: old.project.clone(),
         root,
         tree,
-    }
+    })
 }
 
 fn read(root: &Path, name: &str) -> Option<String> {
     fs::read_to_string(root.join(name)).ok()
+}
+
+/// Every file in the project's repository, but for the logs of the branches.
+fn repository(old: &Target) -> Vec<PathBuf> {
+    let mut waiting = vec![old.project.join(".git")];
+    let mut files = Vec::new();
+    while let Some(folder) = waiting.pop() {
+        for entry in fs::read_dir(folder).expect("folder").flatten() {
+            match entry.path() {
+                path if path.is_dir() => waiting.push(path),
+                path => files.push(path),
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 #[test]
@@ -68,27 +93,21 @@ fn a_copy_comes_back_as_it_was_and_the_old_one_stays_as_it_is() {
     write(&old.root, "secret", "key");
     fs::remove_file(old.root.join("old")).expect("delete");
     let before = git(&old.root, &["status", "--porcelain"]);
-    let branches = git(&old.project, &["for-each-ref"]);
-    let kept = keep(&old, "1").expect("keep");
+    let files = repository(&old);
+    let kept = keep(&old).expect("keep");
     assert_eq!(git(&old.root, &["status", "--porcelain"]), before);
-    assert_eq!(git(&old.project, &["for-each-ref"]), branches);
-    let folder = old.project.join(".git/worktrees/copy");
-    let left = fs::read_dir(folder).expect("folder").filter_map(Result::ok);
-    let left: Vec<_> = left.map(|file| file.file_name()).collect();
-    assert!(
-        left.iter()
-            .all(|name| !name.to_string_lossy().starts_with("globe-")),
-        "{left:?}"
-    );
+    assert_eq!(repository(&old), files, "something is in the repository");
 
-    // The thread goes on, and commits over all of it.
+    // The thread goes on, and commits over all of it. Git clears up.
     write(&old.root, "page", "four");
     fs::remove_dir_all(old.root.join("new")).expect("delete");
     git(&old.root, &["add", "-A"]);
     git(&old.root, &["commit", "-qm", "Third"]);
     let after = git(&old.root, &["rev-parse", "HEAD"]);
+    git(&old.project, &["gc", "-q", "--prune=now"]);
+    git(&old.root, &["fsck"]);
 
-    let new = go_back(&old, &kept, "again");
+    let new = go_back(&old, &kept, "again").expect("go back");
     assert_eq!(read(&new.root, "page").as_deref(), Some("three"));
     assert_eq!(read(&new.root, "staged").as_deref(), Some("yes"));
     assert_eq!(read(&new.root, "new/file é").as_deref(), Some("new"));
@@ -105,41 +124,121 @@ fn a_copy_comes_back_as_it_was_and_the_old_one_stays_as_it_is() {
         paths,
         ["new/file é", "old", "page", "staged"].map(PathBuf::from)
     );
+    // Nothing there needs what only Globe has.
+    fs::remove_dir_all(store(&old)).expect("delete");
+    git(&new.root, &["add", "-A"]);
+    git(&new.root, &["commit", "-qm", "Another way"]);
+    git(&new.root, &["fsck"]);
     assert_eq!(git(&old.root, &["rev-parse", "HEAD"]), after);
     assert_eq!(read(&old.root, "page").as_deref(), Some("four"));
 }
 
 #[test]
-fn a_clean_copy_needs_no_commit_and_what_git_forgot_is_said() {
+fn a_clean_copy_comes_back_too_and_what_is_gone_is_said() {
     let temp = tempdir().expect("temp");
     let old = thread(temp.path());
-    let kept = keep(&old, "1").expect("keep");
-    assert_eq!(kept.head, kept.files);
-    let new = go_back(&old, &kept, "again");
+    let kept = keep(&old).expect("keep");
+    assert_eq!(kept.files, None);
+    let new = go_back(&old, &kept, "again").expect("go back");
     assert_eq!(git(&new.root, &["status", "--porcelain"]), "");
 
-    // Nothing holds a snapshot once its copy is gone.
     write(&old.root, "page", "edited");
-    let kept = keep(&old, "2").expect("keep");
-    let root = old.root.to_str().expect("path");
-    git(&old.project, &["worktree", "remove", "--force", root]);
-    git(&old.project, &["reflog", "expire", "--expire=now", "--all"]);
-    git(&old.project, &["gc", "-q", "--prune=now"]);
-    let place = old.root.with_file_name("later");
-    let why = create_from(&old, &kept, &place, "later", &Stop::default()).expect_err("gone");
+    let kept = keep(&old).expect("keep");
+    fs::remove_dir_all(store(&old)).expect("delete");
+    let why = go_back(&old, &kept, "later").expect_err("gone");
     assert!(why.contains("no longer has the files"), "{why}");
-    assert!(!place.exists());
+    assert!(!old.root.with_file_name("later").exists());
+}
+
+/// Such as a filter of the user's that fails, or a full disk.
+#[test]
+fn a_copy_that_fails_leaves_no_folder_and_no_branch() {
+    let temp = tempdir().expect("temp");
+    let old = thread(temp.path());
+    write(&old.root, "page", "edited");
+    write(&old.root, ".gitattributes", "page filter=broken\n");
+    let kept = keep(&old).expect("keep");
+    for (key, value) in [
+        ("filter.broken.smudge", "false"),
+        ("filter.broken.required", "true"),
+    ] {
+        git(&old.project, &["config", key, value]);
+    }
+    let branches = git(&old.project, &["for-each-ref"]);
+    go_back(&old, &kept, "later").expect_err("the filter fails");
+    assert!(!old.root.with_file_name("later").exists());
+    assert_eq!(git(&old.project, &["for-each-ref"]), branches);
+    assert!(!git(&old.project, &["worktree", "list"]).contains("later"));
+    // The user takes the filter out, and nothing is in the way.
+    git(&old.project, &["config", "filter.broken.required", "false"]);
+    go_back(&old, &kept, "later").expect("go back");
+}
+
+/// On most Macs both names are the same file.
+#[test]
+fn a_file_whose_name_only_changed_its_capitals_is_not_lost() {
+    let temp = tempdir().expect("temp");
+    let old = thread(temp.path());
+    git(&old.root, &["mv", "page", "Page"]);
+    let kept = keep(&old).expect("keep");
+    let new = go_back(&old, &kept, "again").expect("go back");
+    let names = fs::read_dir(&new.root).expect("folder").flatten();
+    let names: Vec<_> = names.map(|file| file.file_name()).collect();
+    assert!(names.contains(&"Page".into()), "{names:?}");
+    assert!(!names.contains(&"page".into()), "{names:?}");
+}
+
+/// Git tells that a file changed by its time, and both are of the same moment here.
+#[test]
+fn an_edit_in_the_same_moment_as_a_commit_is_kept() {
+    let temp = tempdir().expect("temp");
+    let old = thread(temp.path());
+    for text in ["aaa", "bbb", "ccc"] {
+        write(&old.root, "page", text);
+        git(&old.root, &["commit", "-qam", text]);
+        write(&old.root, "page", "zzz");
+        let kept = keep(&old).expect("keep");
+        assert!(kept.files.is_some(), "the edit after {text} is missing");
+    }
 }
 
 #[test]
-fn a_heap_of_new_files_is_not_kept() {
+fn what_can_not_be_kept_says_why() {
     let temp = tempdir().expect("temp");
     let old = thread(temp.path());
     let large = fs::File::create(old.root.join("large")).expect("file");
     large.set_len(super::MOST_BYTES + 1).expect("size");
-    let why = keep(&old, "1").expect_err("too large");
-    assert!(why.contains("too many new files"), "{why}");
+    let why = keep(&old).expect_err("too large");
+    assert!(why.contains("Too much"), "{why}");
     // One that Git is told to leave alone doesn't count.
     fs::rename(old.root.join("large"), old.root.join("secret")).expect("rename");
-    keep(&old, "1").expect("keep");
+    keep(&old).expect("keep");
+    // One that Git knows does.
+    let page = fs::File::create(old.root.join("page")).expect("file");
+    page.set_len(super::MOST_BYTES + 1).expect("size");
+    keep(&old).expect_err("too large");
+    write(&old.root, "page", "small");
+
+    let stop = Stop::default();
+    stop.now();
+    let why = super::keep(&old, &store(&old), &stop).expect_err("stopped");
+    assert_eq!(why, "Stopped.");
+
+    git(&old.root, &["init", "-q", "nested"]);
+    write(&old.root, "nested/file", "x");
+    git(&old.root.join("nested"), &["add", "-A"]);
+    git(
+        &old.root.join("nested"),
+        &[
+            "-c",
+            "user.name=M",
+            "-c",
+            "user.email=m@x.invalid",
+            "commit",
+            "-qm",
+            "x",
+        ],
+    );
+    let why = keep(&old).expect_err("a repository in the copy");
+    assert!(why.contains("Another Git repository"), "{why}");
 }

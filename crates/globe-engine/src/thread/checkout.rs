@@ -25,7 +25,8 @@ pub(super) enum Preparation {
     Creating(Option<Purpose>, Stop),
     /// Writing down that the thread has a worktree, before anything runs there.
     Saving(Option<Purpose>),
-    Checking(Option<Purpose>),
+    /// First writes down how the copy is, which can be stopped.
+    Checking(Option<Purpose>, Stop),
     /// This thread is a copy, and the engine takes the step.
     Elsewhere(Step),
 }
@@ -55,8 +56,9 @@ impl Preparation {
             Self::Recording(_) => Words::Sending,
             Self::Creating(_, stop) if stop.stopped() => Words::Stopping,
             Self::Creating(..) | Self::Saving(_) => Words::Copying,
-            Self::Checking(None) => Words::Finishing,
-            Self::Checking(_) => Words::Checking,
+            Self::Checking(_, stop) if stop.stopped() => Words::Stopping,
+            Self::Checking(None, _) => Words::Finishing,
+            Self::Checking(..) => Words::Checking,
             Self::Elsewhere(step) => return *step,
         };
         Step {
@@ -83,7 +85,7 @@ impl Preparation {
             Self::Recording(purpose)
             | Self::Creating(purpose, _)
             | Self::Saving(purpose)
-            | Self::Checking(purpose) => matches!(purpose, Some(Purpose::Prompt(_))),
+            | Self::Checking(purpose, _) => matches!(purpose, Some(Purpose::Prompt(_))),
             Self::Elsewhere(step) => step.has_prompt,
         }
     }
@@ -92,11 +94,11 @@ impl Preparation {
     pub fn cancel(&mut self) -> Option<Submission> {
         match self {
             Self::Opening(submission) => return submission.take(),
-            Self::Creating(purpose, stop) => {
+            Self::Creating(purpose, stop) | Self::Checking(purpose, stop) => {
                 stop.now();
                 *purpose = None;
             }
-            Self::Recording(purpose) | Self::Saving(purpose) | Self::Checking(purpose) => {
+            Self::Recording(purpose) | Self::Saving(purpose) => {
                 *purpose = None;
             }
             Self::Elsewhere(_) => {}
@@ -150,6 +152,14 @@ fn slug(text: &str) -> String {
         slug.push('-');
     }
     slug
+}
+
+/// The branch for a thread with this id, named after these words.
+pub(crate) fn branch_name(id: &str, words: &str) -> String {
+    match slug(words) {
+        slug if slug.is_empty() => format!("globe/{}", &id[..8]),
+        slug => format!("globe/{slug}{}", &id[..4]),
+    }
 }
 
 impl Thread {
@@ -210,10 +220,7 @@ impl Thread {
         } else {
             &self.record.title
         };
-        match slug(words) {
-            slug if slug.is_empty() => format!("globe/{}", &self.record.id[..8]),
-            slug => format!("globe/{slug}{}", &self.record.id[..4]),
-        }
+        branch_name(&self.record.id, words)
     }
 
     /// Checks the disk, so that a repository created a moment ago counts. Don't
@@ -432,11 +439,13 @@ impl Thread {
         if self.save_error {
             return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
-        // Each prompt has a name of its own. An agent can change the files in its
-        // own time while it works, so only the state between two turns is kept.
+        // An agent changes files while it works, so only what is between two turns is
+        // a state to go back to.
         let prompt = matches!(purpose, Purpose::Prompt(_)) && !self.replying();
-        let keep = prompt.then(|| self.record.session.turns().len().to_string());
-        self.preparing = Some(Preparation::Checking(Some(purpose)));
+        let stop = Stop::default();
+        let store = self.archive.as_ref().map(|a| a.kept_folder(&self.record));
+        let keep = store.filter(|_| prompt).map(|store| (store, stop.clone()));
+        self.preparing = Some(Preparation::Checking(Some(purpose), stop));
         self.changed();
         self.effects.push(Effect::Check(workspace, keep));
         Ok(())
@@ -447,9 +456,9 @@ impl Thread {
         &mut self,
         catalog: &Catalog,
         result: Result<Checked, Unusable>,
-        kept: Option<Kept>,
+        kept: Option<Result<Kept, String>>,
     ) {
-        let Some(Preparation::Checking(purpose)) = self.preparing.take() else {
+        let Some(Preparation::Checking(purpose, _)) = self.preparing.take() else {
             return;
         };
         if let Ok(place) = &result {

@@ -84,6 +84,21 @@ pub(crate) fn resets(limit: &Limit, now: Timestamp, cx: &App) -> Option<String> 
     (at > now).then(|| moment(at, now, zone))
 }
 
+/// When something was, in milliseconds since 1970: "3:40 PM" today, "January 5,
+/// 3:40 PM" this year and "January 5, 2025" before that. Nothing while nobody has
+/// asked where the user is.
+pub(crate) fn past(at_ms: u64, cx: &App) -> Option<String> {
+    let zone = cx.try_global::<Plans>()?.zone.clone();
+    let at = Timestamp::from_millisecond(at_ms.try_into().ok()?).ok()?;
+    let (at, now) = (at.to_zoned(zone.clone()), now().to_zoned(zone));
+    let format = match () {
+        () if at.date() == now.date() => "%-I:%M %p",
+        () if at.year() == now.year() => "%B %-d, %-I:%M %p",
+        () => "%B %-d, %Y",
+    };
+    Some(at.strftime(format).to_string())
+}
+
 /// As someone would say it today: "3:40 PM", "Thu, 8:00 AM" or "January 5".
 fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone));

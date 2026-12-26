@@ -66,6 +66,8 @@ pub struct Resume {
     /// Goes on after this place only, in a session of its own. The other one stays
     /// as it is. Only Claude Code can do this.
     pub from: Option<String>,
+    /// The conversation began in another copy of the project, whose files it names.
+    pub moved: bool,
 }
 
 impl From<SessionId> for Resume {
@@ -73,8 +75,18 @@ impl From<SessionId> for Resume {
         Self {
             session,
             from: None,
+            moved: false,
         }
     }
+}
+
+/// What an agent has to know when its conversation began in another copy. Otherwise it
+/// may go on in there.
+fn other_copy(cwd: &Path) -> String {
+    format!(
+        "This conversation began in another copy of this project, and earlier messages can name files there by their full path. That copy belongs to another conversation: don't change or run anything in it. You work in {}. Use that path, or relative ones.",
+        cwd.display()
+    )
 }
 
 /// What the agent may do without asking the user.
@@ -336,8 +348,16 @@ async fn run(
     stop: &Mutex<Option<Instant>>,
 ) {
     let told = match &protocol {
-        Protocol::Claude { settings, .. } if settings.instructions => {
-            instructions::read(cwd, instructions::Reader::Claude)
+        Protocol::Claude {
+            settings, resume, ..
+        } => {
+            let instructions = settings
+                .instructions
+                .then(|| instructions::read(cwd, instructions::Reader::Claude));
+            let moved = resume.as_ref().is_some_and(|resume| resume.moved);
+            let parts = [instructions.flatten(), moved.then(|| other_copy(cwd))];
+            let parts: Vec<_> = parts.into_iter().flatten().collect();
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
         }
         // Codex keeps them with the thread, and takes no others when it resumes one.
         Protocol::Codex(launch) if launch.settings.instructions && launch.resume.is_none() => {
@@ -454,7 +474,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     ] {
         process.env_remove(name);
     }
-    if let Some(Resume { session, from }) = resume {
+    if let Some(Resume { session, from, .. }) = resume {
         for id in [Some(session.as_str()), from.as_deref()]
             .into_iter()
             .flatten()

@@ -1,17 +1,29 @@
 //! What a right click on a prompt offers: to write it again here, or to go on from
 //! there in a new thread.
 use super::{Chat, resend::prompt};
-use crate::usage;
+use crate::{
+    press::Fixed,
+    ui::{self, button},
+    usage,
+};
 use globe_engine::{
     branch::{Branch, No},
     thread::Action,
 };
-use gpui::*;
+use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
 /// The user wants a new thread that begins before this turn. The shell makes it.
 pub(crate) struct BranchOff(pub usize);
 impl EventEmitter<BranchOff> for Chat {}
+
+/// The user wants to see the thread that this one was begun from.
+pub(crate) struct OpenParent;
+impl EventEmitter<OpenParent> for Chat {}
+
+/// One of several tries is in the project, and these others can go.
+pub(crate) struct SettleOthers(pub Vec<String>);
+impl EventEmitter<SettleOthers> for Chat {}
 
 impl Chat {
     /// Adds what can be done with the prompt of a turn.
@@ -39,7 +51,15 @@ impl Chat {
                 let why = why.trim_end_matches('.');
                 PopupMenuItem::new(format!("New thread from here · {why}")).disabled(true)
             }
-            Ok(()) => PopupMenuItem::new("New thread from here").disabled(this.branching),
+            Ok(()) => {
+                // Without a copy, both threads work in the same folder.
+                let copy = this.thread.read(|t| t.record().worktree().is_some());
+                let title = match copy {
+                    true => "New thread from here",
+                    false => "New thread from here · Your files stay as they are now",
+                };
+                PopupMenuItem::new(title).disabled(this.branching)
+            }
         };
         let chat = chat.clone();
         let menu = menu.item(from_here.on_click(move |_, _, cx| {
@@ -56,6 +76,44 @@ impl Chat {
             }
             None => menu,
         }
+    }
+
+    /// What the user finds in a thread that was begun from another one, until the first
+    /// message of its own.
+    pub(super) fn begun_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.thread.read(|thread| thread.record().only_inherited()) || self.thread.busy() {
+            return None;
+        }
+        let title = self.begun_from()?;
+        let copy = self
+            .thread
+            .read(|thread| thread.record().worktree().is_some());
+        let says = match copy {
+            true => format!(
+                "Goes on from “{title}”, with a copy of your files as they were before this message."
+            ),
+            false => format!(
+                "Goes on from “{title}”. Your files stay as they are now, because that thread had no copy of its own."
+            ),
+        };
+        Some(
+            div()
+                .debug_selector(|| "begun-bar".into())
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
+                .text_size(ui::pt(12.))
+                .text_color(ui::MUTED)
+                .child(div().min_w(ui::pt(200.)).flex_1().child(says))
+                .child(
+                    button("open-parent", "Open that thread")
+                        .small()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenParent))),
+                ),
+        )
     }
 
     /// Puts an earlier prompt in the composer, before anything typed since.

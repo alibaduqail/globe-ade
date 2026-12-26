@@ -713,7 +713,8 @@ impl Thread {
         if let Some(task) = session.background().first() {
             return Some(readable::line(&task.description).into());
         }
-        match self.record.last_turn() {
+        let last = self.record.last_turn();
+        match last.filter(|_| !self.record.only_inherited()) {
             Some(TurnState::Finished(Outcome::Failed { errors })) => Some(match errors.first() {
                 Some(error) => readable::line(error).into(),
                 None => "The reply failed".into(),
@@ -741,6 +742,8 @@ impl Thread {
             Status::Working => State::Running,
             Status::Interrupting => State::Stopping,
             _ if self.error.is_some() || self.save_error => State::Error,
+            // How another thread ended says nothing about this one.
+            _ if self.record.only_inherited() => State::Done,
             status => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
                 _ if status == Status::Background => State::Background,

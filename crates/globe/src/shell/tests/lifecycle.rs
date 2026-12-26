@@ -867,4 +867,19 @@ fn the_menu_of_a_prompt_writes_it_again_or_begins_a_new_thread_there(cx: &mut Te
     // The words are the ones to change.
     w.simulate_input(" too");
     assert_eq!(draft(&new, w), "And the logout too");
+
+    // Both know where it came from.
+    assert!(w.debug_bounds("begun-bar").is_some());
+    click(w, "open-parent");
+    w.run_until_parked();
+    assert_eq!(selected(&shell, w), old);
+    assert!(w.debug_bounds("begun-bar").is_none());
+    // Once one of them is in the project, the others go together, and come back so.
+    let id = new.read_with(w, |chat, _| chat.id().to_owned());
+    shell.update(w, |shell, cx| shell.settle_all(&[id], cx));
+    w.run_until_parked();
+    assert!(new.read_with(w, |chat, _| chat.summary().settled));
+    click(w, "undo");
+    w.run_until_parked();
+    assert!(!new.read_with(w, |chat, _| chat.summary().settled));
 }

@@ -32,6 +32,18 @@ impl Making {
 }
 
 impl Shell {
+    /// Shows the thread that this one was begun from.
+    pub(super) fn open_parent(
+        &mut self,
+        chat: &Entity<Chat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = chat.read(cx).parent_id() {
+            self.open_told(id, window, cx);
+        }
+    }
+
     /// Makes the thread and opens it, with the prompt of this turn as its draft. The
     /// other thread goes on as it was.
     pub(super) fn branch_off(

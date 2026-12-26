@@ -1,7 +1,7 @@
 //! What a chat says about the folders around it: what a new thread's copy will
 //! lack, and what a thread did that the project doesn't have yet, with one way to
 //! bring that in. Git answers in the background, never while drawing.
-use super::{Chat, going_in::GoingIn};
+use super::{Chat, again::SettleOthers, going_in::GoingIn};
 use crate::{
     open,
     press::Serial,
@@ -84,6 +84,18 @@ fn conflicts(why: &str) -> bool {
 /// Whether the project went back behind the commit that the thread started at.
 fn started_from_what_is_gone(why: &str) -> bool {
     why.contains(" no longer has the commit this thread started at")
+}
+
+/// "Fix the login (2)" without the number that Globe gave it.
+fn without_number(title: &str) -> &str {
+    let number = |rest: &str| rest.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty();
+    let base = title
+        .strip_suffix(')')
+        .and_then(|title| title.rsplit_once(" ("));
+    match base {
+        Some((base, rest)) if number(rest) => base,
+        _ => title,
+    }
 }
 
 /// The page that a change is best looked at with: the one that a server would
@@ -261,9 +273,14 @@ impl Chat {
         });
         let directly =
             "The agent changes the files in this folder directly. Globe can’t undo that.";
+        let begun = self.begun_from().filter(|_| copy);
         let mut notes = vec![note(
             "folder-note",
-            if copy {
+            if let Some(title) = begun {
+                format!(
+                    "This starts where “{title}” started, without what it changed. The agent works on a copy of its own."
+                )
+            } else if copy {
                 "The agent works on a copy of this project. Bring its changes back when you like them.".into()
             } else if awaits_commit {
                 format!(
@@ -303,10 +320,10 @@ impl Chat {
             notes.push(note(
                 "left-outside",
                 format!(
-                    "“{title}” changed {} that your project doesn’t have yet, so this thread starts without that. To build on it, open that thread and add it to your project first.{others}",
+                    "This thread starts without the {} that “{title}” changed, because your project doesn’t have them yet.{others}",
                     count(*files)
                 ),
-                ui::WARNING,
+                ui::MUTED,
             ));
         }
         if !copy
@@ -325,6 +342,18 @@ impl Chat {
             notes.push(note("instructions-note", text, ui::MUTED));
         }
         notes
+    }
+
+    /// The thread that this one was begun from.
+    pub(crate) fn parent_id(&self) -> Option<String> {
+        let parent = |thread: &Thread| Some(thread.record().parent()?.thread.clone());
+        self.thread.read(parent)
+    }
+
+    /// Its title, if it is still there.
+    pub(crate) fn begun_from(&self) -> Option<String> {
+        let parent = self.thread.engine().thread(&self.parent_id()?)?;
+        Some(parent.read(|thread| thread.record().heading().into_owned()))
     }
 
     fn ask_to_bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,7 +379,16 @@ impl Chat {
                 if chat.thread.busy() {
                     return;
                 }
-                let title = || chat.thread.read(|t| t.record().heading().into_owned());
+                let title = || {
+                    chat.thread.read(|t| {
+                        let record = t.record();
+                        match record.parent() {
+                            // The number tells tries apart, and only one of them goes in.
+                            Some(_) => without_number(&record.heading()).to_owned(),
+                            None => record.heading().into_owned(),
+                        }
+                    })
+                };
                 let title = chat.folders.said.clone().unwrap_or_else(title);
                 let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
                 cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
@@ -643,12 +681,37 @@ impl Chat {
                 merged,
             }) => {
                 let project = self.thread.read(|thread| thread.record().project.clone());
+                // The tries that lost would ask to be added for good.
+                let others = self.thread.engine().other_tries(self.thread.id());
+                let others = (!others.is_empty()).then(|| {
+                    let label = match others.len() {
+                        1 => "Settle the other try".to_owned(),
+                        count => format!("Settle the {count} other tries"),
+                    };
+                    // One of them can have gone on to something else since.
+                    let named = others.iter().map(|other| match other.outside {
+                        0 => format!("“{}”", other.title),
+                        files => format!("“{}” · {} not added", other.title, count(files)),
+                    });
+                    let named = named.collect::<Vec<_>>().join("\n");
+                    let ids: Vec<_> = others.into_iter().map(|other| other.id).collect();
+                    button("bring-settle-others", label)
+                        .small()
+                        .tip(format!(
+                            "Puts away the threads that were begun from this one or from the same one. They keep their work.\n{named}"
+                        ))
+                        .acts_on(ids)
+                        .on_click(cx.listener(|_, ids: &Vec<String>, _, cx| {
+                            cx.emit(SettleOthers(ids.clone()));
+                        }))
+                });
                 bar.child(
                     says(format!("Added {} to your project.", count(*files)))
                         .text_color(ui::GOOD),
                 )
                 .children(show(page.clone()))
                 .children(merged.as_ref().map(|_| undo()))
+                .children(others)
                 .child(
                     button("bring-show", open::SHOW)
                         .small()

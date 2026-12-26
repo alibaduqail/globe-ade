@@ -1503,8 +1503,19 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
     let new = host.engine.adopt(record, Model::default());
     assert_ne!(branch(&new), branch(&old));
     assert_eq!((runs(&new), runs(&old)), (1, 3));
+    let parent = new.record().parent().cloned().unwrap();
+    assert_eq!((&*parent.thread, parent.turn), (old.id(), 1));
+    assert!(new.record().only_inherited());
     submit(&new, "Something else");
     replied(&new, 2);
+    assert!(!new.record().only_inherited());
+    // Its history names files in the other copy.
+    let told = |thread: &ThreadHandle| {
+        let folder = thread.read(|t| t.working_directory());
+        let lines = fs::read_to_string(folder.join("received")).unwrap();
+        lines.contains("began in another copy") && lines.contains(folder.to_str().unwrap())
+    };
+    assert!(told(&new) && !told(&old));
     // The recorded session, and the only message in it.
     let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let resumed = format!("--resume {}", id(1));
@@ -1525,6 +1536,13 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
 
     // Its first own prompt was sent into the session of the old thread too.
     let third = host.engine.adopt(go_back(&host, &new, 1), Model::default());
+    assert_eq!(third.record().family(), old.id());
+    let others = host.engine.other_tries(old.id()).into_iter();
+    let mut others: Vec<_> = others.map(|other| other.id).collect();
+    others.sort();
+    let mut tries = [new.id().to_owned(), third.id().to_owned()];
+    tries.sort();
+    assert_eq!(others, tries);
     submit(&third, "A third way");
     replied(&third, 2);
     let said = launches();
@@ -1537,6 +1555,21 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
         .engine
         .adopt(go_back(&host, &long, 1), Model::default());
     assert_eq!((runs(&short), runs(&long), runs(&old)), (1, 2, 3));
+}
+
+/// Nothing ran in it yet, so it has nothing to say about that.
+#[test]
+fn a_new_thread_does_not_say_how_the_other_one_ended() {
+    let host = Host::new(&limited());
+    let old = host.thread();
+    submit(&old, "What is a git worktree?");
+    // The recorded CLI ends after that, and must not get the next prompt.
+    until(&old, |t| t.state() == State::Failed && t.agent().is_none());
+    submit(&old, "Try once more");
+    replied(&old, 2);
+    let new = host.engine.adopt(go_back(&host, &old, 1), Model::default());
+    assert_eq!(new.state(), State::Done);
+    assert!(new.read(|t| t.summary().note.is_none() && t.summary().unsent));
 }
 
 /// The project went on meanwhile, and maybe has the work of the first try.

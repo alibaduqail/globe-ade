@@ -7,7 +7,7 @@ use super::{
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Settled, Summary,
-        again::BranchOff,
+        again::{BranchOff, OpenParent, SettleOthers},
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
@@ -379,6 +379,14 @@ impl Shell {
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, BranchOff(turn), window, cx| {
             shell.branch_off(chat, *turn, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, _: &OpenParent, window, cx| {
+            shell.open_parent(chat, window, cx);
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, _, SettleOthers(ids), cx| {
+            shell.settle_all(ids, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenUsage, window, cx| {

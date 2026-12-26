@@ -1556,6 +1556,23 @@ fn a_time_to_go_on_is_over_once_the_user_chooses_otherwise() {
     assert_eq!(waiting(&thread).0, ["What is a worktree?"]);
 }
 
+/// The process of an agent can live on after its reply, and end whenever it likes.
+#[test]
+fn an_agent_that_ends_after_the_click_takes_no_time_back() {
+    let script = replay(LIMIT, &[]);
+    let host = Host::new(&format!(
+        "{script}\nwhile [ ! -f leave ]; do sleep 0.01; done\n"
+    ));
+    let thread = stopped(&host, Duration::from_secs(60));
+    assert!(thread.read(|t| t.agent().is_some()));
+    host.release("leave");
+    until(&thread, |t| t.agent().is_none());
+    assert_eq!(
+        waiting(&thread),
+        (vec!["What is a git worktree?".into()], true)
+    );
+}
+
 /// The button beside the queue sends the queue, and the one beside **Try again** the
 /// last prompt too.
 #[test]

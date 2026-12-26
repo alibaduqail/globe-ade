@@ -1199,7 +1199,12 @@ impl Thread {
                 Event::ProcessExited { .. } => {
                     // A follow-up still waiting on its worktree check starts a new process.
                     let unsent = self.record.queue.sending && self.pending.is_none();
-                    if !completed && !unsent {
+                    // An agent that had nothing to do can end at any time, which says
+                    // nothing about a time to go on.
+                    let idle = !self.replying();
+                    if !completed && !unsent && idle {
+                        self.halt_queue();
+                    } else if !completed && !unsent {
                         self.pause_queue();
                     }
                     self.agent = None;

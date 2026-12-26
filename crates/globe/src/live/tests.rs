@@ -117,6 +117,8 @@ fn a_reply_that_only_looked_cut_off_goes_on(cx: &mut TestAppContext) {
     on_disk.apply(Event::ProcessExited { code: None });
     let keys = |cx: &mut VisualTestContext| {
         view.read_with(cx, |live, _| {
+            // A press looks up its row by the places that the map has.
+            assert_eq!(live.drift.borrow().len(), live.list.item_count());
             let keys = live.sections.iter().map(|section| section.key);
             (keys.collect::<Vec<_>>(), live.finished_turns)
         })
@@ -143,6 +145,14 @@ fn a_reply_that_only_looked_cut_off_goes_on(cx: &mut TestAppContext) {
     assert_eq!(answer, "Here it is.");
     let (done, finished) = keys(cx);
     assert!(!done.contains(&Key::Notice(1)) && finished == 2);
+    // Below the last line, a press belongs to the last row.
+    let all = view.read_with(cx, |live, _| live.drift.borrow().viewport());
+    let below = point(all.center().x, all.bottom() - px(4.));
+    cx.simulate_mouse_down(below, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(all.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(all.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 }
 
 #[gpui::test]

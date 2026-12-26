@@ -200,7 +200,9 @@ fn instructed(dir: &Path, instructions: bool, reply: &str) -> (Runtime, Receiver
 fn claude_gets_the_projects_instructions_only_if_the_user_says_so() {
     for allowed in [true, false] {
         let dir = tempdir().expect("project");
-        let (_runtime, updates) = instructed(dir.path(), allowed, "");
+        // The prompt comes after them, and a CLI that has left can't take it.
+        let rest = if allowed { "IFS= read -r line" } else { "" };
+        let (_runtime, updates) = instructed(dir.path(), allowed, rest);
         while event(&updates) != (Event::ProcessExited { code: Some(0) }) {}
         let read = |name| fs::read_to_string(dir.path().join(name)).expect("what it got");
         // Other users of the computer can read a command line.

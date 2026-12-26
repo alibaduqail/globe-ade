@@ -861,6 +861,7 @@ impl Live {
         self.tail = None;
         self.jump = None;
         self.list.reset(0);
+        self.drift.borrow_mut().replace_all(Vec::new());
     }
 
     /// Adds streamed text to the reply at the end without drawing a frame. Its

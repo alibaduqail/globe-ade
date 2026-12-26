@@ -63,7 +63,7 @@ function whyNot(code: string, answered: boolean): Refusal {
     case 'refused':
       return refusal(code, 'The other device refused this phone. Sign in again to ask once more.');
     case 'too_many':
-      return refusal(code, 'Too many devices asked to join this account. Try again in an hour.');
+      return refusal(code, 'Too many requests to join. Try again later.');
     case 'not_approved':
       return refusal(code, `This phone was not added the way you saw it. Start again. ${ELSEWHERE}`);
     case 'newer':

@@ -28,6 +28,7 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MOST_JOINING = 3;
 const MOST_ASKING = 20;
+const MOST_ASKING_PER_TICKET = 5;
 const MOST_STREAMS = 8;
 const STREAM_BYTES = 65_535;
 const MESSAGE_CHARS = 8192;
@@ -166,6 +167,7 @@ export class Account extends DurableObject<Env> {
     const length = this.#state()?.hashes.length ?? 0;
     for (let n = 0; n < length; n++) this.ctx.storage.kv.delete(`entry:${n}`);
     this.ctx.storage.kv.delete('state');
+    this.ctx.storage.kv.delete('asks');
     await this.#schedule();
   }
 
@@ -259,6 +261,9 @@ export class Account extends DurableObject<Env> {
     if (until <= Date.now() || this.#refused.has(c)) return refusal(401, 'not_signed_in', 'This sign-in has ended.');
     this.#sweep();
     if (request.headers.get('upgrade') !== 'websocket') return upgradeNeeded();
+    for (const [old, at] of this.#live('join') as [WebSocket, Of<'join'>][]) {
+      if (at.c === c) this.#close(old, 4409, 'replaced');
+    }
     if (this.#joining().length >= MOST_JOINING) {
       return refusal(429, 'too_many', 'Too many devices are joining. Try again soon.');
     }
@@ -347,8 +352,9 @@ export class Account extends DurableObject<Env> {
       return this.#close(socket, 1007, 'not a message');
     }
     const within = this.#charge(socket, data.length);
-    // A device can always be removed, and an account deleted, whatever was used.
-    if (!within && !spared(message)) return this.#close(socket, 4429, 'too_many');
+    // A saved approval must be able to go through before a removal.
+    const spared = message.type === 'append' || message.type === 'delete_account';
+    if (!within && !spared) return this.#close(socket, 4429, 'too_many');
     const done =
       at.role === 'device'
         ? await this.#fromDevice(socket, at, message)
@@ -419,8 +425,8 @@ export class Account extends DurableObject<Env> {
       if (list?.ids.includes(device.value.id) || list?.channels.includes(device.value.channel)) {
         return this.#fail(socket, id, 'used_key', 'Those keys were on the list before.');
       }
-      if (!at.asked && !this.#mayAsk()) {
-        this.#fail(socket, id, 'too_many', 'Too many devices asked to join in this hour.');
+      if (!at.asked && !this.#mayAsk(at.c)) {
+        this.#fail(socket, id, 'too_many', 'Too many requests to join. Try again later.');
         this.#close(socket, 4429, 'too_many');
         return false;
       }
@@ -453,12 +459,14 @@ export class Account extends DurableObject<Env> {
   }
 
   /** Counts a request to join. `false` if there were too many in the last hour. */
-  #mayAsk(): boolean {
+  #mayAsk(c: string): boolean {
     const now = Date.now();
-    const asks = this.ctx.storage.kv.get<number[]>('asks') ?? [];
-    const recent = asks.filter((at) => at > now - HOUR_MS);
+    const asks = this.ctx.storage.kv.get<{ at: number; c: string }[]>('asks') ?? [];
+    const recent = asks.filter((ask) => ask.at > now - HOUR_MS);
     if (recent.length >= MOST_ASKING) return false;
-    this.ctx.storage.kv.put('asks', [...recent, now]);
+    const mine = recent.filter((ask) => ask.c === c);
+    if (mine.length >= MOST_ASKING_PER_TICKET) return false;
+    this.ctx.storage.kv.put('asks', [...recent, { at: now, c }]);
     return true;
   }
 
@@ -573,15 +581,4 @@ export class Account extends DurableObject<Env> {
 /** The request is in order, and only has to come as a WebSocket. */
 function upgradeNeeded(): Response {
   return refusal(426, 'upgrade_required', 'Connect with a WebSocket.');
-}
-
-/** A removal or a deletion, which the day's limit does not stop. */
-function spared(message: Message): boolean {
-  if (message.type === 'delete_account') return true;
-  if (message.type !== 'append') return false;
-  try {
-    return Array.isArray(JSON.parse((message.entry as Entry).body).remove);
-  } catch {
-    return false;
-  }
 }

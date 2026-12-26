@@ -346,7 +346,7 @@ describe('the relay', { concurrency: true }, () => {
     phoneSocket.send({ type: 'refuse', join: request.join });
     await first.until('refused');
     assert.equal(await closedWith(first), 1000);
-    assert.equal(await closedWith(waiting), 1000, 'the same ticket');
+    assert.equal(await closedWith(waiting), 4409, 'replaced by the newer connection');
     assert.equal((await computerSocket.until('join_ended')).join, request.join);
     assert.equal((await refused(join(relay, ticket))).code, 'not_signed_in');
 
@@ -359,9 +359,10 @@ describe('the relay', { concurrency: true }, () => {
   test('20 requests to join in an hour, however many rounds each takes', async () => {
     const me = person();
     const { phoneSocket } = await household(relay, me);
-    const ticket = await signIn(relay, me);
+    let ticket = await signIn(relay, me);
     // The computer of the household was the first of them.
     for (let n = 2; n <= 21; n++) {
+      if (n > 2 && (n - 2) % 5 === 0) ticket = await signIn(relay, me);
       const socket = await accepted(join(relay, ticket));
       await socket.next('hello');
       const { listed } = new Device(relay, 'computer');
@@ -380,6 +381,43 @@ describe('the relay', { concurrency: true }, () => {
     }
     const heard = (await phoneSocket.settle()) as Json[];
     assert.ok(heard.every((one) => one.type === 'join_ended'), 'the last one reached nobody');
+  });
+
+  test('one sign-in has one connection and five requests until starting again', async () => {
+    const me = person();
+    const { phoneSocket } = await household(relay, me);
+    const ticket = await signIn(relay, me);
+    const { listed } = new Device(relay, 'computer');
+    const ask = (socket: Socket) =>
+      socket.send({ type: 'join', round: 1, device: listed, commit: 'A'.repeat(43) });
+
+    let socket = await accepted(join(relay, ticket));
+    for (let n = 0; n < 5; n++) {
+      await socket.next('hello');
+      ask(socket);
+      const request = await phoneSocket.until('join');
+      const old = socket;
+      socket = await accepted(join(relay, ticket));
+      assert.equal(await closedWith(old), 4409);
+      assert.equal((await phoneSocket.until('join_ended')).join, request.join);
+    }
+
+    await socket.next('hello');
+    ask(socket);
+    assert.equal((await socket.next('error')).code, 'too_many');
+    assert.equal(await closedWith(socket), 4429);
+
+    const other = await new Device(relay, 'server').ask(me);
+    await phoneSocket.until('join');
+    socket = await accepted(join(relay, ticket));
+    await socket.next('hello');
+    socket.send({ type: 'start_again', id: 9 });
+    assert.equal((await socket.next('done')).id, 9);
+    await other.socket.until('gone');
+    // The same sign-in can ask again immediately after the reset.
+    ask(socket);
+    socket.send({ type: 'start_again', id: 10 });
+    assert.equal((await socket.next('done')).id, 10);
   });
 
   test('a device that connects late hears who is waiting', async () => {

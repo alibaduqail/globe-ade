@@ -75,9 +75,9 @@ async function inOneMinute(count: (attempt: number) => Promise<void>) {
 describe('limits', { concurrency: true }, () => {
   test('3 devices join at once', async () => {
     const me = person();
-    const held = await signIn(relay, me);
     const sockets = [];
-    for (let n = 0; n < 3; n++) sockets.push(await accepted(join(relay, held)));
+    for (let n = 0; n < 3; n++) sockets.push(await accepted(join(relay, await signIn(relay, me))));
+    const held = await signIn(relay, me);
     const refusal = await refused(join(relay, held));
     assert.deepEqual([refusal.status, refusal.code], [429, 'too_many']);
     await sockets[0]!.close();
@@ -128,11 +128,13 @@ describe('limits', { concurrency: true }, () => {
     const bad = await phone.online();
     bad.send({ type: 'append', id: 1, entry: { body: '{"remove":["x"]}', sig: 'x' } });
     assert.equal((await bad.closed).code, 4429);
-    // Lists still arrive, a removal still works, and the account can be deleted.
+    // An approval saved before the limit does not hold up the removal behind it.
+    const newcomer = new Device(relay, 'phone');
     const again = await phone.online();
-    await phone.append(again, { remove: [server.keys.id] });
-    again.send({ type: 'delete_account', id: 2 });
-    assert.deepEqual(await again.until('done'), { type: 'done', id: 2 });
+    await phone.append(again, { add: newcomer.listed });
+    await phone.append(again, { remove: [server.keys.id, newcomer.keys.id] }, 2);
+    again.send({ type: 'delete_account', id: 3 });
+    assert.deepEqual(await again.until('done'), { type: 'done', id: 3 });
     assert.equal((await computerSocket.closed).code, 4401);
   });
 

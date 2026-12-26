@@ -20,7 +20,7 @@ const SIGN_IN: Duration = Duration::from_secs(if cfg!(feature = "test-support") 
     20 * 60
 });
 const ENDED: &str = "The sign-in ran out. Sign in again.";
-const TOO_MANY: &str = "Too many devices asked to join this account. Try again in an hour.";
+const TOO_MANY: &str = "Too many requests to join. Try again later.";
 const NO_SERVER_FIRST: &str = "Sign in on your phone or your computer first.";
 
 /// Joining, up to the list that this device is on.

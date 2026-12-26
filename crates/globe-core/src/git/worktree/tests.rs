@@ -1,5 +1,5 @@
 use super::{Stop, Target, Unusable, Worktree, discover, recreate, text};
-use crate::git::{Workspace, changes, has_commit};
+use crate::git::{Merged, Workspace, changes, has_commit};
 use std::{
     ffi::OsStr,
     fs,
@@ -23,8 +23,8 @@ fn validate(target: &Target) -> Result<PathBuf, Unusable> {
 }
 
 /// Merges what Changes shows now.
-fn merge(target: &Target) -> Result<(), String> {
-    super::merge(target, &changes(target)?, &Stop::default())
+fn merge(target: &Target) -> Result<Option<Merged>, String> {
+    super::merge(target, &changes(target)?, None, &Stop::default())
 }
 
 fn commit(root: &Path, path: &str, contents: &str) {
@@ -249,7 +249,7 @@ fn merge_fast_forwards_only_after_both_checkouts_are_clean() {
     assert!(merge(&task).is_err());
     let reviewed = changes(&task).expect("review");
     commit(&task.root, "src/file", "finished");
-    assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
+    assert!(super::merge(&task, &reviewed, None, &Stop::default()).is_err());
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
     for staged in [false, true] {
         fs::write(original.join("src/file"), "keep").expect("edit");
@@ -513,10 +513,10 @@ fn a_merge_takes_the_branch_the_thread_is_on_now() {
     assert_eq!(reviewed.branch.as_deref(), Some("feature/x"));
     // The same commit under another name is not what the user confirmed.
     git(&task.root, &["switch", "-c", "other"]);
-    assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
+    assert!(super::merge(&task, &reviewed, None, &Stop::default()).is_err());
     git(&task.root, &["switch", "feature/x"]);
     commit(&original, "second", "two");
-    super::merge(&task, &reviewed, &Stop::default()).expect("merge");
+    super::merge(&task, &reviewed, None, &Stop::default()).expect("merge");
     assert_eq!(
         git(&original, &["log", "-1", "--format=%s"]),
         "Merge branch 'feature/x'"

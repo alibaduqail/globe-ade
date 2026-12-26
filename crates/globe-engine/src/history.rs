@@ -260,6 +260,10 @@ pub struct Record {
     /// Zero means unknown, and loading replaces it with the file's time.
     #[serde(default)]
     pub updated_ms: u64,
+    /// How many files of the thread's copy the project lacked when somebody last
+    /// looked. None while nobody has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outside: Option<usize>,
     /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
@@ -316,6 +320,7 @@ impl Record {
             settled: false,
             unread: false,
             updated_ms: 0,
+            outside: None,
             draft: String::new(),
             draft_pictures: Vec::new(),
             queue: Queue::default(),
@@ -535,6 +540,7 @@ impl Record {
             settled,
             updated_ms,
             unread,
+            outside,
             draft,
             draft_pictures,
             queue,
@@ -571,6 +577,7 @@ impl Record {
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
             && *goes_on_ms == other.goes_on_ms
+            && *outside == other.outside
     }
 
     pub(crate) fn valid_id(&self) -> bool {

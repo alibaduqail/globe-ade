@@ -1,8 +1,8 @@
 use super::{
-    Area, Change, Changes, Lines, Preview, Seen, Stop, Target,
+    Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target,
     command::{error, git, git_long, lines, run, run_long, tail, text},
     validate,
-    worktree::{ancestor, name_files, occupied},
+    worktree::{Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied, tip},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -510,6 +510,94 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
         has_origin: has_origin(root)?,
         markers,
     })
+}
+
+impl Changes {
+    /// What the thread did that isn't merged.
+    pub fn unmerged(&self) -> impl Iterator<Item = &Change> {
+        let files = self.files.iter();
+        files.filter(|file| file.area != Area::Committed || !self.merged)
+    }
+}
+
+/// The commit that the thread's base branch is at. A branch that has another name now
+/// is most likely the one the project is on.
+pub fn base_tip(target: &Target) -> Result<String, String> {
+    let base = target.tree.base.as_deref();
+    match base.map(|base| tip(&target.project, base)).transpose()? {
+        Some(Some(base)) => Ok(base),
+        _ => Checkout::open(&target.project)?.head(),
+    }
+}
+
+/// What the project lacks of a thread's work. That goes by what is in the files, because
+/// work can come in as another commit, as GitHub makes one, and go out again.
+pub fn outside(target: &Target, work: &Changes) -> Result<Outside, String> {
+    let root = &target.root;
+    let paths = |of: &dyn Fn(&Change) -> bool| -> BTreeSet<&Path> {
+        let files = work.files.iter().filter(|file| of(file));
+        files.map(|file| file.path.as_path()).collect()
+    };
+    let new = paths(&|file| file.kind == '?');
+    let mut open = paths(&|file| file.area != Area::Committed && file.kind != '?');
+    let mut committed = paths(&|file| file.area == Area::Committed);
+    committed.retain(|path| !open.contains(path) && !new.contains(path));
+    if new.is_empty() && open.is_empty() && committed.is_empty() {
+        return Ok(Outside::default());
+    }
+    let base = base_tip(target)?;
+    // The files as they are on disk, against the base.
+    let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+    args.extend(DIFF);
+    args.extend([base.as_str(), "--"]);
+    let args: Vec<_> = args.into_iter().map(OsStr::new).collect();
+    let differ = git(root, &args)?;
+    let differ = differ.split(|&b| b == 0);
+    let differ: HashSet<_> = differ
+        .map(|name| Path::new(OsStr::from_bytes(name)))
+        .collect();
+    open.retain(|path| differ.contains(path));
+    committed.retain(|path| differ.contains(path));
+    let mut taken_out = false;
+    if !committed.is_empty() {
+        if work.merged {
+            let (from, _) = fork(root, target, &work.head)?;
+            taken_out = has_nothing_of(root, &base, &from, &work.head);
+        }
+        // The project can have changed the same files since.
+        if !taken_out && (work.merged || brings_nothing(root, &base, &work.head)) {
+            committed.clear();
+        }
+    }
+    let same = same_as_in(root, &base, &new)?;
+    Ok(Outside {
+        files: open.len() + committed.len() + new.len() - same,
+        taken_out,
+    })
+}
+
+/// How many of these files, which Git doesn't know here, are in that commit as they are.
+fn same_as_in(root: &Path, commit: &str, files: &BTreeSet<&Path>) -> Result<usize, String> {
+    // So many are what a program made, and nobody looks at their number.
+    if files.len() > 1000 {
+        return Ok(0);
+    }
+    let files: Vec<_> = files.iter().copied().collect();
+    let mut same = 0;
+    for files in files.chunks(100) {
+        let known = git(root, &with_paths(&["ls-tree", "-z", commit, "--"], files))?;
+        for entry in known.split(|&b| b == 0) {
+            // The mode, the kind, the content's name, and the path behind a tab.
+            let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let there = entry[..tab].split(|&b| b == b' ').next_back();
+            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            let here = git(root, &with_paths(&["hash-object", "--"], &[path]));
+            same += usize::from(here.is_ok_and(|here| Some(here.trim_ascii()) == there));
+        }
+    }
+    Ok(same)
 }
 
 /// The files that some commit of the range adds or changes.

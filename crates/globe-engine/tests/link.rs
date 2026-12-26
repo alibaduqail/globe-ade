@@ -1278,6 +1278,8 @@ fn every_action_does_the_same_to_a_copy() {
         };
         let model = Model::default();
         step(Action::LookForRepository, now);
+        step(Action::NoteOutside(3), now);
+        step(Action::NoteOutside(0), now);
         step(Action::Remember, now);
         step(Action::SetDefault(model.clone()), now);
         step(Action::SetInstructions(Some(true)), now);

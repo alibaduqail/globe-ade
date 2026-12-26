@@ -14,13 +14,17 @@ mod keep;
 mod project;
 mod worktree;
 
-pub use changes::{changes, commit, diff, discard, push, recheck, stage, unstage};
+pub use changes::{
+    base_tip, changes, commit, diff, discard, outside, push, recheck, stage, unstage,
+};
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Standing, bring_home, init, installed, standing};
 use worktree::validate;
-pub use worktree::{checkout_root, create, discover, has_commit, linked_target, merge, recreate};
+pub use worktree::{
+    Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate, take_back,
+};
 
 // An origin URL can include credentials. Callers only need equality.
 #[derive(PartialEq, Eq, Hash)]
@@ -217,6 +221,16 @@ pub struct Preview {
     pub change: Change,
     /// A unified diff, or why there is none to show.
     pub patch: Result<String, String>,
+}
+
+/// What the project lacks of a thread's work. See [`outside`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outside {
+    /// The files that aren't in the project as they are in the thread's copy.
+    pub files: usize,
+    /// The project had the thread's commits and took them out again. Git still takes them
+    /// for merged, so another merge brings nothing.
+    pub taken_out: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -20,7 +20,7 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
-    thread::{Action, Change, Effect, Refusal, Reply, State, Thread},
+    thread::{Action, Change, Done, Effect, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
@@ -1861,4 +1861,80 @@ fn only_what_the_button_is_beside_goes_on() {
     let at_ms = u64::MAX;
     let refused = thread.desk(Action::GoOnAt { at_ms, again: true });
     assert_eq!(refused, Err(Refusal::NothingQueued));
+}
+
+/// No window has to look for that.
+#[test]
+fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
+    let mut host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "Take a note");
+    replied(&thread, 1);
+    // The note, and what the stand-in for the agent writes down.
+    until(&thread, |t| t.outside() == 2);
+    thread.desk(Action::MarkRead).unwrap();
+    assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
+    let next = host.thread();
+    let left = host.engine.left_outside(&host.project(), next.id());
+    assert_eq!(left, [("Take a note".to_owned(), 2)]);
+    let id = thread.id().to_owned();
+    drop((thread, next));
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(thread.read(|t| t.summary().outside), 2);
+    // Whoever settles it by hand has seen that.
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert!(host.engine.left_outside(&host.project(), "").is_empty());
+    thread.desk(Action::ToggleSettled).unwrap();
+    thread.desk(Action::NoteOutside(0)).unwrap();
+    assert!(thread.read(|t| t.would_settle(u64::MAX, false)));
+
+    // An older build never counted, so that comes first.
+    let settle = Action::SettleIfIdle {
+        now_ms: u64::MAX,
+        in_use: false,
+    };
+    drop(thread);
+    host.engine.shutdown();
+    let mut metas = host
+        .transcripts()
+        .into_iter()
+        .map(|path| path.with_file_name("meta.json"));
+    let meta = metas
+        .find(|path| path.to_string_lossy().contains(&id))
+        .unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    assert_eq!(saved["outside"].take(), 0);
+    fs::write(&meta, saved.to_string()).unwrap();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
+    until(&thread, |t| t.outside() == 2);
+    assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
+    // Nothing can come from a copy that somebody deleted.
+    fs::remove_dir_all(thread.read(|t| t.working_directory())).unwrap();
+    thread.desk(Action::LookForRepository).unwrap();
+    until(&thread, |t| t.outside() == 0);
+    assert_eq!(thread.desk(settle), Ok(Done::Yes));
+}
+
+/// Setup can leave a file in the copy of a thread that nobody writes in.
+#[test]
+fn an_empty_thread_with_something_in_its_copy_can_be_put_away() {
+    let host = in_git("");
+    let thread = host.thread();
+    assert_eq!(thread.desk(Action::ToggleSettled), Err(Refusal::Unsent));
+    let create = Action::CreateWorktree {
+        branch: "globe/empty".into(),
+        base: None,
+    };
+    thread.desk(create).unwrap();
+    until(&thread, |t| t.record().worktree().is_some() && !t.busy());
+    assert_eq!(thread.desk(Action::ToggleSettled), Err(Refusal::Unsent));
+    let folder = thread.read(|t| t.working_directory());
+    fs::write(folder.join("package-lock.json"), "{}").unwrap();
+    thread.desk(Action::LookForRepository).unwrap();
+    until(&thread, |t| t.outside() == 1);
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert!(thread.read(|t| t.settled()));
 }

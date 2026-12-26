@@ -1,6 +1,6 @@
 //! What goes into the project with a thread's work: every file by its name, and what
 //! to look at twice.
-use super::bring::{missing, names};
+use super::bring::names;
 use crate::{
     index::names_a_secret,
     ui::{self, Shade},
@@ -61,14 +61,14 @@ pub(crate) fn secrets_in_commits(work: &Changes) -> Option<String> {
 impl GoingIn {
     pub fn of(work: &Changes) -> Self {
         let mut changes = BTreeMap::<&Path, Vec<&Change>>::new();
-        for change in missing(work) {
+        for change in work.unmerged() {
             changes.entry(&change.path).or_default().push(change);
         }
         // A file that moved brings along what happened under its earlier name. The
         // oldest move comes first, so that several in a row add up. The areas go from
         // the newest to the oldest.
         for area in [Area::Staged, Area::Working] {
-            for change in missing(work).filter(|change| change.area == area) {
+            for change in work.unmerged().filter(|change| change.area == area) {
                 let Some(before) = change
                     .from
                     .as_deref()

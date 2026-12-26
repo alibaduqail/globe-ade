@@ -131,6 +131,8 @@ pub struct Summary<'a> {
     pub queued: usize,
     /// When they go out by themselves, in milliseconds since 1970.
     pub goes_on_ms: Option<u64>,
+    /// How many files of its copy aren't in the project yet, as far as Globe knows.
+    pub outside: usize,
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
@@ -279,6 +281,9 @@ pub enum Effect {
     /// Run [`Workspace::check`] off the owner's thread. If the folder is fine,
     /// call [`Thread::looked`].
     Look(Workspace),
+    /// Call [`Engine::count_outside`](crate::engine::Engine::count_outside) for this
+    /// project.
+    Count(PathBuf),
     /// Wait for the save, then call [`Thread::saved`].
     Save(async_channel::Receiver<Result<(), String>>),
     /// Wait for the save, then call [`Thread::recorded`].
@@ -360,6 +365,8 @@ pub struct Thread {
     tap: Option<Vec<Event>>,
     /// How the copy was before the prompt that is on its way, or why nobody knows.
     kept: Option<Result<Kept, String>>,
+    /// The commit of the base branch that [`Record::outside`] was counted against.
+    counted_at: Option<String>,
 }
 
 // An owner on any OS thread can hold one.
@@ -401,6 +408,7 @@ impl Thread {
             log: None,
             tap: None,
             kept: None,
+            counted_at: None,
         };
         thread.plan_only_with_claude();
         // Nothing may start because Globe does, so a time that has passed is over.
@@ -643,6 +651,7 @@ impl Thread {
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
             goes_on_ms: self.record.goes_on_ms,
+            outside: self.outside(),
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
         }
@@ -754,17 +763,17 @@ impl Thread {
         Ok(())
     }
 
-    /// Drafts too, but not a new thread that holds nothing yet.
+    /// Drafts too, but not a new thread that holds nothing yet, not even in its copy.
     pub fn can_settle(&self) -> bool {
-        !self.record.bare() && !self.at_work()
+        (!self.record.bare() || self.outside() > 0) && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
     pub fn toggle_settled(&mut self) -> Result<(), Refusal> {
         if !self.can_settle() {
-            return Err(match self.record.bare() {
-                true => Refusal::Unsent,
-                false => Refusal::Busy,
+            return Err(match self.at_work() {
+                true => Refusal::Busy,
+                false => Refusal::Unsent,
             });
         }
         if self.settled() {
@@ -785,6 +794,11 @@ impl Thread {
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.would_settle(now_ms, in_use);
+        if idle && !self.counted() {
+            // The next check has the answer.
+            self.look();
+            return false;
+        }
         if idle {
             self.settle();
         }
@@ -801,6 +815,8 @@ impl Thread {
             && !in_use
             && !self.record.has_draft()
             && self.record.queue.is_empty()
+            // Nobody would think of it again.
+            && self.outside() == 0
     }
 
     fn settle(&mut self) {

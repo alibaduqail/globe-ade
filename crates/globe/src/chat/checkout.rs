@@ -28,9 +28,11 @@ impl Chat {
         if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
             cx.notify();
         }
+        // They may have merged something, or taken it out.
+        let _ = self.thread.desk(Action::CountOutside);
         // The user may have edited the project meanwhile. What a thread did only
         // changes with a reply or in Changes.
-        if self.shown.is_some() && self.unsent() {
+        if self.shown.is_some() && (self.unsent() || self.can_undo_adding()) {
             self.look_at_folders(cx);
         }
     }

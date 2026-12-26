@@ -70,7 +70,14 @@ impl Shell {
             shown: space.threads[space.selected] == *chat,
             groups: (before, after),
         };
-        let message = format!("Settled “{}”", chat.read(cx).summary().title);
+        let summary = chat.read(cx).summary();
+        // First, because the end of a long title is cut.
+        let outside = match summary.outside {
+            0 => "",
+            1 => "1 file not added · ",
+            n => &format!("{n} files not added · "),
+        };
+        let message = format!("{outside}Settled “{}”", summary.title);
         self.offer(taken, message, cx);
     }
 

@@ -1,7 +1,7 @@
 //! The folder a user chose: whether Git can keep it, and what it has that isn't
 //! committed.
 use super::{
-    Area, Change, Changes, Stop, Target, changes,
+    Area, Change, Changes, Merged, Stop, Target, changes,
     changes::status,
     command::{STAND_IN, git, run, text},
     commit, merge, stage,
@@ -138,7 +138,7 @@ pub fn bring_home(
     reviewed: &Changes,
     message: &str,
     stop: &Stop,
-) -> Result<(), String> {
+) -> Result<Option<Merged>, String> {
     if let Some(why) = standing(&target.project)?.refuses(target, reviewed) {
         return Err(why);
     }
@@ -175,7 +175,8 @@ pub fn bring_home(
     {
         return Err("The files changed while you were deciding. Look at them again first.".into());
     }
-    if !area(&now, Area::Staged).is_empty() {
+    let commits = !area(&now, Area::Staged).is_empty();
+    if commits {
         commit(target, message, &now, stop)?;
         now = changes(target)?;
         // Nothing but that commit may come along.
@@ -186,7 +187,11 @@ pub fn bring_home(
             );
         }
     }
-    merge(target, &now, stop)
+    // The words are on the commit already if it is all there is.
+    let last = || text(&target.root, &["log", "-1", "--format=%s"].map(OsStr::new));
+    let on_it = now.commits == 1 && (commits || last()? == message);
+    let said = (!on_it).then_some(message);
+    merge(target, &now, said, stop)
 }
 
 pub fn standing(project: &Path) -> Result<Standing, String> {

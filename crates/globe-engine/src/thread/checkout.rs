@@ -198,6 +198,33 @@ impl Thread {
         }
     }
 
+    /// How many files of the copy aren't in the project, as far as anybody looked.
+    pub fn outside(&self) -> usize {
+        self.record.outside.unwrap_or_default()
+    }
+
+    /// Whether that is known, or nobody ever worked there. An older build never counted.
+    pub(super) fn counted(&self) -> bool {
+        self.record.outside.is_some() || self.record.bare() || self.target().is_none()
+    }
+
+    pub(crate) fn counted_at(&self) -> Option<&str> {
+        self.counted_at.as_deref()
+    }
+
+    /// Somebody looked, when the base branch was at this commit. Returns whether that is
+    /// news.
+    pub fn note_outside(&mut self, count: usize, base: Option<String>) -> bool {
+        self.counted_at = base;
+        let news = self.record.outside != Some(count);
+        if news {
+            self.record.outside = Some(count);
+            self.save();
+            self.changed();
+        }
+        news
+    }
+
     /// The result of an [`Effect::Look`].
     pub fn looked(&mut self, place: &Checked) {
         if let Some(branch) = place.branch()

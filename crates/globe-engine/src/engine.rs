@@ -33,7 +33,7 @@ use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
-    git::{self, Checked, Stop, Workspace},
+    git::{self, Checked, Stop, Target, Workspace},
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
@@ -502,6 +502,50 @@ impl Engine {
         })
     }
 
+    /// The threads of a project whose work isn't in it yet, the one used last first,
+    /// each with how many files. A new thread starts without them.
+    pub fn left_outside(&self, project: &Path, id: &str) -> Vec<(String, usize)> {
+        let space = space_id(project);
+        let slots = self.slots().into_iter();
+        let mut outside: Vec<_> = slots
+            .filter(|slot| slot.space == space && slot.id != id)
+            .filter_map(|slot| {
+                self.handle(slot).read(|thread| {
+                    let summary = thread.summary();
+                    let waits = summary.outside > 0 && summary.open();
+                    waits.then(|| (summary.used_ms, summary.title.into_owned(), summary.outside))
+                })
+            })
+            .collect();
+        outside.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        let named = outside.into_iter().map(|(_, title, files)| (title, files));
+        named.collect()
+    }
+
+    /// Counts again what the threads of a project have that it lacks, if their base
+    /// branch moved since the last time. A merge or a revert outside of Globe tells
+    /// nobody. Slow, so not on the owner's thread.
+    fn count_outside(&self, project: &Path) {
+        let space = space_id(project);
+        let slots = self.slots().into_iter().filter(|slot| slot.space == space);
+        let mut tips = HashMap::<Option<String>, Option<String>>::new();
+        for handle in slots.map(|slot| self.handle(slot)) {
+            let waits = |thread: &Thread| {
+                let begun = !thread.record().bare() && thread.open() && !thread.busy();
+                let target = thread.target().filter(|_| begun)?;
+                Some((target, thread.counted_at().map(str::to_owned)))
+            };
+            let Some((target, counted)) = handle.read(waits) else {
+                continue;
+            };
+            let tip = tips.entry(target.tree.base.clone());
+            let tip = tip.or_insert_with(|| git::base_tip(&target).ok());
+            if tip.is_some() && *tip != counted {
+                handle.count(&target);
+            }
+        }
+    }
+
     pub fn thread(&self, id: &str) -> Option<ThreadHandle> {
         let slot = lock(&self.0.lists).threads.get(id).cloned()?;
         Some(self.handle(slot))
@@ -868,7 +912,15 @@ impl ThreadHandle {
                         if let Ok(place) = workspace.check() {
                             handle.act(By::Engine, |inner| inner.thread.looked(&place));
                         }
+                        if let Workspace::Worktree(target) = &workspace {
+                            handle.count(target);
+                        }
                     });
+                    continue;
+                }
+                Effect::Count(project) => {
+                    let engine = self.engine.clone();
+                    thread::spawn(move || engine.count_outside(&project));
                     continue;
                 }
                 Effect::Save(reply) => {
@@ -978,6 +1030,22 @@ impl ThreadHandle {
             }
         });
         opened
+    }
+
+    /// Counts what the thread's copy has and the project doesn't.
+    fn count(&self, target: &Target) {
+        // Asked first, so that a merge in between is counted the next time.
+        let base = git::base_tip(target).ok();
+        let missing = git::changes(target).and_then(|work| git::outside(target, &work));
+        let files = match missing {
+            Ok(missing) => missing.files,
+            // Nothing can come from a copy that is gone.
+            Err(_) if !target.root.exists() => 0,
+            Err(_) => return,
+        };
+        self.act(By::Engine, |inner| {
+            inner.thread.note_outside(files, base);
+        });
     }
 
     fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {

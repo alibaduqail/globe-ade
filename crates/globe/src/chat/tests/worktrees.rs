@@ -849,9 +849,31 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     assert!(page.contains("a new line"));
     assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Say more");
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    let outside = |w: &gpui::VisualTestContext| chat.read_with(w, |chat, _| chat.summary().outside);
+    assert_eq!(outside(w), 0);
+
+    // It isn't what they wanted, but they have edited it since. The way back stays.
+    fs::write(root.join("module"), "edited").unwrap();
+    click(w, "bring-undo");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_some());
+    git(&root, &["restore", "module"]);
+    // The project goes back, and the thread keeps it.
+    click(w, "bring-undo");
+    w.run_until_parked();
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Base");
+    let page = fs::read_to_string(root.join("module")).unwrap();
+    assert!(!page.contains("a new line"), "{page}");
+    assert_eq!(outside(w), 1);
+    click(w, "bring-ask");
+    w.run_until_parked();
+    click(w, "bring-confirm");
+    w.run_until_parked();
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Say more");
     click(w, "bring-close");
     w.run_until_parked();
     assert!(w.debug_bounds("bring-bar").is_none(), "nothing is left");
+    assert_eq!(outside(w), 0);
 }
 
 #[gpui::test]
@@ -951,9 +973,12 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     let root = project(temp.path());
     let worker = Worker::start(temp.path().join("support"));
     let (chat, w) = open(cx, Record::new(root), &worker);
+    // Beside the project, because a new file in the copy is work to keep.
+    let go = temp.path().join("go");
+    let setup = format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display());
     chat.update(w, |chat, cx| {
         chat.environment.update(cx, |space, _| {
-            space.setup = "while [ ! -e go ]; do sleep 0.01; done".into();
+            space.setup = setup;
             space.setup_worktrees = true;
         });
         move_to_worktree(chat);
@@ -963,8 +988,7 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     };
     wait(&chat, w, |chat| chat.summary().commands);
     assert!(!settles(w), "Setup still runs");
-    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
-    fs::write(cwd.join("go"), "").unwrap();
+    fs::write(go, "").unwrap();
     wait(&chat, w, |chat| !chat.summary().commands);
     pick(w, "run");
     // The folder is checked first, and until then the composer has the keyboard.

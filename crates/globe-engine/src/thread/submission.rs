@@ -27,6 +27,9 @@ pub(super) struct Submission {
     /// It is the last prompt, which got no whole answer the first time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
+    /// The turn that it repeats then. An older build didn't note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<u32>,
     /// The level the user picked, if any. `effort` is the one that runs.
     chosen: Option<String>,
     #[serde(flatten)]
@@ -56,6 +59,7 @@ impl Submission {
         Self {
             leaving: false,
             again: false,
+            repeats: None,
             id: None,
             name: new_name(),
             message,

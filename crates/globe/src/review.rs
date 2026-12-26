@@ -479,11 +479,8 @@ fn copy(place: &Workspace) -> Option<&Target> {
 
 /// What to say about files that Git runs by itself.
 fn started(changes: &Changes, place: Starts) -> String {
-    let copy = matches!(place, Starts::Copy);
-    let files = changes.runs.iter();
-    let files = files.filter(|path| !copy || git::of_a_tool(path));
-    let said = starts(files, place);
-    said.map(|said| format!("{said} ")).unwrap_or_default()
+    let said = starts(&changes.runs, place).into_iter();
+    said.map(|said| format!("{said} ")).collect()
 }
 
 /// GitHub runs these by itself as soon as they are there.

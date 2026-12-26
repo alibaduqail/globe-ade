@@ -170,6 +170,8 @@ pub(crate) struct Chat {
     rewriting: Option<queue::Rewriting>,
     /// What the user has to say about lines in Changes, and hasn't added to the message.
     comments: crate::review::Commented,
+    /// What Globe put into the composer by itself, until the user types there.
+    filled: Option<Message>,
     rename: Option<Entity<InputState>>,
     keys: answer_keys::AnswerKeys,
     /// The keys go to another pane of the split view.
@@ -234,6 +236,7 @@ impl Chat {
             recalled: None,
             rewriting: None,
             comments: crate::review::Commented::default(),
+            filled: None,
             rename: None,
             keys: Default::default(),
             behind: false,
@@ -294,7 +297,9 @@ impl Chat {
             cx.observe(computer, |chat, _, cx| chat.models_changed(cx))
                 .detach();
         }
-        let Message { text, pictures } = self.thread.read(|t| t.record().draft_message());
+        let message = self.thread.read(|t| t.record().draft_message());
+        self.filled = Some(message.clone());
+        let Message { text, pictures } = message;
         self.pictures.list = pictures;
         let end = text.len();
         let draft = cx.new(|cx| {
@@ -532,6 +537,8 @@ impl Chat {
     /// Copies the composer into the record, after a prompt that is still on its
     /// way. The file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        // From here on the record has what is on screen, and what is on its way.
+        self.filled = None;
         let mut message = self.draft_message(cx);
         if let Some(outgoing) = &self.outgoing {
             message = outgoing.prompt.clone().then(message);
@@ -641,12 +648,41 @@ impl Chat {
         }
     }
 
+    /// The composer shows the draft that was on disk. If the host has a newer one, which it
+    /// couldn't save, that is the one to go on with, until the user has typed here.
+    fn fill_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(filled) = &self.filled else {
+            return;
+        };
+        let newer = self.thread.read(|t| t.record().draft_message());
+        if newer == *filled {
+            return;
+        }
+        if self.draft_message(cx) == *filled {
+            let field = self.draft(window, cx);
+            field.update(cx, |field, cx| {
+                let end = newer.text.len();
+                field.set_value(newer.text.clone(), window, cx);
+                field.set_selected_range(end..end, cx);
+            });
+            self.pictures.list.clone_from(&newer.pictures);
+            self.filled = Some(newer);
+            cx.notify();
+        } else {
+            self.filled = None;
+        }
+    }
+
     /// Takes what happened to the thread since last time and does the screen's
     /// part. Call it after every operation that can send, or move the thread to
     /// another folder. The engine calls it for what the agent says.
     fn hear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Asked first, so that whatever ended the wait is in the news.
         let over = !self.thread.busy();
+        // What another computer returns comes with the news.
+        if self.computer.is_none() {
+            self.fill_again(window, cx);
+        }
         let news = self.thread.take_news();
         if news.is_empty() {
             if over {

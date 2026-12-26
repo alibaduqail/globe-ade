@@ -715,7 +715,15 @@ fn what_git_runs_by_itself_is_named_before_it_does(cx: &mut TestAppContext) {
         "{said}"
     );
     let said = says(&copy, Job::Merge);
+    assert!(said.contains("do what lefthook.yml says"), "{said}");
+    git(&checkout.project, &["config", "core.hooksPath", "tools"]);
+    fs::create_dir(checkout.root.join("tools")).expect("folder");
+    fs::write(checkout.root.join("tools/pre-commit"), "x").expect("hook");
+    git(&checkout.root, &["add", "."]);
+    git(&checkout.root, &["commit", "-qm", "Hook"]);
+    let said = says(&copy, Job::Merge);
     assert!(said.contains("Once it is in your project"), "{said}");
+    git(&checkout.project, &["config", "--unset", "core.hooksPath"]);
 
     write(&checkout.project);
     git(&checkout.project, &["add", "."]);

@@ -6,6 +6,7 @@ use crate::{
     ui::{Button, button},
     usage,
 };
+use globe_core::runtime::Permissions;
 use globe_engine::thread::{Action, State, Thread};
 use gpui::*;
 
@@ -39,6 +40,11 @@ impl Chat {
         let runs = runs.or(model.id.as_deref()).unwrap_or_default();
         let limits = usage::plan(model.provider, cx)?;
         usage::free_at(limits, runs, usage::now())
+    }
+
+    /// Whether a prompt sent now would meet a limit that is used up.
+    pub(super) fn limited(&self, cx: &App) -> bool {
+        self.free_at(cx).is_some()
     }
 
     /// When a thread that a limit stops now would go on, in milliseconds since 1970.
@@ -140,6 +146,18 @@ impl Chat {
         cx.notify();
     }
 
+    /// Whether it goes on by itself, and then asks before it does much.
+    pub(crate) fn asks_later(&self) -> bool {
+        self.thread.read(|thread| {
+            let permissions = thread.record().permissions;
+            thread.goes_on_ms().is_some()
+                && matches!(
+                    permissions,
+                    Permissions::Manual | Permissions::Plan | Permissions::Edits
+                )
+        })
+    }
+
     /// **Don’t**, from outside of the thread.
     pub(crate) fn stay_here(&mut self, cx: &mut Context<Self>) {
         self.stay();
@@ -148,7 +166,7 @@ impl Chat {
 
     /// The user stops everything, and that includes what was to go on by itself.
     pub(crate) fn stay(&mut self) {
-        if self.thread.read(|thread| thread.goes_on_ms().is_some()) {
+        if self.thread.read(Thread::may_go_on) {
             let _ = self.thread.desk(Action::Stay);
         }
     }

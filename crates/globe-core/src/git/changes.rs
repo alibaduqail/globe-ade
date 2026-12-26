@@ -2,7 +2,7 @@ use super::{
     Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
     command::{LIMIT, error, git, lines, run, run_hooked, run_to, succeeded, tail, text},
     guard,
-    hooks::{self, Hooks},
+    hooks::{self, Hooks, Started},
     validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
@@ -569,7 +569,7 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
         newer,
         has_origin: has_origin(root)?,
         markers,
-        runs: BTreeSet::new(),
+        runs: Started::default(),
     };
     if guard::left().is_none() {
         changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
@@ -1182,8 +1182,10 @@ pub fn commit(
     let mut starts = Hooks::of(project)?.among(&now.files);
     // Nothing else of a copy's own runs there.
     let copy = matches!(place, Workspace::Worktree(_));
-    starts.retain(|path| !copy || hooks::of_a_tool(path));
-    if !starts.is_subset(&reviewed.runs) {
+    if copy {
+        starts.files.clear();
+    }
+    if !starts.known(&reviewed.runs) {
         return Err(
             "A file that Git runs by itself changed after it was shown. Review it, then commit."
                 .into(),
@@ -1218,6 +1220,15 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
     }
     if !has_origin(root)? {
         return Err("This repository has no origin remote.".into());
+    }
+    let mut starts = changes(target)?.runs;
+    // Nothing else of a copy's own runs there.
+    starts.files.clear();
+    if !starts.known(&reviewed.runs) {
+        return Err(
+            "A file that a hook of this project runs changed after it was shown. Review it, then push."
+                .into(),
+        );
     }
     let own = hooks::folder_of(&target.project)?;
     let result = run_hooked(

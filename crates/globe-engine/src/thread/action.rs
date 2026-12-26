@@ -214,7 +214,7 @@ impl Thread {
             Action::GoOnAt { at_ms, again } => {
                 return self.go_on_at(catalog, at_ms, again).map(done);
             }
-            Action::Stay => self.stay(),
+            Action::Stay => self.stay_for_good(),
             Action::UseSelection => return self.use_selection(catalog).map(done),
             Action::HoldQueued(held) => return self.hold_queued(catalog, held).map(done),
             Action::RewriteQueued { number, text } => {

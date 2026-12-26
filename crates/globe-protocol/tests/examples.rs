@@ -108,6 +108,7 @@ fn every_example_line_reads_and_writes_back() {
             "list_models",
             "load_earlier",
             "mark_read",
+            "mark_unread",
             "outcome",
             "pair",
             "ping",
@@ -378,7 +379,7 @@ fn the_list_and_older_turns_end_up_right() {
     let list = Phone::after("thread-list");
     assert_eq!(list.spaces.keys().collect::<Vec<_>>(), ["space-1"]);
     assert_eq!(list.threads.keys().collect::<Vec<_>>(), ["thread-1"]);
-    assert!(!list.threads["thread-1"].unread);
+    assert!(list.threads["thread-1"].unread);
 
     let loaded = Phone::after("load-earlier");
     let ids: Vec<_> = loaded.turns.iter().map(|t| t.header.id.as_str()).collect();

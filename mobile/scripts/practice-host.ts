@@ -207,8 +207,12 @@ function handle(socket: WebSocket, message: Message) {
 
   switch (op) {
     case 'ping':
-    case 'mark_read':
       return reply({ kind: 'done' });
+    case 'mark_unread':
+    case 'mark_read':
+      if (!state) return fail('not_found', 'That thread is gone.');
+      reply({ kind: 'done' });
+      return update(state, { unread: op === 'mark_unread' });
     case 'unpair':
       paired = false;
       reply({ kind: 'done' });
@@ -327,7 +331,7 @@ new WebSocketServer({ server, path: '/ws' }).on('connection', (socket) => {
     protocol: version,
     host: { id: 'host-practice', name: 'Practice computer' },
     globe: '0.1.0',
-    features: ['set_pinned'],
+    features: ['set_pinned', 'mark_unread'],
   });
 });
 

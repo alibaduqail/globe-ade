@@ -94,6 +94,8 @@ fn the_list_follows_the_threads() {
     entry(&mut phone, &|m| m["thread"]["pinned"] == false);
     phone.result("mark_read", json!({"thread": thread}));
     entry(&mut phone, &|m| m["thread"]["unread"] == false);
+    phone.result("mark_unread", json!({"thread": thread}));
+    entry(&mut phone, &|m| m["thread"]["unread"] == true);
 }
 
 /// The desk shows each step of an agent. A phone on a slow link is only told what

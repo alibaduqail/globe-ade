@@ -21,7 +21,7 @@ The app uses `wss` only. It never falls back to an unencrypted address. Each tex
 The host speaks first:
 
 ```json
-{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["set_pinned"]}
+{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["set_pinned","mark_unread"]}
 ```
 
 `hello` holds nothing secret. Before the app sends anything, it does these checks:
@@ -29,7 +29,7 @@ The host speaks first:
 1. If the app is paired, `host.id` must equal the id it saved at pairing. If it differs, close. Send nothing.
 2. The app's versions must overlap `protocol`. If they don't, close and say which side to update. See [Versions](#versions).
 
-`features` lists optional parts that this host has. Show an optional feature only if it is listed. The `set_pinned` feature lets a phone pin or unpin a thread.
+`features` lists optional parts that this host has. Show an optional feature only if it is listed. The `mark_unread` feature lets a phone flag a thread for later. The `set_pinned` feature lets a phone pin or unpin a thread.
 
 The host can send an `error` in place of `hello`, for example `too_many_connections`.
 
@@ -105,6 +105,7 @@ A push has `watch`, which is the `id` of the message that opened the watch. The 
 | `answer` | Answer an open request | `done` |
 | `stop` | Stop one turn | `done` |
 | `set_pinned` | Pin or unpin a thread when advertised | `done` |
+| `mark_unread` | Flag a thread for later | `done` |
 | `mark_read` | Clear the unread mark | `done` |
 | `outcome` | What became of an earlier change | `outcome` |
 | `ping` | Keep the connection alive | `done` |
@@ -249,6 +250,16 @@ Setting the same value again succeeds. A change reaches every list watcher throu
 {"type":"reply","id":"00000000-0000-4000-8000-000000000040","result":{"kind":"done"}}
 ```
 
+### mark_unread
+
+Offer this only when the computer advertises `mark_unread`. After success, leave the
+thread before reporting its end as seen again. Setting the unread mark twice succeeds.
+
+```json
+{"id":"00000000-0000-4000-8000-000000000042","op":"mark_unread","thread":"thread-1"}
+{"type":"reply","id":"00000000-0000-4000-8000-000000000042","result":{"kind":"done"}}
+```
+
 ### mark_read
 
 Send it when the user has seen the thread. The computer then counts it as read too.
@@ -306,7 +317,7 @@ A thread has:
 | `state` | See below |
 | `pinned`, `settled` | As on the computer |
 | `archived` | Always false. Earlier versions of Globe could archive a thread, and apps need the field |
-| `unread` | A turn ended and nobody has looked |
+| `unread` | A turn ended unseen or someone marked the thread unread |
 | `needs_attention` | The agent waits for an answer |
 | `active_ms` | Last activity, in milliseconds since 1970. Zero if unknown |
 
@@ -394,7 +405,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
 | `allowed_for_session` | Present, and `true`, only while the running agent holds something the person at the computer allowed for the session, or the thread is on **Allow edits** |
-| `unread` | Nobody has looked at the last reply |
+| `unread` | The thread has an unread mark |
 
 When `running_permissions` is present, show it as the running reply's and `settings.permissions` as the next prompt's. Never show a reply that runs on `bypass` as anything else.
 
@@ -445,7 +456,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | Operation | Safe to send again |
 | --- | --- |
 | `watch_threads`, `watch_thread`, `unwatch`, `load_earlier`, `list_models`, `ping`, `outcome` | Yes. They change nothing |
-| `sign_in`, `mark_read`, `set_pinned`, `unpair` | Yes |
+| `sign_in`, `mark_read`, `mark_unread`, `set_pinned`, `unpair` | Yes |
 | `send_prompt`, `start_thread` | Yes, with the same `id`. The prompt runs once, and the host returns the first reply. This holds after Globe restarts, because Globe saves the id with the turn |
 | `answer` | Yes. Only the first valid answer counts. A later one gets `request_closed` |
 | `stop` | Yes. It names a turn |
@@ -559,7 +570,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `sign-in` | Sign in and ping |
 | `unpair` | Remove this phone |
 | `version-mismatch` | A newer app meets an older computer |
-| `thread-list` | The list with updates, mark as read, pin, unpin, unwatch |
+| `thread-list` | The list with updates, mark read and unread, pin, unpin, unwatch |
 | `stream-reply` | Open a thread, send a prompt, watch the reply arrive |
 | `load-earlier` | Load older turns |
 | `start-thread` | List models and start a thread |

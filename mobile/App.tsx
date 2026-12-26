@@ -1,11 +1,13 @@
 // Which screens there are. Everything they show comes from `client` in
 // `src/ui/phone.ts`.
 
-import { DarkTheme, NavigationContainer } from '@react-navigation/native';
+import { DarkTheme, NavigationContainer, StackActions, useNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { android, type Incoming } from './src/android.ts';
+import { byteLength, LIMITS } from './src/protocol.ts';
 import { HomeScreen } from './src/screens/Home.tsx';
 import { ModelScreen } from './src/screens/Model.tsx';
 import { NewThreadScreen } from './src/screens/NewThread.tsx';
@@ -54,12 +56,46 @@ function usePairingLink() {
 }
 
 export default function App() {
-  const paired = useClient().host !== null;
+  const { host, threads, listLive } = useClient();
+  const paired = host !== null;
+  const navigation = useNavigationContainerRef<Routes>();
+  const [ready, setReady] = useState(false);
+  const [pending, receive] = useState<Incoming | null>(null);
+  useEffect(() => {
+    if (!android) return;
+    const subscription = android.addListener('incoming', receive);
+    const first = android.initial();
+    if (first) receive(first);
+    return () => subscription.remove();
+  }, []);
+  useEffect(() => {
+    if (!ready || !pending || !navigation.isReady()) return;
+    if (!paired) {
+      if ('text' in pending) Alert.alert('Pair first', 'Pair with a computer, then share the text again.');
+      receive(null);
+      return;
+    }
+    if ('text' in pending) {
+      if (byteLength(pending.text) > LIMITS.textBytes) {
+        Alert.alert('Shared text is too long', 'Share a shorter selection with Globe.');
+      } else {
+        navigation.dispatch(StackActions.push('NewThread', { sharedText: pending.text }));
+      }
+    } else {
+      if (!listLive) return;
+      if (threads.some((thread) => thread.id === pending.thread && !thread.archived)) {
+        navigation.dispatch(StackActions.push('Thread', { id: pending.thread }));
+      } else {
+        Alert.alert('Thread unavailable', 'This thread is no longer in the list.');
+      }
+    }
+    receive(null);
+  }, [ready, pending, paired, navigation, threads, listLive]);
   const [link, used] = usePairingLink();
   const reduceMotion = useReduceMotion();
   return (
     <SafeAreaProvider>
-      <NavigationContainer theme={theme}>
+      <NavigationContainer ref={navigation} onReady={() => setReady(true)} theme={theme}>
         <Stack.Navigator
           screenOptions={{
             animation: reduceMotion ? 'fade' : 'default',

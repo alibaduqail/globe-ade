@@ -99,7 +99,7 @@ impl Shared {
             protocol: VERSIONS,
             host: self.host.clone(),
             globe: env!("CARGO_PKG_VERSION").into(),
-            features: vec!["set_pinned".into()],
+            features: vec!["set_pinned".into(), "mark_unread".into()],
         }
     }
 

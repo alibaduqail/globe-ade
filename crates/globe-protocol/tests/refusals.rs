@@ -56,6 +56,7 @@ fn a_broken_message_is_refused_with_the_right_code() {
         message("set_pinned", json!({"thread": "t"})),
         message("set_pinned", json!({"thread": "t", "pinned": "false"})),
         message("set_pinned", json!({"thread": "", "pinned": true})),
+        message("mark_unread", json!({"thread": ""})),
         message("mark_read", json!({"thread": ""})),
         message(
             "mark_read",

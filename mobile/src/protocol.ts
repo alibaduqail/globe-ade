@@ -290,6 +290,7 @@ export type Op =
   | { op: 'answer'; thread: string; request: string; answer: Answer }
   | { op: 'stop'; thread: string; turn: string }
   | { op: 'set_pinned'; thread: string; pinned: boolean }
+  | { op: 'mark_unread'; thread: string }
   | { op: 'mark_read'; thread: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };

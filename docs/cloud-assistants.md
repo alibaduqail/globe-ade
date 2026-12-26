@@ -12,7 +12,7 @@ Copy the MCP address from the team editor. It is `<relay>/mcp`. Choose **Get cod
 2. Enter the code from Globe when the relay asks. Enable the plugin for your dot and ask it to check its Globe tasks and report back when it finishes.
 3. On eligible dots, ask it to listen for the plugin's `task_waiting` event. The event carries task IDs. The dot reads the task through MCP.
 
-Globe has tested this flow with a local stand-in. Testing with the live service is pending. OpenAI describes eligibility and the event protocol. It does not document how long an individual dot takes to act on a notification. [Add a custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server), [MCP Events](https://developers.openai.com/plugins/build/mcp-events).
+A real dot has connected through a deployed relay, read a task, reported back and had its work accepted by the main agent. Whether a dot starts by itself on `task_waiting` has only been tested with a local stand-in. OpenAI describes eligibility and the event protocol. It does not document how long an individual dot takes to act on a notification. [Add a custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server), [MCP Events](https://developers.openai.com/plugins/build/mcp-events).
 
 ## Grok Bot
 

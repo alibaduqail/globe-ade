@@ -549,6 +549,7 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     click(w, "terminal");
     wait(&chat, w, |chat| !chat.thread.busy());
     assert!(w.debug_bounds("terminal-pane").is_some());
+    assert!(w.debug_bounds("terminal-place").is_some());
     let cwd = chat.read_with(w, |chat, _| chat.working_directory());
     assert_ne!(cwd, root);
     assert_eq!(fs::read_to_string(cwd.join("module")).unwrap(), "base");

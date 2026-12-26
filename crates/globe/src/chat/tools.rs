@@ -163,7 +163,13 @@ impl Chat {
             }
             Opening::Tool(Tool::Terminal) => {
                 if self.tools.terminal.is_none() {
-                    let pane = cx.new(|cx| TerminalPane::new(cwd, window, cx));
+                    let copy_of = self.thread.read(|thread| {
+                        let record = thread.record();
+                        let name = record.project.file_name()?.to_string_lossy();
+                        let name = name.into_owned();
+                        record.worktree().map(|_| name.into())
+                    });
+                    let pane = cx.new(|cx| TerminalPane::new(cwd, copy_of, window, cx));
                     cx.subscribe_in(&pane, window, |chat, _, action, w, cx| match action {
                         TerminalAction::End => {
                             chat.tools.terminal = None;

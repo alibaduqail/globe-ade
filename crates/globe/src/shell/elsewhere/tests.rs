@@ -480,8 +480,9 @@ fn a_refused_prompt_stays_and_says_why(cx: &mut TestAppContext) {
     assert!(busy(&shell, cx));
     end.say(&json!({"type": "reply", "id": asked["id"],
         "error": {"code": "busy", "message": "The thread is moving. Try again."}}));
-    until(cx, |cx| !busy(&shell, cx));
-    assert_eq!(draft(&shell, cx), "One more");
+    until(cx, |cx| {
+        !busy(&shell, cx) && draft(&shell, cx) == "One more"
+    });
     let why = read(&shell, cx, |chat, _| chat.problem());
     assert_eq!(why.as_deref(), Some("The thread is moving. Try again."));
 }

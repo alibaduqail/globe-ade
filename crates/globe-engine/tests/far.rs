@@ -141,6 +141,7 @@ fn finished(thread: &ThreadHandle, turns: usize) -> bool {
     let shown = shown(thread);
     shown.len() == turns
         && !thread.busy()
+        && thread.read(|t| t.current())
         && shown
             .iter()
             .all(|(_, state, _)| matches!(state, TurnState::Finished(_)))

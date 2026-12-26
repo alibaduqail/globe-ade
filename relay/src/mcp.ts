@@ -63,7 +63,7 @@ const TOOLS = [
     name: 'board_post',
     title: 'Post in a task',
     description:
-      'Adds a post to one of your open tasks, for the main agent and the user to read. Write a short first-person note when you start and when you find something teammates should know. Ask the main agent about anything unclear with @main.',
+      'Adds a post to one of your open tasks, for the main agent and the user to read. Write a short first-person note when you start and when you find something teammates should know. Ask the main agent about anything unclear with @main. A post does not finish the task: call task_report for that.',
     inputSchema: {
       type: 'object',
       properties: { task: TASK, text: { type: 'string', description: 'At most 16 KB.' } },

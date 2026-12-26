@@ -359,7 +359,7 @@ Escape goes from a tool back to the chat, except in the terminal, where the prog
 ## When something goes wrong
 
 - **An agent or tool isn't found.** Globe looks where your own terminal looks, including nvm, Homebrew and cargo installs. If it can't read your shell's setup, it looks in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.local/bin` and the PATH it was started with.
-- **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed are lost.
+- **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed come back as they were before your last message, unless something was committed since. What the last reply did is lost.
 - **Globe closed in the middle of a reply.** The agent works on. Open Globe again to see it. Only when the process that runs the agents ends, as when the computer restarts, is a reply cut off. What had arrived is kept, and any agent that was left running is ended first. After a crash Globe opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
 
 ## License

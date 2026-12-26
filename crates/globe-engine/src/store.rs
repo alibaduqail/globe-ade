@@ -463,8 +463,10 @@ impl History {
                 }
                 Err(error) => {
                     eprintln!("Couldn’t load thread at {}: {error}", path.display());
-                    // An import or a copy that a crash cut short left no thread.
-                    if path.join(META).exists() {
+                    // An import or a copy that a crash cut short left no thread. That is
+                    // certain only if the system lets us look, and nothing was ever added.
+                    let never = |name| matches!(path.join(name).try_exists(), Ok(false));
+                    if !(never(META) && never(EVENTS)) {
                         listing.unreadable += 1;
                         unreadable.insert(id.to_owned());
                     }

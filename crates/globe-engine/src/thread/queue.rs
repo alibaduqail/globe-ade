@@ -21,6 +21,9 @@ pub struct Queue {
     /// The number of the next message to join.
     next: usize,
     pub(super) sending: bool,
+    /// The first message was on its way once before, when Globe stopped, so the agent
+    /// may have it. A try that is refused changes nothing about that.
+    left_before: bool,
     pub(super) paused: bool,
     /// The message being rewritten. The ones before it still go out, and it
     /// waits for the new words.
@@ -412,8 +415,8 @@ impl Thread {
             Some(Refusal::Held)
         } else if let Some(error) = &self.error {
             Some(Refusal::Failed(error.clone()))
-        } else if self.save_error {
-            Some(Refusal::Failed("Couldn’t save thread.".into()))
+        } else if let Some(error) = &self.save_error {
+            Some(Refusal::Failed(error.clone()))
         } else if !next.matches(self, catalog) {
             Some(Refusal::SettingsChanged)
         } else {
@@ -427,7 +430,8 @@ impl Thread {
         let next = next.clone();
         self.record.queue.sending = true;
         if let Some(next) = self.record.queue.messages.front_mut() {
-            next.prompt.leaving = true;
+            let before = std::mem::replace(&mut next.prompt.leaving, true);
+            self.record.queue.left_before = before;
         }
         let sent = self.send_prompt(catalog, next);
         if !self.busy() {
@@ -449,7 +453,7 @@ impl Thread {
         if std::mem::take(&mut queue.sending)
             && let Some(next) = queue.messages.front_mut()
         {
-            next.prompt.leaving = false;
+            next.prompt.leaving = queue.left_before;
             self.dirty = true;
         }
     }

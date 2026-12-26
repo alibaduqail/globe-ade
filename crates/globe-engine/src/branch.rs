@@ -130,8 +130,10 @@ impl Thread {
         record.draft_pictures = asked.pictures.clone();
         record.touch();
         let kept = old.sources.get(&turn).and_then(|from| from.kept.clone());
+        let files = self.target().zip(kept);
+        record.began_with = files.as_ref().map(|(_, kept)| kept.clone());
         Some(Branch {
-            files: self.target().zip(kept),
+            files,
             pictures: self.pictures_folder()?,
             archive: self.archive()?.clone(),
             record,

@@ -275,9 +275,15 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
     let damage = |left_out, copy: Option<&str>| Damage {
         file: "/data/spaces.json".into(),
         left_out,
+        folders: Vec::new(),
         copy: copy.map(Into::into),
     };
     let kept = Some("/data/spaces-unreadable-1.json");
+    let named = Damage {
+        folders: vec!["/work/bakery".into()],
+        ..damage(Some(1), kept)
+    };
+    assert!(spaces_message(&named).starts_with("Couldn’t read the project /work/bakery."));
     assert_eq!(
         spaces_message(&damage(None, kept)),
         "Couldn’t read your saved spaces. Add your folders again to get their threads back. \

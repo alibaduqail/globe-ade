@@ -42,7 +42,7 @@ pub struct Kept {
     /// The name of the store. A thread that goes on from another one has prompts whose
     /// files are in the store of that one.
     store: String,
-    head: String,
+    pub(super) head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<String>,
 }
@@ -148,6 +148,42 @@ fn stored(objects: &Path) -> u64 {
         .sum()
 }
 
+const GONE: &str = "Git no longer has the files as they were then.";
+
+/// The store that has these files, if it still does.
+fn store_with(
+    files: &str,
+    kept: &Kept,
+    stores: &Path,
+    project: &Path,
+    stop: &Stop,
+) -> Result<Store, String> {
+    // It is read from a file, and must not lead out of the folder.
+    let plain = Path::new(&kept.store).file_name() == Some(OsStr::new(&kept.store));
+    let store = &stores.join(plain.then_some(&kept.store).ok_or(GONE)?);
+    let own = Store::new(project, store)?;
+    let known = ["cat-file", "-e", files].map(OsStr::new);
+    git_with(project, &known, Some(&own), stop, PATIENCE).map_err(|_| GONE)?;
+    Ok(own)
+}
+
+impl Kept {
+    /// The files that weren't committed then, with the store that has them. Nothing if
+    /// everything was committed.
+    pub(super) fn open(
+        &self,
+        stores: &Path,
+        project: &Path,
+        stop: &Stop,
+    ) -> Result<Option<(&str, Store)>, String> {
+        let Some(files) = &self.files else {
+            return Ok(None);
+        };
+        let own = store_with(files, self, stores, project, stop)?;
+        Ok(Some((files, own)))
+    }
+}
+
 /// Makes the folder of a new thread as the copy of `old` was then, on a new branch.
 /// What wasn't committed is there again and still isn't. If this fails, nothing of it
 /// is left.
@@ -159,19 +195,14 @@ pub fn create_from(
     branch: &str,
     stop: &Stop,
 ) -> Result<Worktree, String> {
-    let gone = "Git no longer has the files as they were then.";
-    // It is read from a file, and must not lead out of the folder.
-    let plain = Path::new(&kept.store).file_name() == Some(OsStr::new(&kept.store));
-    let store = &stores.join(plain.then_some(&kept.store).ok_or(gone)?);
+    let gone = GONE;
     let commit = format!("{}^{{commit}}", kept.head);
     let known = ["cat-file", "-e", &commit].map(OsStr::new);
     text(&old.project, &known).map_err(|_| gone)?;
     let Some(files) = &kept.files else {
         return create_at(old, root, branch, &kept.head, stop, None);
     };
-    let own = Store::new(&old.project, store)?;
-    let known = ["cat-file", "-e", files].map(OsStr::new);
-    git_with(&old.project, &known, Some(&own), stop, PATIENCE).map_err(|_| gone)?;
+    let own = store_with(files, kept, stores, &old.project, stop)?;
     create_at(old, root, branch, &kept.head, stop, Some((files, &own)))
 }
 

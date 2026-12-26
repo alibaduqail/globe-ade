@@ -2,7 +2,7 @@
 use super::{Effect, Refusal, Thread, submission::Submission};
 use crate::{archive::Archive, models::Catalog};
 use globe_core::{
-    git::{self, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
+    git::{self, Again, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
     login_shell,
 };
 use serde::{Deserialize, Serialize};
@@ -320,7 +320,7 @@ impl Thread {
     }
 
     /// The user may look elsewhere by the time a prompt turns out not to go.
-    fn unread_if_sent(&mut self, purpose: &Option<Purpose>) {
+    pub(super) fn unread_if_sent(&mut self, purpose: &Option<Purpose>) {
         self.record.unread |= matches!(purpose, Some(Purpose::Prompt(_)));
     }
 
@@ -397,7 +397,11 @@ impl Thread {
             archive.worktree_root(&self.record),
         );
         self.make(purpose, move |stop| {
-            git::create(&project, &root, &branch, base.as_deref(), stop)
+            let tree = git::create(&project, &root, &branch, base.as_deref(), stop)?;
+            Ok(Again {
+                tree,
+                without: None,
+            })
         });
         Ok(())
     }
@@ -408,7 +412,19 @@ impl Thread {
         self.gone.is_some() && self.gone == self.error && !self.busy()
     }
 
-    /// Makes a deleted worktree again on its branch, and sends nothing.
+    /// How the copy was before the last prompt, or as the thread began if it has sent
+    /// none. Nothing if that isn't known, because anything older lacks what was done
+    /// since.
+    pub fn last_kept(&self) -> Option<Kept> {
+        let own = self.record.parent().map_or(0, |parent| parent.turn);
+        match self.record.sources.range(own..).next_back() {
+            Some((_, last)) => last.kept.clone(),
+            None => self.record.began_with.clone(),
+        }
+    }
+
+    /// Makes a deleted worktree again on its branch, with the files of [`Self::last_kept`],
+    /// and sends nothing.
     pub fn recreate_folder(&mut self) -> Result<(), Refusal> {
         if self.busy() {
             return Err(Refusal::Busy);
@@ -416,14 +432,20 @@ impl Thread {
         let Some(target) = self.target() else {
             return Err(Refusal::NoWorktree);
         };
-        self.make(None, move |stop| git::recreate(&target, stop));
+        let kept = self
+            .last_kept()
+            .zip(self.archive.as_ref().map(Archive::kept_folder));
+        self.make(None, move |stop| {
+            let kept = kept.as_ref().map(|(kept, stores)| (kept, stores.as_path()));
+            git::recreate(&target, kept, stop)
+        });
         Ok(())
     }
 
     fn make(
         &mut self,
         purpose: Option<Purpose>,
-        make: impl FnOnce(&Stop) -> Result<Worktree, String> + Send + 'static,
+        make: impl FnOnce(&Stop) -> Result<Again, String> + Send + 'static,
     ) {
         let stop = Stop::default();
         self.clear_error();
@@ -434,14 +456,20 @@ impl Thread {
     }
 
     /// The result of an [`Effect::Create`].
-    pub fn created(&mut self, result: Result<Worktree, String>) {
+    pub fn created(&mut self, result: Result<Again, String>) {
         let Some(Preparation::Creating(purpose, stop)) = self.preparing.take() else {
             return;
         };
         match (result, &self.archive) {
-            (Ok(tree), Some(archive)) => {
+            (Ok(Again { tree, without }), Some(archive)) => {
                 let archive = archive.clone();
                 self.move_to(tree);
+                self.error = without.map(|why| {
+                    format!(
+                        "The copy is back, with what was committed. The edits that weren’t \
+                         committed didn’t come back. {why}"
+                    )
+                });
                 let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
                 self.last_save = std::time::Instant::now();
                 self.dirty = false;
@@ -461,7 +489,7 @@ impl Thread {
 
     /// The thread's new worktree is written down, or `result` says why not.
     pub(super) fn moved(&mut self, purpose: Option<Purpose>, result: Result<(), String>) {
-        self.save_error = result.is_err();
+        self.saved(result.clone());
         if let Err(error) = result {
             self.fail_folder(error);
         } else if let Some(purpose) = purpose {
@@ -477,7 +505,7 @@ impl Thread {
                 self.fail_folder("Globe can’t find this thread’s copy of the project.".into())
             );
         };
-        if self.save_error {
+        if self.save_error.is_some() {
             return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
         // An agent changes files while it works, so only what is between two turns is

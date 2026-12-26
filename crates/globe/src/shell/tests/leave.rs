@@ -88,6 +88,33 @@ fn quitting_and_closing_ask_only_while_an_agent_is_at_work(cx: &mut TestAppConte
     assert!(w.simulate_close());
 }
 
+/// A full disk, for example. What is new is in memory only.
+#[gpui::test]
+fn quitting_asks_when_a_thread_could_not_be_saved(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    feed(&shell, w, 0, prompt());
+    feed(&shell, w, 0, finished());
+    let saved = |w: &mut VisualTestContext, result: Result<(), String>| {
+        let id = shell.read_with(w, |s, cx| s.spaces[0].threads[0].read(cx).id().to_owned());
+        let thread = shell.read_with(w, |s, _| s.engine.thread(&id).unwrap());
+        thread.desk_with(|thread| thread.saved(result));
+        w.update(|window, cx| {
+            let chat = shell.read(cx).spaces[0].threads[0].clone();
+            chat.update(cx, |chat, cx| chat.feed(Vec::new(), window, cx));
+        });
+        w.run_until_parked();
+    };
+    saved(w, Err("Couldn’t save thread: no space left".into()));
+    assert!(w.debug_bounds("retry").is_some());
+    w.simulate_keystrokes("secondary-q");
+    assert!(asks(w));
+    w.simulate_keystrokes("escape");
+    saved(w, Ok(()));
+    assert!(w.debug_bounds("retry").is_none());
+    w.simulate_keystrokes("secondary-q");
+    assert!(!asks(w));
+}
+
 #[gpui::test]
 fn the_question_can_be_asked_over_settings(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);

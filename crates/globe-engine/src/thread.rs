@@ -15,7 +15,7 @@ use crate::{
 };
 use checkout::Purpose;
 use globe_core::{
-    git::{Checked, Kept, Stop, Workspace, Worktree},
+    git::{Again, Checked, Kept, Stop, Workspace},
     readable,
     runtime::{ACCOUNTS, Runtime, Settings, Update},
     session::{
@@ -129,6 +129,8 @@ pub struct Summary<'a> {
     pub unsent: bool,
     /// How many prompts wait for a reply to end, or for the user.
     pub queued: usize,
+    /// The last save failed, so quitting would lose what is new in it.
+    pub unsaved: bool,
     /// They go out only once the user says so.
     pub paused: bool,
     /// Since when it has waited for an answer, in milliseconds since 1970.
@@ -281,7 +283,7 @@ pub enum Effect {
     Wait(u64),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
-    Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
+    Create(Box<dyn FnOnce() -> Result<Again, String> + Send>),
     /// Run [`Workspace::check`] off the owner's thread. If the folder is fine,
     /// call [`Thread::looked`].
     Look(Workspace),
@@ -356,7 +358,7 @@ pub struct Thread {
     /// Something to tell the user that has nothing to do with the agent, so it
     /// neither holds the queue nor counts as a failure of the thread.
     notice: Option<String>,
-    save_error: bool,
+    save_error: Option<String>,
     dirty: bool,
     /// The events since the last save.
     unsaved: Vec<Row>,
@@ -404,7 +406,7 @@ impl Thread {
             gone: None,
             no_commit: false,
             notice: None,
-            save_error: false,
+            save_error: None,
             dirty: false,
             unsaved: Vec::new(),
             last_save: Instant::now(),
@@ -561,8 +563,9 @@ impl Thread {
     }
 
     /// The last save failed.
-    pub fn save_error(&self) -> bool {
-        self.save_error
+    /// Why the last save failed. What is new since the one before is only in memory.
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
     }
 
     pub fn pending(&self) -> Option<&Command> {
@@ -671,6 +674,7 @@ impl Thread {
             note: self.note(),
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
+            unsaved: self.save_error.is_some(),
             paused: self.record.queue.paused() && self.record.goes_on_ms.is_none(),
             asked_ms: self.asked_ms,
             goes_on_ms: self.record.goes_on_ms,
@@ -707,7 +711,7 @@ impl Thread {
         if let Some(error) = &self.error {
             return Some(readable::line(error).into());
         }
-        if self.save_error {
+        if self.save_error.is_some() {
             return Some("Couldn’t save this thread".into());
         }
         if let Some(task) = session.background().first() {
@@ -741,7 +745,7 @@ impl Thread {
             Status::WaitingOnUser => State::Waiting,
             Status::Working => State::Running,
             Status::Interrupting => State::Stopping,
-            _ if self.error.is_some() || self.save_error => State::Error,
+            _ if self.error.is_some() || self.save_error.is_some() => State::Error,
             // How another thread ended says nothing about this one.
             _ if self.record.only_inherited() => State::Done,
             status => match self.record.last_turn() {
@@ -921,10 +925,13 @@ impl Thread {
         }
     }
 
-    /// The result of an [`Effect::Save`].
-    pub fn saved(&mut self, succeeded: bool) {
-        if self.save_error == succeeded {
-            self.save_error = !succeeded;
+    /// The result of an [`Effect::Save`]. What couldn't be written is due again, and
+    /// goes with the next save whether or not more has happened by then.
+    pub fn saved(&mut self, result: Result<(), String>) {
+        let error = result.err();
+        self.dirty |= error.is_some();
+        if self.save_error != error {
+            self.save_error = error;
             self.changed();
         }
     }
@@ -1101,12 +1108,13 @@ impl Thread {
             Some(Preparation::Saving(purpose)) => return self.moved(purpose, result),
             _ => return,
         };
-        self.saved(result.is_ok());
+        self.saved(result.clone());
         if let Err(error) = result {
             if let Some(flight) = self.flight.take() {
                 self.record.deliveries.retain(|d| d.id != flight.id);
                 self.delivered = Some((flight.id, Err(Refusal::Unsaved)));
             }
+            self.unread_if_sent(&purpose);
             self.fail_folder(format!("Nothing was sent. {error}"));
             return;
         }

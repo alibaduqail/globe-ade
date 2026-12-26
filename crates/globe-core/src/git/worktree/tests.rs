@@ -590,20 +590,20 @@ fn a_deleted_folder_comes_back_on_its_branch() {
     // Somebody may have the branch open elsewhere by now.
     git(&original, &["worktree", "prune"]);
     git(&original, &["switch", "task"]);
-    let busy = recreate(&task, &Stop::default()).expect_err("open elsewhere");
+    let busy = recreate(&task, None, &Stop::default()).expect_err("open elsewhere");
     assert!(
         busy.starts_with("task is open in another folder, /"),
         "{busy}"
     );
     git(&original, &["switch", "main"]);
-    recreate(&task, &Stop::default()).expect("recreate");
+    recreate(&task, None, &Stop::default()).expect("recreate");
     assert_eq!(
         fs::read_to_string(task.root.join("first")).expect("read"),
         "one"
     );
     // A folder that is there is never replaced.
     fs::write(task.root.join("first"), "newer").expect("edit");
-    assert!(recreate(&task, &Stop::default()).is_err());
+    assert!(recreate(&task, None, &Stop::default()).is_err());
     assert_eq!(
         fs::read_to_string(task.root.join("first")).expect("read"),
         "newer"
@@ -616,7 +616,7 @@ fn a_deleted_folder_comes_back_on_its_branch() {
         panic!("not gone");
     };
     assert!(why.contains("no branch task any more"), "{why}");
-    recreate(&task, &Stop::default()).expect("recreate");
+    recreate(&task, None, &Stop::default()).expect("recreate");
     assert_eq!(branch_at_launch(&task).as_deref(), Some("task"));
     assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), task.tree.start);
 }
@@ -640,7 +640,9 @@ fn a_merged_thread_that_was_tidied_up_goes_on_from_its_base() {
         panic!("not gone");
     };
     assert!(why.contains("from main as it is now"), "{why}");
-    task.tree = recreate(&task, &Stop::default()).expect("recreate");
+    task.tree = recreate(&task, None, &Stop::default())
+        .expect("recreate")
+        .tree;
     let newest = git(&original, &["rev-parse", "main"]);
     assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), newest);
     assert_eq!(task.tree.start, newest);
@@ -655,7 +657,7 @@ fn a_merged_thread_that_was_tidied_up_goes_on_from_its_base() {
         panic!("not gone");
     };
     assert!(why.contains("the commit the thread started at"), "{why}");
-    recreate(&task, &Stop::default()).expect("recreate");
+    recreate(&task, None, &Stop::default()).expect("recreate");
     assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), newest);
 }
 
@@ -673,7 +675,9 @@ fn a_deleted_folder_comes_back_on_the_branch_it_had_last() {
         panic!("not gone");
     };
     assert!(why.contains("Its branch tidy/name is still"), "{why}");
-    task.tree = recreate(&task, &Stop::default()).expect("recreate");
+    task.tree = recreate(&task, None, &Stop::default())
+        .expect("recreate")
+        .tree;
     assert_eq!(task.tree.branch, "tidy/name");
     assert_eq!(branch_at_launch(&task).as_deref(), Some("tidy/name"));
     assert_eq!(

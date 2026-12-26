@@ -64,6 +64,11 @@ pub struct Try {
 const FRAME: Duration = Duration::from_millis(12);
 /// How often a thread that goes on later looks at the clock.
 const WAIT_LOOK: Duration = Duration::from_secs(20);
+/// How long after a save that failed Globe tries again by itself.
+const SAVE_AGAIN: Duration = match cfg!(feature = "test-support") {
+    true => Duration::from_millis(200),
+    false => Duration::from_secs(30),
+};
 /// The most updates applied at once.
 const BATCH: usize = 2048;
 
@@ -264,6 +269,8 @@ struct Inner {
     link: Option<Box<serve::Told>>,
     /// The prompts that window was told have gone out, once its link is over.
     sent: Vec<(u64, Message)>,
+    /// [`ThreadHandle::save_until_it_works`] runs.
+    saves_again: bool,
     /// Kept by a copy.
     mirror: window::Mirror,
     /// Who waits for the transcript.
@@ -476,6 +483,7 @@ impl Engine {
                 watched: None,
                 link: None,
                 sent: Vec::new(),
+                saves_again: false,
                 mirror: window::Mirror::default(),
                 openers: Vec::new(),
                 #[cfg(feature = "test-support")]
@@ -661,6 +669,13 @@ impl Engine {
     pub fn goes_on_later(&self) -> bool {
         let later = |slot: &Arc<Slot>| lock(&slot.inner).thread.goes_on_ms().is_some();
         self.slots().iter().any(later)
+    }
+
+    /// Whether the newest of a thread is only in the memory of this process, because it
+    /// couldn't be written.
+    pub fn holds_unwritten(&self) -> bool {
+        let failed = |slot: &Arc<Slot>| lock(&slot.inner).thread.save_error().is_some();
+        self.slots().iter().any(failed)
     }
 
     /// Whether a window is linked to this engine.
@@ -996,6 +1011,11 @@ impl ThreadHandle {
             };
             inner.news.notices.push(notice);
         }
+        if inner.thread.save_error().is_some() && !(copy || inner.closed || inner.saves_again) {
+            inner.saves_again = true;
+            let handle = self.clone();
+            thread::spawn(move || handle.save_until_it_works());
+        }
         if !inner.thread.busy() {
             inner.theirs = None;
         }
@@ -1041,6 +1061,21 @@ impl ThreadHandle {
         });
     }
 
+    /// A disk that was full may have room again, and nobody has to be there to press
+    /// **Retry**.
+    fn save_until_it_works(&self) {
+        loop {
+            thread::sleep(SAVE_AGAIN);
+            let mut inner = self.lock();
+            if inner.closed || inner.thread.save_error().is_none() {
+                inner.saves_again = false;
+                return;
+            }
+            drop(inner);
+            self.act(By::Engine, |inner| inner.thread.save_if_dirty());
+        }
+    }
+
     fn wait_for(&self, reply: Reply) {
         let _ = self.engine.0.replies.try_send((self.clone(), reply));
     }
@@ -1052,7 +1087,7 @@ impl ThreadHandle {
         match reply {
             Reply::Save(reply) => {
                 let saved = reply.recv_blocking().unwrap_or_else(stopped);
-                self.act(By::Engine, |inner| inner.thread.saved(saved.is_ok()));
+                self.act(By::Engine, |inner| inner.thread.saved(saved));
             }
             Reply::Record(reply) => {
                 self.engine.wait_while_held();

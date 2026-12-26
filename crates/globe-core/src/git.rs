@@ -25,7 +25,8 @@ pub use hooks::of_a_tool;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Standing, bring_home, init, installed, standing};
 pub use worktree::{
-    Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate, take_back,
+    Again, Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate,
+    take_back,
 };
 use worktree::{Place, validate};
 

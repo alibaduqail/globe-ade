@@ -22,6 +22,7 @@
 - **Add to project** also warns when a thread wrote a file that Git runs by itself, such as a hook in `.husky`. When Globe saves a thread’s work, it runs the hooks as your project has them, and not as the agent changed them.
 - **Changes also works in your project folder,** where every imported chat and every thread without a copy works. It lists what isn’t committed there, your own edits included.
 - **The thread that has waited longest for you comes first** in the sidebar, and each thread says how many messages are queued behind its reply, or paused until you resume them.
+- **Nothing is lost without a word.** Globe tries again by itself when a thread couldn’t be saved, asks before it quits until then, and says why it couldn’t. A deleted copy comes back with the edits that were never committed, as they were before your last message, or Globe says why they didn’t. The sidebar also counts threads that the system doesn’t let Globe read, and names a project that it can’t open.
 - **Undo after Add to project** puts your project back to how it was, as long as nothing would be lost by that. The thread keeps its changes.
 - **Work that isn’t in your project yet** is easy to see: the sidebar says how many files of a thread weren’t added, a new thread tells you what it starts without, and Globe no longer settles such a thread by itself.
 - **Keys for many agents.** **⇧⌘A** goes on to threads that failed or finished once none needs you. **⌘B** goes back to the thread you were in, and **⌘W** closes the window while agents go on. A number pressed too early no longer turns into a refused question.
@@ -45,7 +46,7 @@
 
 Good to know:
 
-- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends.
+- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends. 0.3.0 can’t read a thread that is on **Plan first**, and leaves it out until you open a newer Globe again, so choose **Manual** there before.
 - Quit the version you have now before you open this one. The two don't know of each other, and both would write your threads.
 - The terminal and the commands of **Run** still end with the window.
 

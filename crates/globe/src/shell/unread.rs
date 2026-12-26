@@ -56,10 +56,15 @@ impl Unread {
 }
 
 fn spaces_message(damage: &Damage) -> String {
+    // Which folder to add again is the one thing that the user has to know.
+    let folders: Vec<_> = damage.folders.iter().map(|path| ui::path(path)).collect();
+    let named = |count: usize| count == folders.len() && count <= 3;
     let what = match damage.left_out {
         None => "your saved spaces".to_owned(),
         Some(0) => "some settings".to_owned(),
+        Some(1) if named(1) => format!("the project {}", folders[0]),
         Some(1) => "1 project".to_owned(),
+        Some(count) if named(count) => format!("{count} projects ({})", folders.join(", ")),
         Some(count) => format!("{count} projects"),
     };
     let Some(copy) = &damage.copy else {

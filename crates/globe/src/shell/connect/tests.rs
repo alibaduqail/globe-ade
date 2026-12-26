@@ -524,10 +524,19 @@ fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
     desk.say(&shell, cx, &state(State::Off));
     show_page(cx);
     // Tab through the settings navigation and the header to the switch.
-    for _ in 0..8 {
+    cx.simulate_accessibility_activation();
+    let mut reached_switch = false;
+    for _ in 0..15 {
         cx.simulate_keystrokes("tab");
         cx.run_until_parked();
+        let tree = accessibility_tree(cx);
+        let focus = tree["gpui_focus"].as_str().unwrap_or_default();
+        if tree["nodes"][focus]["aria"]["label"] == "Globe Connect" {
+            reached_switch = true;
+            break;
+        }
     }
+    assert!(reached_switch, "Tab did not reach the Globe Connect switch");
     press(cx, "space");
     desk.wait_for(cx, &[Ask::Switch(true)]);
 
@@ -555,6 +564,11 @@ fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
     desk.wait_for(cx, &[Ask::Refuse(1), Ask::Close(1)]);
 }
 
+fn accessibility_tree(cx: &mut VisualTestContext) -> serde_json::Value {
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    serde_json::from_str(&tree).unwrap()
+}
+
 /// Presses and lets go, which is what a focused button waits for.
 fn press(cx: &mut VisualTestContext, key: &'static str) {
     let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -572,9 +586,14 @@ fn quitting_asks_while_other_devices_can_reach_this_computer(cx: &mut TestAppCon
     let desk = Desk::new();
     let (shell, cx) = desk.open(cx);
     desk.say(&shell, cx, &state(State::On));
+    cx.simulate_accessibility_activation();
     cx.dispatch_action(Quit);
     cx.run_until_parked();
     assert!(shows(cx, "question") && shows(cx, "question-keep"));
+    let tree = accessibility_tree(cx);
+    assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+        node["aria"]["role"] == "AlertDialog" && node["aria"]["label"] == "Globe Connect is on"
+    }));
     click(cx, "question-stay");
     assert!(!shows(cx, "question"));
     desk.say(&shell, cx, &state(State::Off));

@@ -222,7 +222,7 @@ fn a_permission_is_allowed_or_denied_from_here() {
         "the fixture names what blocked the command"
     );
     // The protocol carries the exact tool input and leaves out local policy details.
-    *why = Default::default();
+    **why = Default::default();
     assert_eq!(asks(&thread), shown_at_host, "the remote request differs");
     let request = thread.request_id().unwrap();
     let allow = |request| Action::Answer {

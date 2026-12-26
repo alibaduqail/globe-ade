@@ -405,3 +405,88 @@ fn the_next_search_goes_on_where_the_last_one_ended(cx: &mut TestAppContext) {
     rest(w);
     assert_eq!(rows(&shell, w), ["One"]);
 }
+
+/// A word of the name is often in the first message too, and says nothing new there.
+#[gpui::test]
+fn a_line_shows_the_word_that_its_message_was_found_for(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let far = format!(
+        "Clean the grinder. {}The burr is worn.",
+        "Again. ".repeat(60)
+    );
+    let (shell, w) = open(cx, storage.path(), |root| {
+        let turns = [(&*far, "Fine"), ("And", "**Coffee** at\neight")];
+        vec![
+            saved(root, "Grinder notes", 1_000, &turns),
+            // Nobody sees the signs and the end of a line between these.
+            saved(
+                root,
+                "Morning",
+                2_000,
+                &[("When", "Bring coffee **at** eight")],
+            ),
+            saved(root, "Evening", 500, &[("No coffee", "Eight at most")]),
+        ]
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("grinder burr eight");
+    rest(w);
+    let found = rows(&shell, w);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(found[1].contains("The burr is worn"), "{found:?}");
+    assert!(found[2].contains("eight"), "{found:?}");
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("coffee at eight");
+    rest(w);
+    let found = rows(&shell, w);
+    let names: Vec<_> = found.iter().filter(|row| !row.contains(": ")).collect();
+    assert_eq!(names, ["Grinder notes", "Morning", "Evening"]);
+}
+
+/// The first thread is listed by its name, and another one comes before it once that
+/// has been read.
+#[gpui::test]
+fn the_chosen_thread_stays_chosen_while_others_are_read(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let storage = tempfile::tempdir().unwrap();
+    let (shell, w) = window(cx);
+    let root = shell.read_with(w, |s, _| s.spaces[0].project.root.clone());
+    let history = History::new(storage.path().into());
+    let turns = [("Who works on Friday?", "Sam")];
+    history
+        .save(&saved(&root, "Friday list", 3_000, &turns))
+        .unwrap();
+    load(&shell, storage.path(), w);
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("friday");
+    rest(w);
+    w.simulate_keystrokes("down up");
+    // A newer one with the same word comes in above it.
+    history
+        .save(&saved(&root, "Rota", 1_000, &[("Friday", "Yes")]))
+        .unwrap();
+    load(&shell, storage.path(), w);
+    rest(w);
+    let found = rows(&shell, w);
+    assert!(found.len() >= 4, "{found:?}");
+    w.simulate_keystrokes("enter");
+    assert_eq!(landed(&shell, w).0, "Friday list");
+}
+
+/// Settings and other pages close the search. It isn't lost by that.
+#[gpui::test]
+fn a_search_that_another_page_closes_is_remembered(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, storage.path(), |root| {
+        vec![saved(root, "Oven", 1_000, &[("Bake", "With a poolish")])]
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("poolish");
+    rest(w);
+    w.simulate_keystrokes("secondary-,");
+    w.run_until_parked();
+    assert!(w.debug_bounds("recall").is_none());
+    w.simulate_keystrokes(SEARCH);
+    rest(w);
+    assert_eq!(rows(&shell, w), ["Oven", "Agent: With a poolish"]);
+}

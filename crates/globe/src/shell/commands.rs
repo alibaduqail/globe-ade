@@ -249,9 +249,9 @@ impl Shell {
     }
 
     /// For what takes the focus itself.
-    pub(super) fn leave_overlays(&mut self) {
+    pub(super) fn leave_overlays(&mut self, cx: &App) {
         self.commands = None;
-        self.recall = None;
+        self.forget_recall(cx);
     }
 
     pub(super) fn close_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {

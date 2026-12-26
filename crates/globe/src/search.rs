@@ -49,6 +49,12 @@ fn plain(text: &str) -> String {
     for c in text.chars() {
         match c {
             _ if c.is_ascii() => plain.push(c),
+            // Unicode takes these for letters of their own, and writes a capital İ with a
+            // dot that stays when it becomes a small letter.
+            'ł' => plain.push('l'),
+            'đ' => plain.push('d'),
+            'ø' => plain.push('o'),
+            '\u{307}' if plain.ends_with('i') => {}
             '‘' | '’' | '‚' | 'ʼ' => plain.push('\''),
             '“' | '”' | '„' => plain.push('"'),
             '‐' | '‑' | '‒' | '–' | '—' => plain.push('-'),
@@ -144,9 +150,11 @@ pub(crate) fn places(query: &Key, text: &str, markdown: bool) -> Vec<Range<usize
         from.resize(compared.len(), (start, end));
     }
     let found = compared.match_indices(query);
+    let found = found.map(|(at, _)| from[at].0..from[at + query.len() - 1].1);
+    let mut found: Vec<_> = found.collect();
+    // One sign can stand for several, such as `…` for three dots.
+    found.dedup();
     found
-        .map(|(at, _)| from[at].0..from[at + query.len() - 1].1)
-        .collect()
 }
 
 #[cfg(test)]
@@ -163,6 +171,8 @@ mod tests {
         assert_eq!(found("mül", "Herr Mu\u{308}ller", false), ["Mu\u{308}l"]);
         assert_eq!(found("mul", "Herr Müller", false), ["Mül"]);
         assert_eq!(found("don't", "We don’t store it", false), ["don’t"]);
+        assert_eq!(found("istan", "In İstanbul", false), ["İstan"]);
+        assert_eq!(found(".", "Wait… go.", false), ["…", "."]);
         assert_eq!(found("ガ", "カ\u{3099}ラス", false), ["カ\u{3099}"]);
         assert_eq!(found("k", "カ é k", false), ["k"]);
         assert_eq!(found("two lines", "on two\nlines", false), ["two\nlines"]);
@@ -180,6 +190,10 @@ mod tests {
             ("Mu\u{308}ller.txt", "mül"),
             ("cafe\u{301}", "CAFÉ"),
             ("Café corner", "cafe"),
+            ("İstanbul", "istanbul"),
+            ("Łódź", "lodz"),
+            ("Đà Nẵng", "da nang"),
+            ("Øresund", "oresund"),
             ("9:00–17:00", "9:00-17:00"),
             ("ABC-notes", "ＡＢＣ"),
         ] {

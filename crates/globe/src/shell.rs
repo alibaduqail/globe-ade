@@ -1296,15 +1296,15 @@ impl Shell {
         if !asking {
             root = root
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_settings(w, cx)
                 }))
                 .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::GitHub, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::Shortcuts, w, cx);
                 }))
                 .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {

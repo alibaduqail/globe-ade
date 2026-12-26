@@ -174,6 +174,46 @@ fn a_place_has_its_own_posts_in_pages() {
 }
 
 #[test]
+fn a_task_update_and_drop_reason_reach_both_places_without_needing_the_user() {
+    let mut scene = Scene::at_work();
+    news(&mut scene);
+    let before = scene.board.view(|_| false).unwrap();
+    scene.does(
+        TESTER,
+        "board_post",
+        json!({"text": "I checked the slow path."}),
+    );
+    let entries = news(&mut scene);
+    let [(entry, receipts)] = entries.as_slice() else {
+        panic!("{entries:?}");
+    };
+    let changed = scene.board.changed(entry, receipts.clone());
+    let [(None, in_main), (Some(5), in_task)] = changed.as_slice() else {
+        panic!("{changed:?}");
+    };
+    assert_eq!(in_main, in_task);
+    assert!(!in_main.details.as_ref().unwrap().for_you);
+    assert!(!scene.board.needs_alert(entry.seq));
+    assert_eq!(
+        scene.board.view(|_| false).unwrap().mentions,
+        before.mentions
+    );
+
+    scene.does(
+        Agent::Main,
+        "task_review",
+        json!({"task": 5, "verdict": "drop", "text": "This work landed elsewhere."}),
+    );
+    let main = scene.board.page(None, None).unwrap().0;
+    let task = scene.board.page(Some(5), None).unwrap().0;
+    assert_eq!(main.last(), task.last());
+    assert_eq!(main.last().unwrap().text, "This work landed elsewhere.");
+    assert!(main.contains(in_main));
+    assert!(task.iter().any(|post| post.kind == PostKind::Note));
+    assert!(main.iter().all(|post| post.kind != PostKind::Note));
+}
+
+#[test]
 fn a_removed_post_loses_its_text_and_a_long_mention_is_cut() {
     let mut scene = Scene::at_work();
     scene.says(None, "Never mind.");

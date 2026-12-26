@@ -217,20 +217,9 @@ pub enum Fact {
 }
 
 impl super::Post {
-    /// The main channel shows what was written there and the task posts that
-    /// tell somebody what happened or ask them to act.
+    /// The main channel shows written posts from every task and its own notices.
     pub fn in_main(&self) -> bool {
-        match self.fact {
-            Fact::Assigned { .. } => true,
-            _ if self.task.is_none() => self.fact.says().is_some() || self.fact.asks_to_go_on(),
-            Fact::Moved { to, .. } if !matches!(to, TaskState::Dropped | TaskState::Working) => {
-                self.fact.says().is_some()
-            }
-            Fact::Posted { needs_user, .. } | Fact::Moved { needs_user, .. } => {
-                self.fact.says().is_some() && (self.mentions || needs_user)
-            }
-            _ => false,
-        }
+        self.fact.words().is_some() || self.task.is_none() && self.fact.asks_to_go_on()
     }
 }
 

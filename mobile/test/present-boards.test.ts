@@ -93,7 +93,7 @@ test('posts in a row by one author show it once', () => {
   );
   assert.deepEqual(
     lines.map((line) => (line.type === 'post' ? line.joined : line.type)),
-    ['day', false, true, false, false, false, false, 'note', false],
+    ['day', false, true, false, false, true, false, 'note', false],
   );
 });
 

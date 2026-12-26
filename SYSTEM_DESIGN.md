@@ -408,6 +408,8 @@ What arrives while the main agent works waits, and one prompt brings all of it, 
 - **Only when an agent needs me:** questions, mentions, permission requests, and a main agent that stopped.
 - **Every update:** also each task that starts, is ready or is done.
 
+The iPhone Main Chat reads the same channel from its computer. A long press opens the post actions, and the computer saves replies and marks with the id of the phone message.
+
 A phone gets the alert through Globe Connect. The computer seals the text for the phone's key, so neither the relay nor Apple can read it. A phone that can't open it shows "An agent needs you". A tap opens the app at that post, and the app answers over the sealed channel. There are no alerts on Android.
 
 **Cloud assistants.** Muse, ChatGPT dots, Claude Duet and Grok Bot run on their makers' servers, so Globe can't start them, and they can't reach a computer at home. The relay gives each one an MCP address of its own, with a secret in it. An assistant takes a seat like any sub-agent. It sees its own tasks and their posts, and nothing else. Those posts are stored at the relay, readable by it, until the computer has them and the task is closed. This works while the computer sleeps. The relay wakes the assistants that can be woken, through a webhook. The others look when they next run, and the board shows when each one last looked. The page that adds an assistant says that the relay and the assistant's maker can read what it is given.

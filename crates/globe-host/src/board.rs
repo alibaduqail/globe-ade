@@ -795,7 +795,7 @@ impl Keeper {
         if news.is_empty() {
             return;
         }
-        for entry in news {
+        for (entry, receipts) in news {
             if let Fact::Moved {
                 task,
                 to: TaskState::Dropped,
@@ -807,7 +807,7 @@ impl Keeper {
             }
             let watches = self.watches.lock();
             let watches = watches.unwrap_or_else(PoisonError::into_inner);
-            watches.news(space, &open.board, &entry);
+            watches.news(space, &open.board, &entry, receipts);
             drop(watches);
             let space = space.into();
             self.tell(Told::Entry { space, entry });

@@ -71,8 +71,8 @@ fn computer(scene: Scene) -> (Computer, mpsc::Sender<Job>) {
                 Job::Ask(ask) => watches.answer(*ask, &mut desk),
                 Job::Act(act) => act(&mut desk),
             }
-            for entry in desk.scene.board.news() {
-                watches.news("space-1", &desk.scene.board, &entry);
+            for (entry, receipts) in desk.scene.board.news() {
+                watches.news("space-1", &desk.scene.board, &entry, receipts);
             }
             watches.look(&mut desk);
         }
@@ -269,4 +269,9 @@ fn a_removed_phone_writes_nothing() {
     other.reply(&id);
     let posts = other.next()["posts"].to_string();
     assert!(!posts.contains("Too late."), "{posts}");
+}
+
+#[test]
+fn a_reply_can_be_reacted_to_pinned_and_removed() {
+    play("board-post-actions", Scene::at_work(), &[]);
 }

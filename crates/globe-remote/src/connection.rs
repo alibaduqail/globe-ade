@@ -312,6 +312,9 @@ fn about_boards(op: &Op) -> bool {
             | Op::WatchPosts { .. }
             | Op::LoadEarlierPosts { .. }
             | Op::Post { .. }
+            | Op::React { .. }
+            | Op::PinPost { .. }
+            | Op::RemovePost { .. }
             | Op::Choose { .. }
             | Op::SetUsername { .. }
     )

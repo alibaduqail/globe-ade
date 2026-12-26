@@ -968,7 +968,7 @@ fn a_ready_task_names_its_branch_and_a_window_gets_every_entry_once() {
 
     // What was handed over as news and what the file has are the same.
     let mut window = State::default();
-    for entry in host.board.news() {
+    for (entry, _) in host.board.news() {
         window.apply(&entry);
     }
     assert_eq!(&window, host.board.state());

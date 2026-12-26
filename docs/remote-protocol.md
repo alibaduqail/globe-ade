@@ -367,7 +367,10 @@ These need `board` in the host's `features`. A space with a team of agents has a
 | `watch_boards` | None |
 | `watch_posts` | `space`, and `task` for the posts of a task. Without `task` it is `#main-chat` |
 | `load_earlier_posts` | `space`, `task`, and `before`, the `id` of the oldest post you hold |
-| `post` | `space`, `task` and `text`, at most 16 KiB |
+| `post` | `space`, `task`, `text` at most 16 KiB, and optional `reply` naming an existing post |
+| `react` | `space`, `post`, `emoji` and `on`. The emoji is one of 👍 ✅ ❤️ 😂 🎉 👎 |
+| `pin_post` | `space`, `post` and `on` |
+| `remove_post` | `space` and `post`, a post the user wrote |
 | `choose` | `space`, `question`, which is the `id` of the question, and `choice`, a place in its `options` that counts from 0 |
 | `set_username` | `username`. Empty to go without one |
 
@@ -381,8 +384,9 @@ These need `board` in the host's `features`. A space with a team of agents has a
 {"id":"00000000-0000-4000-8000-000000000045","op":"set_username","username":"sam"}
 ```
 
-`post` and `choose` keep their `id` with the entry that they make, also after a restart. So after a lost connection send the same message again. A repeat changes nothing and gets `done`. `outcome` doesn't know the operations of a board.
+`post`, `react`, `pin_post`, `remove_post` and `choose` keep their `id` with the entry that they make, also after a restart. So after a lost connection send the same message again. A repeat changes nothing and gets `done`. `outcome` doesn't know the operations of a board.
 
+- Send post marks and the `reply` field only if the computer offers `board_actions` in `hello.features`. A phone can still read and write regular posts on earlier computers.
 - `post` gets `not_found` if there is no such board or task, and `failed` if the task is closed.
 - `choose` gets `request_closed` if somebody answered first or the question no longer counts.
 - `set_username` gets `failed` if the name isn't 1 to 32 of `a` to `z`, `0` to `9`, `-` and `_`, or if an agent on some board has it. `message` says which. There is one name for the whole computer, and the window there uses the same.
@@ -608,6 +612,19 @@ Every post has `id`, `at_ms`, `by`, `kind`, `text`, which is Markdown, and `remo
 | `state` | A task moved on. `state` as in a task, and `text`, which can be empty |
 | `note` | Something that happened, in Globe's words |
 
+The main channel includes assignments, reports, reviews and thread posts that mention somebody. When a mention has `in_main: true`, the user can see it in either place.
+
+A post can have `details`. Omitted flags are false and omitted lists are empty. Older apps can ignore this object.
+
+| Field | Meaning |
+| --- | --- |
+| `task`, `to` | The post's task and the agent a task update addresses |
+| `for_you` | The post mentions or asks the user |
+| `pinned`, `reactions` | The user's pin and current reactions |
+| `seen` | The names of agents who received or read this user or main-agent post |
+| `names` | The recognized mentions in the Markdown, each with its `handle` including @ and display `name` |
+| `reply` | The quoted post's `id`, optional destination `task`, `by`, short `text` and `removed` flag |
+
 Treat a `kind` or a `state` that you don't know as a note.
 
 ## Catching up
@@ -644,7 +661,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | --- | --- |
 | `watch_threads`, `watch_thread`, `unwatch`, `load_earlier`, `list_models`, `list_changes`, `read_change`, `ping`, `outcome` | Yes. They change nothing |
 | `watch_boards`, `watch_posts`, `load_earlier_posts` | Yes. They change nothing |
-| `post`, `choose` | Yes, with the same `id`, also after Globe restarts. It counts once, and the host replies `done` again |
+| `post`, `react`, `pin_post`, `remove_post`, `choose` | Yes, with the same `id`, also after Globe restarts. It counts once, and the host replies `done` again |
 | `set_username` | Yes. It says what you want |
 | `sign_in`, `mark_read`, `unpair` | Yes |
 | `send_prompt`, `start_thread` | Yes, with the same `id`. The prompt runs once, and the host returns the first reply. This holds after Globe restarts, because Globe saves the id with the turn |
@@ -802,6 +819,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `boards` | The boards with updates, then another username |
 | `board-posts` | Open `#main-chat`, load older posts, open a task |
 | `board-post` | Write in a task |
+| `board-post-actions` | Reply to a post, react, pin, and remove it |
 | `board-repeated-post` | The same post twice, one entry |
 | `board-choice` | Answer a question |
 | `board-choice-late` | The computer answered first |

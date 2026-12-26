@@ -343,7 +343,7 @@ impl Board {
                         .state
                         .as_ref()
                         .and_then(|state| state.posts.get(seq))
-                        .is_some_and(rows::in_chat)
+                        .is_some_and(globe_engine::board::Post::in_main)
         });
         let here: Vec<u64> = here.map(|(seq, _)| seq).collect();
         if here.is_empty() {

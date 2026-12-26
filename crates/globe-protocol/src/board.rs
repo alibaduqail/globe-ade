@@ -86,6 +86,8 @@ pub struct Mention {
     /// Where it was written. Absent in `#main-chat`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_main: bool,
     pub by: Author,
     /// The start of what was written, like the text of a question.
     pub text: String,
@@ -143,6 +145,44 @@ pub struct Post {
     /// Empty once it was removed.
     pub text: String,
     /// The user removed it.
+    pub removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<PostDetails>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_you: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<PostName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<QuotedPost>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostName {
+    pub handle: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedPost {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u64>,
+    pub by: Author,
+    pub text: String,
     pub removed: bool,
 }
 

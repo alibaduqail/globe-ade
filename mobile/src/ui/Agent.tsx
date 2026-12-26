@@ -2,7 +2,7 @@
 // computer. Not read aloud, because the name always stands beside it.
 
 import { Image, StyleSheet, Text, View } from 'react-native';
-import { initial } from '../present-boards.ts';
+import { badgeLetter, initial } from '../present-boards.ts';
 import type { Author } from '../protocol.ts';
 import { Icon, LOGOS } from './Icon.tsx';
 
@@ -11,17 +11,18 @@ const TILES: Record<string, { back: string; logo: string }> = {
   codex: { back: '#ffffff', logo: '#0d0d0d' },
 };
 
-export function Avatar({ by, size = 36 }: { by: Author; size?: number }) {
+export function Avatar({ by, size = 36, round = false, badge = false }: { by: Author; size?: number; round?: boolean; badge?: boolean }) {
   const provider = by.kind === 'user' || by.kind === 'globe' ? '' : (by.provider ?? '');
   const tile = Object.hasOwn(TILES, provider) ? TILES[provider] : undefined;
   const back = tile?.back ?? (by.kind === 'globe' ? '#ffffff1f' : '#e9e6f2');
+  const person = badge && (by.kind === 'main' || by.kind === 'task') ? badgeLetter(by) : null;
   return (
     <View
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
       style={[
         styles.tile,
-        { width: size, height: size, borderRadius: size * 0.3, backgroundColor: back },
+        { width: size, height: size, borderRadius: size * (round ? 0.5 : 0.3), backgroundColor: back },
       ]}
     >
       {tile ? (
@@ -37,11 +38,17 @@ export function Avatar({ by, size = 36 }: { by: Author; size?: number }) {
           {initial(by)}
         </Text>
       )}
+      {person ? <Text allowFontScaling={false} style={[styles.badge, { backgroundColor: person.color }]}>{person.letter}</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  tile: { alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
+  tile: { alignItems: 'center', justifyContent: 'center' },
+  badge: {
+    position: 'absolute', bottom: -3, right: -3, width: 19, height: 19,
+    lineHeight: 15, borderWidth: 2, borderColor: '#1b1b1f', borderRadius: 10,
+    overflow: 'hidden', textAlign: 'center', color: '#fff', fontSize: 10, fontWeight: '700',
+  },
   letter: { color: '#1d1a26', fontWeight: '700' },
 });

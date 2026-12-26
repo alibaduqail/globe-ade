@@ -3,7 +3,7 @@
 // after a reconnect, or because the test does what a user would.
 
 import assert from 'node:assert/strict';
-import type { Organize } from '../src/protocol.ts';
+import type { Organize, PostMark } from '../src/protocol.ts';
 import { HOST, URL_, settle, type FakeSocket, type Json, type Line, type Rig } from './support.ts';
 
 export async function replay(rig: Rig, lines: Line[]) {
@@ -52,7 +52,13 @@ export async function replay(rig: Rig, lines: Line[]) {
       case 'post': {
         const id = translate(line.id);
         if (client.getState().outbox.some((item) => item.id === id)) return client.sendAgain(id);
-        return client.sendPost(line.space, line.task, line.text);
+        return client.sendPost(line.space, line.task, line.text, line.reply);
+      }
+      case 'react':
+      case 'pin_post':
+      case 'remove_post': {
+        const { id: _, space, ...mark } = line;
+        return client.markPost(space, mark as PostMark);
       }
       case 'choose':
         return client.choose(line.space, line.question, line.choice);

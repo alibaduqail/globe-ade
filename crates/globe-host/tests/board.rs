@@ -24,6 +24,7 @@ use globe_connect::{
 };
 use globe_core::runtime::Permissions;
 use globe_engine::{
+    accounts::Provider,
     archive::Worker,
     board::{
         Agent as Who, Board, By, CloudAsk, CloudSeat, CloudStatus, Fact, Maker, Say, Seat, State,
@@ -1059,8 +1060,6 @@ fn a_key_does_what_its_role_may_and_nothing_once_it_is_old() {
 
 #[test]
 fn the_next_main_prompt_lists_the_current_seats() {
-    use globe_engine::board::{CloudSeat, Maker};
-
     let mut fixture = Fixture::new();
     fixture.host();
     let mut team = team(2);
@@ -1071,11 +1070,14 @@ fn the_next_main_prompt_lists_the_current_seats() {
     first.end("Ready.");
     window.until("rest", |state| state.running.is_empty());
     team.seats.retain(|seat| seat.name != "builder");
-    team.cloud.push(CloudSeat {
-        assistant: "AAAAAAAAAAAAAAAAAAAAAA".into(),
-        maker: Maker::Chatgpt,
+    team.seats.push(Seat {
         name: "research".into(),
-        title: "Research".into(),
+        model: Model {
+            provider: Provider::Codex,
+            id: Some("gpt-6.1-terra".into()),
+            ..Model::default()
+        },
+        ..Seat::default()
     });
     window.team(&team);
     assert!(window.state.running.is_empty());
@@ -1089,7 +1091,7 @@ fn the_next_main_prompt_lists_the_current_seats() {
     let [seats] = lines.as_slice() else {
         panic!("{}", main.prompt);
     };
-    assert!(seats.contains("research (cloud assistant, no files)"));
+    assert!(seats.contains("research (Codex, gpt-6.1-terra)"));
     assert!(seats.contains("tester (Claude Code"));
     assert!(!seats.contains("builder"));
     assert!(main.prompt.contains("> Who can I use now?"));

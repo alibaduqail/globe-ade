@@ -956,6 +956,19 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
             .instructions(roles[0], "", host.team.main.permissions)
             .contains("Full access")
     );
+    host.team.cloud.push(globe_engine::board::CloudSeat {
+        assistant: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+        maker: globe_engine::board::Maker::Chatgpt,
+        name: "research".into(),
+        title: "Research".into(),
+    });
+    host.board.set_team(host.team.clone(), "Sam", true).unwrap();
+    assert!(
+        host.board
+            .brief()
+            .seats()
+            .contains("research (cloud assistant, no files)")
+    );
 }
 
 #[test]

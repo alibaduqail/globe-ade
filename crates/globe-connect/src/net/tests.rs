@@ -225,7 +225,7 @@ fn answers(parts: &'static [&'static str]) -> (Relay, thread::JoinHandle<String>
 #[test]
 fn a_refusal_is_read_however_it_arrives() {
     let ticket = Ticket::new().expect("random");
-    let cases: [(&[&str], Refused); 6] = [
+    let cases: [(&[&str], Refused); 7] = [
         (
             &[
                 "HTTP/1.1 401 Unauthorized\r\nContent-Length: 40\r\n\r\n",
@@ -239,6 +239,10 @@ fn a_refusal_is_read_however_it_arrives() {
                 "sted\",\"message\":\"\"}\r\n0\r\n\r\n",
             ],
             Refused::NotListed,
+        ),
+        (
+            &["HTTP/1.1 403 Forbidden\r\n\r\n{\"code\":\"not_invited\"}"],
+            Refused::NotInvited,
         ),
         (
             &["HTTP/1.1 429 Too Many Requests\r\n\r\n"],

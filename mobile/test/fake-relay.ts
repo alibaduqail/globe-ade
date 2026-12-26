@@ -161,6 +161,7 @@ export function fakeRelay() {
   function check(path: string, authorization: string): { code: string; id: string | null } {
     const [, ticket] = authorization.split('Ticket ');
     if (path === '/v1/join') {
+      if (relay.lie === 'not_invited') return { code: relay.lie, id: null };
       const known = ticket && relay.signedIn.has(ticketChallenge(decode(ticket, 32)!));
       return { code: known ? 'upgrade_required' : 'not_signed_in', id: null };
     }

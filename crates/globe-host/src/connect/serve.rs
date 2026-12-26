@@ -5,7 +5,8 @@ use super::cloud::{
     Done as CloudDone, News as CloudNews, Online as CloudOnline, Request as CloudRequest,
 };
 use super::{
-    Ask, CANNOT_REACH, Fix, Joined, NOT_CONNECTED, Next, Request, State, Woken, Worker, pause,
+    Ask, CANNOT_REACH, Fix, Joined, NOT_CONNECTED, NOT_INVITED, Next, Request, State, Woken,
+    Worker, pause,
 };
 use futures_lite::FutureExt;
 use globe_connect::{
@@ -307,8 +308,12 @@ impl Worker {
                         backoff.after(None)
                     }
                     Some(Err(why)) => {
-                        let clock = why == Refused::Clock;
-                        self.trouble(if clock { CLOCK } else { BUSY }, Fix::Wait);
+                        let why = match why {
+                            Refused::Clock => CLOCK,
+                            Refused::NotInvited => NOT_INVITED,
+                            _ => BUSY,
+                        };
+                        self.trouble(why, Fix::Wait);
                         backoff.after(None)
                     }
                 };

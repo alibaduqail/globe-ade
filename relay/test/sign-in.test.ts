@@ -340,7 +340,8 @@ test('only the accounts on the list of a relay get in', async () => {
       const done = await come(invited.providers.approve(location, who), cookie);
       assert.equal(done.status, 403, provider);
       assert.ok((await done.text()).includes('may not use this relay'));
-      assert.equal((await refused(join(invited, c))).status, 401);
+      const refusal = await refused(join(invited, c));
+      assert.deepEqual([refusal.status, refusal.code], [403, 'not_invited'], provider);
     }
 
     // A device from before the list, whose account the relay still has.

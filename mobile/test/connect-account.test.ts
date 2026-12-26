@@ -630,6 +630,25 @@ test("the relay's word alone deletes nothing, and trying again is enough", async
   assert.deepEqual(r.state('joined').connection, { phase: 'connected' });
 });
 
+test('a relay that is for others is said, before and after joining', async () => {
+  const r = await household();
+  r.relay.lie = 'not_invited';
+  await r.reconnect();
+  const { connection } = r.state('joined');
+  assert.equal(connection.phase === 'refused' && connection.refusal.code, 'not_invited');
+  assert.equal(r.account.computers().length, 2);
+  r.relay.lie = null;
+  r.actions.retry();
+  await settle();
+  assert.deepEqual(r.state('joined').connection, { phase: 'connected' });
+  r.relay.wipe();
+  await settle();
+  r.relay.lie = 'not_invited';
+  r.actions.signIn('This phone');
+  await settle();
+  assert.equal(r.state('cut_off').notice.code, 'not_invited');
+});
+
 test('an account that is gone can be joined again, and giving up goes back', async () => {
   const r = await household();
   r.relay.wipe();

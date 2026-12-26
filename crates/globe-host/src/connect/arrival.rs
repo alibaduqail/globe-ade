@@ -1,6 +1,8 @@
 //! From the sign-in in a browser to a list that this device is on.
 
-use super::{Ask, CANNOT_REACH, NOT_CONNECTED, Next, State, Woken, Worker, name_of, pause};
+use super::{
+    Ask, CANNOT_REACH, NOT_CONNECTED, NOT_INVITED, Next, State, Woken, Worker, name_of, pause,
+};
 use globe_connect::{
     Control, Keys, Members, Refused,
     join::{Failed, Joiner, Joining},
@@ -246,6 +248,7 @@ impl Worker {
                     self.notice = None;
                     control = Some(opened);
                 }
+                Woken::Done(Err(Err(Refused::NotInvited))) => return self.give_up(NOT_INVITED),
                 Woken::Done(Err(Err(why))) => {
                     let over = why == Refused::NotSignedIn && arrival.account.is_some();
                     if over || Instant::now() >= ends {

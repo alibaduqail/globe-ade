@@ -560,6 +560,28 @@ fn a_clock_that_is_a_day_wrong_is_said_and_not_put_right() {
 }
 
 #[test]
+fn a_relay_for_others_is_said_before_and_after_joining() {
+    use std::io::Read;
+    let refuse = |script: &Script| {
+        let (mut stream, _) = script.0.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]).unwrap();
+        let body = json!({ "code": "not_invited", "message": "" });
+        write!(stream, "HTTP/1.1 403 Forbidden\r\n\r\n{body}").unwrap();
+    };
+    let (script, mut globe) = Script::new();
+    refuse(&script);
+    let said =
+        |s: &Status| matches!(&s.state, State::Trouble { why, .. } if why.contains("may not use"));
+    globe.until(said);
+
+    let (script, relay) = Script::alone();
+    let mut globe = Globe::new(Some(relay), Kind::Computer, "Test computer", "#!/bin/sh\n");
+    globe.connect.ask(Ask::SignIn);
+    refuse(&script);
+    globe.until(|s| s.state == State::SignedOut && notice(s, "may not use"));
+}
+
+#[test]
 fn joining_sends_the_same_first_entry_again_and_says_when_too_many_asked() {
     let (script, relay) = Script::alone();
     let mut globe = Globe::new(Some(relay), Kind::Computer, "Test computer", "#!/bin/sh\n");

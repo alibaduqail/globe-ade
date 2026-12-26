@@ -16,7 +16,7 @@ import {
   type Keys,
   type Merged,
 } from './list.ts';
-import { RELAY_TIMINGS, readMessage, type Relay } from './relay.ts';
+import { NOT_INVITED, RELAY_TIMINGS, readMessage, type Relay } from './relay.ts';
 import type { SocketEvents } from '../connection.ts';
 
 type Removal = { ids: string[]; since: number };
@@ -226,6 +226,7 @@ export function createMembership(
           void relay.ask(PATH, relay.device(PATH, account, keys)).then((code) => {
             if (closed) return;
             if (code === 'not_listed') cut('not_listed');
+            else if (code === 'not_invited') events.close(NOT_INVITED);
             else events.close(code === 'wrong_clock' ? WRONG_CLOCK : undefined);
           });
         },

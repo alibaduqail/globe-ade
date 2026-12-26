@@ -205,7 +205,7 @@ signature = Ed25519 over "globe-connect relay v1\n" ‖ <host of the relay> ‖ 
 | 401 | `not_listed` | The device is not on the list, or the signature is wrong |
 | 401 | `clock` | The device's clock is wrong. `now` has the relay's time |
 | 403 | `not_allowed` | A server tried to open something |
-| 403 | `not_invited` | The relay has a list of who may use it, and this account is not on it |
+| 403 | `not_invited` | The relay has a list of who may use it, and this account is not on it. A device that joins stops there. One that has joined says so and keeps its keys and its list |
 | 404 | `offline` | That device is not connected, or does not serve |
 | 426 | `upgrade_required` | The request is in order, and has to come as a WebSocket |
 | 429 | `too_many` | A limit |

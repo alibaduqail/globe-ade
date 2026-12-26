@@ -70,6 +70,12 @@ export function createRelay(deps: RelayDeps, address: string, clock: Clock) {
   };
 }
 
+/** The relay has a list of who may use it. */
+export const NOT_INVITED = {
+  code: 'not_invited',
+  message: 'Your account may not use this Globe Connect. Ask the person who runs it.',
+};
+
 export type Relay = ReturnType<typeof createRelay>;
 
 /** The relay counts a device that is silent for 90 seconds as gone. */

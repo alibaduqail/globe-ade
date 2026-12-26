@@ -322,6 +322,8 @@ async function finish(
   }
   const account = mac(env, `${id}:${subject}`);
   if (!serves(env, account)) {
+    // The device then hears why from `/v1/join`, instead of waiting for nothing.
+    await env.SIGN_IN.getByName(started.c).signIn({ account, who: '', until: started.until });
     const text = `${who ?? `This ${provider.label} account`} may not use this relay. Ask the person who runs it.`;
     return stop(403, 'You are not signed in', text, spent);
   }

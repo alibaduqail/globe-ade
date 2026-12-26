@@ -66,6 +66,8 @@ pub enum Refused {
     NotSignedIn,
     /// This device is not on the relay's list.
     NotListed,
+    /// The relay has a list of who may use it, without this account.
+    NotInvited,
     /// That device is not connected.
     Offline,
     /// A limit of the relay.
@@ -298,6 +300,7 @@ async fn dial(
             },
             (_, "not_signed_in") => Refused::NotSignedIn,
             (_, "not_listed") => Refused::NotListed,
+            (_, "not_invited") => Refused::NotInvited,
             (_, "offline") => Refused::Offline,
             (429, _) => Refused::TooMany,
             _ => Refused::Other,

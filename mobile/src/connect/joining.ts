@@ -18,7 +18,7 @@ import {
   type Keys,
   type ListState,
 } from './list.ts';
-import { RELAY_TIMINGS, readMessage, type Relay } from './relay.ts';
+import { NOT_INVITED, RELAY_TIMINGS, readMessage, type Relay } from './relay.ts';
 import { ticketChallenge } from './relay-auth.ts';
 
 /** A ticket ends this long after the sign-in starts, and so does the waiting. */
@@ -68,6 +68,8 @@ function whyNot(code: string, answered: boolean): Refusal {
       return refusal(code, `This phone was not added the way you saw it. Start again. ${ELSEWHERE}`);
     case 'newer':
       return { ...refusal(code, 'Update the Globe app on your phone.'), update: 'app' };
+    case 'not_invited':
+      return NOT_INVITED;
     case 'too_many_entries':
     case 'too_many_devices':
       return refusal(code, 'This account has no room for another device.');
@@ -147,6 +149,7 @@ export function createJoining(
           pipe = opened;
           return;
         }
+        if (code === 'not_invited') return fail(code);
         // Until the person is through in the browser, the relay says this too.
         const late = deps.clock.now() - saved.since > TICKET_MS;
         if (code === 'not_signed_in' && (signedIn || late)) return fail('expired');

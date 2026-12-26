@@ -378,6 +378,8 @@ const CANNOT_REACH: &str = "Globe can’t reach Globe Connect. Check this comput
      connection. Globe goes on trying.";
 const UNSAVED: &str = "Globe couldn’t save its devices on this computer. Until it can, a restart \
      undoes the last change: a device that you removed could connect again.";
+const NOT_INVITED: &str =
+    "Your account may not use this Globe Connect. Ask the person who runs it.";
 const NOT_CONNECTED: &str = "Globe isn’t connected to Globe Connect now. Try again in a moment.";
 
 impl Worker {

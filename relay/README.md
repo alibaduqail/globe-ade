@@ -112,7 +112,7 @@ Apple allows a client secret to last at most six months. The relay makes a new o
 
 ### 5. Choose who may sign in
 
-Without this step, everyone can. `ALLOWED` names the accounts that may use the relay, with commas between them. Everybody else gets a page that says so, and nothing is stored for them.
+Without this step, everyone can. `ALLOWED` names the accounts that may use the relay, with commas between them. Everybody else gets a page that says so, and so does their Globe. All that is stored for them is that sign-in, for 15 minutes, without a name.
 
 A GitHub account goes in by its number, because its name can change hands. This prints the number of the user `octocat`:
 

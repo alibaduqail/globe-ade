@@ -205,7 +205,7 @@ impl Shell {
                     let mark = Mark::of(&chat).filter(|mark| *mark != Mark::Draft);
                     mark.map_or("Thread", Mark::label)
                 };
-                let line = status::line(&chat, twins.get(&i), now);
+                let line = status::line(&chat, twins.get(&i), now, cx);
                 add(
                     &chat.title,
                     &format!("{kind} · {name} · {line}"),

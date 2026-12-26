@@ -167,12 +167,17 @@ impl Chat {
     pub(super) fn queue_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let queue = self.thread.queue();
         let waits = !queue.is_empty();
-        let label = if queue.sending() {
-            "Sending"
-        } else if queue.paused() {
-            "Paused"
-        } else {
-            "Queued"
+        let later = self.goes_on(cx);
+        let label = match &later {
+            Some(later) => later,
+            None if queue.sending() => "Sending",
+            None if queue.paused() => "Paused",
+            None => "Queued",
+        };
+        // Beside the reply that failed, the button has a place already.
+        let go_on = match self.offers_again(cx) {
+            Some(_) => None,
+            None => self.later_button(cx),
         };
         let catalog = cx.global::<Catalog>();
         let other = |thread: &Thread| !thread.queue().sending() && !thread.next_matches(catalog);
@@ -193,12 +198,29 @@ impl Chat {
             )
             .child(div().min_w_0().flex_1().children(why))
             .when(self.can_resume_queue(cx), |title| {
+                title.children(go_on).child(
+                    button(
+                        "queue-resume",
+                        if later.is_some() {
+                            "Continue now"
+                        } else {
+                            "Resume"
+                        },
+                    )
+                    .small()
+                    .tip("Send these when the agent is free")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| this.resume_queue(w, cx))),
+                )
+            })
+            .when(later.is_some(), |title| {
                 title.child(
-                    button("queue-resume", "Resume")
+                    button("queue-stay", "Don’t")
                         .small()
-                        .tip("Send these when the agent is free")
+                        .name("Don’t continue by itself")
+                        .tip("Keep these here until you resume")
                         .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.resume_queue(w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.go_on_at(None, w, cx))),
                 )
             });
         let rows = queue

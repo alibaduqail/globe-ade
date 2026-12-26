@@ -1320,6 +1320,9 @@ fn every_action_does_the_same_to_a_copy() {
         until(&copy, |t| !t.busy());
         settle(&copy, &owner);
         step(Action::MarkRead, now);
+        // Far enough that nothing goes on here.
+        step(Action::GoOnAt(Some(u64::MAX)), now);
+        step(Action::GoOnAt(None), now);
         host.release("go");
         step(Action::ResumeQueue, &|t| !t.busy() && t.queue().is_empty());
         step(Action::MarkRead, now);

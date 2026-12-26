@@ -128,6 +128,8 @@ pub struct Summary<'a> {
     pub unsent: bool,
     /// How many prompts wait for a reply to end, or for the user.
     pub queued: usize,
+    /// When they go out by themselves, in milliseconds since 1970.
+    pub goes_on_ms: Option<u64>,
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
@@ -264,6 +266,8 @@ pub enum Effect {
     Opened,
     /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
     Check(Workspace),
+    /// Call [`Thread::time_is_up`] at this time, in milliseconds since 1970.
+    Wait(u64),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
     Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
@@ -391,6 +395,14 @@ impl Thread {
             tap: None,
         };
         thread.plan_only_with_claude();
+        // Nothing may start because Globe does, so a time that has passed is over.
+        if let Some(at) = thread.record.goes_on_ms {
+            if at > millis(SystemTime::now()) {
+                thread.effects.push(Effect::Wait(at));
+            } else {
+                thread.record.goes_on_ms = None;
+            }
+        }
         thread
     }
 
@@ -619,6 +631,7 @@ impl Thread {
             note: self.note(),
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
+            goes_on_ms: self.record.goes_on_ms,
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
         }
@@ -782,6 +795,7 @@ impl Thread {
     fn settle(&mut self) {
         // The next prompt starts a new process and resumes the same session.
         self.agent = None;
+        self.record.goes_on_ms = None;
         self.record.unread = false;
         self.record.settled = true;
     }

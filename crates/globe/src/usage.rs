@@ -76,12 +76,33 @@ pub(crate) fn pressing<'a>(limits: &'a [Limit], model: &str, now: Timestamp) -> 
     near.max_by_key(|limit| limit.used)
 }
 
+/// When no limit stops a prompt to this model any more, in seconds since 1970.
+/// Nothing if none does now, or if the provider didn't say.
+pub(crate) fn free_at(limits: &[Limit], model: &str, now: Timestamp) -> Option<i64> {
+    let reached = limits
+        .iter()
+        .filter(|limit| limit.used == 100 && !limit.over(now.as_second()) && limit.covers(model));
+    reached.map(|limit| limit.resets).max().flatten()
+}
+
 /// When a limit starts again, in the user's own time.
 pub(crate) fn resets(limit: &Limit, now: Timestamp, cx: &App) -> Option<String> {
-    let zone = cx.try_global::<Plans>().map(|plans| plans.zone.clone());
-    let zone = zone.unwrap_or(TimeZone::UTC);
     let at = Timestamp::from_second(limit.resets?).ok()?;
-    (at > now).then(|| moment(at, now, zone))
+    (at > now).then(|| moment(at, now, zone(cx)))
+}
+
+/// A time in milliseconds since 1970, in the user's own time: "at 3:40 PM" or
+/// "on January 5".
+pub(crate) fn when(at_ms: u64, cx: &App) -> Option<String> {
+    let at = Timestamp::from_millisecond(at_ms.try_into().ok()?).ok()?;
+    let moment = moment(at, now(), zone(cx));
+    let today = moment.starts_with(|c: char| c.is_ascii_digit());
+    Some(format!("{} {moment}", if today { "at" } else { "on" }))
+}
+
+fn zone(cx: &App) -> TimeZone {
+    let zone = cx.try_global::<Plans>().map(|plans| plans.zone.clone());
+    zone.unwrap_or(TimeZone::UTC)
 }
 
 /// As someone would say it today: "3:40 PM", "Thu, 8:00 AM" or "January 5".

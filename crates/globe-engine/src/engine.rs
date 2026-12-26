@@ -23,7 +23,7 @@ pub use window::{Greeted, greet};
 use crate::{
     accounts::Provider,
     archive::{Archive, Worker},
-    history::Record,
+    history::{Record, millis},
     models::{Catalog, Model},
     saved_file,
     store::Unopened,
@@ -47,12 +47,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, atomic::AtomicBool},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use uuid::Uuid;
 
 /// How long an agent's reader rests after a batch, about the length of a frame.
 const FRAME: Duration = Duration::from_millis(12);
+/// How often a thread that goes on later looks at the clock.
+const WAIT_LOOK: Duration = Duration::from_secs(20);
 /// The most updates applied at once.
 const BATCH: usize = 2048;
 
@@ -569,6 +571,13 @@ impl Engine {
         })
     }
 
+    /// Whether a thread goes on by itself at some time, which this process has to
+    /// be there for.
+    pub fn goes_on_later(&self) -> bool {
+        let later = |slot: &Arc<Slot>| lock(&slot.inner).thread.goes_on_ms().is_some();
+        self.slots().iter().any(later)
+    }
+
     /// Whether a window is linked to this engine.
     pub fn has_window(&self) -> bool {
         lock(&self.0.served).as_ref().is_some_and(|w| !w.ended())
@@ -847,6 +856,11 @@ impl ThreadHandle {
                     });
                     continue;
                 }
+                Effect::Wait(at) => {
+                    let handle = self.clone();
+                    thread::spawn(move || handle.wait_until(at));
+                    continue;
+                }
                 Effect::Look(workspace) => {
                     let handle = self.clone();
                     thread::spawn(move || {
@@ -895,6 +909,27 @@ impl ThreadHandle {
             active_ms: thread.record().updated_ms,
         });
         self.engine.list(&self.slot.id, listed, by != By::Desk);
+    }
+
+    /// Has the thread go on at this time, unless it was told another one since.
+    fn wait_until(&self, at_ms: u64) {
+        loop {
+            let left = at_ms.saturating_sub(millis(SystemTime::now()));
+            if left == 0 {
+                break;
+            }
+            // A clock that only counts stands still while the computer sleeps.
+            thread::sleep(WAIT_LOOK.min(Duration::from_millis(left)));
+            let inner = self.lock();
+            if inner.closed || inner.thread.goes_on_ms() != Some(at_ms) {
+                return;
+            }
+        }
+        let _ = self.opened().recv_blocking();
+        self.act(By::Engine, |inner| {
+            let now = millis(SystemTime::now());
+            inner.thread.time_is_up(&self.engine.catalog(), now);
+        });
     }
 
     fn wait_for(&self, reply: Reply) {

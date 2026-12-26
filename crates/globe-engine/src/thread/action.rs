@@ -40,6 +40,8 @@ pub enum Action {
         reply: Reply,
     },
     ResumeQueue,
+    /// At this time, in milliseconds since 1970, or no longer.
+    GoOnAt(Option<u64>),
     /// A message goes by its number in [`Queue::previews`](super::Queue::previews).
     /// Once it has left the queue, these three refuse.
     HoldQueued(Option<usize>),
@@ -166,6 +168,7 @@ impl Thread {
                 return self.answer(catalog, &request, reply).map(done);
             }
             Action::ResumeQueue => return self.resume_queue(catalog).map(done),
+            Action::GoOnAt(at) => return self.go_on_at(catalog, at).map(done),
             Action::HoldQueued(held) => return self.hold_queued(catalog, held).map(done),
             Action::RewriteQueued { number, text } => {
                 return self.rewrite_queued(catalog, number, &text).map(done);

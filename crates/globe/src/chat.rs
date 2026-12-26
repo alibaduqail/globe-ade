@@ -31,6 +31,7 @@ mod composer;
 mod going_in;
 pub(crate) mod instructions;
 mod keyboard;
+mod later;
 mod mentions;
 mod permissions;
 pub(crate) use going_in::secrets_in_commits;

@@ -340,7 +340,7 @@ fn lines(shell: &Entity<Shell>, w: &VisualTestContext) -> Vec<String> {
         let now = millis(SystemTime::now());
         let threads = space.threads.iter().enumerate();
         let line = |(i, chat): (usize, &Entity<Chat>)| {
-            super::super::status::line(&chat.read(cx).summary(), twins.get(&i), now)
+            super::super::status::line(&chat.read(cx).summary(), twins.get(&i), now, cx)
         };
         threads.map(line).collect()
     })

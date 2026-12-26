@@ -88,6 +88,7 @@ impl Owner {
                     | Effect::Limits(..) => {}
                     Effect::Check(_)
                     | Effect::Create(_)
+                    | Effect::Wait(_)
                     | Effect::Look(_)
                     | Effect::Moved
                     | Effect::Ready(_) => {

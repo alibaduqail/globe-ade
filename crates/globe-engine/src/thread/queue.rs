@@ -7,7 +7,7 @@ use crate::{
 };
 use globe_core::{
     runtime::Permissions,
-    session::{Command, Decision, Picture, Status},
+    session::{Command, Decision, Outcome, Picture, Status, TurnState},
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
@@ -156,9 +156,14 @@ impl Queue {
     }
 
     fn join(&mut self, prompt: Submission) {
+        let waiting = self.number(prompt);
+        self.messages.push_back(waiting);
+    }
+
+    fn number(&mut self, prompt: Submission) -> Waiting {
         let number = self.next;
         self.next += 1;
-        self.messages.push_back(Waiting { number, prompt });
+        Waiting { number, prompt }
     }
 
     /// Where a message is that isn't on its way.
@@ -271,8 +276,71 @@ impl Thread {
             return Err(Refusal::Busy);
         }
         self.record.queue.paused = false;
+        self.record.goes_on_ms = None;
         self.clear_error();
         self.go_on(catalog)
+    }
+
+    /// When the queue goes on by itself. See [`Thread::go_on_at`].
+    pub fn goes_on_ms(&self) -> Option<u64> {
+        self.record.goes_on_ms
+    }
+
+    /// Whether there is something that could go on by itself: a prompt whose reply
+    /// failed, or a queue that stopped.
+    pub fn can_go_on_later(&self) -> bool {
+        let stopped = self.record.queue.paused && !self.record.queue.is_empty();
+        !self.busy() && !self.retiring && (stopped || self.failed_prompt().is_some())
+    }
+
+    /// The prompt that got no whole answer, unless it waits in the queue again.
+    fn failed_prompt(&self) -> Option<Message> {
+        let turn = self.record.session.turns().last()?;
+        let TurnState::Finished(Outcome::Failed { .. }) = turn.state else {
+            return None;
+        };
+        let failed = Message {
+            text: turn.prompt.clone()?,
+            pictures: turn.pictures.clone(),
+        };
+        let first = self.record.queue.messages.front();
+        (!first.is_some_and(|first| first.prompt.is(&failed))).then_some(failed)
+    }
+
+    /// Has the queue go on by itself at this time, in milliseconds since 1970, or no
+    /// longer. A prompt whose reply failed goes first, to what is selected now. The
+    /// queue is paused until then, so everything in it can still be changed.
+    pub fn go_on_at(&mut self, catalog: &Catalog, at: Option<u64>) -> Result<(), Refusal> {
+        if let Some(at) = at {
+            if !self.can_go_on_later() {
+                return Err(Refusal::Busy);
+            }
+            if let Some(failed) = self.failed_prompt() {
+                let again = Submission::new(self, catalog, failed);
+                let again = self.record.queue.number(again);
+                self.record.queue.messages.push_front(again);
+            }
+            self.record.queue.paused = true;
+            self.effects.push(Effect::Wait(at));
+        }
+        self.record.goes_on_ms = at;
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// The time that [`Thread::go_on_at`] named may have come. One that was changed
+    /// since has a wait of its own.
+    pub(crate) fn time_is_up(&mut self, catalog: &Catalog, now_ms: u64) {
+        if self.retiring || self.record.goes_on_ms.is_none_or(|at| at > now_ms) {
+            return;
+        }
+        self.record.goes_on_ms = None;
+        // If something else was selected since, the queue says so and stays.
+        if self.resume_queue(catalog).is_err() {
+            self.save();
+        }
+        self.changed();
     }
 
     /// Sends the next prompt, unless that has to wait for the running reply.
@@ -407,6 +475,10 @@ impl Thread {
         let queue = &mut self.record.queue;
         let place = queue.place(number).ok_or(Refusal::Sending)?;
         let gone = queue.messages.remove(place);
+        if queue.is_empty() {
+            self.record.goes_on_ms = None;
+        }
+        let queue = &mut self.record.queue;
         queue.held.take_if(|held| *held == number);
         self.save();
         for picture in gone.iter().flat_map(|gone| &gone.prompt.entry().1.pictures) {

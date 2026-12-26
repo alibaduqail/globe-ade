@@ -16,7 +16,7 @@ use globe_engine::{
         Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
         Start, Status, ThreadHandle, ThreadWatch, Verdict,
     },
-    history::{Delivered, Delivery, History, Record},
+    history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
     thread::{Action, Change, Effect, Refusal, Reply, State, Thread},
 };
@@ -25,11 +25,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
 const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+const LIMIT: &str = include_str!("../../../fixtures/claude-code/usage-limit.jsonl");
 const INTERRUPT: &str = include_str!("../../../fixtures/claude-code/permission-interrupt.jsonl");
 
 /// An engine over temporary folders, as the desktop sets one up.
@@ -1434,4 +1435,94 @@ fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() 
     host.release("release");
     client.until(|c| c.status.running_permissions.is_none());
     assert_eq!(thread.agent(), None);
+}
+
+/// An agent that the plan's limit stops once. After that it answers.
+fn limited() -> Host {
+    let plain = |fixture| {
+        let script = replay(fixture, &[]);
+        script.replacen("#!/bin/sh\nset -eu\n", "", 1)
+    };
+    let (limit, answer) = (plain(LIMIT), plain(TEXT));
+    Host::new(&format!(
+        "#!/bin/sh\nset -eu\nif [ ! -e stopped ]; then\ntouch stopped\n{limit}\nelse\n{answer}\nfi\n"
+    ))
+}
+
+/// Has the limit stop a prompt, and chooses to go on this much later.
+fn stopped(host: &Host, wait: Duration) -> ThreadHandle {
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    until(&thread, |t| t.state() == State::Failed);
+    let at = millis(SystemTime::now() + wait);
+    thread.desk(Action::GoOnAt(Some(at))).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), Some(at));
+    assert!(thread.read(|t| t.queue().paused() && t.queue().len() == 1));
+    assert!(host.engine.goes_on_later());
+    thread
+}
+
+#[test]
+fn a_prompt_that_a_limit_stopped_goes_out_again_at_the_time_the_user_chose() {
+    let host = limited();
+    let thread = stopped(&host, Duration::from_millis(400));
+    // Not one moment before.
+    let at = thread.read(|t| t.goes_on_ms()).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    assert!(millis(SystemTime::now()) >= at);
+    until(&thread, |t| !t.busy() && t.queue().is_empty());
+    assert_eq!(thread.state(), State::Done);
+    let prompts = thread.read(|t| {
+        let turns = t.record().session.turns().iter();
+        turns.map(|turn| turn.prompt.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(prompts, vec![Some("What is a git worktree?".to_owned()); 2]);
+    assert!(!host.engine.goes_on_later());
+}
+
+/// The user agreed to a time. An update of Globe before it changes nothing, and once
+/// it has passed, opening Globe must not start an agent.
+#[test]
+fn a_restart_keeps_the_time_to_go_on_until_it_has_passed() {
+    let mut host = limited();
+    let id = stopped(&host, Duration::from_secs(3)).id().to_owned();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(host.engine.goes_on_later());
+    until(&thread, |t| t.goes_on_ms().is_none() && !t.busy());
+    until(&thread, |t| t.state() == State::Done);
+    drop(thread);
+
+    let mut host = limited();
+    let id = stopped(&host, Duration::from_millis(300)).id().to_owned();
+    host.engine.shutdown();
+    let sent = host.received();
+    std::thread::sleep(Duration::from_millis(400));
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(thread.read(|t| t.goes_on_ms().is_none() && t.queue().paused()));
+    assert!(thread.read(|t| t.queue().len() == 1));
+    assert!(!host.engine.goes_on_later());
+    assert_eq!(host.received(), sent);
+}
+
+#[test]
+fn nothing_goes_on_with_other_settings_or_after_the_user_took_it_back() {
+    let host = limited();
+    let thread = stopped(&host, Duration::from_millis(400));
+    let sent = host.received();
+    thread.desk(Action::SetEffort("high".into())).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    assert!(thread.read(|t| !t.busy() && t.queue().paused() && t.queue().len() == 1));
+    let at = millis(SystemTime::now() + Duration::from_millis(200));
+    thread.desk(Action::GoOnAt(Some(at))).unwrap();
+    thread.desk(Action::GoOnAt(None)).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(thread.read(|t| !t.busy() && t.queue().paused() && t.queue().len() == 1));
+    assert_eq!(host.received(), sent);
+    // There is nothing to go on with in a thread whose reply ended well.
+    let other = host.thread();
+    submit(&other, "What is a git worktree?");
+    replied(&other, 1);
+    assert_eq!(other.desk(Action::GoOnAt(Some(at))), Err(Refusal::Busy));
 }

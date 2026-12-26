@@ -97,3 +97,20 @@ fn a_server_can_leave_and_a_device_says_who_let_it_in() {
     assert!(list.device(server.keys.id()).is_none());
     assert_eq!(list.added_by(server.keys.id()), Some(phone.keys.id()));
 }
+
+#[test]
+fn whom_a_device_let_in_goes_on_past_one_that_left_and_ends_at_this_one() {
+    let id = |name| known(name).device.id;
+    let add = |name| Change::Add(known(name).device);
+    let mut list = household();
+    // The computer let the tablet in and left, and the tablet let in one more.
+    extend(&mut list, &add("tablet"), &known("computer"));
+    extend(&mut list, &add("stranger"), &known("tablet"));
+    let gone = Change::Remove(vec![id("computer")]);
+    extend(&mut list, &gone, &known("phone"));
+    let all = [id("server"), id("tablet"), id("stranger")];
+    assert_eq!(list.let_in_by(&id("phone"), "nobody"), all);
+    assert_eq!(list.let_in_by(&id("phone"), &id("tablet")), [id("server")]);
+    assert_eq!(list.let_in_by(&id("tablet"), "nobody"), [id("stranger")]);
+    assert!(list.let_in_by(&id("stranger"), "nobody").is_empty());
+}

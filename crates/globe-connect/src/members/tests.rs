@@ -224,6 +224,22 @@ fn two_lists_or_a_newer_one_stop_it_and_junk_does_not() {
     assert!(!members.allows(&phone), "a second list is not forgotten");
     assert!(members.list().device(&id("tablet")).is_none());
     assert!(told.load(Ordering::Relaxed) >= 4);
+
+    // Neither the switch, a newer entry nor a restart makes it forget.
+    members.switch(false);
+    members.switch(true);
+    assert_eq!(members.stopped(), Some(Stopped::Forked));
+    let newer = serde_json::json!({ "body": r#"{"v":2}"#, "sig": encode(&[0; 64]) });
+    assert!(members.merge(&[newer]).is_err());
+    assert_eq!(members.stopped(), Some(Stopped::Forked));
+    let again = Members::load(dir.path()).expect("file").expect("joined");
+    assert_eq!(again.stopped(), Some(Stopped::Forked));
+    assert!(!again.allows(&phone) && !again.serves());
+    // Joining anew does.
+    drop((members, again));
+    assert_eq!(computer(dir.path()).stopped(), None);
+    let anew = Members::load(dir.path()).expect("file").expect("joined");
+    assert_eq!(anew.stopped(), None);
 }
 
 #[test]

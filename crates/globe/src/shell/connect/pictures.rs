@@ -28,6 +28,7 @@ fn scenes() -> Vec<(&'static str, Status)> {
         Device {
             kind: Kind::Phone,
             connected: true,
+            let_in: vec!["Laptop".into(), "Box".into()],
             ..device("Phone", Some("mac"))
         },
         device("Laptop", Some("Phone")),
@@ -223,7 +224,7 @@ fn pictures() {
                 connect.report(status.clone(), cx);
                 let question = match name {
                     "04-start-again" => super::Question::StartAgain,
-                    "10-remove" => super::Question::Remove("Phone".into()),
+                    "10-remove" => super::Question::Remove("Phone".into(), 7),
                     "11-leave" => super::Question::Leave,
                     "12-delete" => super::Question::Delete,
                     _ => return,

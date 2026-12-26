@@ -38,7 +38,7 @@ fn device(id: &str, kind: Kind, by: Option<&str>) -> Device {
         connected: false,
         online: false,
         added_by: by.map(str::to_uppercase),
-        added_by_id: by.map(str::to_owned),
+        let_in: Vec::new(),
         removing: false,
     }
 }
@@ -75,8 +75,12 @@ fn removing_names_the_devices_that_the_removed_one_had_let_in() {
         removing: true,
         ..device("gone", Kind::Phone, Some("phone"))
     };
-    let mut devices = vec![
-        device("phone", Kind::Phone, None),
+    let lets_in = |id, ids: &[&str]| Device {
+        let_in: ids.iter().map(|one| (*one).into()).collect(),
+        ..device(id, Kind::Phone, None)
+    };
+    let devices = vec![
+        lets_in("phone", &["mac", "gone", "box"]),
         mac,
         gone,
         device("box", Kind::Server, Some("phone")),
@@ -92,18 +96,14 @@ fn removing_names_the_devices_that_the_removed_one_had_let_in() {
     assert_eq!(removal("mac", &devices), None);
     assert_eq!(removal("nobody", &devices), None);
 
-    devices.push(Device {
-        name: "PHONE".into(),
-        ..device("second", Kind::Phone, Some("phone"))
-    });
-    devices.push(device("grandchild", Kind::Computer, Some("second")));
+    let devices = [
+        lets_in("phone", &["box", "second"]),
+        device("box", Kind::Server, Some("phone")),
+        device("second", Kind::Phone, Some("box")),
+    ];
     let asked = removal("phone", &devices).unwrap();
     assert_eq!(asked.all("phone"), ["phone", "box", "second"]);
     assert_eq!(asked.all_label().as_deref(), Some("Remove all 3"));
-    assert_eq!(
-        removal("second", &devices).unwrap().all("second"),
-        ["second", "grandchild"]
-    );
 }
 
 #[test]

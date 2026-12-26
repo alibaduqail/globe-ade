@@ -152,8 +152,8 @@ pub struct Device {
     pub online: bool,
     /// The name of the device that approved it, if that is still on the list.
     pub added_by: Option<String>,
-    /// The approver’s id, even if it has since been removed.
-    pub added_by_id: Option<String>,
+    /// The ids of the devices that it let in, that those let in, and so on.
+    pub let_in: Vec<String>,
     /// It was removed here and has no access. The others don't know yet.
     pub removing: bool,
 }
@@ -545,7 +545,7 @@ impl Worker {
                 connected: connected.contains(&device.id),
                 online: self.online.contains(&device.id),
                 added_by: by.and_then(|by| name_of(&list, by)),
-                added_by_id: by.map(str::to_owned),
+                let_in: list.let_in_by(&device.id, members.id()),
                 removing: removing.contains(&device.id),
             }
         };

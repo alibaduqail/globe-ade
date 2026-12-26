@@ -95,7 +95,7 @@ pub(in crate::shell) fn device(id: &str, by: Option<&str>) -> Device {
         connected: false,
         online: true,
         added_by: by.map(str::to_owned),
-        added_by_id: by.map(str::to_owned),
+        let_in: Vec::new(),
         removing: false,
     }
 }
@@ -327,7 +327,11 @@ fn devices_are_removed_with_those_they_let_in(cx: &mut TestAppContext) {
         removing: true,
         ..device("gone", None)
     };
-    let status = joined(vec![device("a", None), device("b", Some("a")), removing]);
+    let first = Device {
+        let_in: vec!["b".into()],
+        ..device("a", None)
+    };
+    let status = joined(vec![first, device("b", Some("a")), removing]);
     desk.say(&shell, cx, &status);
     show_page(cx);
     // Neither this computer nor one that is going already.
@@ -343,6 +347,13 @@ fn devices_are_removed_with_those_they_let_in(cx: &mut TestAppContext) {
     desk.wait_for(cx, &[removes(&["a", "b"])]);
     click(cx, "connect-remove-2");
     assert!(!shows(cx, "connect-remove-all"));
+    // Whoever comes while the question is open is newer than the question.
+    let mut longer = status.clone();
+    longer.entries += 1;
+    longer.devices.push(device("c", Some("b")));
+    desk.say(&shell, cx, &longer);
+    click(cx, "connect-confirm");
+    desk.wait_for(cx, &[removes(&["b"])]);
 
     click(cx, "connect-leave");
     click(cx, "connect-confirm");
@@ -487,7 +498,10 @@ fn a_device_is_approved_by_its_code_and_can_be_taken_back(cx: &mut TestAppContex
         ..with_code
     };
     let mut status = asking(approved.clone());
-    status.devices.push(device("phone", None));
+    status.devices.push(Device {
+        let_in: vec!["friend".into()],
+        ..device("phone", None)
+    });
     desk.say(&shell, cx, &status);
     assert!(shows(cx, "connect-code") && shows(cx, "join-close"));
     // It has let another one in meanwhile.

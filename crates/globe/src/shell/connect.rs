@@ -23,13 +23,14 @@ use text::Step;
 enum Question {
     Stop,
     StartAgain,
-    Remove(String),
+    /// The device, and how long the list was when the person was asked.
+    Remove(String, usize),
     Leave,
     Delete,
 }
 
-/// The devices that a button removes, and how long the list was that it was
-/// drawn from.
+/// The devices that a button removes, and how long the list was when the
+/// person was asked.
 type Going = (Vec<String>, Serial);
 
 fn remove((devices, Serial(entries)): &Going) -> Ask {
@@ -193,7 +194,7 @@ impl GlobeConnect {
         match question {
             Question::Stop => matches!(state, State::Compare { .. } | State::Confirmed { .. }),
             Question::StartAgain => *state == State::Waiting,
-            Question::Remove(id) => devices.iter().any(|one| one.id == *id && !one.removing),
+            Question::Remove(id, _) => devices.iter().any(|one| one.id == *id && !one.removing),
             Question::Leave => text::standing(state).is_some(),
             Question::Delete => text::can_delete(state),
         }
@@ -509,10 +510,11 @@ impl GlobeConnect {
 
     fn device_view(&self, index: usize, device: &Device, cx: &mut Context<Self>) -> Div {
         let one = row().debug_selector(move || format!("connect-device-{index}"));
-        if self.asked(&Question::Remove(device.id.clone()))
+        if let Some(Question::Remove(id, entries)) = &self.question
+            && *id == device.id
             && let Some(removal) = text::removal(&device.id, &self.status.devices)
         {
-            let entries = Serial(self.status.entries);
+            let entries = Serial(*entries);
             let button = |id, label: String, devices: Vec<String>, cx: &mut Context<Self>| {
                 danger(control(id, label))
                     .acts_on((devices, entries))
@@ -559,7 +561,8 @@ impl GlobeConnect {
             control_of("connect-remove", index, "Remove", &name)
                 .acts_on(device.id.clone())
                 .on_click(cx.listener(|this, id: &String, _, cx| {
-                    this.put(Some(Question::Remove(id.clone())), cx);
+                    let question = Question::Remove(id.clone(), this.status.entries);
+                    this.put(Some(question), cx);
                 }))
         });
         let status = text::device_status(device, &self.status.state);

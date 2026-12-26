@@ -538,14 +538,17 @@ impl Worker {
     }
 }
 
-/// Signs this device's own removal. `None` if the relay did not take it.
+/// Signs this device's own removal, with those that still wait here. Whoever it
+/// let in and was told about as not added goes too: that entry may have to go
+/// out first. `None` if the relay did not take it.
 async fn goodbye(relay: &Relay, members: &Members) -> Option<()> {
     let mut control = match globe_connect::connect(relay, members).await {
         // Somebody else has removed it.
         Err(Refused::NotListed) => return Some(()),
         connected => connected.ok()?,
     };
-    let remove = Change::Remove(vec![members.id().into()]);
+    let since = members.list().entries().len();
+    let going = [vec![members.id().into()], members.removing()].concat();
     let mut last: Option<Sent> = None;
     loop {
         let sent = |id| last.as_ref().filter(|sent| sent.id == id);
@@ -575,7 +578,9 @@ async fn goodbye(relay: &Relay, members: &Members) -> Option<()> {
         if !members.is_listed() {
             return Some(());
         }
-        let place = members.list().entries().len();
+        let list = members.list();
+        let place = list.entries().len();
+        let remove = Change::Remove(list.going_with(&going, since));
         let (entry, change) = members.next_entry(Some(&remove), now()).ok()??;
         let id = last.map_or(1, |sent| sent.id + 1);
         control.send(&ToRelay::Append {

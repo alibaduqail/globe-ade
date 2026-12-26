@@ -202,7 +202,7 @@ pub(super) struct Removal {
     pub text: &'static str,
     /// Stands above the names of `also`.
     pub had: &'static str,
-    /// The devices that it let in, by id and name.
+    /// The devices that it let in, and that those did, by id and name.
     pub also: Vec<(String, String)>,
 }
 
@@ -225,10 +225,7 @@ impl Removal {
 
 pub(super) fn removal(id: &str, devices: &[Device]) -> Option<Removal> {
     let device = devices.iter().find(|one| one.id == id && !one.this)?;
-    let let_in = |one: &&Device| {
-        let by = one.added_by_id.as_deref() == Some(id);
-        by && !one.this && !one.removing && one.id != id
-    };
+    let let_in = |one: &&Device| device.let_in.contains(&one.id) && !one.this && !one.removing;
     let also = devices.iter().filter(let_in);
     Some(Removal {
         name: name(&device.name, device.kind),

@@ -299,7 +299,7 @@ A computer ends every channel of a device as soon as its list says that the devi
 
 Any phone or computer can remove any device. It signs one `remove` entry for everybody who has to go, and appends it. Then it opens its channels again, so that every computer it reaches hears of it even if the relay keeps quiet. A computer that is off hears of it from the first device or relay that reaches it.
 
-Globe follows the chain of approvals from the device that goes. It names the devices still on the list and offers to remove them too. The person can choose to remove only the selected device.
+Globe follows the chain of approvals from the device that goes. It names the devices still on the list and offers to remove them too. The chain ends at the device in the person's hand, because the person approved what came after it. The person can choose to remove only the selected device.
 
 Whoever a removed device brings in after the person was asked goes with it. The question was made from a list with a certain number of entries. From there on, in order, each `add` that was signed by a device that goes adds one more that goes. Those of them that are still listed are in the one entry. The device works this out each time it signs. So a device can't stay by bringing in another one at the last moment.
 
@@ -317,7 +317,7 @@ The relay's `not_listed` and `gone` are only its word. A device then stops using
 - The browser opens once for each press of the button, and only for the sign-in page of this build's relay, or for one on this computer.
 - An answer to a code counts only for the code that was drawn when the person pressed.
 - The card takes neither the screen nor the keyboard. Only opening the sheet makes a code.
-- `Device::added_by` gives the approver’s name for display. The removal question uses `Device::added_by_id` to follow the chain of approvals, excluding this computer and removals already in progress. It remembers the size of the list when the question opens.
+- `Device::added_by` gives the approver’s name for display. The removal question names the devices in `Device::let_in`, which follows the chain of approvals, without this computer and removals already in progress. It remembers the size of the list when the question opens.
 
 ### Looking at every state
 

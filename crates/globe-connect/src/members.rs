@@ -45,6 +45,8 @@ struct File {
     removing: Vec<String>,
     #[serde(default)]
     signed: Option<Entry>,
+    #[serde(default)]
+    forked: bool,
 }
 
 /// Why there is no entry to send.
@@ -64,6 +66,7 @@ struct Inner {
     /// What this computer signed for the place after `list`. It is forgotten
     /// once `list` has moved on.
     signed: Option<Entry>,
+    /// Two lists are never forgotten: only joining anew ends that.
     stopped: Option<Stopped>,
     /// This computer has left. Nothing that comes late brings anything back.
     left: bool,
@@ -80,6 +83,13 @@ impl Inner {
         self.serves()
             && !self.removing.iter().any(|gone| gone == id)
             && self.list.device(id).is_some_and(|d| d.kind != Kind::Server)
+    }
+
+    /// Notes what stops it, or that nothing does any more.
+    fn stop(&mut self, why: Option<Stopped>) {
+        if self.stopped != Some(Stopped::Forked) {
+            self.stopped = why;
+        }
     }
 
     /// Takes entries into the list. The relay can hold back a removal, and until
@@ -168,7 +178,7 @@ impl Members {
                 on: file.on,
                 removing: file.removing,
                 signed: file.signed,
-                stopped: None,
+                stopped: file.forked.then_some(Stopped::Forked),
                 left: false,
             }),
             unsaved: AtomicBool::new(false),
@@ -231,6 +241,7 @@ impl Members {
             entries: inner.list.entries().to_vec(),
             removing: inner.removing.clone(),
             signed: inner.signed.clone(),
+            forked: inner.stopped == Some(Stopped::Forked),
         }
     }
 
@@ -300,11 +311,11 @@ impl Members {
         self.read().list.device(self.id()).is_some()
     }
 
-    /// Switching it on again also looks anew at what stopped it.
+    /// Switching it on again also looks anew at whether a newer Globe is needed.
     pub fn switch(&self, on: bool) {
         self.change(|inner| {
             inner.on = on;
-            inner.stopped = None;
+            inner.stop(None);
         });
     }
 
@@ -341,7 +352,7 @@ impl Members {
         }
         // Again under the lock, since a channel may have brought news meanwhile.
         self.change(|inner| {
-            inner.stopped = stopped;
+            inner.stop(stopped);
             inner.merge(entries).map(|added| added > 0)
         })
     }
@@ -446,7 +457,7 @@ impl Members {
             .device(&next)
             .is_some_and(|device| !removing.contains(&device.id));
         if let Some(stopped) = stopped.filter(|_| ours) {
-            self.change(|inner| inner.stopped = Some(stopped));
+            self.change(|inner| inner.stop(Some(stopped)));
         } else if next.entries().len() > before {
             let news = values(next.entries());
             self.change(|inner| {

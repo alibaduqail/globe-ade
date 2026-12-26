@@ -442,6 +442,75 @@ fn leaving_waits_for_the_answer_to_its_last_try() {
 }
 
 #[test]
+fn leaving_takes_along_what_still_waited() {
+    let (script, mut globe) = Script::new();
+    let id = |name| testing::known(name).device.id;
+    let list = testing::household();
+    let mut line = script.line();
+    line.list(&list);
+    globe.until(|s| s.state == State::On);
+    globe.connect.shutdown();
+    // An approval that got no answer, and a removal behind it.
+    let members = globe.members();
+    let add = Change::Add(testing::known("tablet").device);
+    assert!(members.next_entry(Some(&add), 5).unwrap().is_some());
+    members.remove(&id("server"));
+    let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
+    globe.again(Arc::new(relay.unwrap()), Kind::Computer);
+    let mut line = script.line();
+    line.list(&list);
+    let first = line.hears("append");
+    globe.connect.ask(Ask::Leave);
+    let mut line = script.line();
+    line.list(&list);
+    let again = line.hears("append");
+    assert_eq!(again["entry"], first["entry"]);
+    line.done(&again);
+    let last = line.hears("append");
+    let all = json!([id("computer"), id("server"), id("tablet")]);
+    assert_eq!(removed(&last), all);
+    line.done(&last);
+    let status = globe.until(|s| s.state == State::SignedOut);
+    assert_eq!(status.notice, None, "the others know it");
+}
+
+#[test]
+fn a_computer_that_saw_two_lists_stays_stopped_until_it_leaves() {
+    let (script, mut globe) = Script::new();
+    let stopped = |s: &Status| {
+        let fix = Fix::JoinAgain;
+        matches!(&s.state, State::Trouble { fix: found, .. } if *found == fix)
+    };
+    let list = testing::household();
+    let server = Change::Remove(vec![testing::known("server").device.id]);
+    let (one, _) = and_then(&list, server, "phone");
+    let (two, _) = and_then(&list, Change::Add(testing::known("tablet").device), "phone");
+    let mut line = script.line();
+    line.list(&one);
+    globe.until(|s| s.state == State::On && s.devices.len() == 2);
+    line.list(&two);
+    globe.until(stopped);
+
+    let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
+    globe.again(Arc::new(relay.unwrap()), Kind::Computer);
+    globe.until(stopped);
+    globe.connect.ask(Ask::Switch(false));
+    globe.until(|s| s.state == State::Off);
+    globe.connect.ask(Ask::Switch(true));
+    globe.until(stopped);
+    assert!(!globe.members().serves());
+    // It didn't even call the relay.
+    script.0.set_nonblocking(true).unwrap();
+    assert!(script.0.accept().is_err());
+    script.0.set_nonblocking(false).unwrap();
+
+    globe.connect.ask(Ask::Leave);
+    drop(script);
+    globe.until(|s| s.state == State::SignedOut);
+    assert!(!globe.folder.join("connect/device.json").exists());
+}
+
+#[test]
 fn an_account_is_deleted_once_however_often_it_is_asked() {
     let (script, mut globe) = Script::new();
     let mut line = script.line();
@@ -495,7 +564,7 @@ fn joining_sends_the_same_first_entry_again_and_says_when_too_many_asked() {
     line.say(hello(values(testing::household().entries())));
     line.hears("join");
     line.say(json!({ "type": "error", "code": "too_many", "message": "" }));
-    globe.until(|s| s.state == State::SignedOut && notice(s, "Try again in an hour"));
+    globe.until(|s| s.state == State::SignedOut && notice(s, "Too many requests to join"));
 }
 
 /// One test after the other, since each one runs several agents and devices.
@@ -604,7 +673,7 @@ fn a_second_device_joins_and_works_with_a_thread() {
     let status = phone.until(|s| s.devices.len() == 2 && s.devices[0].online);
     let this = status.devices.iter().find(|d| d.this).unwrap();
     assert_eq!(this.added_by.as_deref(), Some("Test computer"));
-    assert_eq!(this.added_by_id.as_deref(), Some(computer.id().as_str()));
+    assert_eq!(computer.last.devices[0].let_in, [this.id.clone()]);
     assert!(status.who.is_some());
 
     let mut app = phone.opens(&computer.id(), cloud).unwrap();

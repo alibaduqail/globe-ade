@@ -470,6 +470,19 @@ impl List {
         going.retain(|id| self.device(id).is_some());
         going
     }
+
+    /// The devices still listed that `id` let in, and those that they did, and
+    /// so on. What the device `mine` let in was somebody else's decision.
+    pub fn let_in_by(&self, id: &str, mine: &str) -> Vec<String> {
+        let mut found = vec![id.to_owned()];
+        for (added, by, _) in &self.added {
+            if found.contains(by) && added != mine && !found.contains(added) {
+                found.push(added.clone());
+            }
+        }
+        found.retain(|one| one != id && self.device(one).is_some());
+        found
+    }
 }
 
 /// Entries as they go out, read the way that they come in.

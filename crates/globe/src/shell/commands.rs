@@ -51,6 +51,13 @@ pub(super) struct Commands {
     previous: Option<FocusHandle>,
 }
 
+impl Commands {
+    /// What has been typed.
+    pub(super) fn words(&self, cx: &App) -> String {
+        self.view.read(cx).words(cx)
+    }
+}
+
 impl Shell {
     pub(super) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.commands.is_some() {

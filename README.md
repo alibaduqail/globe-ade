@@ -148,7 +148,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 ### Find something that was said
 
-Press **⇧⌘F** and type a few words of it. Globe looks through what you and your agents wrote in every thread, the last used first, and leaves out commands, their output, and messages you haven’t sent. Press Enter to open the thread at that place. Words that nobody wrote next to each other count too, if they are in one message.
+Press **⇧⌘F** and type a few words of it. Globe looks through what you and your agents wrote in every thread, and leaves out commands, their output, and messages you haven’t sent. Threads with exactly your words come first, then those with all of them in one message, then those where they are spread over the name and several messages. You needn’t type accents. Press Enter to open the thread at that place. The next **⇧⌘F** goes on where you were, and typing replaces the words.
 
 ## Work inside a thread
 

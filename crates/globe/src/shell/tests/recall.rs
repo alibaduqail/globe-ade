@@ -167,9 +167,14 @@ fn words_that_are_apart_find_the_place_too(cx: &mut TestAppContext) {
         let reply = "The oven is broken.\nWe bake on Friday, once the oven is repaired.";
         vec![
             saved(root, "Oven", 2_000, &[("What now?", reply)]),
-            // Every word has to be in one message.
+            // Nobody says anything about an oven here.
             saved(root, "Rota", 1_000, &[("Who works on Friday?", "Sam")]),
-            saved(root, "Friday oven list", 3_000, &[("Hello", "Hello")]),
+            saved(
+                root,
+                "Friday list for the oven",
+                3_000,
+                &[("Hello", "Hello")],
+            ),
         ]
     });
     w.simulate_keystrokes(SEARCH);
@@ -178,7 +183,7 @@ fn words_that_are_apart_find_the_place_too(cx: &mut TestAppContext) {
     let found = rows(&shell, w);
     assert_eq!(found[0], "Oven");
     assert!(found[1].contains("We bake on Friday"), "{found:?}");
-    assert_eq!(found[2], "Friday oven list");
+    assert_eq!(found[2], "Friday list for the oven");
     assert_eq!(found.len(), 3);
     // A thread with that name was listed first, before the others were read. The
     // place that was found since is still what Enter opens.
@@ -292,4 +297,111 @@ fn a_thread_that_cannot_be_read_hides_no_other(cx: &mut TestAppContext) {
     assert_eq!(rows(&shell, w), ["Whole", "Agent: Bread"]);
     let status = shell.read_with(w, |s, cx| s.recall_status(cx));
     assert!(status.starts_with("1 thread couldn’t be read."), "{status}");
+}
+
+/// Someone remembers the topic and one word of the answer.
+#[gpui::test]
+fn words_of_the_name_and_of_several_messages_find_a_thread_together(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, storage.path(), |root| {
+        let small = [("The change is small", "Yes, and the coins are apart")];
+        let phrase = [("What about small change?", "Keep it")];
+        let spread = [
+            ("Round the prices", "Done"),
+            ("And coins?", "Whole cents, no small ones"),
+            ("Thanks", "Any change is welcome"),
+        ];
+        vec![
+            saved(root, "Coins", 1_000, &small),
+            saved(root, "Till", 2_000, &spread),
+            saved(root, "Purse", 3_000, &phrase),
+        ]
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("small change");
+    rest(w);
+    // The phrase, then all words in one message, then all of them somewhere.
+    assert_eq!(
+        rows(&shell, w),
+        [
+            "Purse",
+            "You: What about small change?",
+            "Coins",
+            "You: The change is small",
+            "Till",
+            "Agent: Whole cents, no small ones",
+            "Agent: Any change is welcome",
+        ]
+    );
+    // A word of the name needn't be said again.
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("till prices");
+    rest(w);
+    assert_eq!(rows(&shell, w), ["Till", "You: Round the prices"]);
+    w.simulate_keystrokes("enter");
+    assert_eq!(landed(&shell, w), ("Till".to_owned(), Some(0), 1));
+}
+
+/// What was decided comes last.
+#[gpui::test]
+fn a_long_thread_lists_its_first_place_and_the_last_ones(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, storage.path(), |root| {
+        let turns = [
+            "Rye, wheat or spelt",
+            "Rye is dark",
+            "Rye it is, then",
+            "Rye",
+        ];
+        let turns = turns.map(|prompt| (prompt, "Fine"));
+        vec![saved(root, "Flour", 1_000, &turns)]
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("rye");
+    rest(w);
+    assert_eq!(
+        rows(&shell, w),
+        [
+            "Flour",
+            "You: Rye, wheat or spelt",
+            "You: Rye it is, then",
+            "You: Rye"
+        ]
+    );
+}
+
+#[gpui::test]
+fn the_next_search_goes_on_where_the_last_one_ended(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, storage.path(), |root| {
+        ["One", "Two", "Three"]
+            .into_iter()
+            .zip(1..)
+            .map(|(title, age)| saved(root, title, age * 1_000, &[("Bake", "Rye bread")]))
+            .collect()
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("bread");
+    rest(w);
+    // Name and place of One, then those of Two.
+    w.simulate_keystrokes("down down enter");
+    assert_eq!(landed(&shell, w).0, "Two");
+    w.simulate_keystrokes(SEARCH);
+    rest(w);
+    assert_eq!(rows(&shell, w).len(), 6);
+    w.simulate_keystrokes("down enter");
+    assert_eq!(landed(&shell, w).0, "Three");
+    // Typing replaces the last words.
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("poolish");
+    rest(w);
+    assert!(rows(&shell, w).is_empty());
+    // The command bar hands over what was typed there, not the last words.
+    w.simulate_keystrokes("escape secondary-k");
+    w.simulate_input("one");
+    w.run_until_parked();
+    assert!(w.debug_bounds("palette-said").is_some());
+    w.simulate_keystrokes(SEARCH);
+    rest(w);
+    assert_eq!(rows(&shell, w), ["One"]);
 }

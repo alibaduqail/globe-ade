@@ -186,8 +186,12 @@ impl Palette {
         cx.emit(pick);
     }
 
+    pub(crate) fn words(&self, cx: &App) -> String {
+        self.search.read(cx).value().trim().to_owned()
+    }
+
     fn elsewhere(&self, cx: &App) -> Pick {
-        Pick::Words(self.search.read(cx).value().trim().to_owned())
+        Pick::Words(self.words(cx))
     }
 
     fn row(&self, i: usize, palette: Entity<Self>) -> Stateful<Div> {
@@ -347,6 +351,25 @@ impl Render for Palette {
                         },
                         |el| el.child(rows),
                     ),
+            )
+            .children(
+                // What has this name can hide what was said about it.
+                (!self.results.is_empty() && !self.words(cx).is_empty()).then(|| {
+                    div().flex().child(
+                        button(
+                            "palette-said",
+                            format!("Find “{}” in all threads", self.words(cx)),
+                        )
+                        .quiet()
+                        .small()
+                        .max_w_full()
+                        .truncate()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choose(this.elsewhere(cx), cx);
+                        })),
+                    )
+                }),
             )
             .child(
                 div()

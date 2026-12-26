@@ -761,6 +761,10 @@ fn raw(root: &Path, change: &Change, limit: Limit) -> Result<Vec<u8>, String> {
     }
     args.extend(DIFF);
     args.extend(["--find-renames", "--numstat", "-z", "--patch"]);
+    if guard::left().is_some() {
+        // A remote patch should have the same header on every Git installation.
+        args.push("--full-index");
+    }
     match &change.seen {
         Seen::Index(..) => args.push("--cached"),
         Seen::Commits(commits) => args.extend(["--end-of-options", &commits.0, &commits.1]),

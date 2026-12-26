@@ -222,6 +222,9 @@ impl Worker {
             }
             if !on {
                 self.state = State::Off;
+                if forked {
+                    self.notice = Some(FORKED.into());
+                }
             } else if forked {
                 self.trouble(FORKED, Fix::JoinAgain);
             } else if matches!(self.state, State::On) {
@@ -243,7 +246,13 @@ impl Worker {
                             return next;
                         }
                     }
-                    Woken::Changed if members.on() != on || !members.is_listed() => break,
+                    Woken::Changed
+                        if members.on() != on
+                            || !members.is_listed()
+                            || (members.stopped() == Some(Stopped::Forked)) != forked =>
+                    {
+                        break;
+                    }
                     Woken::Changed => {}
                     Woken::Stop(done) => return Next::Stop(done),
                 }
@@ -542,6 +551,9 @@ impl Worker {
 /// let in and was told about as not added goes too: that entry may have to go
 /// out first. `None` if the relay did not take it.
 async fn goodbye(relay: &Relay, members: &Members) -> Option<()> {
+    if members.stopped() == Some(Stopped::Forked) {
+        return None;
+    }
     let mut control = match globe_connect::connect(relay, members).await {
         // Somebody else has removed it.
         Err(Refused::NotListed) => return Some(()),

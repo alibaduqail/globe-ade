@@ -10,6 +10,7 @@ import {
   ICONS,
   accountTrouble,
   canRetry,
+  computerNames,
   computerStatus,
   hasUnsent,
   joinText,
@@ -66,7 +67,7 @@ function Computer({ computer, alone }: { computer: ComputerState; alone: boolean
   const state = useClient();
   const { computers, connect } = state;
   const { connection, lastContact, via } = computer;
-  const name = visible(computer.name);
+  const name = computerNames(computers).get(computer.key) ?? visible(computer.name);
   const connected = connection.phase === 'connected';
   const status = computerStatus(computer, connect);
   /** It ended the pairing itself, and only its name is left here. */

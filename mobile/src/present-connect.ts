@@ -32,14 +32,19 @@ export const isConnected = (computer: ComputerState | undefined) =>
 
 /**
  * What to call each computer beside its threads, by `key`. Empty while there is
- * only one, because then nothing has to say where it is.
+ * only one, because then nothing has to say where it is. Of several with the same
+ * name, the second is "Studio (2)", as in the window.
  */
 export function computerNames(computers: ComputerState[]): Map<string, string> {
   if (computers.length < 2) return new Map();
+  const times = new Map<string, number>();
   return new Map(
     computers.map(({ key, name, via }) => {
       const twice = computers.some((one) => one.key !== key && one.name === name);
-      return [key, visible(name) + (twice && via === 'pairing' ? ' (paired by code)' : '')];
+      const called = visible(name) + (twice && via === 'pairing' ? ' (paired by code)' : '');
+      const count = (times.get(called) ?? 0) + 1;
+      times.set(called, count);
+      return [key, count > 1 ? `${called} (${count})` : called];
     }),
   );
 }

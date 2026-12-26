@@ -169,6 +169,19 @@ impl Comments {
         self.writing.as_ref().map(|writing| &writing.field)
     }
 
+    /// Whether the open one is on screen while this file is. One on a file that isn't in
+    /// the list is in the bar, so it always is.
+    pub fn in_view<'a>(
+        &self,
+        file: Option<&Change>,
+        files: impl IntoIterator<Item = &'a Change>,
+    ) -> bool {
+        self.writing.as_ref().is_some_and(|open| {
+            let shown = file.is_some_and(|file| open.spot.is_in(file));
+            shown || !files.into_iter().any(|file| open.spot.is_in(file))
+        })
+    }
+
     pub fn writes(&self, window: &Window, cx: &App) -> bool {
         let writing = self.writing.as_ref();
         writing.is_some_and(|open| open.field.focus_handle(cx).is_focused(window))

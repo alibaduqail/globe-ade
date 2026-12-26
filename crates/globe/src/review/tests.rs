@@ -963,6 +963,31 @@ fn whoever_comes_back_goes_on_with_the_comment(cx: &mut TestAppContext) {
     assert!(git(&checkout.root, &["diff", "--cached"]).is_empty());
     let said = review.read_with(cx, |review, cx| review.comments.said(cx).join(""));
     assert!(said.ends_with("this line should close"), "{said}");
+
+    // Also if the agent wrote another file meanwhile, which would be selected otherwise.
+    fs::write(checkout.root.join("another"), "z\n").expect("new file");
+    let place: Workspace = (&checkout).into();
+    let back = |cx: &mut VisualTestContext| {
+        let place = place.clone();
+        cx.update(|window, cx| {
+            window.blur(cx);
+            review.update(cx, |review, cx| review.reopen(place, window, cx));
+            let focus = review.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+    };
+    back(cx);
+    assert!(cx.debug_bounds("git-comment-field").is_some());
+    cx.simulate_input(" at six");
+    cx.run_until_parked();
+    let said = review.read_with(cx, |review, cx| review.comments.said(cx).join(""));
+    assert!(said.ends_with("should close at six"), "{said}");
+    // Without one, the new file comes first, and the keys are for the list.
+    press(cx, "enter");
+    fs::write(checkout.root.join("aaa"), "z\n").expect("new file");
+    back(cx);
+    assert_eq!(selected(cx), "Not staged aaa");
 }
 
 /// Nothing changes on disk when somebody looks at the other view.

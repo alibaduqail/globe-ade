@@ -557,7 +557,8 @@ impl Review {
     /// since then comes first.
     pub fn reopen(&mut self, place: Workspace, window: &mut Window, cx: &mut Context<Self>) {
         self.place = place;
-        self.back = true;
+        // Whoever is writing a comment goes on with that.
+        self.back = self.comments.field().is_none();
         self.start(Job::Refresh, window, cx);
     }
 
@@ -581,7 +582,11 @@ impl Review {
 
     /// The comment that is being written, or the list. There, letters stage and commit.
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
-        let writing = self.comments.field();
+        let file = self.snapshot.as_ref().and_then(Snapshot::file);
+        let writing = self.comments.field().filter(|_| {
+            let files = self.snapshot.iter().flat_map(|s| &s.changes.files);
+            self.comments.in_view(file, files)
+        });
         writing.map_or_else(|| self.focus.clone(), |field| field.focus_handle(cx))
     }
 

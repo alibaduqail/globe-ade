@@ -222,6 +222,11 @@ impl Thread {
         self.record.outside.unwrap_or_default()
     }
 
+    /// The same, or nothing if nobody has counted yet.
+    pub(crate) fn last_count(&self) -> Option<usize> {
+        self.record.outside
+    }
+
     /// Whether that is known, or nobody ever worked there. An older build never counted.
     pub(super) fn counted(&self) -> bool {
         self.record.outside.is_some() || self.record.bare() || self.target().is_none()
@@ -495,6 +500,10 @@ impl Thread {
     /// Where somebody who read everything up to their last message goes on. Nothing if that
     /// isn't known, or if all of the work is since then.
     pub fn look_back(&self) -> Option<LookBack> {
+        if !self.record.opened() {
+            // How the replies ended is only on disk yet.
+            return None;
+        }
         let parent = self.record.parent();
         let turns = self.record.session.turns();
         // An agent can begin a turn by itself, after a command in the background.
@@ -511,7 +520,10 @@ impl Thread {
         let mut at = last;
         // A question changes nothing, and whoever stops a reply hasn't read what it did.
         while at > 0 {
-            let quiet = now.is_some() && own[at].1.kept.as_ref() == now;
+            let then = own[at].1.kept.as_ref();
+            let quiet = then
+                .zip(now)
+                .is_some_and(|(then, now)| then.same_files(now));
             if whole(*own[at - 1].0, *own[at].0) && !quiet {
                 break;
             }
@@ -521,11 +533,13 @@ impl Thread {
             return None;
         }
         let (turn, source) = own[at];
+        // The last one of all can have got no answer.
+        let newest = turns.iter().rposition(|turn| turn.prompt.is_some());
         let said = turns.get(*turn).and_then(|turn| turn.prompt.as_deref());
         Some(LookBack {
             kept: source.kept.clone()?,
             stores: self.archive.as_ref()?.kept_folder(),
-            said: said.filter(|_| at < last).map(named_after),
+            said: said.filter(|_| Some(*turn) != newest).map(named_after),
         })
     }
 

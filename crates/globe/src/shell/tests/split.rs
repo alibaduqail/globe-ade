@@ -1,4 +1,8 @@
 use super::{add_project, click, finish_slide, pick, setup, swipe};
+use globe_core::{
+    runtime::Update,
+    session::{Command, Event, Outcome},
+};
 use gpui::{Modifiers, TestAppContext, TouchPhase, VisualTestContext, point, px, size};
 
 fn assert_draft(cx: &mut VisualTestContext, expected: &str) {
@@ -33,16 +37,47 @@ fn split_keeps_both_drafts_and_closes_to_the_original_thread(cx: &mut TestAppCon
         assert_eq!(shell.read_with(cx, |s, _| s.spaces[0].selected), i);
     }
 
+    // What is typed after a click beside the text goes into the message of that pane.
+    let beside = point(left.center().x, left.top() + px(120.));
+    cx.simulate_click(beside, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("x y");
+    cx.run_until_parked();
+    assert_draft(cx, "second draftxy");
+    cx.simulate_keystrokes("end backspace backspace");
+
     // In a narrow window one of them has all of the room, and one click leads to the other.
     cx.simulate_click(point(left.center().x, input_y), Modifiers::default());
     cx.simulate_resize(size(px(960.), px(700.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("swap-panes").is_none());
     let card = cx.debug_bounds("card").unwrap();
+    // Nobody sees what is answered in the other one.
+    let hidden = shell.read_with(cx, |s, _| {
+        let space = &s.spaces[0];
+        space.threads[1 - space.selected].clone()
+    });
+    for event in [
+        Event::Sent(Command::Prompt("Go".into())),
+        Event::TurnFinished {
+            outcome: Outcome::Completed,
+        },
+    ] {
+        cx.update(|window, cx| {
+            hidden.update(cx, |chat, cx| {
+                chat.receive([Update::Event(event)].into_iter(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+    }
+    assert!(hidden.read_with(cx, |chat, _| chat.summary().unread));
     for (pane, draft) in [
         ("split-left", "second draft"),
         ("split-right", "first draft"),
     ] {
+        for other in ["split-left", "split-right"] {
+            assert_eq!(cx.debug_bounds(other).is_some(), pane == other);
+        }
         let shown = cx.debug_bounds(pane).unwrap();
         assert!(
             shown.left() >= card.left() - px(1.),
@@ -59,6 +94,7 @@ fn split_keeps_both_drafts_and_closes_to_the_original_thread(cx: &mut TestAppCon
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("next-pane").is_none());
+    assert!(!hidden.read_with(cx, |chat, _| chat.summary().unread));
     let right = cx.debug_bounds("split-right").unwrap();
     assert!(cx.debug_bounds("split-left").unwrap().right() <= right.left());
 

@@ -37,7 +37,7 @@ impl Chat {
 
     /// A click on a reply gives it the keyboard, to copy from it. Whoever types then means
     /// the message.
-    pub(super) fn type_from_anywhere(
+    pub(crate) fn type_from_anywhere(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -49,8 +49,16 @@ impl Chat {
             ..
         } = &event.keystroke;
         let typed = key_char.as_deref().unwrap_or_default();
-        let is_text = !typed.is_empty() && !typed.contains(|c: char| c.is_control() || c == ' ');
+        // An accent that waited for its letter comes as two, and would be wrong like that.
+        let mut signs = typed.chars();
+        let sign = signs.next().filter(|_| signs.next().is_none());
+        let is_text = sign.is_some_and(|c| !c.is_control() && c != ' ');
         if !is_text || modifiers.control || modifiers.platform || modifiers.function {
+            return;
+        }
+        // Another page or a tool in its place covers the message.
+        let covered = self.tools.active.is_some() && !self.beside();
+        if covered || !matches!(self.page, Page::Chat) {
             return;
         }
         let Some(shown) = &self.shown else { return };

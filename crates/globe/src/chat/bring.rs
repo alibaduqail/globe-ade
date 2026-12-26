@@ -72,7 +72,7 @@ struct Added {
     page: Option<PathBuf>,
     /// Nothing if the project went on from there at once.
     merged: Option<Merged>,
-    /// What a hook wrote meanwhile, which stays in the copy.
+    /// What changed meanwhile, mostly by a hook. It stays in the copy.
     left: Vec<PathBuf>,
 }
 
@@ -724,7 +724,7 @@ impl Chat {
                 files,
                 page,
                 merged,
-                left: by_a_hook,
+                left: meanwhile,
             }) => {
                 let project = self.thread.read(|thread| thread.record().project.clone());
                 // The tries that lost would ask to be added for good.
@@ -765,15 +765,20 @@ impl Chat {
                     1 => " 1 more thread has work to review.".into(),
                     n => format!(" {n} more threads have work to review."),
                 };
-                let hook = match by_a_hook[..] {
+                let later = match meanwhile[..] {
                     [] => String::new(),
+                    // Mostly a hook of the project, and it can be somebody else.
+                    [_] => format!(
+                        " {} changed meanwhile and isn’t added.",
+                        names(meanwhile.iter())
+                    ),
                     _ => format!(
-                        " A hook of your project wrote {} meanwhile, which isn’t added.",
-                        names(by_a_hook.iter())
+                        " {} changed meanwhile and aren’t added.",
+                        names(meanwhile.iter())
                     ),
                 };
                 bar.child(
-                    says(format!("Added {} to your project.{hook}{more}", count(*files)))
+                    says(format!("Added {} to your project.{later}{more}", count(*files)))
                         .text_color(ui::GOOD),
                 )
                 .children(show(page.clone()))

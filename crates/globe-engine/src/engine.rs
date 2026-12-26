@@ -1188,17 +1188,13 @@ impl ThreadHandle {
         // Somebody can have deleted the folder while Git read it.
         if !target.root.exists() {
             let committed = git::outside_on_branch(target).unwrap_or_default();
+            let kept = self.read(Thread::last_kept);
+            let back = kept.is_some_and(|kept| kept.can_come_back(target));
             self.act(By::Engine, |inner| {
                 // What wasn't committed can come back too, and only the last count knows
-                // of it.
-                let kept = inner.thread.last_kept();
-                let open = kept.is_some_and(|kept| kept.has_open_files());
-                let known = inner.thread.outside().max(usize::from(open));
-                let files = if open {
-                    committed.max(known)
-                } else {
-                    committed
-                };
+                // how much of it the project has.
+                let known = back.then(|| inner.thread.last_count().unwrap_or(1));
+                let files = committed.max(known.unwrap_or_default());
                 inner.thread.note_outside(files, base);
             });
             return;

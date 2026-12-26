@@ -2593,3 +2593,88 @@ fn a_turn_that_the_agent_began_is_no_message_to_go_on_from() {
     let before = thread.record().sources[&2].kept.clone().unwrap();
     assert_eq!(then.kept, before);
 }
+
+/// What the stand-in for the agent writes down is no work of it.
+fn leave_out_the_notes_of_the_test(host: &Host) {
+    let project = host.project();
+    fs::write(project.join(".gitignore"), "received\n").unwrap();
+    git(&project, &["add", "."]);
+    git(
+        &project,
+        &["commit", "-m", "Leave the notes of the test out"],
+    );
+}
+
+/// Sends this, and waits until the files are kept after the answer.
+fn say(thread: &ThreadHandle, text: &str) {
+    let turns = |t: &Thread| t.record().session.turns().len();
+    let before = thread.read(turns);
+    submit(thread, text);
+    until(thread, |t| {
+        turns(t) == before + 1 && !t.busy() && t.kept_last_reply()
+    });
+}
+
+/// An agent that commits when it is told to has changed nothing to read.
+#[test]
+fn a_reply_that_only_commits_or_none_at_all_moves_no_starting_point() {
+    let mut host = in_git(
+        "if [ -e ../commits ]; then git add -A; git commit -q -m Work; else echo x >> notes; fi\n\
+         if [ -e ../fails ]; then rm ../fails; exit 1; fi",
+    );
+    leave_out_the_notes_of_the_test(&host);
+    let thread = host.thread();
+    let since = |t: &Thread| t.look_back().map(|then| then.said);
+    say(&thread, "First");
+    say(&thread, "Second");
+    let copy = thread.read(|t| t.working_directory());
+    fs::write(copy.with_file_name("commits"), "").unwrap();
+    say(&thread, "Commit this");
+    assert_eq!(thread.read(since), Some(Some("Second".into())));
+    // The last one has no source, and the one before it isn't the last.
+    fs::remove_file(copy.with_file_name("commits")).unwrap();
+    say(&thread, "Third");
+    fs::write(copy.with_file_name("fails"), "").unwrap();
+    say(&thread, "Fourth");
+    assert_eq!(thread.read(since), Some(Some("Third".into())));
+
+    // How the replies ended is only on disk at first.
+    let id = thread.id().to_owned();
+    drop(thread);
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    if !thread.read(|t| t.record().opened()) {
+        assert_eq!(thread.read(since), None);
+    }
+    let _ = thread.opened().recv_blocking();
+    assert_eq!(thread.read(since), Some(Some("Third".into())));
+}
+
+/// Somebody cleans up by hand, after the work came in one way or the other.
+#[test]
+fn work_that_the_project_has_counts_no_more_once_its_folder_is_gone() {
+    for squash in [false, true] {
+        let host = in_git("echo x >> notes");
+        leave_out_the_notes_of_the_test(&host);
+        let thread = host.thread();
+        say(&thread, "First");
+        until(&thread, |t| t.outside() > 0);
+        let target = thread.read(Thread::target).unwrap();
+        if squash {
+            git(&target.root, &["add", "-A"]);
+            git(&target.root, &["commit", "-m", "Notes"]);
+            let branch = &target.tree.branch;
+            git(&host.project(), &["merge", "--squash", branch]);
+            git(&host.project(), &["commit", "-m", "Notes (#1)"]);
+        } else {
+            let work = git::changes(&target).unwrap();
+            git::bring_home(&target, &work, "Notes", &Stop::default()).unwrap();
+            thread.desk(Action::CountOutside).unwrap();
+            until(&thread, |t| t.outside() == 0);
+        }
+        fs::rename(&target.root, target.root.with_extension("gone")).unwrap();
+        thread.desk(Action::LookForRepository).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(thread.read(Thread::outside), 0, "{squash}");
+    }
+}

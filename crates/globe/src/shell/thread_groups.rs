@@ -128,6 +128,13 @@ impl Space {
         self.reveal_selected(cx);
     }
 
+    /// Whether there is no room for two threads side by side.
+    pub(super) fn shows_one(&self) -> bool {
+        // Nothing was drawn yet at first.
+        let room = self.pane_room.get();
+        room > px(0.) && room < crate::split::BOTH
+    }
+
     pub(super) fn reveal_selected(&self, cx: &App) {
         if let Some(pos) = self.panes(cx).iter().position(|i| *i == self.selected) {
             self.pane_scroll.scroll_to_item(pos);
@@ -274,9 +281,7 @@ impl Shell {
         let second = space.threads[panes[1]].entity_id();
         let space_id = space.id();
         let action = |id: &'static str, label: &'static str| button(id, label).small().quiet();
-        // Nothing was drawn yet at first.
-        let room = space.pane_room.get();
-        let one = room > px(0.) && room < crate::split::BOTH;
+        let one = space.shows_one();
         let selected = panes.iter().position(|i| *i == space.selected);
         let at = selected.unwrap_or_default();
         let next = space.threads[panes[(at + 1) % panes.len()]].entity_id();
@@ -337,9 +342,13 @@ impl Shell {
             .w_full()
             .overflow_x_scroll()
             .track_scroll(&space.pane_scroll);
-        for (pos, i) in panes.into_iter().enumerate() {
+        // Where two don't fit, only the one in front is drawn. Nothing can be typed or
+        // answered in the other one, and what arrives there stays unread.
+        let panes = panes.into_iter().enumerate();
+        for (pos, i) in panes.filter(|(pos, _)| !one || selected == Some(*pos)) {
             let thread = &space.threads[i];
             let front = selected == Some(pos);
+            let chat = thread.downgrade();
             let focus = thread.update(cx, |chat, cx| {
                 chat.stand_back(!front, cx);
                 chat.pane_focus(window, cx)
@@ -349,6 +358,12 @@ impl Shell {
                     .id(("pane", thread.entity_id()))
                     .debug_selector(move || format!("thread-pane-{pos}"))
                     .track_focus(&focus)
+                    // A click beside the text gives the pane the keyboard.
+                    .on_key_down(move |event, window, cx| {
+                        let _ = chat.update(cx, |chat, cx| {
+                            chat.type_from_anywhere(event, window, cx);
+                        });
+                    })
                     .relative()
                     .flex_grow(1.)
                     .flex_shrink_0()

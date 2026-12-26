@@ -28,7 +28,7 @@ You need a Cloudflare account and a GitHub account. Start on Workers Free. Sign 
 
 The phone, computer and server must all use the same relay. This source has no default relay address. The last step below puts yours in. The browser test works before that.
 
-Nobody has run these steps against the real services yet.
+A relay with GitHub sign-in and alerts runs on Cloudflare. Nobody has tried Sign in with Apple against the real service yet.
 
 ### 1. Deploy
 
@@ -123,7 +123,7 @@ pnpm wrangler secret put ALLOWED
 
 Paste `github:583231` for one person, or `github:583231, github:9919` for two. The next `secret put` replaces the whole list. An empty list lets nobody in, and `pnpm wrangler secret delete ALLOWED` lets everyone in again.
 
-A person you leave out later can't reach the relay from any device any more. Their device list stays, and works again if you put them back. A cloud assistant that they added keeps its link but no longer reaches them.
+A person you leave out later can't reach the relay from any device any more. Their device list stays, and works again if you put them back. A cloud assistant that they added can't get in either, and works again with them.
 
 An Apple account goes in as `apple:` and the number that Apple gives this relay for the person. The relay never shows that number, so with a list, use GitHub.
 

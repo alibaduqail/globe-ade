@@ -483,6 +483,31 @@ describe('the end of an assistant', { concurrency: true }, () => {
     assert.match(await call(relay, await seat.key(), 'board_read'), /no open tasks/);
   });
 
+  test('it is out for as long as its person is off the list of the relay', async () => {
+    const own = await startRelay();
+    try {
+      const { seat, person } = await seated(own);
+      const [key, program] = [await seat.key(), new Program(own)];
+      const { access_token, refresh_token } = await program.connect(await seat.code());
+      const code = await seat.code();
+      const allow = (vars: Json) =>
+        own.harness.update(({ workers, ...rest }) => ({
+          ...rest,
+          workers: workers.map((worker) => ({ ...worker, vars: { ...(worker as Json).vars, ...vars } })),
+        }));
+      const listed = async (token: string) => (await rpc(own, token, 'tools/list')).status;
+      await allow({ ALLOWED: 'github:1' });
+      assert.deepEqual([await listed(key), await listed(access_token)], [401, 401]);
+      assert.equal((await program.refresh(refresh_token)).status, 400);
+      assert.equal((await program.type(code)).status, 400);
+      await allow({ ALLOWED: `github:1,github:${person.id}` });
+      assert.deepEqual([await listed(key), await listed(access_token)], [200, 200]);
+      await program.tokens(program.refresh(refresh_token));
+    } finally {
+      await own.stop();
+    }
+  });
+
   test('taking its computer off the list cuts it off', async () => {
     const { seat, phone, phoneSocket, computer } = await seated(relay);
     const key = await seat.key();

@@ -268,7 +268,7 @@ When an entry removes a device, the relay closes all its connections. The comput
 | Consent code attempts | 5 a minute per IPv4 address or IPv6 /64, and 20 per IPv6 /48 |
 | Waking cloud assistants | 30 outbound attempts an hour per assistant, including challenges and retries. Up to 5 event subscriptions |
 
-Past the day's limit no stream opens. Messages close their connection except when an append or account deletion succeeds.
+Past the day's limit no stream opens. Messages close their connection except when an append, an account deletion or the removal of a cloud assistant succeeds.
 
 ### What it keeps
 
@@ -282,7 +282,7 @@ Each request includes an `id` and gets `done` or `error` with that same `id`. An
 
 | From | Message | Fields and effect |
 | --- | --- | --- |
-| Device | `assistant_add` | `assistant`, `maker` (`chatgpt` or `grok`). Repeating the same pair is safe |
+| Device | `assistant_add` | `assistant`, `maker` (`chatgpt`, `claude`, `grok` or `muse`). Repeating the same pair is safe |
 | Device | `assistant_code` | `assistant`. Reply includes a new `code` and its expiry `until` in milliseconds since the Unix epoch |
 | Device | `assistant_key` | `assistant`. Reply includes a new fixed `key`. Replaces the old key |
 | Device | `assistant_wake` | `assistant`, `url` and `key`. Leave both URL and key out to turn off the webhook |

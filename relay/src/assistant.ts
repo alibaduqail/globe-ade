@@ -8,7 +8,7 @@ import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { encode } from '../../mobile/src/connect/bytes.ts';
 import type { Env } from './env.ts';
 import { Refused, RpcError, respond, type Asked, type Reply } from './mcp.ts';
-import { hash, random, same } from './secrets.ts';
+import { hash, random, same, serves } from './secrets.ts';
 import { EVENT, challenge, deliver, isSecret, type Subscription, type Target } from './wake.ts';
 import { isLoopback, publicAddress } from './web.ts';
 
@@ -171,6 +171,12 @@ export class Assistant extends DurableObject<Env> {
     return this.#ended ? undefined : this.#get<Owner>('owner');
   }
 
+  /** The owner, unless the relay no longer serves them. Nothing is lost then. */
+  #served(): Owner | undefined {
+    const owner = this.#owner();
+    return owner && serves(this.env, owner.account) ? owner : undefined;
+  }
+
   // For the account.
 
   start(owner: Owner) {
@@ -301,7 +307,7 @@ export class Assistant extends DurableObject<Env> {
    * the site of another one doesn't get in with it: its name comes back.
    */
   consent(digest: string, wish: Wish): { code: string } | { maker: Maker } | null {
-    const owner = this.#owner();
+    const owner = this.#served();
     const code = this.#get<Code>('code');
     if (!owner || !code || code.until <= Date.now() || !same(code.digest, digest)) return null;
     const { sites } = MAKERS[owner.maker];
@@ -320,7 +326,7 @@ export class Assistant extends DurableObject<Env> {
 
   /** The tokens for an authorization code, or nothing. Ends an earlier grant. */
   exchange(code: string, client: string, redirect: string | null, verifier: string, resource: string): Tokens | null {
-    if (!this.#owner()) return null;
+    if (!this.#served()) return null;
     const digest = hash('authorization', code);
     const proof = encode(sha256(utf8ToBytes(verifier)));
     const grant = this.#grant();
@@ -344,7 +350,7 @@ export class Assistant extends DurableObject<Env> {
    * grant gave out was used before, so somebody has a copy: the grant ends.
    */
   refresh(token: string, client: string, resource: string): Tokens | null {
-    const grant = this.#owner() && this.#grant();
+    const grant = this.#served() && this.#grant();
     if (!grant || !same(grant.id, token.split('.')[1] ?? '')) return null;
     if (grant.client !== client || grant.resource !== resource) return null;
     const digest = hash('refresh', token);
@@ -379,7 +385,7 @@ export class Assistant extends DurableObject<Env> {
 
   /** What a token or key belongs to: a grant or a key that is good now. */
   #holder(token: string, resource: string): string | null {
-    if (!this.#owner()) return null;
+    if (!this.#served()) return null;
     const grant = this.#grant();
     const digest = hash('access', token);
     const now = Date.now();
@@ -582,7 +588,7 @@ export class Assistant extends DurableObject<Env> {
   }
 
   async alarm() {
-    if (!this.#owner()) return;
+    if (!this.#served()) return;
     const now = Date.now();
     const had = this.#get<Target[]>('targets')?.length ?? 0;
     const waiting = this.#waiting();

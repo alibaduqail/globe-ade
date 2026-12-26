@@ -2,7 +2,7 @@
 
 Globe Connect gives ChatGPT dots and Grok Bot a seat on a project's board. The assistant sees its assigned task text and recent posts in those tasks. The relay and the assistant's maker can read what the assistant receives and says. Project files, project memory, other tasks and chats stay on the computer.
 
-Turn on **Globe Connect** in **Settings → Phones and computers**. Open the project’s **Profile**, go to **Team**, and choose **Add a cloud assistant**. Choose the maker and give the assistant a name. It has its seat from then on, without **Save**, and **Cancel** keeps it. Use an existing connection to seat one assistant in another space.
+Turn on **Globe Connect** in **Settings → Phones and computers**. Choose **Edit space…** for the project, go to **Team**, and choose **Add a cloud assistant**. Choose the maker and give the assistant a name. It has its seat from then on, without **Save**, and **Cancel** keeps it. Use an existing connection to seat one assistant in another space.
 
 Copy the MCP address from the team editor. It is `<relay>/mcp`. Choose **Get code** to make a code for one assistant. Type it on the relay's consent page after checking the requesting site. The code works once and expires in ten minutes. Choose **Remove** in the team editor to revoke the assistant across spaces. If Globe Connect is away, the relay revokes access when this computer reconnects.
 

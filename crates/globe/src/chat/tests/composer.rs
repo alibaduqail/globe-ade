@@ -1,4 +1,4 @@
-use super::{Chat, Record, Worker, begun, click, open, wait};
+use super::{Chat, Record, Worker, begun, click, finish, open, wait};
 use crate::{
     accounts::Provider,
     chat::Changed,
@@ -70,7 +70,7 @@ fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
     });
 
     // Reopening the chat keeps both choices.
-    worker.finish();
+    finish(&mut worker, &chat, w);
     let saved = History::new(storage).load(tmp.path()).unwrap().remove(0);
     let (chat, w) = open(cx, saved, &worker);
     chat.read_with(w, |c, cx| {
@@ -757,7 +757,7 @@ fn a_thread_can_change_its_permissions_after_the_first_prompt(cx: &mut TestAppCo
     choose(w, "permissions-bypass");
     send(&chat, w, "three");
     chat.update(w, |c, _| c.shutdown());
-    worker.finish();
+    finish(&mut worker, &chat, w);
 
     // Reopening keeps the last choice.
     let worker = Worker::start(storage.clone());

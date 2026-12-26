@@ -407,7 +407,9 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
                 decision,
             };
             runtime.send(command.clone()).expect("answer");
-            runtime.send(command).expect("duplicate");
+            // After the last answer the CLI ends, so this one can find it gone. What
+            // counts is that it hears each answer once.
+            let _ = runtime.send(command);
         }
     });
     let lines = received(dir.path());

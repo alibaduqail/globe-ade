@@ -512,9 +512,17 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     });
     click(w, "terminal");
     wait(&chat, w, |chat| !chat.thread.busy());
-    click(w, "terminal-end");
+    end_terminal(w);
     assert!(w.debug_bounds("tool-back").is_none());
     assert_eq!(chat.read_with(w, |chat, _| chat.working_directory()), cwd);
+}
+
+/// A shell that is still starting runs programs, and Globe asks before it ends those.
+fn end_terminal(w: &mut gpui::VisualTestContext) {
+    click(w, "terminal-end");
+    if w.debug_bounds("terminal-end-anyway").is_some() {
+        click(w, "terminal-end-anyway");
+    }
 }
 
 fn run_and_exit(w: &mut gpui::VisualTestContext, command: &str) {
@@ -579,7 +587,7 @@ fn a_deleted_worktree_can_be_made_again(cx: &mut TestAppContext) {
     let (chat, w) = open(cx, Record::new(root), &worker);
     click(w, "terminal");
     wait(&chat, w, |chat| !chat.thread.busy());
-    click(w, "terminal-end");
+    end_terminal(w);
     let cwd = chat.read_with(w, |chat, _| chat.working_directory());
     fs::remove_dir_all(&cwd).unwrap();
     assert!(w.debug_bounds("git-recreate").is_none());

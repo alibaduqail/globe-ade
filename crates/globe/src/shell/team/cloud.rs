@@ -107,6 +107,10 @@ impl TeamEditor {
     pub(super) fn cloud_controls(&self, cx: &mut Context<Self>) -> Div {
         let rows = self.cloud.iter().map(|row| self.cloud_row(row, cx));
         let column = div().flex().flex_col().gap(px(8.)).children(rows);
+        // A Globe without a relay has no switch for Globe Connect either.
+        if self.board.read(cx).cloud_address.is_none() {
+            return column;
+        }
         let control = button("add-cloud", "Add a cloud assistant")
             .child("Add a cloud assistant")
             .acts_on(Fixed)

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -21,6 +21,7 @@ use crate::{
     pipe::{line, write_line},
     socket::{same_user, socket_path},
 };
+use rustix::event::{PollFd, PollFlags, poll};
 use serde_json::{Value, json};
 
 pub(crate) trait Desk: Send + Sync {
@@ -59,13 +60,15 @@ pub(crate) fn clear(folder: &Path) -> io::Result<()> {
 
 pub(crate) struct Server {
     pub(crate) path: PathBuf,
-    stop: Arc<AtomicBool>,
+    /// The thread stops when this one is shut down.
+    stop: UnixStream,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // Not only closed: an agent that started just then can hold a copy.
+        let _ = self.stop.shutdown(Shutdown::Both);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -90,12 +93,22 @@ pub(crate) fn start(data: &Path, desk: Arc<dyn Desk>) -> io::Result<Server> {
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
+    let (stop, stopped) = UnixStream::pair()?;
     let thread = thread::Builder::new().name("board".into()).spawn(move || {
         let count = Arc::new(AtomicUsize::new(0));
-        while !stopped.load(Ordering::Relaxed) {
-            match listener.accept() {
+        loop {
+            let mut ends = [
+                PollFd::new(&stopped, PollFlags::IN),
+                PollFd::new(&listener, PollFlags::IN),
+            ];
+            let looked = poll(&mut ends, None);
+            if !ends[0].revents().is_empty() {
+                return;
+            }
+            match looked
+                .map_err(io::Error::from)
+                .and_then(|_| listener.accept())
+            {
                 Ok((stream, _)) => {
                     if same_user(&stream).is_err()
                         || count

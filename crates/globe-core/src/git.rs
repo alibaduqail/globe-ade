@@ -229,6 +229,12 @@ pub struct Changes {
     pub files: Vec<Change>,
     /// The thread's own commits, without what it took in from its base.
     pub commits: usize,
+    /// Every file that one of those commits has, also if a later one takes it out
+    /// again. A merge brings all of them into the history of the base.
+    pub touched: Vec<PathBuf>,
+    /// Commits from origin that the base doesn't have here yet. A merge of a thread
+    /// that took them in brings them along.
+    pub newer: usize,
     pub has_origin: bool,
     /// Staged and committed files that still hold conflict markers.
     pub markers: Vec<(Area, PathBuf)>,

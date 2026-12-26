@@ -299,7 +299,10 @@ pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
         (made, start.to_owned())
     } else {
         let start = base_now(project, tree)?.unwrap_or(start.to_owned());
-        let made = add(project, root, &["--no-track", "-b", &branch], &start, stop);
+        // Git makes the branch first, and one left behind would be taken for the
+        // thread's own the next time.
+        let made = add(project, root, &["--no-track", "-b", &branch], &start, stop)
+            .inspect_err(|_| delete_branch(project, &branch, &start));
         (made, start)
     };
     made.map_err(|why| {
@@ -650,7 +653,7 @@ fn gone(target: &Target) -> Result<String, String> {
             None => "the commit the thread started at".to_owned(),
         };
         format!(
-            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. Globe can make both again, from {from}. If you moved the folder, put it back first. It was at {place}."
+            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. Globe can make both again, from {from}. Commits that were only on that branch aren’t in it. If you moved the folder, put it back first. It was at {place}."
         )
     })
 }

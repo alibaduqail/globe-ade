@@ -16,8 +16,8 @@
 **Also new:**
 
 - **Agents no longer write Claude Code's memory without a question.** Later sessions read it, also in a terminal, so a text hidden in a project could have planted something there.
-- **Add to project** lists every file it is about to add, edited ones first, and warns about files that look like a place for passwords or keys. After a conflict, one click writes the request that asks the agent to resolve it.
-- **A thread whose copy was deleted** after it was merged goes on from the project as it is now, and not from where the thread began.
+- **Add to project** lists every file that goes in, and warns about files that usually hold passwords or keys, also if a commit of the thread had one and a later one deleted it. **Merge** and **Push** warn as well. After a conflict, one click writes the request that asks the agent to resolve it.
+- **A thread whose copy was deleted** gets a new one from the project as it is now, and not from where the thread began.
 - **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently.
 - **Your own skills and commands.** Turn them on in **Settings → Accounts**, then type **/** to pick one. Your agents, plugins, your own `CLAUDE.md` and Claude Code’s memory come along. A second switch adds your hooks and the MCP servers you added for all projects. What a project brings stays off, as before.
 - **Shorten a conversation** of Claude Code with **/compact**. The thread also says when Claude Code did so by itself.

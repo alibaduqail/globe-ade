@@ -5,7 +5,7 @@ use super::{
     worktree::{ancestor, name_files, occupied},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs,
     io::{ErrorKind, Read},
@@ -481,6 +481,7 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
     count(root, &mut files, &[])?;
     let mut markers = staged_markers(root, &files)?;
     let (mut commits, mut merged) = (0, false);
+    let (mut touched, mut newer) = (Vec::new(), 0);
     // A branch without a commit has none to compare.
     if !head.is_empty() {
         let (from, has_all) = fork(root, target, &head)?;
@@ -491,6 +492,8 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
             commits = text(root, &count.map(OsStr::new))?
                 .parse()
                 .map_err(|_| "Invalid Git commit count.")?;
+            touched = files_in(root, &range)?;
+            newer = newer_than_base(root, target, &from)?;
             files.extend(committed_files(root, &from, &head)?);
             let committed = marked(root, &[&from, &head], &head)?;
             markers.extend(committed.into_iter().map(|path| (Area::Committed, path)));
@@ -502,9 +505,63 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
         merged,
         files,
         commits,
+        touched,
+        newer,
         has_origin: has_origin(root)?,
         markers,
     })
+}
+
+/// The files that some commit of the range adds or changes.
+fn files_in(root: &Path, range: &str) -> Result<Vec<PathBuf>, String> {
+    let args = [
+        "log",
+        "--format=",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=d",
+        "-z",
+        "--end-of-options",
+        range,
+        "--",
+    ];
+    let names = git(root, &args.map(OsStr::new))?;
+    // Between two commits there is an empty line as well.
+    let names = names.split(|&b| b == 0 || b == b'\n');
+    let names = names.filter(|name| !name.is_empty());
+    let names: BTreeSet<_> = names
+        .map(|name| Path::new(OsStr::from_bytes(name)))
+        .collect();
+    Ok(names.into_iter().map(Path::to_owned).collect())
+}
+
+/// How many commits up to `from` the base lacks here.
+fn newer_than_base(root: &Path, target: &Target, from: &str) -> Result<usize, String> {
+    let Some(base) = &target.tree.base else {
+        return Ok(0);
+    };
+    let base = format!("refs/heads/{base}");
+    if git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &base].map(OsStr::new),
+    )
+    .is_err()
+    {
+        return Ok(0);
+    }
+    let without = format!("^{base}");
+    let count = [
+        "rev-list",
+        "--count",
+        "--end-of-options",
+        from,
+        &without,
+        "--",
+    ];
+    let count = text(root, &count.map(OsStr::new))?;
+    count
+        .parse()
+        .map_err(|_| "Invalid Git commit count.".into())
 }
 
 fn staged_markers(root: &Path, files: &[Change]) -> Result<Vec<(Area, PathBuf)>, String> {

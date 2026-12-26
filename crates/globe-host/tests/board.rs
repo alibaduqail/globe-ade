@@ -1058,6 +1058,45 @@ fn a_key_does_what_its_role_may_and_nothing_once_it_is_old() {
 }
 
 #[test]
+fn the_next_main_prompt_lists_the_current_seats() {
+    use globe_engine::board::{CloudSeat, Maker};
+
+    let mut fixture = Fixture::new();
+    fixture.host();
+    let mut team = team(2);
+    let mut window = Window::new(&fixture, &team);
+    window.post(None, "Who is here?");
+    let first = fixture.turn("main");
+    assert!(first.agent.system().contains("builder (Claude Code"));
+    first.end("Ready.");
+    window.until("rest", |state| state.running.is_empty());
+    team.seats.retain(|seat| seat.name != "builder");
+    team.cloud.push(CloudSeat {
+        assistant: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+        maker: Maker::Chatgpt,
+        name: "research".into(),
+        title: "Research".into(),
+    });
+    window.team(&team);
+    assert!(window.state.running.is_empty());
+    window.post(None, "Who can I use now?");
+    let main = fixture.turn("main");
+    let lines: Vec<_> = main
+        .prompt
+        .lines()
+        .filter(|line| line.starts_with("[Globe team]"))
+        .collect();
+    let [seats] = lines.as_slice() else {
+        panic!("{}", main.prompt);
+    };
+    assert!(seats.contains("research (cloud assistant, no files)"));
+    assert!(seats.contains("tester (Claude Code"));
+    assert!(!seats.contains("builder"));
+    assert!(main.prompt.contains("> Who can I use now?"));
+    main.end("Ready.");
+}
+
+#[test]
 fn a_changed_memory_reaches_every_chat_once_except_who_wrote_it() {
     let mut fixture = Fixture::new();
     fixture.host();

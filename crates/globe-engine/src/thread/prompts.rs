@@ -198,7 +198,7 @@ impl Thread {
         self.given = begins.unwrap_or_else(|| {
             let (note, version) = self.outfit.as_ref()?.note(&self.record)?;
             self.agent.as_ref()?.runtime.as_ref()?.note(note);
-            Some(version)
+            version
         });
         self.send(Order {
             command: Command::Prompt(message.text),

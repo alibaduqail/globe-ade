@@ -491,14 +491,19 @@ pub struct Brief {
 
 impl Brief {
     /// What a chat of `who` is told when it begins. `name` is what the board
-    /// calls a sub-agent.
-    pub fn instructions(&self, who: Who, name: &str) -> String {
+    /// calls a sub-agent. Permissions are those of the chat that is starting.
+    pub fn instructions(&self, who: Who, name: &str, permissions: super::Permissions) -> String {
         let role = match who {
             Who::Agent(Agent::Main) => words::Role::Main,
-            Who::Agent(Agent::Task(id)) => words::Role::Sub(id, name),
+            Who::Agent(Agent::Task(id)) => words::Role::Sub(id, name, permissions),
             Who::Thread => words::Role::Other,
         };
         words::instructions(role, &self.team, &self.user, self.git, self.memory_text())
+    }
+
+    /// The current seats for a resumed turn of the main agent.
+    pub fn seats(&self) -> String {
+        words::seats(&self.team)
     }
 
     /// The message that brings a running chat the project memory.

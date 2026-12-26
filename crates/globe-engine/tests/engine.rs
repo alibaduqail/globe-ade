@@ -700,10 +700,10 @@ impl Outfit for Memory {
         (Kit::default(), Some(self.0.lock().unwrap().clone()))
     }
 
-    fn note(&self, record: &Record) -> Option<(String, String)> {
+    fn note(&self, record: &Record) -> Option<(String, Option<String>)> {
         let now = self.0.lock().unwrap().clone();
         let new = record.memory.as_ref() != Some(&now);
-        new.then(|| (format!("[memory] {now}"), now))
+        new.then(|| (format!("[memory] {now}"), Some(now)))
     }
 }
 

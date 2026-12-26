@@ -895,7 +895,7 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
         assert!(
             host.board
                 .brief()
-                .instructions(who, "builder")
+                .instructions(who, "builder", Permissions::Manual)
                 .ends_with(&format!("{head}\n\n(The project memory is empty.)"))
         );
     }
@@ -906,7 +906,7 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
         assert!(
             host.board
                 .brief()
-                .instructions(who, "builder")
+                .instructions(who, "builder", Permissions::Manual)
                 .ends_with(&format!("{head}\n\n> - Ask first."))
         );
     }
@@ -915,17 +915,36 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
         "[Globe memory]\n\n> - Ask first."
     );
 
-    let main = host.board.brief().instructions(roles[0], "");
-    assert!(
-        main.contains("- builder, which the user calls Claude builder: Claude Code")
-            && main.contains("ask_user before anything")
-    );
+    let main = host
+        .board
+        .brief()
+        .instructions(roles[0], "", host.team.main.permissions);
+    assert!(main.contains("builder (Claude Code)") && main.contains("ask_user before anything"));
     assert!(main.contains("name that branch in the task") && main.contains("@Sam"));
+    assert!(main.contains("Answer sub-agents by name"));
+    assert!(main.contains("Say in each task whether to push and open a pull request"));
+    for permissions in [Permissions::Manual, Permissions::Auto, Permissions::Bypass] {
+        let sub = host
+            .board
+            .brief()
+            .instructions(roles[1], "builder", permissions);
+        assert!(sub.contains("Start with one short board_post"));
+        assert!(sub.contains("Put the result in the report itself"));
+        assert!(sub.contains("Never push to or merge into the project's own branch"));
+        if permissions == Permissions::Bypass {
+            assert!(sub.contains("Only when the task tells you to, push your own branch"));
+        } else {
+            assert!(sub.contains("Don't push or open a pull request"));
+        }
+    }
     host.team.main.permissions = Permissions::Bypass;
     host.board
         .set_team(host.team.clone(), "Sam", false)
         .unwrap();
-    let main = host.board.brief().instructions(roles[0], "");
+    let main = host
+        .board
+        .brief()
+        .instructions(roles[0], "", host.team.main.permissions);
     assert!(
         main.contains("one task at a time") && !main.contains("worktree"),
         "{main}"
@@ -934,7 +953,7 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
     assert!(
         host.board
             .brief()
-            .instructions(roles[0], "")
+            .instructions(roles[0], "", host.team.main.permissions)
             .contains("Full access")
     );
 }

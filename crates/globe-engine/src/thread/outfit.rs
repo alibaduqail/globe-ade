@@ -14,9 +14,9 @@ pub trait Outfit: Send + Sync {
     /// For a new process of this thread's agent, with the version of the project
     /// memory that the instructions hold.
     fn kit(&self, record: &Record) -> (Kit, Option<String>);
-    /// The message with the project memory and its version, unless
-    /// [`Record::memory`] says that the chat has it.
-    fn note(&self, record: &Record) -> Option<(String, String)>;
+    /// Context for a later prompt, with a version only when it brings new
+    /// project memory.
+    fn note(&self, record: &Record) -> Option<(String, Option<String>)>;
 }
 
 impl Thread {

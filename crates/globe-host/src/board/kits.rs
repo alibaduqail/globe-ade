@@ -141,7 +141,7 @@ impl Outfit for Kits {
         else {
             return Default::default();
         };
-        let instructions = room.brief.instructions(who, name);
+        let instructions = room.brief.instructions(who, name, record.permissions);
         let version = room.brief.version();
         let key = Uuid::new_v4().simple().to_string();
         let holder = Holder {
@@ -164,12 +164,19 @@ impl Outfit for Kits {
         (kit, version)
     }
 
-    fn note(&self, record: &Record) -> Option<(String, String)> {
+    fn note(&self, record: &Record) -> Option<(String, Option<String>)> {
         let held = self.held();
         let room = held.rooms.get(&record.project)?;
-        room.who(record)?;
-        let version = room.brief.version()?;
+        let (who, _) = room.who(record)?;
         let known = record.memory.as_deref().unwrap_or_default();
-        (known != version).then(|| (room.brief.memory_message(), version))
+        let version = room.brief.version().filter(|version| *version != known);
+        let mut notes = Vec::new();
+        if version.is_some() {
+            notes.push(room.brief.memory_message());
+        }
+        if who == Who::Agent(Agent::Main) {
+            notes.push(room.brief.seats());
+        }
+        (!notes.is_empty()).then(|| (notes.join("\n\n"), version))
     }
 }

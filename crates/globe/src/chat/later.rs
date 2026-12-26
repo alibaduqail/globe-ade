@@ -6,12 +6,14 @@ use crate::{
     ui::{Button, button},
     usage,
 };
-use globe_engine::thread::{Action, Thread};
+use globe_engine::thread::{Action, State, Thread};
 use gpui::*;
 
 /// The provider's clock and this one can differ, and all of the user's agents may
 /// go on at once. A little later is sure to be after.
 const MARGIN_S: i64 = 60;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 impl Chat {
     /// When the plan lets this thread go on, in seconds since 1970. Nothing as long
@@ -29,6 +31,36 @@ impl Chat {
         usage::free_at(limits, runs, usage::now())
     }
 
+    /// When a thread that a limit stops now would go on, in milliseconds since 1970.
+    fn goes_at(&self, cx: &App) -> Option<u64> {
+        let at = self.free_at(cx)?.saturating_add(MARGIN_S);
+        Some(u64::try_from(at).ok()?.saturating_mul(1000))
+    }
+
+    /// The same, if a limit stopped the last reply today and nobody has chosen how to
+    /// go on. A thread that has rested for longer has only its own button, because
+    /// the user may not remember what it would send.
+    pub(crate) fn stopped_until(&self, cx: &App) -> Option<u64> {
+        let now_ms = usage::now().as_millisecond();
+        let since = u64::try_from(now_ms).ok()?.saturating_sub(DAY_MS);
+        let stopped = self.thread.read(|thread| {
+            let summary = thread.summary();
+            let why = summary.note.as_deref().unwrap_or_default();
+            summary.state == State::Failed
+                && summary.goes_on_ms.is_none()
+                && summary.open()
+                && summary.used_ms >= since
+                && why.to_lowercase().contains("limit")
+        });
+        if stopped { self.goes_at(cx) } else { None }
+    }
+
+    /// Has the last message go out again then.
+    pub(crate) fn continue_at(&mut self, at_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let again = true;
+        self.change_time(Action::GoOnAt { at_ms, again }, window, cx);
+    }
+
     /// The way on for a thread that a limit stopped. With `again`, the last prompt goes
     /// first, as **Try again** beside it would send it. Without, only the queue goes on,
     /// as **Resume** would.
@@ -41,9 +73,9 @@ impl Chat {
         if !self.thread.read(can) {
             return None;
         }
-        let at = self.free_at(cx)?.saturating_add(MARGIN_S);
-        let at = Serial(usize::try_from(at).ok()?.saturating_mul(1000));
-        let when = usage::when(at.0 as u64, cx)?;
+        let at_ms = self.goes_at(cx)?;
+        let at = Serial(usize::try_from(at_ms).ok()?);
+        let when = usage::when(at_ms, cx)?;
         Some(
             button("go-on-later", format!("Continue {when}"))
                 .small()

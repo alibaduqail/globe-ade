@@ -203,6 +203,49 @@ fn a_thread_says_how_full_it_is_and_which_limit_is_near(cx: &mut TestAppContext)
     assert!(shell.read_with(cx, |shell, _| shell.panel == Some(Panel::Usage)));
 }
 
+/// All agents share the plan, so they stop together.
+#[gpui::test]
+fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let stop = |cx: &mut VisualTestContext, why: &str| {
+        let chat = shell.read_with(cx, |shell, _| shell.spaces[0].threads[0].clone());
+        cx.update(|window, cx| {
+            let events = [
+                Event::Sent(Command::Prompt("Go".into())),
+                Event::TurnFinished {
+                    outcome: Outcome::Failed {
+                        errors: vec![why.into()],
+                    },
+                },
+            ];
+            let updates = events.into_iter().map(Update::Event);
+            chat.update(cx, |chat, cx| chat.receive(updates, window, cx));
+        });
+        cx.run_until_parked();
+        chat
+    };
+    cx.update(|_, cx| hear(100, cx));
+    let first = stop(cx, "You've hit your weekly limit");
+    assert!(
+        cx.debug_bounds("limit-note").is_none(),
+        "one has its own button"
+    );
+    click(cx, "new-thread");
+    let other = stop(cx, "The network is down");
+    assert!(
+        cx.debug_bounds("limit-note").is_none(),
+        "no limit stopped it"
+    );
+    click(cx, "new-thread");
+    let second = stop(cx, "Usage limit reached");
+    click(cx, "continue-all");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("limit-note").is_none());
+    let waits = [first, other, second]
+        .map(|chat| chat.read_with(cx, |chat, _| chat.summary().goes_on_ms.is_some()));
+    assert_eq!(waits, [true, false, true]);
+}
+
 #[gpui::test]
 fn a_thread_that_a_limit_stopped_offers_to_go_on_when_it_starts_again(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);

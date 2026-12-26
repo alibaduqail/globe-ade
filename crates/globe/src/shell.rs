@@ -1456,6 +1456,7 @@ mod host;
 mod imports;
 mod keyboard;
 mod leave;
+mod limits;
 mod new_project;
 mod notify;
 mod pane;

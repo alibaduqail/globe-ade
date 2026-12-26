@@ -684,3 +684,25 @@ fn what_git_runs_by_itself_is_named_before_it_does(cx: &mut TestAppContext) {
     let said = says(&Workspace::Project(checkout.project), commit);
     assert!(said.contains("also with this commit"), "{said}");
 }
+
+#[gpui::test]
+fn enter_alone_does_not_agree_to_a_file_that_git_runs(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open_in(cx, |target| Workspace::Project(target.project.clone()));
+    let project = &checkout.project;
+    git(project, &["config", "core.hooksPath", "tools"]);
+    fs::write(project.join("page"), "x").expect("page");
+    git(project, &["add", "page"]);
+    fs::create_dir(project.join("tools")).expect("folder");
+    globe_testing::script(&project.join("tools/pre-commit"), "#!/bin/sh\n");
+    let head = || git(project, &["rev-parse", "HEAD"]);
+    let before = head();
+    click(cx, "git-refresh");
+    click(cx, "git-commit-message");
+    cx.simulate_input("A page");
+    click(cx, "git-commit");
+    press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(head(), before);
+    click(cx, "git-confirm");
+    assert_ne!(head(), before);
+}

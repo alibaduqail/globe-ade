@@ -149,6 +149,13 @@ impl Chat {
             && self.rename.is_none()
     }
 
+    /// Whether the keyboard is in the composer, or in a tool with its own use for Escape.
+    pub(crate) fn keeps_the_keys(&self, window: &Window, cx: &App) -> bool {
+        let composer = self.draft_field().map(|draft| draft.focus_handle(cx));
+        let mut places = composer.into_iter().chain(self.tool_focus(cx));
+        places.any(|place| place.contains_focused(window, cx))
+    }
+
     /// The name field and the model picker are part of the conversation, which
     /// a tool that is not beside it covers.
     pub(super) fn show_conversation(&mut self) {

@@ -433,6 +433,19 @@ impl Shell {
             async {}
         })
         .detach();
+        // A button that was pressed with a key can go away with that, as **Try again**
+        // does. Without a focus, no shortcut works any more.
+        cx.on_focus_lost(window, |_, window, cx| {
+            // This runs while a frame is drawn. What gets the focus there takes no text
+            // before the next one, and nothing asks for that.
+            let lost = window.focused(cx);
+            cx.defer_in(window, move |shell, window, cx| {
+                if window.focused(cx) == lost {
+                    shell.focus_message(window, cx);
+                }
+            });
+        })
+        .detach();
         Self::follow_return(window, cx);
         Self::follow_attention(window, cx);
         if let Some(preferences) = &this.preferences {

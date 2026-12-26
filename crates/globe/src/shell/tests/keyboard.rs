@@ -362,6 +362,25 @@ fn enter_opens_the_folder_picker_when_nothing_is_selected(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn escape_on_a_button_leads_to_the_composer_and_not_to_a_tool_beside_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    cx.executor().allow_parking();
+    let (_, w) = project(cx, folder.path());
+    w.simulate_resize(size(px(1300.), px(800.)));
+    w.run_until_parked();
+    click(w, "terminal");
+    w.run_until_parked();
+    click(w, "tool-split");
+    w.run_until_parked();
+    click(w, "composer");
+    w.simulate_input("for the ");
+    w.simulate_keystrokes("shift-tab escape");
+    w.run_until_parked();
+    w.simulate_input("agent");
+    assert_eq!(focused_text(w), "for the agent");
+}
+
+#[gpui::test]
 fn another_space_keeps_its_own_thread(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     w.simulate_input("first space");

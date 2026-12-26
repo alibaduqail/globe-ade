@@ -1,4 +1,4 @@
-use super::{Chat, Model, ModelPicker, Page, Picker, permissions, scratch::OpenAccounts};
+use super::{Chat, Model, ModelPicker, Page, Picker, scratch::OpenAccounts};
 use crate::{
     effort::{self, Gauge},
     logo,
@@ -114,8 +114,7 @@ impl Chat {
             // The level's name is the first thing to go. The small slider still shows it.
             let rem = window.rem_size();
             let sized = |size: f32| ui::pt(size).to_pixels(rem);
-            let taken = sized(permissions::SMALL) + GAP;
-            let named = level.filter(|_| room.width - taken >= sized(250.));
+            let named = level.filter(|_| room.width >= sized(420.));
             let pill = div()
                 .id("choose-model")
                 .debug_selector(|| "choose-model".into())
@@ -174,8 +173,9 @@ impl Chat {
                             chat.update(cx, |chat, cx| chat.open_picker(w, cx));
                         })
                 });
-            // The model keeps its room, so the permissions show their icon alone in a narrow pane.
-            let permissions = permissions(room.width >= sized(420.), window);
+            // Whether an agent asks is worth a word for longer. The model keeps its room, so
+            // in a narrow pane the icon is alone.
+            let permissions = permissions(room.width >= sized(290.), window);
             div()
                 .size_full()
                 .flex()

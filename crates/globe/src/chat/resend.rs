@@ -212,7 +212,12 @@ impl Chat {
                 .gap(px(6.))
                 .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
-                .child(div().min_w(ui::pt(200.)).flex_1().child(says))
+                .child(
+                    ui::said("again-says", Role::Label, says)
+                        .min_w(ui::pt(200.))
+                        .flex_1()
+                        .child(says),
+                )
                 .child(
                     button("try-again", "Try again")
                         .small()
@@ -245,8 +250,15 @@ impl Chat {
         )
     }
 
+    /// See [`BranchOff`].
+    pub(crate) fn start_over(&self, cx: &mut Context<Self>) {
+        if let Some(turn) = self.last_prompt() {
+            cx.emit(BranchOff(turn));
+        }
+    }
+
     /// The turn of the last prompt, if a new thread can begin there with files of its own.
-    fn last_prompt(&self) -> Option<usize> {
+    pub(crate) fn last_prompt(&self) -> Option<usize> {
         self.thread
             .read(|thread| {
                 let last = thread.record().session.turns().len().checked_sub(1)?;

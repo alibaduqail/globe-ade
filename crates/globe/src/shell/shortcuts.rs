@@ -334,6 +334,18 @@ pub(super) fn list(cx: &App) -> Vec<(&'static str, Vec<Row>)> {
             .1
             .push((shortcut.what, keys));
     }
+    // The composer reads these itself, while it is empty.
+    let composer = [
+        ("Bring back an earlier message", "up"),
+        ("Choose the marked answer", "enter"),
+    ];
+    sections[0].1.extend(composer.map(|(what, key)| {
+        let key = Keystroke {
+            key: key.into(),
+            ..Keystroke::default()
+        };
+        (what, vec![Kbd::format(&key)])
+    }));
     let spaces = [0, 8].map(|index| space_label(index, cx)).join(" to ");
     sections[1]
         .1

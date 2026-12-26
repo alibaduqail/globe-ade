@@ -449,9 +449,10 @@ impl Chat {
     }
 
     /// Back to the composer from something in it. A tool beside the chat has no
-    /// part in that, and the next words must not go to its shell.
-    fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tools.docked && self.picker.is_none() {
+    /// part in that, and the next words must not go to its shell. Another page covers
+    /// the composer, and the keys are for that one.
+    pub(crate) fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.docked && self.picker.is_none() && matches!(self.page, Page::Chat) {
             self.draft(window, cx).focus_handle(cx).focus(window, cx);
         } else {
             self.focus(window, cx);

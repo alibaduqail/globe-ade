@@ -539,7 +539,7 @@ fn a_question_is_answered_with_the_number_keys_and_the_arrows(cx: &mut TestAppCo
     pass(cx, SETTLED);
     // The second choice of the first question, then two of the next.
     cx.simulate_keystrokes("2 1");
-    cx.simulate_keystrokes("down down down space");
+    cx.simulate_keystrokes("down down down enter");
     assert_eq!(agent.draft(cx), "");
     allow(cx);
     told(&agent, cx, &["r1 allow"]);

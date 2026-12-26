@@ -126,8 +126,8 @@ pub(super) fn names<'a>(files: impl ExactSizeIterator<Item = &'a PathBuf>) -> St
     names.join(", ")
 }
 
-fn note(id: &'static str, text: String, color: ui::Shade) -> Div {
-    div()
+fn note(id: &'static str, text: String, color: ui::Shade) -> Stateful<Div> {
+    ui::said(id, Role::Label, &text)
         .debug_selector(move || id.into())
         .max_w(ui::pt(620.))
         .text_size(ui::pt(13.))
@@ -265,7 +265,7 @@ impl Chat {
     }
 
     /// What will happen to the user's files, for a thread without a prompt.
-    pub(super) fn folder_notes(&self, scratch: bool) -> Vec<Div> {
+    pub(super) fn folder_notes(&self, scratch: bool) -> Vec<Stateful<Div>> {
         let (copy, awaits_commit, project) = self.thread.read(|thread| {
             let copy = thread.record().worktree().is_some() || thread.repository();
             let project = thread.record().project.clone();
@@ -356,12 +356,22 @@ impl Chat {
         Some(parent.read(|thread| thread.record().heading().into_owned()))
     }
 
-    fn ask_to_bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether the bar offers to add the thread's work.
+    pub(crate) fn can_bring(&self) -> bool {
+        let missing = self.folders.outside;
+        matches!(self.folders.step, Step::Idle)
+            && !self.thread.busy()
+            && missing.is_some_and(|missing| missing.files > 0 && !missing.taken_out)
+    }
+
+    pub(crate) fn ask_to_bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(work), Some(target)) = (&self.folders.work, self.thread.read(Thread::target))
         else {
             return;
         };
         let work = work.clone();
+        // From the command bar, the chat can be behind Changes or a tool.
+        self.show_conversation();
         self.folders.asking = Some(cx.spawn_in(window, async move |this, cx| {
             let (work, refused, going_in) = cx
                 .background_spawn(async move {
@@ -596,7 +606,11 @@ impl Chat {
             .border_color(ui::BORDER)
             .text_size(ui::pt(13.));
         // Larger text puts the buttons on a line of their own.
-        let says = |text: String| div().flex_1().min_w(ui::pt(200.)).child(text);
+        let says = |text: String| {
+            // What came of a press, such as "Added 2 files", is read out by itself.
+            let said = ui::said("bring-says", Role::Status, &text);
+            said.flex_1().min_w(ui::pt(200.)).child(text)
+        };
         let close = |label: &'static str| {
             button("bring-close", label)
                 .small()
@@ -782,7 +796,7 @@ impl Chat {
         };
         // A small window has room for the buttons first.
         let most = (window.viewport_size().height * 0.18).min(px(170.));
-        let list = refused.is_none().then(|| going_in.view(most, window));
+        let list = refused.is_none().then(|| going_in.view(most, window, cx));
         let notes = going_in.notes().into_iter().filter(|_| refused.is_none());
         let notes = notes.map(|(id, text, colour)| note(id, text, colour));
         let about = div()
@@ -795,6 +809,10 @@ impl Chat {
             .overflow_y_scroll()
             .child(text.debug_selector(|| "bring-text".into()))
             .children(notes);
+        let title = match refused {
+            Some(_) => "These changes can’t be added yet".to_owned(),
+            None => format!("Add {} to your project?", count(changed)),
+        };
         let empty = message.read(cx).value().trim().is_empty();
         let cancel = if refused.is_some() { "Close" } else { "Cancel" };
         let buttons = div()
@@ -821,12 +839,9 @@ impl Chat {
             .items_stretch()
             .py(px(12.))
             .child(
-                div()
+                ui::said("bring-title", Role::Heading, &title)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(match refused {
-                        Some(_) => "These changes can’t be added yet".to_owned(),
-                        None => format!("Add {} to your project?", count(changed)),
-                    }),
+                    .child(title),
             )
             .child(about)
             .children(list)

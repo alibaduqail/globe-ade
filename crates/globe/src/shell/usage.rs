@@ -390,7 +390,14 @@ impl UsageView {
                 limit.used
             };
             let resets = usage::resets(limit, now, cx);
+            let spoken = match &resets {
+                Some(at) => format!("{}, {used}% used, resets {at}", limit.name),
+                None => format!("{}, {used}% used", limit.name),
+            };
             div()
+                .id(SharedString::from(format!("limit-row-{}", limit.key)))
+                .role(Role::ListItem)
+                .aria_label(spoken)
                 .flex()
                 .items_center()
                 .gap(px(14.))

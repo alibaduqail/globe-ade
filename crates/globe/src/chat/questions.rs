@@ -89,6 +89,18 @@ impl Chat {
         cx.notify();
     }
 
+    /// Whether the choice that the arrows went to is chosen already.
+    fn marked_is_chosen(&self) -> bool {
+        let marked = || {
+            let (_, questions, _) = self.open_questions()?;
+            let question = questions.get(self.at.question)?;
+            let option = question.options.get(self.at.choice?)?;
+            let chosen = self.choices.get(self.at.question)?;
+            Some(chosen.contains(&option.label))
+        };
+        marked().unwrap_or_default()
+    }
+
     /// The question that takes the keys, if one does now.
     fn asks_keys(
         &self,
@@ -115,7 +127,8 @@ impl Chat {
                 return;
             }
             let digit = key.key.parse::<usize>().ok().filter(|n| *n > 0);
-            if digit.is_none() && key.key != "space" {
+            let marks = this.at.choice.is_some() && !this.marked_is_chosen();
+            if digit.is_none() && key.key != "space" && !(key.key == "enter" && marks) {
                 return;
             }
             let Some((request, _, _)) = this.asks_keys(window, cx) else {

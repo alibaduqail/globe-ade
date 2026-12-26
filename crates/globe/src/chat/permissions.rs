@@ -12,7 +12,7 @@ use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
 /// The width of the button without its label.
-pub(super) const SMALL: f32 = 30.;
+const SMALL: f32 = 30.;
 /// Space kept between the menu and the window's edge.
 const MARGIN: Pixels = px(8.);
 const WARNING: u32 = 0xffcc81;

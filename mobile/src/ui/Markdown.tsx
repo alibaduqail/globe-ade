@@ -134,7 +134,7 @@ function Table({ table, names }: { table: Tokens.Table; names?: Names }) {
             {row.map((cell, column) => (
               <Text
                 key={column}
-                selectable
+                selectable={!names}
                 style={[
                   type.body,
                   styles.cell,
@@ -152,6 +152,7 @@ function Table({ table, names }: { table: Tokens.Table; names?: Names }) {
   );
 }
 
+/** A post, which has `names`, is copied from its menu. A long press opens that. */
 function block(token: Token, index: number, names?: Names): ReactNode {
   switch (token.type) {
     case 'space':
@@ -162,7 +163,7 @@ function block(token: Token, index: number, names?: Names): ReactNode {
         <Text
           key={index}
           accessibilityRole="header"
-          selectable
+          selectable={!names}
           style={[type.title, styles.block, { fontSize: token.depth < 3 ? 19 : 17 }]}
         >
           {inline(token.tokens, names)}
@@ -205,7 +206,7 @@ function block(token: Token, index: number, names?: Names): ReactNode {
     }
     case 'html':
       return (
-        <Text key={index} selectable style={[type.code, styles.block]}>
+        <Text key={index} selectable={!names} style={[type.code, styles.block]}>
           {token.raw.trimEnd()}
         </Text>
       );
@@ -214,7 +215,7 @@ function block(token: Token, index: number, names?: Names): ReactNode {
     default: {
       const { tokens, text, raw } = token as Tokens.Generic;
       return (
-        <Text key={index} selectable style={[type.body, styles.block]}>
+        <Text key={index} selectable={!names} style={[type.body, styles.block]}>
           {tokens ? inline(tokens, names) : namesIn(decodeEntities(text ?? raw), names)}
         </Text>
       );

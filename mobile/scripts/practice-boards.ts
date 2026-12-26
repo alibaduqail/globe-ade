@@ -1,6 +1,6 @@
 // The invented message boards of `practice-host.ts`.
 
-import type { Author, Board, Post } from '../src/protocol.ts';
+import type { Author, Board, Post, PostMark } from '../src/protocol.ts';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -11,13 +11,15 @@ const globe: Author = { kind: 'globe', name: 'Globe' };
 const main: Author = { kind: 'main', name: 'Claude Orchestrator', provider: 'claude', model: 'opus' };
 const builder: Author = { kind: 'task', name: 'Claude builder', provider: 'claude', model: 'sonnet' };
 const tester: Author = { kind: 'task', name: 'Codex PR tester', provider: 'codex', model: 'gpt' };
+/** It runs at its maker, and only takes part through the relay. */
+const dot: Author = { kind: 'task', name: 'ChatGPT dot Research', provider: 'chatgpt' };
 /** From a provider that this version of the app has no logo for. */
 const writer: Author = { kind: 'task', name: 'Mistral writer', provider: 'mistral', model: 'large' };
 
-type Kind = Post extends infer P ? (P extends { kind: string } ? Omit<P, 'id' | 'at_ms' | 'by' | 'text' | 'removed' | 'post_id'> : never) : never;
+type Kind = Post extends infer P ? (P extends { kind: string } ? Omit<P, 'id' | 'at_ms' | 'by' | 'text' | 'removed' | 'post_id' | 'details'> : never) : never;
 type Place = { space: string; task?: number };
 /** `ago` is in minutes. */
-type Entry = { by: Author; text: string; ago?: number; post_id?: string; removed?: boolean } & Partial<Kind>;
+type Entry = { by: Author; text: string; ago?: number; post_id?: string; removed?: boolean; details?: Post['details'] } & Partial<Kind>;
 
 const LONG = Array.from(
   { length: 14 },
@@ -38,6 +40,7 @@ export function createBoards(changed: (space: string) => void, posted: (place: P
     posts.set(key(place), [...at(place), post]);
     return post;
   }
+  const quote = ({ id, by, text, removed }: Post) => ({ id, by, text: text.slice(0, 200), removed });
   function say(place: Place, entry: Entry): Post {
     const post = write(place, entry);
     const board = boards.get(place.space)!;
@@ -113,6 +116,12 @@ export function createBoards(changed: (space: string) => void, posted: (place: P
     task('space-1', writer, 'Describe the toggle in the changelog', 'One line in the changelog, for people who use the app.', 88, { state: 'assigned' });
     const which = write(one, { by: main, text: 'Which color should the toggle have when it is on?', ago: 30, kind: 'question', options: ['Violet, as the buttons', 'The bright color of the space', 'Leave it as it is'] });
     write(one, { by: main, text: 'I go on with the tests meanwhile.', ago: 29 });
+    const names = [{ handle: '@codex-pr-tester', name: tester.name }, { handle: `@${NAME}`, name: NAME }];
+    const report = write(one, { by: tester, text: 'I tried **six** spaces. Two have text that is hard to read, see `docs/contrast.md`.', ago: 26, kind: 'state', state: 'ready', details: { task: check.task, to: main.name, pinned: true } });
+    write(one, { by: main, text: 'Look at `tides` again. The contrast has to be at least 4.5.', ago: 24, kind: 'state', state: 'assigned', details: { task: check.task, to: tester.name, seen: [tester.name] } });
+    write(one, { by: user, text: '@codex-pr-tester try the largest text too', ago: 22, details: { names, seen: [main.name, tester.name], reactions: ['👍'], reply: quote(report) } });
+    write(one, { by: dot, text: 'Most apps follow the setting of the system first. Three of them keep the choice for each window.', ago: 20, kind: 'state', state: 'ready', details: { task: old.task, to: main.name } });
+    write(one, { by: main, text: `@${NAME} The numbers for \`tides\` are in. Nothing for you to do yet.`, ago: 18, details: { names, for_you: true } });
     write(one, { by: user, text: 'Never mind this one.', ago: 28, removed: true });
     const board = boards.get('space-1')!;
     for (const { id } of board.tasks) {
@@ -140,13 +149,28 @@ export function createBoards(changed: (space: string) => void, posted: (place: P
     say,
     main,
     /** The user's post, and an answer to it a moment later. */
-    post(place: Place, text: string, post_id: string) {
+    post(place: Place, text: string, post_id: string, reply?: number) {
       const board = boards.get(place.space)!;
       board.paused = false;
       board.mentions = board.mentions.filter((one) => one.task !== place.task);
-      say(place, { by: user, text, post_id });
+      const to = at(place).find((one) => one.id === reply);
+      say(place, { by: user, text, post_id, details: to && { reply: quote(to) } });
       const by = board.tasks.find((one) => one.id === place.task)?.by ?? main;
       setTimeout(() => say(place, { by, text: 'I read it, and I go on with that.' }), 1500);
+    },
+    /** A reaction, a pin, or a post that the user takes back. */
+    mark(space: string, mark: PostMark): boolean {
+      const places = [...posts].filter(([where]) => where.startsWith(`${space}#`));
+      const found = places.flatMap(([where, all]) => all.filter((one) => one.id === mark.post).map((post) => ({ where, post })));
+      for (const { where, post } of found) {
+        const details = (post.details ??= {});
+        if (mark.op === 'remove_post') Object.assign(post, { removed: true, text: '' });
+        else if (mark.op === 'pin_post') details.pinned = mark.on;
+        else details.reactions = [...(details.reactions ?? []).filter((one) => one !== mark.emoji), ...(mark.on ? [mark.emoji] : [])];
+        const task = where.split('#')[1]!;
+        posted({ space, task: task === 'main' ? undefined : Number(task) }, post);
+      }
+      return found.length > 0;
     },
     choose(space: string, question: number, choice: number): boolean {
       const board = boards.get(space)!;

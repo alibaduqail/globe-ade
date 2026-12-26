@@ -92,7 +92,7 @@ export function BoardPost({
             <>
               {lead || taskStep ? (
                 <Text style={styles.step}>
-                  {to && lead ? <Text style={styles.mention}>@{visible(to)} </Text> : null}
+                  {to && lead ? <><Text style={styles.mention}>@{visible(to)}</Text>{' '}</> : null}
                   {lead ? (
                     <Text accessibilityRole="link" onPress={() => openTask(taskId)} style={styles.link}>
                       T{taskId}

@@ -18,6 +18,7 @@ import type {
   Turn,
 } from '../src/protocol.ts';
 import { placeKey } from '../src/boards.ts';
+import type { PostMark } from '../src/protocol.ts';
 import { createBoards } from './practice-boards.ts';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -180,7 +181,7 @@ let paired = false;
 let version = { min: 1, max: 1 };
 let lose = false;
 /** The optional parts the computer has. */
-const FEATURES = ['organize', 'changes', 'board'];
+const FEATURES = ['organize', 'changes', 'board', 'board_actions'];
 let features = FEATURES;
 
 function add(id: string, spaceId: string, title: string, turns: Turn[], extra: Partial<Thread> = {}) {
@@ -377,7 +378,11 @@ function handle(socket: WebSocket, message: Message) {
           return socket.terminate();
         }
         reply({ kind: 'done' });
-        return boards.post({ space, task }, message.text, message.id);
+        return boards.post({ space, task }, message.text, message.id, message.reply);
+      case 'react':
+      case 'pin_post':
+      case 'remove_post':
+        return boards.mark(space, message as unknown as PostMark) ? reply({ kind: 'done' }) : fail('not_found', 'That post is gone.');
       case 'choose':
         return boards.choose(space, message.question, message.choice)
           ? reply({ kind: 'done' })

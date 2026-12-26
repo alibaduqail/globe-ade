@@ -1,7 +1,7 @@
 //! Git operations for a single thread. Run these on a background thread.
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
+    fmt, fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -21,10 +21,10 @@ pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Standing, bring_home, init, installed, standing};
-use worktree::validate;
 pub use worktree::{
     Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate, take_back,
 };
+use worktree::{Place, validate};
 
 // An origin URL can include credentials. Callers only need equality.
 #[derive(PartialEq, Eq, Hash)]
@@ -84,7 +84,38 @@ pub enum Workspace {
     Worktree(Target),
 }
 
+impl From<&Target> for Workspace {
+    fn from(target: &Target) -> Self {
+        Self::Worktree(target.clone())
+    }
+}
+
+impl From<&Workspace> for Workspace {
+    fn from(place: &Workspace) -> Self {
+        place.clone()
+    }
+}
+
 impl Workspace {
+    /// The checkout this is in, proven to be the right one. The project's own is
+    /// whatever is there now.
+    fn place(&self) -> Result<Place, Unusable> {
+        match self {
+            Self::Project(path) => worktree::project_place(path).map_err(Unusable::Other),
+            Self::Worktree(target) => validate(target),
+        }
+    }
+
+    /// The project's own folder also gets what threads add to it and give back. While
+    /// that goes on, nothing else may change what Git has there, because Git would take
+    /// it along or throw it away. A thread's copy is only its own.
+    fn alone(&self) -> Result<Option<fs::File>, String> {
+        match self {
+            Self::Project(path) => worktree::lock_now(path).map(Some),
+            Self::Worktree(_) => Ok(None),
+        }
+    }
+
     pub fn path(&self) -> PathBuf {
         match self {
             Self::Project(path) => path.clone(),

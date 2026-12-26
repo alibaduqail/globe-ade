@@ -1,6 +1,6 @@
 use crate::git::{
-    Area, Change, Changes, Lines, Stop, Target, changes, command::text, create, diff, discard,
-    recheck, stage, unstage,
+    Area, Change, Changes, Lines, Stop, Target, Workspace, changes, command::text, create, diff,
+    discard, recheck, stage, unstage,
 };
 use globe_testing::script;
 use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path};
@@ -80,6 +80,78 @@ fn push(target: &Target, reviewed: &Changes) -> Result<(), String> {
 fn save(root: &Path, message: &str) {
     git(root, &["add", "-A"]);
     git(root, &["commit", "-m", message]);
+}
+
+/// A thread without a copy works where the user and other threads do.
+#[test]
+fn the_project_folder_lists_what_is_not_committed_and_nobodys_commits() {
+    let (_dir, target) = fixture();
+    let source = target.project.parent().expect("the checkout").to_owned();
+    fs::write(source.join("shared"), "mine\n").expect("edit");
+    save(&source, "Mine");
+    fs::write(target.project.join("code"), "edited\n").expect("edit");
+    fs::write(source.join("new"), "new\n").expect("new file");
+    let place = Workspace::Project(target.project.clone());
+    let listed = || changes(&place).expect("status");
+    let find = |path: &str| {
+        let files = listed().files;
+        let file = files.into_iter().find(|file| file.path == Path::new(path));
+        file.expect("a listed change")
+    };
+    let found = listed();
+    assert_eq!((found.commits, found.branch.as_deref()), (0, Some("main")));
+    let areas: Vec<_> = found
+        .files
+        .iter()
+        .map(|file| (file.area, file.kind))
+        .collect();
+    assert_eq!(areas, [(Area::Working, '?'), (Area::Working, 'M')]);
+
+    stage(&place, &[find("project/code")]).expect("stage");
+    let staged = recheck(&place, &found, &[find("project/code")]).expect("the list after that");
+    super::commit(&place, "From Globe", &staged, &Stop::default()).expect("commit");
+    assert_eq!(git(&source, &["log", "-1", "--format=%s"]), "From Globe");
+    let new = diff(&place, &find("new")).expect("preview");
+    assert!(new.patch.expect("text").contains("+new\n"));
+    discard(&place, &new.change).expect("delete");
+    assert!(!source.join("new").exists() && listed().files.is_empty());
+    // The copy of another thread saw none of that.
+    assert_eq!(rows(&target), []);
+
+    // Another thread's work is going in, and a hook of the project takes its time.
+    fs::write(source.join("mine"), "mine\n").expect("new file");
+    let busy = fs::File::open(source.join(".git")).expect("repository");
+    busy.lock().expect("lock");
+    for refused in [
+        stage(&place, &[find("mine")]),
+        discard(&place, &find("mine")),
+        super::commit(&place, "Now", &listed(), &Stop::default()),
+    ] {
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("for another thread right now")
+        );
+    }
+    drop(busy);
+    stage(&place, &[find("mine")]).expect("stage");
+    let commit = || super::commit(&place, "Now", &listed(), &Stop::default());
+    // A commit would become the user's merge, or belong to no branch.
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    fs::write(source.join(".git/MERGE_HEAD"), format!("{head}\n")).expect("merge");
+    assert!(commit().unwrap_err().contains("in the middle of a merge"));
+    fs::remove_file(source.join(".git/MERGE_HEAD")).expect("no merge");
+    git(&source, &["switch", "-q", "--detach"]);
+    assert!(commit().unwrap_err().contains("isn’t on a branch"));
+    git(&source, &["switch", "-q", "main"]);
+    commit().expect("commit");
+
+    // A copy is still never the folder that the user works in.
+    let wrong = Target {
+        root: source,
+        ..target
+    };
+    assert!(changes(&wrong).is_err());
 }
 
 #[test]

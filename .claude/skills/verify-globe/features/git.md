@@ -29,6 +29,10 @@ Keys: ↑ ↓ or J K choose a file, S stages or unstages, Space scrolls, C goes 
 - **Merge…** requires a clean thread and a clean original checkout on the selected base branch. Exercise both fast-forward and divergent histories. A conflict or a hook that refuses should leave the original checkout intact.
 - **Push…** sends the reviewed commit to the thread branch on `origin` after confirmation. Test cancellation and rejection of a non-fast-forward update.
 
+### In the project folder
+
+Import a chat of a Git project, or open one that has a reply and no copy. **Changes** shows after the first prompt and lists what isn't committed in the folder, the user's own edits included. The line below says so. There is no **Merge…** and no **Push…**, and **Discard…** and **Delete…** say that it can be the user's own work.
+
 ## When Git refuses
 
 The reason appears in red above the commit box. It keeps line breaks, opens at its end, and holds at most the last 40 lines. A URL is shown as `(URL hidden)`.

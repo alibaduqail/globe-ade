@@ -1,8 +1,11 @@
 use super::{
-    Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target,
+    Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
     command::{error, git, git_long, lines, run, run_long, tail, text},
     validate,
-    worktree::{Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied, tip},
+    worktree::{
+        Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
+        refuse_unfinished, tip,
+    },
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -471,8 +474,12 @@ fn has_origin(root: &Path) -> Result<bool, String> {
         .any(|name| name == b"origin"))
 }
 
-pub fn changes(target: &Target) -> Result<Changes, String> {
-    let root = &validate(target)?.root;
+/// Lists the changes of a copy, with the commits of its thread. In the project's own
+/// folder nobody can tell whose commits those are, so it has only what isn't
+/// committed.
+pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
+    let place = place.into();
+    let root = &place.place()?.root;
     let Status {
         head,
         branch,
@@ -483,7 +490,9 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
     let (mut commits, mut merged) = (0, false);
     let (mut touched, mut newer) = (Vec::new(), 0);
     // A branch without a commit has none to compare.
-    if !head.is_empty() {
+    if let Workspace::Worktree(target) = &place
+        && !head.is_empty()
+    {
         let (from, has_all) = fork(root, target, &head)?;
         if from != head {
             merged = has_all;
@@ -666,8 +675,13 @@ fn staged_markers(root: &Path, files: &[Change]) -> Result<Vec<(Area, PathBuf)>,
 /// The list after something was done to these files. It looks only at them, so
 /// that a click doesn't wait for a search through all of a large repository.
 /// Nothing on the list is trusted for that: whatever acts on it looks again.
-pub fn recheck(target: &Target, before: &Changes, files: &[Change]) -> Result<Changes, String> {
-    let root = &validate(target)?.root;
+pub fn recheck(
+    place: impl Into<Workspace>,
+    before: &Changes,
+    files: &[Change],
+) -> Result<Changes, String> {
+    let place = place.into();
+    let root = &place.place()?.root;
     // Staged on their own, two of these can now be one rename.
     let pairs = before.files.iter().filter(|file| {
         file.area == Area::Staged && matches!(file.kind, 'A' | 'D' | 'R')
@@ -676,11 +690,11 @@ pub fn recheck(target: &Target, before: &Changes, files: &[Change]) -> Result<Ch
     let paths: HashSet<_> = files.iter().chain(pairs).flat_map(Change::paths).collect();
     let only: Vec<_> = paths.iter().copied().collect();
     if only.is_empty() || only.len() > FEW {
-        return changes(target);
+        return changes(&place);
     }
     let mut now = status(root, &only)?;
     if now.head != before.head || now.branch != before.branch {
-        return changes(target);
+        return changes(&place);
     }
     count(root, &mut now.files, &only)?;
     // Git takes a path to mean everything below it as well.
@@ -783,8 +797,8 @@ fn unchanged(files: &[Change], now: &[Change], what: &str) -> Result<(), String>
 }
 
 /// Shows a change as it is now. Stage or discard the one that comes back.
-pub fn diff(target: &Target, change: &Change) -> Result<Preview, String> {
-    let root = &validate(target)?.root;
+pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, String> {
+    let root = &place.into().place()?.root;
     let mut change = if change.area == Area::Committed {
         // Two commits never change.
         change.clone()
@@ -898,8 +912,10 @@ fn on_paths(root: &Path, command: &[&str], files: &[Change]) -> Result<(), Strin
 }
 
 /// Stages these unstaged changes, if each is still as it was shown.
-pub fn stage(target: &Target, files: &[Change]) -> Result<(), String> {
-    let root = &validate(target)?.root;
+pub fn stage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String> {
+    let place = place.into();
+    let _alone = place.alone()?;
+    let root = &place.place()?.root;
     let now = current(root, files, Area::Working)?;
     unchanged(files, &now, "staging it")?;
     for file in files {
@@ -949,8 +965,10 @@ fn still_marked(file: &Path) -> Result<bool, String> {
 
 /// Takes these staged changes out of the next commit, if each is still as it
 /// was shown. The files stay as they are.
-pub fn unstage(target: &Target, files: &[Change]) -> Result<(), String> {
-    let root = &validate(target)?.root;
+pub fn unstage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String> {
+    let place = place.into();
+    let _alone = place.alone()?;
+    let root = &place.place()?.root;
     let now = current(root, files, Area::Staged)?;
     unchanged(files, &now, "unstaging it")?;
     on_paths(root, &["restore", "--staged"], files)
@@ -958,11 +976,13 @@ pub fn unstage(target: &Target, files: &[Change]) -> Result<(), String> {
 
 /// Throws away an unstaged change for good, if it is still as it was shown. A
 /// new file is deleted, and one that moved goes back.
-pub fn discard(target: &Target, change: &Change) -> Result<(), String> {
+pub fn discard(place: impl Into<Workspace>, change: &Change) -> Result<(), String> {
     if change.area != Area::Working || !matches!(change.kind, 'M' | 'D' | 'T' | 'R' | '?') {
         return Err("Only unstaged edits, deletions and new files can be discarded.".into());
     }
-    let root = &validate(target)?.root;
+    let place = place.into();
+    let _alone = place.alone()?;
+    let root = &place.place()?.root;
     let change = std::slice::from_ref(change);
     let now = current(root, change, Area::Working)?;
     unchanged(change, &now, "discarding it")?;
@@ -993,12 +1013,17 @@ pub fn discard(target: &Target, change: &Change) -> Result<(), String> {
 
 /// Commits what is staged, if that is still what was on screen.
 pub fn commit(
-    target: &Target,
+    place: impl Into<Workspace>,
     message: &str,
     reviewed: &Changes,
     stop: &Stop,
 ) -> Result<(), String> {
-    let root = &validate(target)?.root;
+    let place = place.into();
+    let _alone = place.alone()?;
+    if let Workspace::Project(project) = &place {
+        refuse_unfinished(project)?;
+    }
+    let root = &place.place()?.root;
     if message.trim().is_empty() {
         return Err("Enter a commit message.".into());
     }
@@ -1028,7 +1053,7 @@ pub fn commit(
         return Err("Nothing is staged. Stage a file, then commit.".into());
     }
     if stop.stopped() {
-        return match validate(target)?.head()? == reviewed.head {
+        return match place.place()?.head()? == reviewed.head {
             true => Err("Stopped. Nothing was committed.".into()),
             // Only a hook that runs after the commit was left.
             false => Ok(()),

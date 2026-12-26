@@ -141,7 +141,7 @@ impl Shell {
                     Destination::Open(Tool::GitHub),
                 );
             }
-            if facts.branch.is_some() && !facts.busy && !current.reviewing(cx) {
+            if current.reviewable() && !facts.busy && !current.reviewing(cx) {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }

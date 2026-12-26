@@ -137,7 +137,7 @@ impl Chat {
     /// Opens Changes once the folder is checked, so that a deleted one is said,
     /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ready = |t: &Thread| !t.busy() && t.target().is_some();
+        let ready = |t: &Thread| !t.busy() && t.reviewable();
         if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
             self.picker = None;
             self.hold();
@@ -146,16 +146,16 @@ impl Chat {
     }
 
     pub(super) fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.thread.read(Thread::target) else {
+        let Some(place) = self.thread.read(Thread::workspace) else {
             return;
         };
         let review = match &self.tools.review {
             Some(review) => {
-                review.update(cx, |review, cx| review.reopen(target, window, cx));
+                review.update(cx, |review, cx| review.reopen(place, window, cx));
                 review.clone()
             }
             None => {
-                let review = cx.new(|cx| Review::new(target, window, cx));
+                let review = cx.new(|cx| Review::new(place, window, cx));
                 cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
                     this.back_to_chat(w, cx)
                 })

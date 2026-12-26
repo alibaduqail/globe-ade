@@ -1,7 +1,7 @@
 //! One review belongs to one checkout for its whole lifetime.
 use crate::text_size::{self, TextSize};
 use globe_core::{
-    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target},
+    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
 };
 use gpui::{prelude::*, *};
@@ -25,7 +25,7 @@ pub(crate) struct Quote(pub String);
 impl EventEmitter<Quote> for Review {}
 
 pub(crate) struct Review {
-    target: Target,
+    place: Workspace,
     /// Around the whole page. The list has the focus unless someone types.
     page: FocusHandle,
     focus: FocusHandle,
@@ -108,6 +108,9 @@ enum Row {
 
 struct Snapshot {
     changes: Arc<Changes>,
+    /// The repository around the project, if that is only a folder in it. The list has
+    /// all of it, because a commit takes all that is staged.
+    around: Option<String>,
     /// The selected file, unless the filter leaves none to select.
     index: Option<usize>,
     body: Body,
@@ -126,8 +129,8 @@ enum Body {
 impl Body {
     /// Reads a change, and returns it as it is now with what there is to show.
     /// That is what Stage and Discard may touch.
-    fn read(target: &Target, file: &Change) -> (Option<Change>, Self) {
-        match git::diff(target, file) {
+    fn read(place: &Workspace, file: &Change) -> (Option<Change>, Self) {
+        match git::diff(place, file) {
             Ok(Preview { change, patch }) => {
                 let body = match patch {
                     Ok(text) => Self::Patch(Patch::new(&text)),
@@ -200,27 +203,34 @@ fn matches(file: &Change, words: &[String]) -> bool {
 impl Snapshot {
     /// Reads the list again after a job.
     fn load(
-        target: &Target,
+        place: &Workspace,
         job: &Job,
         worked: bool,
         before: Option<&Changes>,
         follow: &Follow,
     ) -> Result<Self, String> {
         let mut changes = match (job.touches(), before) {
-            (Some(files), Some(before)) => git::recheck(target, before, files)?,
-            _ => git::changes(target)?,
+            (Some(files), Some(before)) => git::recheck(place, before, files)?,
+            _ => git::changes(place)?,
         };
         let index = follow.find(&changes.files, follow.leaves && worked);
         let selected = index.and_then(|index| changes.files.get_mut(index));
         let body = match selected {
             Some(file) => {
-                let (now, body) = Body::read(target, file);
+                let (now, body) = Body::read(place, file);
                 *file = now.unwrap_or_else(|| file.clone());
                 body
             }
             None => Body::Patch(Patch::default()),
         };
+        #[expect(clippy::disallowed_methods, reason = "it runs in the background")]
+        let around = match place {
+            Workspace::Project(path) => git::checkout_root(path).filter(|root| root != path),
+            Workspace::Worktree(_) => None,
+        };
+        let around = around.and_then(|root| Some(root.file_name()?.to_string_lossy().into()));
         Ok(Self {
+            around,
             changes: Arc::new(changes),
             index,
             body,
@@ -292,16 +302,16 @@ impl Job {
         }
     }
 
-    fn apply(&self, target: &Target, stop: &Stop) -> Option<Result<String, String>> {
+    fn apply(&self, place: &Workspace, stop: &Stop) -> Option<Result<String, String>> {
         Some(match self {
             Self::Refresh => return None,
             Self::Stage(files) => {
-                git::stage(target, files).map(|_| format!("Staged {}.", names(files)))
+                git::stage(place, files).map(|_| format!("Staged {}.", names(files)))
             }
             Self::Unstage(files) => {
-                git::unstage(target, files).map(|_| format!("Unstaged {}.", names(files)))
+                git::unstage(place, files).map(|_| format!("Unstaged {}.", names(files)))
             }
-            Self::Discard(file) => git::discard(target, file).map(|_| match file.kind {
+            Self::Discard(file) => git::discard(place, file).map(|_| match file.kind {
                 '?' => format!("Deleted {}.", name(&file.path)),
                 'R' => format!("Moved {} back.", name(&file.path)),
                 _ => format!("Discarded the changes to {}.", name(&file.path)),
@@ -309,30 +319,41 @@ impl Job {
             Self::Commit(message, changes) => {
                 let staged = changes.files.iter().filter(|f| f.area == Area::Staged);
                 let staged = count(staged.count());
-                git::commit(target, message, changes, stop).map(|_| format!("Committed {staged}."))
+                git::commit(place, message, changes, stop).map(|_| format!("Committed {staged}."))
             }
-            Self::Merge(changes) => git::merge(target, changes, None, stop)
-                .map(|_| "Merged into the base branch.".into()),
+            Self::Merge(changes) => {
+                let merged = git::merge(copy(place)?, changes, None, stop);
+                merged.map(|_| "Merged into the base branch.".into())
+            }
             Self::Push(changes) => {
-                git::push(target, changes, stop).map(|_| "Pushed branch to origin.".into())
+                let pushed = git::push(copy(place)?, changes, stop);
+                pushed.map(|_| "Pushed branch to origin.".into())
             }
         })
     }
 
     /// The question to ask first, if there is one. `words` are the filter's.
-    fn confirmation(&self, target: &Target, words: &[String]) -> Option<(&'static str, String)> {
+    fn confirmation(&self, place: &Workspace, words: &[String]) -> Option<(&'static str, String)> {
         Some(match self {
             Self::Discard(file) => {
                 let path = name(&file.path);
+                // In a copy, everything is the thread's.
+                let whose = match copy(place) {
+                    Some(_) => "",
+                    None => " It can be your own work, not the agent’s.",
+                };
                 match (file.kind, &file.from) {
-                    ('?', _) => ("Delete", format!("Delete the new file {path} for good?")),
+                    ('?', _) => (
+                        "Delete",
+                        format!("Delete the new file {path} for good?{whose}"),
+                    ),
                     (_, Some(from)) => {
                         ("Move back", format!("Move {path} back to {}?", name(from)))
                     }
                     ('D', _) => ("Restore", format!("Bring back the deleted file {path}?")),
                     _ => (
                         "Discard",
-                        format!("Discard the unstaged changes to {path} for good?"),
+                        format!("Discard the unstaged changes to {path} for good?{whose}"),
                     ),
                 }
             }
@@ -364,7 +385,7 @@ impl Job {
                     marked(changes, Area::Committed),
                     changes.branch.as_deref()?,
                     &changes.head[..8],
-                    target.tree.base.as_deref()?
+                    copy(place)?.tree.base.as_deref()?
                 ),
             ),
             Self::Push(changes) => {
@@ -384,6 +405,15 @@ impl Job {
     }
 }
 
+/// The thread's copy of the project, if that is what this is about. The project's own
+/// folder also has what the user and other threads did there.
+fn copy(place: &Workspace) -> Option<&Target> {
+    match place {
+        Workspace::Worktree(target) => Some(target),
+        Workspace::Project(_) => None,
+    }
+}
+
 /// What to say about passwords before the commits leave the thread's copy.
 fn secrets(changes: &Changes) -> String {
     let said = crate::chat::secrets_in_commits(changes);
@@ -391,7 +421,7 @@ fn secrets(changes: &Changes) -> String {
 }
 
 impl Review {
-    pub fn new(target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(place: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
@@ -411,7 +441,7 @@ impl Review {
         })
         .detach();
         let mut review = Self {
-            target,
+            place,
             page: cx.focus_handle(),
             focus: cx.focus_handle().tab_stop(true),
             message,
@@ -433,8 +463,8 @@ impl Review {
     }
 
     /// Shows the page again, with the message and the place that were left.
-    pub fn reopen(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        self.target = target;
+    pub fn reopen(&mut self, place: Workspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.place = place;
         self.start(Job::Refresh, window, cx);
     }
 
@@ -539,9 +569,9 @@ impl Review {
         self.lines.reset(0);
         self.revision += 1;
         self.reveal();
-        let target = self.target.clone();
+        let place = self.place.clone();
         self.reading = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { Body::read(&target, &file) });
+            let read = cx.background_spawn(async move { Body::read(&place, &file) });
             let (now, body) = read.await;
             let _ = this.update(cx, |review, cx| {
                 review.reading = None;
@@ -597,7 +627,7 @@ impl Review {
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         self.rest(window, cx);
         self.reading = None;
-        let target = self.target.clone();
+        let place = self.place.clone();
         let follow = self.follow(&job, cx);
         let before = self.snapshot.as_ref().map(|s| s.changes.clone());
         let stop = Stop::default();
@@ -612,10 +642,9 @@ impl Review {
         cx.spawn_in(window, async move |this, cx| {
             let (notice, snapshot, job) = cx
                 .background_spawn(async move {
-                    let notice = job.apply(&target, &stop);
+                    let notice = job.apply(&place, &stop);
                     let worked = matches!(notice, Some(Ok(_)));
-                    let snapshot =
-                        Snapshot::load(&target, &job, worked, before.as_deref(), &follow);
+                    let snapshot = Snapshot::load(&place, &job, worked, before.as_deref(), &follow);
                     (notice, snapshot, job)
                 })
                 .await;
@@ -649,9 +678,10 @@ impl Review {
 
     fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         if let Some(branch) = &snapshot.changes.branch
-            && *branch != self.target.tree.branch
+            && let Workspace::Worktree(target) = &mut self.place
+            && *branch != target.tree.branch
         {
-            self.target.tree.branch.clone_from(branch);
+            target.tree.branch.clone_from(branch);
             cx.emit(Renamed);
         }
         let old = self.snapshot.as_ref();

@@ -1,6 +1,6 @@
 use super::Review;
 use globe_core::{
-    git::{self, Stop, Target},
+    git::{self, Stop, Target, Workspace},
     process::{Leftovers, Limit, capture},
 };
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -39,6 +39,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
+    open_in(cx, |target| target.into())
+}
+
+fn open_in(
+    cx: &mut TestAppContext,
+    place: fn(&Target) -> Workspace,
+) -> (TempDir, Target, &mut VisualTestContext) {
     let dir = tempdir().expect("scratch folder");
     let project = dir.path().join("source");
     let root = dir.path().join("thread");
@@ -64,10 +71,10 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
         root,
         tree,
     };
-    let checkout = target.clone();
+    let place = place(&target);
     cx.update(crate::initialize);
     let (_, view) = cx.add_window_view(move |w, cx| {
-        let review = cx.new(|cx| Review::new(checkout, w, cx));
+        let review = cx.new(|cx| Review::new(place, w, cx));
         Root::new(review, w, cx)
     });
     view.simulate_resize(size(px(440.), px(484.)));
@@ -130,6 +137,27 @@ fn review_stages_commits_then_confirms_push_and_merge(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&original).expect("base"), "old\n");
     click(cx, "git-confirm");
     assert_eq!(fs::read_to_string(&original).expect("merged"), "new\n");
+}
+
+/// An edit there can be the user's own, and so is the branch.
+#[gpui::test]
+fn in_the_project_folder_it_commits_and_leaves_the_branch_to_the_user(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open_in(cx, |target| Workspace::Project(target.project.clone()));
+    let project = &checkout.project;
+    fs::write(project.join("file"), "agent\n").expect("edit");
+    fs::write(project.join("mine"), "by hand\n").expect("new file");
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-merge").is_none() && cx.debug_bounds("git-push").is_none());
+    click(cx, "git-stage");
+    click(cx, "git-commit-message");
+    cx.simulate_input("Only this");
+    click(cx, "git-commit");
+    assert_eq!(git(project, &["log", "-1", "--format=%s"]), "Only this\n");
+    assert_eq!(git(project, &["status", "--porcelain"]), "?? mine\n");
+    click(cx, "git-discard");
+    assert!(project.join("mine").exists(), "it asks first");
+    click(cx, "git-confirm");
+    assert!(!project.join("mine").exists());
 }
 
 #[gpui::test]

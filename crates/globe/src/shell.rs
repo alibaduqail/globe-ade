@@ -36,6 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subscriptions::Subscriptions;
+use usage::UsageView;
 
 actions!(
     globe,
@@ -229,6 +230,7 @@ pub struct Shell {
     page_scroll: ScrollHandle,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    usage: Entity<UsageView>,
     github_account: Entity<github_account::AccountView>,
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
@@ -297,6 +299,7 @@ impl Shell {
             thread_menu: None,
             lifted: None,
             phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx)),
+            usage: cx.new(|cx| UsageView::new(engine.archive(), cx)),
             engine,
             host,
             preferences,
@@ -434,6 +437,7 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
+                    Feed::Limits(provider, limits) => crate::usage::heard(provider, limits, cx),
                     Feed::Host(said) => match serde_json::from_value(said) {
                         Ok(Say::Phone(status)) => {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
@@ -1417,6 +1421,7 @@ mod thread_menu;
 mod threads;
 mod undo;
 mod unread;
+mod usage;
 mod welcome;
 
 #[cfg(test)]

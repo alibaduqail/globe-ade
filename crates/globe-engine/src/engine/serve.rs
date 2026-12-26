@@ -355,15 +355,19 @@ impl Engine {
 
     /// Tells the window something of that process's, if one is linked.
     pub fn tell_window_of_host(&self, value: serde_json::Value) {
-        if let Some(port) = lock(&self.0.served).clone() {
-            port.push(Down::Host(value));
-        }
+        self.tell_linked(|| Down::Host(value));
     }
 
     /// Tells the window of a thread another client started.
     pub(super) fn offer(&self, handle: &ThreadHandle) {
-        if let Some(port) = lock(&self.0.served).clone() {
-            port.push(Down::Created(Sent::of(&handle.record())));
+        self.tell_linked(|| Down::Created(Sent::of(&handle.record())));
+    }
+
+    /// Sends a line to the window that is linked to this engine, if one is.
+    pub(super) fn tell_linked(&self, line: impl FnOnce() -> Down) {
+        let port = lock(&self.0.served).clone();
+        if let Some(port) = port {
+            port.push(line());
         }
     }
 

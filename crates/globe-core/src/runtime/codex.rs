@@ -3,6 +3,7 @@
 
 pub(crate) mod items;
 mod requests;
+mod usage;
 
 use std::cell::Cell;
 use std::io::{self, Error};
@@ -18,11 +19,13 @@ use futures_lite::io::AsyncWriteExt;
 use serde_json::{Value, json};
 
 use super::{
-    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Update, emit,
+    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Update, emit, tell,
 };
 use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
 use items::Items;
 use requests::Requests;
+use usage::Meter;
+pub use usage::limits;
 
 /// What [`Permissions`] mean to Codex.
 struct Rules {
@@ -73,6 +76,7 @@ pub(super) async fn exchange(
     let rules = Rules::new(launch.settings.permissions);
     let thread = server.connect(&launch, &rules, output).await?;
     let mut items = Items::new(launch.next_block);
+    let mut meter = Meter::new(launch.resume.is_some());
     let mut active: Option<Turn> = None;
     let mut serial = 2;
     while let Some(incoming) = server.reader.next(Some(input), exited).await? {
@@ -185,6 +189,22 @@ pub(super) async fn exchange(
                     continue;
                 };
                 let params = &message["params"];
+                match method {
+                    // A backend of the user's own has nothing to do with their plan.
+                    "account/rateLimits/updated" if launch.backend.is_none() => {
+                        let limits = limits(&params["rateLimits"]);
+                        tell(output, Update::Limits(limits)).await?;
+                        continue;
+                    }
+                    "thread/tokenUsage/updated" if params["threadId"] == thread.id.as_str() => {
+                        let used = &params["tokenUsage"];
+                        if let Some(event) = meter.read(used, &thread.model, active.is_some()) {
+                            emit(output, event).await?;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 let current = active
                     .as_mut()
                     .filter(|_| params["threadId"] == thread.id.as_str());
@@ -220,6 +240,9 @@ pub(super) async fn exchange(
                         }
                         active = None;
                         items.clear();
+                        if let Some(spent) = meter.take(&thread.model) {
+                            tell(output, Update::Spent(spent)).await?;
+                        }
                         emit(output, Event::TurnFinished { outcome }).await?;
                     }
                     "serverRequest/resolved" => {

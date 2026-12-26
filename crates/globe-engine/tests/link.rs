@@ -10,8 +10,10 @@ use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
     session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
+    usage::{Limit, Limits, Spent, Tokens},
 };
 use globe_engine::{
+    accounts::Provider,
     archive::Worker,
     engine::{
         Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
@@ -1083,6 +1085,57 @@ fn a_long_word_of_the_host_reaches_the_window() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn a_turn_is_counted_once_and_the_window_hears_of_the_plan() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let tokens = Tokens {
+        input: 5,
+        output: 7,
+        ..Tokens::default()
+    };
+    let limits = Limits(vec![Limit {
+        key: "five_hour".into(),
+        name: "5-hour limit".into(),
+        used: 82,
+        resets: Some(1),
+        model: None,
+    }]);
+    owner.feed([
+        Update::Spent(Spent {
+            model: "opus".into(),
+            tokens,
+        }),
+        Update::Limits(limits.clone()),
+    ]);
+    loop {
+        match window.feed.recv_blocking().unwrap() {
+            Feed::Limits(provider, heard) => {
+                assert_eq!((provider, heard), (Provider::Claude, limits));
+                break;
+            }
+            Feed::Lost => panic!("the link ended"),
+            _ => {}
+        }
+    }
+    // Neither is a change to the thread.
+    same(&copy, &owner);
+    owner.drain_saves();
+    // The window reads what the engine wrote, also once the thread is gone.
+    copy.close();
+    let ledger = window.engine.archive().unwrap().usage();
+    let ledger = ledger.recv_blocking().unwrap().unwrap();
+    let [entry] = &ledger.entries[..] else {
+        panic!("{ledger:?}");
+    };
+    assert_eq!((&*entry.model, entry.tokens), ("opus", tokens));
+    assert_eq!(
+        (&entry.project, &*entry.thread),
+        (&host.project(), owner.id())
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::{
-    CODEX_LEVELS, Catalog, Entry, Group, Model, Provider, State, claude_group, discover, load,
-    recorded, survey,
+    Answer, CODEX_LEVELS, Catalog, Entry, Group, Limits, Model, Provider, State, claude_group,
+    discover, load, recorded, survey,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -137,8 +137,11 @@ fn levels_arrive_after_the_list_and_are_asked_for_once() {
     let run = |answers: String, known: &[Entry]| {
         let mut sent = Vec::new();
         let published = RefCell::new(Vec::new());
-        survey(&mut sent, answers.as_bytes(), known, &|mut groups| {
-            published.borrow_mut().push(groups.remove(0).entries)
+        // These answers end before the one about the plan.
+        let _ = survey(&mut sent, answers.as_bytes(), known, &|answer| {
+            if let Answer::Models(mut groups) = answer {
+                published.borrow_mut().push(groups.remove(0).entries)
+            }
         });
         let asked: Vec<String> = String::from_utf8(sent)
             .unwrap()
@@ -176,8 +179,19 @@ fn levels_arrive_after_the_list_and_are_asked_for_once() {
     assert_eq!(levels(&lists[1]), ["low", "high", "high", ""]);
 }
 
+/// What Codex says of its models and the user's plan, given these replies.
+fn discovered(sent: &mut Vec<u8>, replies: &str) -> (Vec<Group>, Option<Limits>) {
+    let said = RefCell::new((Vec::new(), None));
+    let _ = discover(sent, replies.as_bytes(), &|answer| match answer {
+        Answer::Models(groups) => said.borrow_mut().0 = groups,
+        Answer::Limits(limits) => said.borrow_mut().1 = Some(limits),
+    });
+    said.into_inner()
+}
+
 #[test]
 fn discovery_keeps_custom_backends_and_follows_pages_without_hidden_models() {
+    let limit = |id: &str, used: u8| json!({"limitId":id,"primary":{"usedPercent":used,"windowDurationMins":10080}});
     let replies = [
         json!({"id":1,"result":{}}),
         json!({"id":2,"result":{"config":{"model":"one","model_reasoning_effort":"high"}}}),
@@ -190,11 +204,12 @@ fn discovery_keeps_custom_backends_and_follows_pages_without_hidden_models() {
             {"model":"three","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"}]},
             {"model":"one"}]}}),
         json!({"id":6,"result":{"data":[{"model":"one"}]}}),
+        json!({"id":7,"result":{"rateLimits":limit("codex", 9),"rateLimitsByLimitId":{"codex":limit("codex", 9),"other":limit("other", 20)}}}),
     ]
     .map(|msg| format!("{msg}\n"))
     .concat();
     let mut sent = Vec::new();
-    let groups = discover(&mut sent, replies.as_bytes()).unwrap();
+    let (groups, limits) = discovered(&mut sent, &replies);
     let calls = String::from_utf8(sent)
         .unwrap()
         .lines()
@@ -202,6 +217,9 @@ fn discovery_keeps_custom_backends_and_follows_pages_without_hidden_models() {
         .collect::<Vec<_>>();
     assert_eq!(calls[1]["method"], "initialized");
     assert_eq!(calls[6]["params"]["modelProvider"], "local");
+    assert_eq!(calls[7]["method"], "account/rateLimits/read");
+    let used: Vec<_> = limits.unwrap().0.iter().map(|limit| limit.used).collect();
+    assert_eq!(used, [9, 20]);
 
     let ids = |group: &Group| {
         group
@@ -236,7 +254,8 @@ fn codex_without_a_configured_model_uses_the_one_it_recommends() {
     ]
     .map(|msg| format!("{msg}\n"))
     .concat();
-    let groups = discover(Vec::new(), replies.as_bytes()).unwrap();
+    let (groups, limits) = discovered(&mut Vec::new(), &replies);
+    assert_eq!(limits, None);
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].configured.as_deref(), Some("two"));
 }
@@ -249,7 +268,22 @@ fn installed_clis_list_their_models() {
         let (publish, lists) = async_channel::unbounded();
         load(provider, Vec::new(), &publish).unwrap();
         drop(publish);
-        let lists: Vec<_> = std::iter::from_fn(|| lists.try_recv().ok()).collect();
+        let mut plan = None;
+        let answers = std::iter::from_fn(|| lists.try_recv().ok());
+        let lists: Vec<_> = answers
+            .filter_map(|answer| match answer {
+                Answer::Models(groups) => Some(groups),
+                Answer::Limits(limits) => {
+                    plan = Some(limits);
+                    None
+                }
+            })
+            .collect();
+        println!(
+            "{}: {:?}",
+            provider.name(),
+            plan.expect("an answer about the plan")
+        );
         for group in lists.last().unwrap() {
             println!(
                 "{}: {} models in {} lists after {:.1?}, set to {:?}",

@@ -153,6 +153,21 @@ fn a_new_model_list_redraws_only_where_models_are_named(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn what_is_left_of_a_plan_redraws_only_where_it_shows(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx);
+    let hear = |cx: &mut VisualTestContext, used| {
+        cx.update(|_, cx| crate::usage::tests::hear(used, cx));
+        cx.run_until_parked();
+    };
+    let sidebar = count(Part::Sidebar, || {
+        assert!(count(Part::Window, || hear(cx, 80)) > 0);
+        // Most replies say the same again.
+        assert_eq!(count(Part::Window, || hear(cx, 80)), 0);
+    });
+    assert_eq!(sidebar, 0);
+}
+
+#[gpui::test]
 fn a_streamed_reply_leaves_the_sidebar_alone(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     let chat = shell.read_with(cx, |s, _| s.spaces[0].threads[0].clone());

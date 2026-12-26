@@ -4,7 +4,7 @@ use crate::{
     accounts::Provider,
     models::{Catalog, Model},
 };
-use globe_core::session::ItemContent;
+use globe_core::{session::ItemContent, usage::Context};
 
 impl Thread {
     /// The saved choice, which may leave the model to the provider. See [`Self::model`].
@@ -89,6 +89,17 @@ impl Thread {
         self.clear_error();
         self.save();
         self.changed();
+    }
+
+    /// How full the session is that the next prompt goes to. A session that is new
+    /// to the provider holds nothing yet.
+    pub fn context(&self) -> Option<&Context> {
+        let last = self.record.sources.values().next_back()?;
+        let goes_on = last.session.is_some() && last.model.same_provider(self.choice());
+        self.record
+            .session
+            .context()
+            .filter(|_| goes_on && !self.lost)
     }
 
     /// Forgets the provider session of the turn at `index`, if it is still the last one.

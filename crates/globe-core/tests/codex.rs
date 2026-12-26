@@ -162,6 +162,7 @@ fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl F
         let event = match update {
             Update::Error(error) => panic!("{error}"),
             Update::Event(event) => event,
+            Update::Spent(_) | Update::Limits(_) => continue,
         };
         let exited = matches!(event, Event::ProcessExited { code: Some(0) });
         on_event(&event);
@@ -557,7 +558,7 @@ fn a_prompt_runs_only_under_the_permissions_chosen_for_it() {
                 Update::Event(Event::TurnFinished { outcome }) => {
                     finished = outcome == Outcome::Completed
                 }
-                Update::Event(_) => {}
+                _ => {}
             }
         }
         let lines = received(dir.path());
@@ -607,4 +608,46 @@ echo '{"id":1,"error":{"code":-32600,"message":"no rollout found"}}'
         lost |= matches!(update, Update::Event(Event::ResumeFailed));
     }
     assert!(lost);
+}
+
+#[test]
+fn a_turn_says_what_it_used_and_a_plan_says_what_is_left() {
+    let count = |input: u64, output: u64| json!({"inputTokens":input,"cachedInputTokens":0,"outputTokens":output,"reasoningOutputTokens":0,"totalTokens":input+output});
+    let used = |thread: &str, turn: &str| {
+        let used = json!({"total":count(90, 10),"last":count(90, 10),"modelContextWindow":400});
+        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":turn,"tokenUsage":used}})
+    };
+    let limits = json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+        "limitId":"codex","primary":{"usedPercent":9,"windowDurationMins":10080,"resetsAt":5}
+    }}});
+    let done = json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}});
+    let lines = [&used("other", "x"), &used("thread", "t"), &limits, &done];
+    let body: String = lines.map(|line| format!("echo '{line}'\n")).concat();
+
+    let dir = tempdir().expect("project");
+    let (_runtime, updates) = start(dir.path(), &Session::new(), "test", &body);
+    let (mut session, mut told) = (Session::new(), Vec::new());
+    while let Ok(update) = updates.recv_blocking() {
+        match update {
+            Update::Error(error) => panic!("{error}"),
+            Update::Event(event) => {
+                if matches!(event, Event::TurnFinished { .. }) {
+                    told.push("finished".to_owned());
+                }
+                session.apply(event);
+            }
+            Update::Spent(spent) => {
+                let tokens = spent.tokens;
+                told.push(format!(
+                    "{} {} {}",
+                    spent.model, tokens.input, tokens.output
+                ));
+            }
+            // This test's backend is one of the user's own.
+            Update::Limits(limits) => panic!("{limits:?}"),
+        }
+    }
+    // Before the end of the turn, so that quitting right after it loses nothing.
+    assert_eq!(told, ["test 90 10", "finished"]);
+    assert_eq!(session.context().and_then(|c| c.percent()), Some(25));
 }

@@ -96,6 +96,7 @@ pub(crate) const IMPORT: Glyph =
 pub(crate) const ACCOUNTS: Glyph = line!(
     "M8 2.3a2.9 2.9 0 1 1 0 5.8a2.9 2.9 0 0 1 0-5.8zM2.6 13.7c.4-2.3 2.5-3.5 5.4-3.5s5 1.2 5.4 3.5"
 );
+pub(crate) const USAGE: Glyph = line!("M2.6 13.6h10.8M4.4 11V7.6M8 11V2.6M11.6 11V5.4");
 pub(crate) const PHONE: Glyph = line!(
     "M6 1.7h4a1.8 1.8 0 0 1 1.8 1.8v9a1.8 1.8 0 0 1-1.8 1.8H6a1.8 1.8 0 0 1-1.8-1.8v-9A1.8 1.8 0 0 1 6 1.7zM7.2 11.9h1.6"
 );

@@ -3,7 +3,7 @@
 //! [`Session::apply`] is the only way state changes, and it numbers every
 //! event. Everything else is a read.
 
-use crate::{claude, runtime::codex};
+use crate::{claude, runtime::codex, usage::Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -198,6 +198,14 @@ pub enum Event {
     Retrying(Retry),
     /// Nothing the user stopped runs any more, and no turn was open to finish.
     Stopped,
+    /// How much of its context the main agent fills. Without a `window`, the size
+    /// is what it was for this model.
+    ContextUsed {
+        model: String,
+        used: u64,
+        #[serde(default)]
+        window: Option<u64>,
+    },
     Unrecognized {
         kind: String,
     },
@@ -705,6 +713,8 @@ pub struct Session {
     /// The pictures of a prompt whose own event has not come yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attached: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<Context>,
     diagnostics: Diagnostics,
 }
 
@@ -840,6 +850,18 @@ impl Session {
                 true => self.turns.turn_mut(self.turns.first_open).reason = Some(reason),
                 false => self.diagnostics.unmatched += 1,
             },
+            Event::ContextUsed {
+                model,
+                used,
+                window,
+            } => {
+                let known = self.context.take().filter(|known| known.model == model);
+                self.context = Some(Context {
+                    model,
+                    used,
+                    window: window.or(known.and_then(|known| known.window)),
+                });
+            }
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
         }
         seq
@@ -926,6 +948,11 @@ impl Session {
     /// Why the running reply waits. It ends with the next thing the agent says.
     pub fn retry(&self) -> Option<&Retry> {
         self.retry.as_ref()
+    }
+
+    /// How full the session was at its last request, if the agent has said.
+    pub fn context(&self) -> Option<&Context> {
+        self.context.as_ref()
     }
 
     /// The first turn with a call that still runs in the background. It can

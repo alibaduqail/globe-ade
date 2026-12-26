@@ -277,7 +277,19 @@ impl Chat {
             .children(self.handoff_bar(cx))
             .children(self.again_bar(cx))
             .child(self.composer(window, cx));
-        body = body.children(self.checkout_line(cx));
+        let (place, marks) = (self.checkout_line(cx), self.usage_marks(cx));
+        if place.is_some() || marks.is_some() {
+            let place = place.unwrap_or_else(div).flex_1().min_w_0();
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(place)
+                    .children(marks),
+            );
+        }
         div()
             .size_full()
             .flex()

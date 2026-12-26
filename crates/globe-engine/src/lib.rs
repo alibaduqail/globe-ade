@@ -13,3 +13,4 @@ mod roster;
 pub mod saved_file;
 mod store;
 pub mod thread;
+pub mod usage;

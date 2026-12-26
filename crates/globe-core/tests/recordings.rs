@@ -6,7 +6,8 @@ mod common;
 use common::{Line, recording, recording_names, records, replay, transcript};
 use globe_core::claude::{self, Decoder};
 use globe_core::session::{
-    Command, Decision, Diagnostics, Event, ItemContent, Session, ToolCall, ToolCallId, ToolInput,
+    Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session, ToolCall, ToolCallId,
+    ToolInput,
 };
 use serde_json::{Value, json};
 
@@ -76,7 +77,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 33, "the README lists 33 recorded sessions");
+    assert_eq!(names.len(), 34, "the README lists 34 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -241,10 +242,7 @@ fn a_tool_result_made_of_parts_still_reaches_its_tool_call() {
 fn a_json_line_of_an_unknown_type_decodes_to_unrecognized_and_nothing_else() {
     let lines = [
         (r#"{"type": "brand_new", "x": 1}"#, "brand_new"),
-        (
-            r#"{"type": "system", "subtype": "compact_boundary"}"#,
-            "compact_boundary",
-        ),
+        (r#"{"type": "system", "subtype": "sung"}"#, "sung"),
         (
             r#"{"type": "stream_event", "api_message_id": "m", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "citations_delta"}}}"#,
             "citations_delta",
@@ -407,5 +405,120 @@ fn a_call_that_was_kept_from_running_is_told_from_one_that_ran() {
             })
             .collect();
         assert_eq!(marked, [(declined, refused)], "{name}");
+    }
+}
+
+/// The lines of the CLI that answer what [`claude::plan_limits`] asks.
+fn plan_answers() -> String {
+    let answers = records("plan-usage").into_iter();
+    let answers =
+        answers.filter(|line| line.dir == "out" && line.msg["type"] == "control_response");
+    answers.map(|line| format!("{}\n", line.msg)).collect()
+}
+
+#[test]
+fn the_plan_is_read_without_a_prompt() {
+    let mut sent = Vec::new();
+    let limits = claude::plan_limits(&mut sent, plan_answers().as_bytes()).unwrap();
+    let asked = records("plan-usage").into_iter().filter(|r| r.dir == "in");
+    let asked: Vec<Value> = asked.map(|r| r.msg).collect();
+    assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), asked[1]);
+
+    let new_year = Some(1_893_456_000);
+    let told: Vec<_> = limits
+        .0
+        .iter()
+        .map(|l| (&*l.name, l.used, l.resets))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("5-hour limit", 12, new_year),
+            ("Weekly limit", 32, new_year),
+            ("Weekly limit for Fable", 52, new_year),
+        ]
+    );
+}
+
+#[test]
+fn an_account_without_a_plan_and_an_older_cli_have_no_limits() {
+    let answer = |response: Value| {
+        let line = json!({"type":"control_response","response":response});
+        claude::plan_limits(Vec::new(), format!("{line}\n").as_bytes()).unwrap()
+    };
+    let known = json!({"subtype":"success","request_id":"usage","response":{"rate_limits":null}});
+    assert!(answer(known).0.is_empty());
+    let unknown = json!({"subtype":"error","request_id":"usage","error":"Unsupported"});
+    assert!(answer(unknown).0.is_empty());
+}
+
+#[test]
+fn a_session_knows_how_full_it_is_and_how_much_fits() {
+    // The second turn's request holds the first one, and its answer.
+    let replay = replay(recording("two-turns"));
+    let context = replay.session.context().unwrap();
+    assert_eq!(context.model, "claude-haiku-5-5");
+    assert_eq!((context.used, context.window), (19_344, Some(1_000_000)));
+
+    // A subagent fills a context of its own.
+    let subagent = common::replay(recording("subagent")).session;
+    assert_eq!(subagent.context().unwrap().used, 15);
+}
+
+#[test]
+fn a_size_is_kept_for_its_model_only() {
+    let mut session = Session::new();
+    let mut fills = |model: &str, used, window| {
+        let model = model.to_owned();
+        session.apply(Event::ContextUsed {
+            model,
+            used,
+            window,
+        });
+        session.context().unwrap().percent()
+    };
+    assert_eq!(fills("small", 50, None), None);
+    assert_eq!(fills("small", 50, Some(100)), Some(50));
+    assert_eq!(fills("small", 60, None), Some(60));
+    assert_eq!(fills("large", 60, None), None);
+}
+
+#[test]
+fn a_summary_empties_the_context() {
+    let mut decoder = Decoder::new();
+    let mut decode = |line: Value| decoder.decode(claude::parse(&line.to_string()).unwrap());
+    let start =
+        json!({"type":"message_start","message":{"model":"m","usage":{"input_tokens":900}}});
+    decode(json!({"type":"stream_event","api_message_id":"a","event":start}));
+    let boundary =
+        json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":40}});
+    let filled = Event::ContextUsed {
+        model: "m".into(),
+        used: 40,
+        window: None,
+    };
+    assert_eq!(decode(boundary), [filled]);
+    // The end of the turn must not bring the old size back.
+    let result =
+        json!({"type":"result","model_usage_since_last_result":{"m":{"contextWindow":100}}});
+    assert_eq!(decode(result).len(), 1);
+}
+
+/// Counts that make no sense must not cost a turn its end, or a line its meaning.
+#[test]
+fn a_count_in_an_unknown_shape_only_goes_uncounted() {
+    let decode = |line: Value| Decoder::new().decode(claude::parse(&line.to_string()).unwrap());
+    let result = json!({"type":"result","is_error":false,"model_usage_since_last_result":[1]});
+    let finished = Event::TurnFinished {
+        outcome: Outcome::Completed,
+    };
+    assert_eq!(decode(result), [finished]);
+    for line in [
+        json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":7}}),
+        json!({"type":"rate_limit_event"}),
+        json!({"type":"stream_event","api_message_id":"m","event":{"type":"message_start","message":{"usage":-1}}}),
+        json!({"type":"stream_event","api_message_id":"m","event":{"type":"message_delta","usage":"none"}}),
+    ] {
+        assert_eq!(decode(line.clone()), [], "{line}");
     }
 }

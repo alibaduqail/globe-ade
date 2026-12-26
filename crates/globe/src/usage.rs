@@ -1,0 +1,201 @@
+//! What the window knows about the user's plans, and how it writes counts and
+//! times. The providers say both. See `globe_core::usage`.
+use crate::{accounts::Provider, ui};
+use globe_core::usage::{Limit, Limits};
+use gpui::{prelude::*, *};
+use jiff::{Timestamp, tz::TimeZone};
+use std::collections::HashMap;
+
+/// From here on a limit is worth a word beside the message.
+pub(crate) const NEAR: u8 = 75;
+/// From here on it is likely to stop the work.
+const CLOSE: u8 = 90;
+
+/// The limits of the user's plans, as last heard.
+pub(crate) struct Plans {
+    known: HashMap<Provider, Limits>,
+    /// Where the user is. Finding out reads a file, so it comes with the limits.
+    zone: TimeZone,
+}
+
+impl Global for Plans {}
+
+/// Takes in what a provider said, which can leave out the limits that are as
+/// they were.
+pub(crate) fn heard(provider: Provider, limits: Limits, cx: &mut App) {
+    let zone = cx.background_spawn(async { TimeZone::system() });
+    cx.spawn(async move |cx| {
+        let zone = zone.await;
+        cx.update(|cx| {
+            let (mut known, same_zone) = match cx.try_global::<Plans>() {
+                Some(plans) => (plans.known.clone(), plans.zone == zone),
+                None => (HashMap::new(), false),
+            };
+            let before = known.get(&provider).cloned();
+            known.entry(provider).or_default().merge(limits);
+            // Most replies change nothing, and then nothing has to be drawn.
+            if before.as_ref() != known.get(&provider) || !same_zone {
+                cx.set_global(Plans { known, zone });
+            }
+        });
+    })
+    .detach();
+}
+
+pub(crate) fn now() -> Timestamp {
+    Timestamp::now()
+}
+
+/// What the provider said about the user's plan. `None` until it has.
+pub(crate) fn plan(provider: Provider, cx: &App) -> Option<&[Limit]> {
+    let plans = cx.try_global::<Plans>()?;
+    Some(&plans.known.get(&provider)?.0)
+}
+
+/// The limit that a prompt to this model runs into first, if one is near.
+pub(crate) fn pressing<'a>(limits: &'a [Limit], model: &str, now: Timestamp) -> Option<&'a Limit> {
+    let near = limits
+        .iter()
+        .filter(|limit| limit.used >= NEAR && !limit.over(now.as_second()) && limit.covers(model));
+    near.max_by_key(|limit| limit.used)
+}
+
+/// When a limit starts again, in the user's own time.
+pub(crate) fn resets(limit: &Limit, now: Timestamp, cx: &App) -> Option<String> {
+    let zone = cx.try_global::<Plans>().map(|plans| plans.zone.clone());
+    let zone = zone.unwrap_or(TimeZone::UTC);
+    let at = Timestamp::from_second(limit.resets?).ok()?;
+    (at > now).then(|| moment(at, now, zone))
+}
+
+/// As someone would say it today: "3:40 PM", "Thursday, 8:00 AM" or "January 5".
+fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
+    let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone));
+    let days = now
+        .date()
+        .until(at.date())
+        .map_or(0, |span| span.get_days());
+    let format = match days {
+        0 => "%-I:%M %p",
+        // A week from now has the name of today.
+        1..7 => "%A, %-I:%M %p",
+        _ => "%B %-d",
+    };
+    at.strftime(format).to_string()
+}
+
+/// "950", "12.9K", "340K" or "4.2M".
+pub(crate) fn short(count: u64) -> String {
+    let (value, unit) = match count {
+        // Rounded up, these would be 1000K and 1000M.
+        999_950_000.. => (count as f64 / 1e9, "B"),
+        999_950.. => (count as f64 / 1e6, "M"),
+        1000.. => (count as f64 / 1e3, "K"),
+        _ => return count.to_string(),
+    };
+    let text = match value < 99.95 {
+        true => format!("{value:.1}"),
+        false => format!("{value:.0}"),
+    };
+    format!("{}{unit}", text.trim_end_matches(".0"))
+}
+
+/// A bar that fills up, and changes its colour as it gets close to the end.
+pub(crate) fn meter(used: u8, near: u8) -> Div {
+    let colour = match used {
+        used if used >= CLOSE.max(near) => ui::DANGER,
+        used if used >= near => ui::WARNING,
+        _ => ui::MUTED,
+    };
+    let filled = f32::from(used.min(100)) / 100.;
+    div()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(Rgba::from(colour).opacity(0.24))
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .w(relative(filled))
+                // Something is used, so something has to show.
+                .when(used > 0, |fill| fill.min_w(px(2.)))
+                .bg(colour),
+        )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{heard, moment, pressing, short};
+    use crate::accounts::Provider;
+    use globe_core::usage::{Limit, Limits};
+    use gpui::App;
+    use jiff::{Timestamp, tz::TimeZone};
+
+    /// Claude says how much of the weekly limit is used, which starts again in 2100.
+    pub(crate) fn hear(used: u8, cx: &mut App) {
+        let limit = Limit {
+            key: "seven_day".into(),
+            name: "Weekly limit".into(),
+            used,
+            resets: Some(4_102_444_800),
+            model: None,
+        };
+        heard(Provider::Claude, Limits(vec![limit]), cx);
+    }
+
+    #[test]
+    fn a_count_is_short_and_never_a_thousand_of_a_unit() {
+        for (count, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1K"),
+            (12_940, "12.9K"),
+            (99_960, "100K"),
+            (340_400, "340K"),
+            (999_949, "1000K"),
+            (999_950, "1M"),
+            (4_249_000, "4.2M"),
+            (999_950_000, "1B"),
+        ] {
+            assert_eq!(short(count), text, "{count}");
+        }
+    }
+
+    #[test]
+    fn a_time_is_named_as_from_today() {
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
+        let now = at("2026-12-25T23:30:00Z");
+        for (then, text) in [
+            ("2026-12-25T23:45:00Z", "11:45 PM"),
+            ("2026-12-26T07:20:00Z", "Saturday, 7:20 AM"),
+            ("2026-12-31T13:00:00Z", "Thursday, 1:00 PM"),
+            ("2027-01-01T13:00:00Z", "January 1"),
+        ] {
+            assert_eq!(moment(at(then), now, TimeZone::UTC), text, "{then}");
+        }
+        // The same moment is still today further west.
+        let west = TimeZone::fixed(jiff::tz::offset(-8));
+        assert_eq!(moment(at("2026-12-26T07:20:00Z"), now, west), "11:20 PM");
+    }
+
+    #[test]
+    fn only_a_limit_that_would_stop_this_model_presses() {
+        let limit = |key: &str, used, resets, model: Option<&str>| Limit {
+            key: key.into(),
+            name: key.into(),
+            used,
+            resets,
+            model: model.map(str::to_owned),
+        };
+        let now = Timestamp::from_second(100).unwrap();
+        let limits = [
+            limit("low", 74, None, None),
+            limit("near", 80, Some(200), None),
+            limit("started again", 99, Some(100), None),
+            limit("another model", 95, None, Some("Fable")),
+        ];
+        let pressing = |model: &str| pressing(&limits, model, now).map(|limit| &*limit.key);
+        assert_eq!(pressing("claude-opus-5-6"), Some("near"));
+        assert_eq!(pressing("claude-fable-5-2"), Some("another model"));
+    }
+}

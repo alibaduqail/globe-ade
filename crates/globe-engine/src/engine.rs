@@ -21,6 +21,7 @@ pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch}
 pub use window::{Greeted, greet};
 
 use crate::{
+    accounts::Provider,
     archive::{Archive, Worker},
     history::Record,
     models::{Catalog, Model},
@@ -36,6 +37,7 @@ use globe_core::{
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
+    usage::Limits,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -99,6 +101,9 @@ pub enum Feed {
     Lost,
     /// Something from the process that holds the engine.
     Host(serde_json::Value),
+    /// An agent said how much of the user's plan with this provider is used. It
+    /// can leave out the limits that did not change.
+    Limits(Provider, Limits),
 }
 
 /// What the desktop has to do on screen about its own thread.
@@ -856,6 +861,12 @@ impl ThreadHandle {
                 }
                 Effect::Record(reply) => {
                     self.wait_for(Reply::Record(reply));
+                    continue;
+                }
+                Effect::Limits(provider, limits) => {
+                    self.engine
+                        .tell_linked(|| link::Down::Limits(provider, limits.clone()));
+                    self.engine.tell_desk(Feed::Limits(provider, limits));
                     continue;
                 }
             };

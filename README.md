@@ -167,6 +167,12 @@ The button under the composer names the model and how hard it works. Click it to
 
 You can switch between Claude Code and Codex in a thread. The new agent starts without the earlier messages. **Insert last exchange** puts the last one into your draft, and nothing goes out until you send it.
 
+### See how much is used
+
+- **Context** under the composer says how full the thread is. An agent shortens a long conversation by itself, and can lose details then. A new thread starts empty.
+- **A limit of your plan** shows beside it once 75% is used, with the time it starts again when you point at it.
+- **Settings → Usage** has every limit that Claude Code and Codex report, and the tokens your threads used by day, model and project. Globe counts from the first reply after you install this version, and what other apps use isn't in it. The counts stay when a thread goes.
+
 ### Read a reply
 
 - Steps such as commands and edits fold into one line. Click it to see them, and click a step for its input and output.

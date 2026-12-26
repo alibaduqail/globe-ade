@@ -1301,8 +1301,8 @@ impl Shell {
         work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         ui::enter(match self.welcome {
-            Some(_) => welcome::THEME,
-            None => self.spaces[self.active].project.theme,
+            Some(_) if !self.makes_another() => welcome::THEME,
+            _ => self.spaces[self.active].project.theme,
         });
         let viewport = content_size(window);
         let width = self.sidebar_size(window).width;

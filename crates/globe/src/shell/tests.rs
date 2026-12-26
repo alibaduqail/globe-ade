@@ -1188,6 +1188,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("welcome-card").unwrap().right() <= px(720.));
+    assert!(cx.debug_bounds("welcome-brand").is_some());
     click(cx, "import-row-0");
     click(cx, "welcome-back");
     click(cx, "welcome-next");

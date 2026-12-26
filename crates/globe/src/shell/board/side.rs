@@ -169,7 +169,9 @@ impl Shell {
         if all.is_empty() {
             let words = match board.state() {
                 None => "Reading the board…",
-                Some(_) => "No tasks yet. When main gives work to an agent, it shows up here.",
+                Some(_) => {
+                    "No tasks yet. When the main agent gives work to another one, it shows up here."
+                }
             };
             return div()
                 .debug_selector(|| "side-empty".into())

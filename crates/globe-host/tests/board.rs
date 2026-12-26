@@ -1724,8 +1724,16 @@ fn an_alert_waits_for_the_relay_and_for_a_new_host() {
     until("the alert to be over", || window.alerted(&fixture) == 1);
     post("@sam After.");
     window.until("the mention", |state| state.mentions().count() == 1);
-    window.until("the turn", |state| state.running.contains(&Who::Main));
     main.end("Bye.");
+    // What the user said meanwhile begins another turn.
+    let next = fixture.turn("main");
+    window.until("the next turn", |state| {
+        let mut posts = state.posts.values();
+        posts.any(|post| {
+            post.fact.says() == Some("I saw it.") && post.marks.seen.contains(&Who::Main)
+        })
+    });
+    next.end("Good.");
     window.until("rest", |state| state.running.is_empty());
     window.engine.leave(Left::End { now: true });
     fixture.ended();

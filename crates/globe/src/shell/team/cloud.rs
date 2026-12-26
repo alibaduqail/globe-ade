@@ -7,6 +7,8 @@ use crate::{logo, press::Fixed, ui};
 use globe_engine::board::{CloudAsk, CloudSeat, CloudStatus, Maker};
 use gpui::{ClipboardItem, Div, Focusable, SharedString, div, prelude::*, px};
 
+const DOT_INSTRUCTIONS: &str = "When Globe has a task for you, start on it without asking me first. Post what you find, and report back when you finish.";
+
 pub(super) struct Row {
     seat: CloudSeat,
     name: Entity<InputState>,
@@ -288,6 +290,20 @@ impl TeamEditor {
         } else {
             "Waiting to connect"
         }));
+        if maker == Maker::Chatgpt && status.linked {
+            card = card
+                .child(detail("Tell your dot what to do when a task arrives."))
+                .child(detail(DOT_INSTRUCTIONS))
+                .child(
+                    div()
+                        .flex()
+                        .child(control("prompt", "Copy instructions").on_click(|_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                DOT_INSTRUCTIONS.into(),
+                            ));
+                        })),
+                );
+        }
         if maker == Maker::Grok {
             let routine = id.clone();
             let show = control(

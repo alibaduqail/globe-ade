@@ -229,11 +229,18 @@ fn story(script: &mut Script) -> Scene {
     );
     script.add(
         two,
+        within(health, "I can read the database from the health endpoint. I added a test for a locked database and committed it as `19b823f`."),
+    );
+    script.add(
+        two,
         within(health, "@main Should a locked database answer `503`?"),
     );
     script.add(
         By::Main,
-        within(health, "Only when a read takes longer than 1 second."),
+        within(
+            health,
+            "Claude Tester, I’d return `503` only when a read takes longer than 1 second.",
+        ),
     );
     script.add(
         one,

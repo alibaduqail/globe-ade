@@ -429,12 +429,13 @@ impl TeamEditor {
             })
             .child(div().flex().gap(px(8.)).child(model).child(permissions))
             .when(full, |card| {
-                card.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(ui::WARNING)
-                        .child("Never asks you. It may merge and push."),
-                )
+                card.child(div().text_size(px(12.)).text_color(ui::WARNING).child(
+                    if row.is_none() {
+                        "Never asks you. It may merge and push."
+                    } else {
+                        "It may push its own branch and open a pull request when the task says so."
+                    },
+                ))
             })
     }
 

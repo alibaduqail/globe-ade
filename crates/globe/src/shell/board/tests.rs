@@ -142,6 +142,21 @@ fn a_mention_seen_in_the_channel_is_also_seen_in_its_thread(cx: &mut TestAppCont
     assert_eq!(see(Place::Task(TaskId(task))), None);
     assert!(here < there && there < last);
     assert_eq!(needs(&shell, cx, 0), []);
+    script.add(
+        By::Task(TaskId(task)),
+        Fact::Posted {
+            task: Some(TaskId(task)),
+            text: "@sam another in the task".into(),
+            needs_user: true,
+            reply: None,
+        },
+    );
+    hear(&shell, cx, script.news());
+    assert_eq!(needs(&shell, cx, 0).len(), 1);
+    let mut see = |place| board.update(cx, |board, cx| board.see(place, cx));
+    assert!(see(Place::Task(TaskId(task))).is_some());
+    assert_eq!(see(Place::Main), None);
+    assert!(needs(&shell, cx, 0).is_empty());
 }
 
 #[gpui::test]
@@ -198,6 +213,58 @@ fn open_talk(cx: &mut TestAppContext) -> (Entity<Shell>, Script, &mut VisualTest
     hear(&shell, cx, [script.board()]);
     click(cx, "talk");
     (shell, script, cx)
+}
+
+#[gpui::test]
+fn a_quiet_task_update_and_drop_reason_show_in_main_chat(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let task = TaskId(script.assign("builder", "Health check"));
+    script.start(task.0, "builder-chat");
+    let note = script.add(
+        By::Globe,
+        Fact::Ended {
+            who: Agent::Task(task),
+            how: End::Failed,
+            why: String::new(),
+        },
+    );
+    let update = script.add(
+        By::Task(task),
+        Fact::Posted {
+            task: Some(task),
+            text: "I checked the database.".into(),
+            needs_user: false,
+            reply: None,
+        },
+    );
+    let reason = script.add(
+        By::Main,
+        Fact::Moved {
+            task,
+            to: TaskState::Dropped,
+            text: "The fix landed elsewhere.".into(),
+            needs_user: false,
+        },
+    );
+    hear(&shell, cx, script.news());
+    let board = board(&shell, cx, 1);
+    board.read_with(cx, |board, _| {
+        let rows = |place| super::rows::rows(board, place, &jiff::tz::TimeZone::UTC);
+        for place in [Place::Main, Place::Task(task)] {
+            let rows = rows(place);
+            for seq in [update, reason] {
+                assert!(
+                    rows.iter()
+                        .any(|row| matches!(row, Row::Post(line) if line.seq == seq))
+                );
+            }
+            let has_note = rows
+                .iter()
+                .any(|row| matches!(row, Row::Note { seq, .. } if *seq == note));
+            assert_eq!(has_note, place == Place::Task(task));
+        }
+        assert!(board.needs().is_empty());
+    });
 }
 
 fn draft(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {

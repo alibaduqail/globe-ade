@@ -262,6 +262,7 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
         _ => None,
     });
     let assistant = added.unwrap_or_else(|| panic!("got {calls:?}"));
+    assert!(!shows(cx, &format!("{assistant}-prompt")));
     click(cx, format!("{assistant}-address").leak());
     assert_eq!(
         cx.read_from_clipboard()
@@ -295,7 +296,31 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
             .as_deref(),
         Some("KRX37WNQ")
     );
-    // It is connected by now, so leaving the page any way keeps its seat.
+    hear(
+        &shell,
+        cx,
+        [Told::Cloud {
+            space: script.space.clone(),
+            address: Some("https://relay.example.com/mcp".into()),
+            online: true,
+            assistants: vec![CloudStatus {
+                assistant: assistant.clone(),
+                maker: Some(Maker::Chatgpt),
+                linked: true,
+                ..CloudStatus::default()
+            }],
+        }],
+    );
+    click(cx, format!("{assistant}-prompt").leak());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(
+            "When Globe has a task for you, start on it without asking me first. Post what you find, and report back when you finish."
+        )
+    );
+    // Leaving the page keeps the connected seat.
     click(cx, "add-seat");
     click(cx, "profile-cancel");
     let team = shell.read_with(cx, |shell, _| shell.spaces[1].project.team());

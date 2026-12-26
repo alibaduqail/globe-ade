@@ -245,9 +245,9 @@ impl Shell {
                     .quiet()
                     .selected(item == panel)
                     .bg(if item == panel {
-                        rgba(0xffffff17)
+                        ui::SIDE_SELECTED
                     } else {
-                        rgba(0x00000000)
+                        ui::NONE
                     })
                     .h(px(34.))
                     .rounded(px(8.))
@@ -256,7 +256,7 @@ impl Shell {
                     .gap(px(10.))
                     .text_size(px(14.))
                     .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
-                    .child(icon.draw(px(16.), ui::MUTED))
+                    .child(icon.draw(px(16.), rgba(0xffffffe6)))
                     .child(item.title())
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
@@ -413,7 +413,7 @@ impl Shell {
             .size_full()
             .relative()
             .text_size(px(14.))
-            .bg(rgb(0x16161a))
+            .child(theme.backdrop(&self.grain, Some(sidebar_width)))
             .child(
                 div()
                     .relative()
@@ -430,10 +430,11 @@ impl Shell {
                             .child(
                                 div()
                                     .size_full()
-                                    .bg(rgb(0x101014))
+                                    .bg(ui::CARD)
                                     .flex()
                                     .flex_col()
                                     .rounded(px(12.))
+                                    .shadow_lg()
                                     .overflow_hidden()
                                     .child(heading)
                                     .child(section),

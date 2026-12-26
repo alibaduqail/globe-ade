@@ -180,7 +180,7 @@ impl Shell {
             .items_center()
             .gap(px(14.))
             .p(px(16.))
-            .bg(ui::CARD)
+            .bg(ui::RAISED)
             .rounded(px(10.))
             .border_1()
             .border_color(ui::BORDER)

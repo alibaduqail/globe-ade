@@ -4,7 +4,9 @@
 
 mod common;
 
+use async_io::Timer;
 use common::{RESULT, limited, offering, replay};
+use futures_lite::future;
 use globe_core::{
     git::{
         self, Stop,
@@ -1303,10 +1305,17 @@ fn git(path: &Path, args: &[&str]) {
 }
 
 /// Waits until this holds for a thread that the desktop follows.
+#[track_caller]
 fn until(thread: &ThreadHandle, done: impl Fn(&Thread) -> bool) {
     let wake = thread.wake();
+    let end = Instant::now() + Duration::from_secs(120);
     while !thread.read(&done) {
-        wake.recv_blocking().unwrap();
+        let late = async {
+            Timer::at(end).await;
+            None
+        };
+        let news = future::block_on(future::or(async { Some(wake.recv().await) }, late));
+        news.expect("the thread never got there").unwrap();
     }
 }
 
@@ -2419,7 +2428,7 @@ fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
     submit(&thread, "Take a note");
     replied(&thread, 1);
     // The note, and what the stand-in for the agent writes down.
-    until(&thread, |t| t.outside() == 2);
+    until(&thread, |t| t.kept_last_reply() && t.outside() == 2);
     thread.desk(Action::MarkRead).unwrap();
     assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
     let next = host.thread();
@@ -2599,10 +2608,12 @@ fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
 
 /// Whoever asks something, or stops a reply and says it in other words, hasn't read what
 /// was done before that.
+// The agent that fails reads its prompt first. One that is gone before that got none, and
+// no turn begins.
 #[test]
 fn reading_goes_on_from_the_last_message_whose_answer_was_whole_and_changed_something() {
     let host = in_git(
-        "[ -e ../quiet ] || echo x >> notes\nif [ -e ../fails ]; then rm ../fails; exit 1; fi",
+        "[ -e ../quiet ] || echo x >> notes\nif [ -e ../fails ]; then rm ../fails; read -r line; exit 1; fi",
     );
     let project = host.project();
     fs::write(project.join(".gitignore"), "received\n").unwrap();
@@ -2715,11 +2726,13 @@ fn say(thread: &ThreadHandle, text: &str) {
 }
 
 /// An agent that commits when it is told to has changed nothing to read.
+// The agent that fails reads its prompt first. One that is gone before that got none, and
+// no turn begins.
 #[test]
 fn a_reply_that_only_commits_or_none_at_all_moves_no_starting_point() {
     let mut host = in_git(
         "if [ -e ../commits ]; then git add -A; git commit -q -m Work; else echo x >> notes; fi\n\
-         if [ -e ../fails ]; then rm ../fails; exit 1; fi",
+         if [ -e ../fails ]; then rm ../fails; read -r line; exit 1; fi",
     );
     leave_out_the_notes_of_the_test(&host);
     let thread = host.thread();

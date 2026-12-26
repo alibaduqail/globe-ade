@@ -318,8 +318,14 @@ impl Replay {
     /// Sends a prompt from the computer and has the agent say this much.
     fn start(&mut self, thread: &ThreadHandle, prompt: &str, agent: usize, says: &[Value]) {
         let catalog = self.computer.engine.models();
+        let turns = || thread.read(|t| t.record().session.turns().len());
+        let before = turns();
         thread.desk_with(|t| t.submit(&catalog, prompt)).unwrap();
         self.say(agent, says);
+        // Until then every turn is over, which looks like the end of this one.
+        while turns() == before {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Has the agent that started `agent`th write these lines.

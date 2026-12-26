@@ -12,7 +12,10 @@ use globe_core::usage::{Limit, Tokens};
 use globe_engine::usage::{Entry, Ledger};
 use gpui::{prelude::*, *};
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
 /// How many days a chart can show.
@@ -91,8 +94,13 @@ impl Report {
             }
             report.total += entry.tokens;
             let model = (entry.provider, entry.model.clone());
-            *models.entry(model).or_default() += count;
-            *projects.entry(entry.project.clone()).or_default() += count;
+            let sums: [&mut u64; 2] = [
+                models.entry(model).or_default(),
+                projects.entry(entry.project.clone()).or_default(),
+            ];
+            for sum in sums {
+                *sum = sum.saturating_add(count);
+            }
         }
         report.models = ranked(models);
         report.projects = ranked(projects);
@@ -107,6 +115,8 @@ enum State {
     /// One report for each of [`RANGES`].
     Read {
         reports: Box<[Report; 3]>,
+        /// Nothing was ever counted.
+        never: bool,
         unreadable: usize,
     },
     Failed(String),
@@ -143,6 +153,7 @@ impl UsageView {
             let (now, zone) = (usage::now(), TimeZone::system());
             Ok((
                 Box::new(RANGES.map(|days| Report::new(&ledger.entries, days, now, &zone))),
+                ledger.entries.is_empty(),
                 ledger.unreadable,
             ))
         });
@@ -150,8 +161,9 @@ impl UsageView {
             let read: Result<_, String> = read.await;
             let _ = this.update(cx, |view, cx| {
                 view.state = match read {
-                    Ok((reports, unreadable)) => State::Read {
+                    Ok((reports, never, unreadable)) => State::Read {
                         reports,
+                        never,
                         unreadable,
                     },
                     Err(reason) => State::Failed(reason),
@@ -206,20 +218,21 @@ impl UsageView {
     }
 
     fn tokens(&self, cx: &mut Context<Self>) -> Div {
-        let (reports, unreadable) = match &self.state {
+        let (reports, never, unreadable) = match &self.state {
             State::Reading => return muted("Adding up…"),
             State::Failed(reason) => {
                 return muted(format!("Couldn’t read what your threads used. {reason}"));
             }
             State::Read {
                 reports,
+                never,
                 unreadable,
-            } => (reports, *unreadable),
+            } => (reports, *never, *unreadable),
         };
         let missing = (unreadable > 0).then(|| {
             muted(match unreadable {
-                1 => "1 turn couldn’t be read and isn’t counted.".to_owned(),
-                count => format!("{count} turns couldn’t be read and aren’t counted."),
+                1 => "1 saved count is damaged and isn’t in these numbers.".to_owned(),
+                count => format!("{count} saved counts are damaged and aren’t in these numbers."),
             })
         });
         let report = &reports[self.range];
@@ -235,8 +248,6 @@ impl UsageView {
         });
         let body = column(24.).child(div().flex().gap(px(6.)).children(ranges));
         if report.models.is_empty() {
-            // The longest range has every other one in it.
-            let never = reports.iter().all(|report| report.models.is_empty());
             return body
                 .child(muted(match never {
                     true => "Nothing yet. Globe counts from the next reply on.",
@@ -288,10 +299,10 @@ impl UsageView {
             };
             (catalog.author(&choice, model), Some(*provider), *count)
         });
-        let projects = report.projects.iter().map(|(project, count)| {
-            let name = project.file_name().unwrap_or(project.as_os_str());
-            (name.to_string_lossy().into_owned(), None, *count)
-        });
+        let projects = report
+            .projects
+            .iter()
+            .map(|(project, count)| (folder(project, &report.projects), None, *count));
         body.child(div().flex().gap(px(10.)).children(figures))
             .child(chart(&report.days))
             .child(list("By model", models.collect()))
@@ -313,6 +324,20 @@ impl Render for UsageView {
                     .child(heading("Tokens in Globe"))
                     .child(self.tokens(cx)),
             )
+    }
+}
+
+/// The name of a project's folder, with the one around it if another project here
+/// has the same name.
+fn folder(project: &Path, all: &[(PathBuf, u64)]) -> String {
+    let name = |path: &Path| {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        name.to_string_lossy().into_owned()
+    };
+    let same = all.iter().filter(|(other, _)| name(other) == name(project));
+    match project.parent().filter(|_| same.count() > 1) {
+        Some(parent) => format!("{}/{}", name(parent), name(project)),
+        None => name(project),
     }
 }
 

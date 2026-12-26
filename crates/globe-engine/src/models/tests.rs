@@ -256,6 +256,12 @@ fn codex_without_a_configured_model_uses_the_one_it_recommends() {
     .concat();
     let (groups, limits) = discovered(&mut Vec::new(), &replies);
     assert_eq!(limits, None);
+    // An account without a plan is no missing answer.
+    for (code, plan) in [(-32600, Some(Limits::default())), (-32603, None)] {
+        let refusal = json!({"id":5,"error":{"code":code,"message":"no"}});
+        let (_, limits) = discovered(&mut Vec::new(), &format!("{replies}{refusal}\n"));
+        assert_eq!(limits, plan, "{code}");
+    }
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].configured.as_deref(), Some("two"));
 }

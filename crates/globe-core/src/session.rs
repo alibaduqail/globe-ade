@@ -789,6 +789,10 @@ impl Session {
                 model,
                 cwd,
             } => {
+                // A new session of the provider has read nothing yet.
+                if self.info.as_ref().is_some_and(|info| info.id != session) {
+                    self.context = None;
+                }
                 self.info = Some(SessionInfo {
                     id: session,
                     model,

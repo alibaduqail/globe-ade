@@ -1,4 +1,4 @@
-use super::{Report, State, top};
+use super::{Report, State, folder, top};
 use crate::{
     accounts::Provider,
     shell::{
@@ -9,12 +9,13 @@ use crate::{
 };
 use globe_core::{
     runtime::Update,
-    session::{Command, Event, SessionId},
+    session::{Command, Event, Outcome, SessionId},
     usage::Tokens,
 };
 use globe_engine::usage::Entry;
 use gpui::{TestAppContext, VisualTestContext};
 use jiff::{Timestamp, civil::date, tz::TimeZone};
+use std::path::PathBuf;
 
 fn entry(at: &str, provider: Provider, model: &str, project: &str, output: u64) -> Entry {
     let at = at.parse::<Timestamp>().unwrap();
@@ -70,6 +71,13 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
 }
 
 #[test]
+fn two_projects_with_one_name_are_told_apart() {
+    let all = ["/work/site", "/home/site", "/work/notes"].map(|path| (PathBuf::from(path), 1));
+    let names = all.each_ref().map(|(path, _)| folder(path, &all));
+    assert_eq!(names, ["work/site", "home/site", "notes"]);
+}
+
+#[test]
 fn a_chart_ends_at_a_round_number_that_holds_every_day() {
     for (highest, end) in [
         (0, 2),
@@ -118,6 +126,7 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
         view.update(cx, |view, cx| {
             view.state = State::Read {
                 reports: Box::new(reports),
+                never: false,
                 unreadable: 1,
             };
             cx.notify();
@@ -163,6 +172,25 @@ fn a_thread_says_how_full_it_is_and_which_limit_is_near(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("context").is_none(), "its size is unknown");
     feed(cx, vec![fill(68_000, Some(200_000))]);
     assert!(cx.debug_bounds("context").is_some());
+    // The next session of the provider starts empty, and another model has another size.
+    let again = Event::TurnStarted {
+        session: SessionId::new("another"),
+        model: "claude-opus-5-6".into(),
+        cwd: "/".into(),
+    };
+    let prompt = Event::Sent(Command::Prompt("Again".into()));
+    let finished = Event::TurnFinished {
+        outcome: Outcome::Completed,
+    };
+    feed(cx, vec![finished, prompt, again]);
+    assert!(cx.debug_bounds("context").is_none());
+    let other = Event::ContextUsed {
+        model: "claude-haiku-5-5".into(),
+        used: 9,
+        window: Some(10),
+    };
+    feed(cx, vec![other]);
+    assert!(cx.debug_bounds("context").is_none());
 
     cx.update(|_, cx| hear(74, cx));
     cx.run_until_parked();

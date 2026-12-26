@@ -2,7 +2,7 @@
 //! at the end of the line under the composer.
 use super::Chat;
 use crate::{
-    models::Catalog,
+    models::{Catalog, Model},
     press::Fixed,
     ui::{self, Button, button},
     usage::{self, meter, short},
@@ -21,8 +21,13 @@ impl EventEmitter<OpenUsage> for Chat {}
 impl Chat {
     /// Nothing, as long as there is nothing to say.
     pub(super) fn usage_marks(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let limit = self.limit_mark(cx);
+        let model = self.model(cx);
+        let entry = cx.global::<Catalog>().find(&model);
+        let runs = entry.map(|entry| entry.resolved.clone());
+        let limit = self.limit_mark(&model, runs.as_deref(), cx);
         let context = self.thread.read(|thread| thread.context().cloned());
+        // Another model can take in more or less, and says how much with its reply.
+        let context = context.filter(|fill| runs.as_ref().is_none_or(|runs| fill.is_of(runs)));
         let context = context.and_then(|fill| self.context_mark(&fill, cx));
         if limit.is_none() && context.is_none() {
             return None;
@@ -50,17 +55,21 @@ impl Chat {
         )
     }
 
-    fn limit_mark(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let model = self.model(cx);
+    /// `runs` is the model behind the choice, if the lists know it.
+    fn limit_mark(
+        &self,
+        model: &Model,
+        runs: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
         // A backend of the user's own has nothing to do with their plan.
         if model.backend.is_some() {
             return None;
         }
         let now = usage::now();
-        let entry = cx.global::<Catalog>().find(&model);
-        let runs = entry.map(|entry| entry.resolved.clone()).or(model.id);
+        let runs = runs.or(model.id.as_deref()).unwrap_or_default();
         let limits = usage::plan(model.provider, cx)?;
-        let limit = usage::pressing(limits, &runs.unwrap_or_default(), now)?;
+        let limit = usage::pressing(limits, runs, now)?;
         let Limit { name, used, .. } = limit;
         let (text, colour) = match used {
             100 => (format!("{name} reached"), ui::DANGER),

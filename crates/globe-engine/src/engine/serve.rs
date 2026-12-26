@@ -151,6 +151,8 @@ impl Engine {
         };
         let (port, writer) = Wire::new(&stream, BACKLOG)?;
         let port = Arc::new(port);
+        // Counted first, because a thread's lock is never taken under this one.
+        let working = self.working();
         let refusal = if theirs != build {
             let engine = build.into();
             Some(LinkError::Build { engine })
@@ -159,6 +161,12 @@ impl Engine {
             match &*served {
                 Some(other) if !other.ended() => Some(LinkError::Taken),
                 _ => {
+                    // While nobody else can write to it, so that this comes first.
+                    port.push(Down::Welcome {
+                        run: self.0.run.clone(),
+                        working,
+                        crashed: self.0.crashed.swap(false, Ordering::Relaxed),
+                    });
                     *served = Some(port.clone());
                     None
                 }
@@ -170,11 +178,6 @@ impl Engine {
             let _ = writer.join();
             return Err(why);
         }
-        port.push(Down::Welcome {
-            run: self.0.run.clone(),
-            working: self.working(),
-            crashed: self.0.crashed.swap(false, Ordering::Relaxed),
-        });
         // A bug in what a line leads to must still let go of the window, or no
         // other one could link.
         let ended = catch_unwind(AssertUnwindSafe(|| {

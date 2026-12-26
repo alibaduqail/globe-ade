@@ -1,12 +1,74 @@
 //! What Codex counts, and how much of the user's plan it says is used.
 
-use crate::session::Event;
+use crate::session::{Event, SessionInfo};
 use crate::usage::{Limit, Limits, Spent, Tokens};
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Counts the tokens of the thread and of its subagents, each of which has a
+/// thread of its own.
+pub(super) struct Meters {
+    main: String,
+    /// By thread, with the model it runs.
+    of: BTreeMap<String, (String, Meter)>,
+}
+
+impl Meters {
+    pub fn new(main: &SessionInfo, resumed: bool) -> Self {
+        let id = main.id.as_str().to_owned();
+        let meter = (main.model.clone(), Meter::new(resumed));
+        Self {
+            of: BTreeMap::from([(id.clone(), meter)]),
+            main: id,
+        }
+    }
+
+    /// Notes the model of a subagent.
+    pub fn started(&mut self, thread: &Value) {
+        if let (Some(id), Some(model)) = (thread["id"].as_str(), thread["model"].as_str())
+            && id != self.main
+        {
+            self.of(id).0 = model.to_owned();
+        }
+    }
+
+    fn of(&mut self, thread: &str) -> &mut (String, Meter) {
+        if !self.of.contains_key(thread) {
+            let model = self.of[&self.main].0.clone();
+            // It may have begun as a copy of another, with the count of that one.
+            self.of.insert(thread.to_owned(), (model, Meter::new(true)));
+        }
+        self.of.get_mut(thread).expect("inserted above")
+    }
+
+    /// Takes in a new count. Returns how full the main thread is, if it is about
+    /// that and a turn runs.
+    pub fn read(&mut self, params: &Value, in_turn: bool) -> Option<Event> {
+        let thread = params["threadId"].as_str()?;
+        let main = thread == self.main;
+        let (model, meter) = self.of(thread);
+        let filled = meter.read(&params["tokenUsage"], model, in_turn || !main);
+        filled.filter(|_| main)
+    }
+
+    /// What each model has used since the last time.
+    pub fn take(&mut self) -> Vec<Spent> {
+        let mut spent = BTreeMap::<&str, Tokens>::new();
+        for (model, meter) in self.of.values_mut() {
+            *spent.entry(model).or_default() += std::mem::take(&mut meter.turn);
+        }
+        let spent = spent.into_iter().filter(|(_, tokens)| !tokens.is_zero());
+        let spent = spent.map(|(model, tokens)| Spent {
+            model: model.to_owned(),
+            tokens,
+        });
+        spent.collect()
+    }
+}
 
 /// Counts the tokens of a turn. Codex counts from the start of the thread, and
 /// may say the same count twice.
-pub(super) struct Meter {
+struct Meter {
     /// The thread's count when it was last read. Unknown for a thread that an
     /// earlier process began, until Codex says it.
     total: Option<Tokens>,
@@ -14,7 +76,7 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    pub fn new(resumed: bool) -> Self {
+    fn new(resumed: bool) -> Self {
         Self {
             total: (!resumed).then(Tokens::default),
             turn: Tokens::default(),
@@ -23,7 +85,7 @@ impl Meter {
 
     /// Takes in a new count. Returns how full the thread is, if a turn runs. What
     /// comes before the first turn is about the thread as it was saved.
-    pub fn read(&mut self, used: &Value, model: &str, in_turn: bool) -> Option<Event> {
+    fn read(&mut self, used: &Value, model: &str, in_turn: bool) -> Option<Event> {
         let total = tokens(&used["total"])?;
         let last = tokens(&used["last"])?;
         if in_turn {
@@ -37,15 +99,6 @@ impl Meter {
             model: model.to_owned(),
             used: used["last"]["totalTokens"].as_u64().unwrap_or_default(),
             window: used["modelContextWindow"].as_u64(),
-        })
-    }
-
-    /// What the turn that ends now has used.
-    pub fn take(&mut self, model: &str) -> Option<Spent> {
-        let tokens = std::mem::take(&mut self.turn);
-        (!tokens.is_zero()).then(|| Spent {
-            model: model.to_owned(),
-            tokens,
         })
     }
 }
@@ -89,7 +142,21 @@ pub fn limits(snapshot: &Value) -> Limits {
             None => limit,
         })
     });
-    Limits(windows.collect())
+    // What a workspace lets this user spend. Without a cap there is nothing to say.
+    let own = &snapshot["individualLimit"];
+    let own = own["remainingPercent"]
+        .as_f64()
+        .filter(|_| own["limit"] != "unlimited")
+        .map(|left| {
+            let key = format!("{id}/individual");
+            Limit::new(
+                &key,
+                "Spending limit".into(),
+                100. - left,
+                own["resetsAt"].as_i64(),
+            )
+        });
+    Limits(windows.chain(own).collect())
 }
 
 /// Names a limit by how long it lasts.
@@ -109,8 +176,11 @@ fn lasts(minutes: Option<u64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Meter, limits};
-    use crate::{session::Event, usage::Tokens};
+    use super::{Meter, Meters, limits};
+    use crate::{
+        session::{Event, SessionId, SessionInfo},
+        usage::Tokens,
+    };
     use serde_json::{Value, json};
 
     /// `[input, cached, output]` for the thread so far, and for the last request.
@@ -146,10 +216,9 @@ mod tests {
         // Codex says it again when only the limits changed.
         meter.read(&first, "m", true);
         meter.read(&count([250, 140, 15], [150, 100, 5]), "m", true);
-        assert_eq!(meter.take("m").unwrap().tokens, tokens(110, 140, 15));
-        assert_eq!(meter.take("m"), None);
+        assert_eq!(std::mem::take(&mut meter.turn), tokens(110, 140, 15));
         meter.read(&count([260, 140, 16], [10, 0, 1]), "m", true);
-        assert_eq!(meter.take("m").unwrap().tokens, tokens(10, 0, 1));
+        assert_eq!(meter.turn, tokens(10, 0, 1));
     }
 
     #[test]
@@ -163,12 +232,48 @@ mod tests {
                 assert_eq!(meter.read(&past, "m", false), None);
             }
             meter.read(&next, "m", true);
-            assert_eq!(
-                meter.take("m").unwrap().tokens,
-                tokens(20, 80, 10),
-                "{told}"
-            );
+            assert_eq!(meter.turn, tokens(20, 80, 10), "{told}");
         }
+    }
+
+    #[test]
+    fn a_subagent_counts_for_its_own_model_and_fills_no_context() {
+        let main = SessionInfo {
+            id: SessionId::new("main"),
+            model: "astra".into(),
+            cwd: "/".into(),
+        };
+        let mut meters = Meters::new(&main, false);
+        meters.started(&json!({"id":"helper","model":"luna","parentThreadId":"main"}));
+        let used = |thread: &str, tokens| json!({"threadId":thread,"tokenUsage":tokens});
+        let first = used("main", count([100, 0, 10], [100, 0, 10]));
+        assert!(meters.read(&first, true).is_some());
+        let helper = used("helper", count([7, 0, 1], [7, 0, 1]));
+        assert_eq!(meters.read(&helper, true), None);
+        // One that Codex didn't announce. It also counts once the turn is over.
+        let other = used("other", count([5, 0, 1], [5, 0, 1]));
+        assert_eq!(meters.read(&other, false), None);
+        let spent = |meters: &mut Meters| -> Vec<(String, Tokens)> {
+            let spent = meters.take().into_iter();
+            spent.map(|spent| (spent.model, spent.tokens)).collect()
+        };
+        let all = [
+            ("astra".into(), tokens(105, 0, 11)),
+            ("luna".into(), tokens(7, 0, 1)),
+        ];
+        assert_eq!(spent(&mut meters), all);
+        assert_eq!(spent(&mut meters), []);
+    }
+
+    #[test]
+    fn a_spending_limit_is_one_too_unless_it_has_no_cap() {
+        let own = |limit: &str| {
+            let own = json!({"limit":limit,"remainingPercent":30,"resetsAt":5,"used":"7"});
+            limits(&json!({"individualLimit":own})).0
+        };
+        let read = own("10");
+        assert_eq!((&*read[0].name, read[0].used), ("Spending limit", 70));
+        assert!(own("unlimited").is_empty());
     }
 
     #[test]

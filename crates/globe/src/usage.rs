@@ -20,22 +20,38 @@ pub(crate) struct Plans {
 
 impl Global for Plans {}
 
-/// Takes in what a provider said, which can leave out the limits that are as
-/// they were.
+/// A provider listed every limit of the user's plan. What isn't there is gone, as
+/// after another account signed in.
+pub(crate) fn listed(provider: Provider, limits: Limits, cx: &mut App) {
+    change(provider, |known| *known = limits, cx);
+}
+
+/// A provider said how much is used during a turn, which can leave out the limits
+/// that are as they were.
 pub(crate) fn heard(provider: Provider, limits: Limits, cx: &mut App) {
+    change(provider, |known| known.merge(limits), cx);
+}
+
+fn change(provider: Provider, change: impl FnOnce(&mut Limits), cx: &mut App) {
+    let (mut known, zone) = match cx.try_global::<Plans>() {
+        Some(plans) => (plans.known.clone(), plans.zone.clone()),
+        None => (HashMap::new(), TimeZone::UTC),
+    };
+    let before = known.get(&provider).cloned();
+    change(known.entry(provider).or_default());
+    // Most replies change nothing, and then nothing has to be drawn.
+    if before.as_ref() != known.get(&provider) {
+        cx.set_global(Plans { known, zone });
+    }
     let zone = cx.background_spawn(async { TimeZone::system() });
     cx.spawn(async move |cx| {
         let zone = zone.await;
         cx.update(|cx| {
-            let (mut known, same_zone) = match cx.try_global::<Plans>() {
-                Some(plans) => (plans.known.clone(), plans.zone == zone),
-                None => (HashMap::new(), false),
-            };
-            let before = known.get(&provider).cloned();
-            known.entry(provider).or_default().merge(limits);
-            // Most replies change nothing, and then nothing has to be drawn.
-            if before.as_ref() != known.get(&provider) || !same_zone {
-                cx.set_global(Plans { known, zone });
+            if cx
+                .try_global::<Plans>()
+                .is_some_and(|plans| plans.zone != zone)
+            {
+                cx.global_mut::<Plans>().zone = zone;
             }
         });
     })
@@ -87,9 +103,9 @@ fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
 /// "950", "12.9K", "340K" or "4.2M".
 pub(crate) fn short(count: u64) -> String {
     let (value, unit) = match count {
-        // Rounded up, these would be 1000K and 1000M.
-        999_950_000.. => (count as f64 / 1e9, "B"),
-        999_950.. => (count as f64 / 1e6, "M"),
+        // Rounded, these would be 1000K and 1000M.
+        999_500_000.. => (count as f64 / 1e9, "B"),
+        999_500.. => (count as f64 / 1e6, "M"),
         1000.. => (count as f64 / 1e3, "K"),
         _ => return count.to_string(),
     };
@@ -125,10 +141,10 @@ pub(crate) fn meter(used: u8, near: u8) -> Div {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{heard, moment, pressing, short};
+    use super::{heard, listed, moment, plan, pressing, short};
     use crate::accounts::Provider;
     use globe_core::usage::{Limit, Limits};
-    use gpui::App;
+    use gpui::{App, TestAppContext};
     use jiff::{Timestamp, tz::TimeZone};
 
     /// Claude says how much of the weekly limit is used, which starts again in 2100.
@@ -143,6 +159,22 @@ pub(crate) mod tests {
         heard(Provider::Claude, Limits(vec![limit]), cx);
     }
 
+    #[gpui::test]
+    fn an_account_without_a_plan_ends_what_was_known(cx: &mut TestAppContext) {
+        cx.update(|cx| hear(95, cx));
+        let used = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let limits = plan(Provider::Claude, cx).unwrap_or_default();
+                limits.iter().map(|limit| limit.used).collect::<Vec<_>>()
+            })
+        };
+        // A turn that names no limit says nothing about them.
+        cx.update(|cx| heard(Provider::Claude, Limits::default(), cx));
+        assert_eq!(used(cx), [95]);
+        cx.update(|cx| listed(Provider::Claude, Limits::default(), cx));
+        assert!(used(cx).is_empty());
+    }
+
     #[test]
     fn a_count_is_short_and_never_a_thousand_of_a_unit() {
         for (count, text) in [
@@ -152,10 +184,11 @@ pub(crate) mod tests {
             (12_940, "12.9K"),
             (99_960, "100K"),
             (340_400, "340K"),
-            (999_949, "1000K"),
-            (999_950, "1M"),
+            (999_499, "999K"),
+            (999_500, "1M"),
             (4_249_000, "4.2M"),
-            (999_950_000, "1B"),
+            (999_499_999, "999M"),
+            (999_500_000, "1B"),
         ] {
             assert_eq!(short(count), text, "{count}");
         }

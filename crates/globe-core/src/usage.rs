@@ -53,6 +53,13 @@ pub struct Context {
 }
 
 impl Context {
+    /// Whether it was measured for this model. A list can name a variant, such as
+    /// one with a longer context, in brackets that a reply leaves out.
+    pub fn is_of(&self, model: &str) -> bool {
+        let plain = |model: &str| model.split('[').next().unwrap_or_default().to_owned();
+        plain(&self.model) == plain(model)
+    }
+
     /// In percent, once both numbers are known.
     pub fn percent(&self) -> Option<u8> {
         let window = self.window.filter(|window| *window > 0)?;
@@ -116,11 +123,15 @@ impl Limit {
 pub struct Limits(pub Vec<Limit>);
 
 impl Limits {
-    /// Takes what is newer. A provider may name only the limits that changed.
+    /// Takes what is newer. A provider may name only the limits that changed, and
+    /// leave out what is as it was. So a limit keeps its name and its model.
     pub fn merge(&mut self, newer: Self) {
         for limit in newer.0 {
             match self.0.iter_mut().find(|known| known.key == limit.key) {
-                Some(known) => *known = limit,
+                Some(known) => {
+                    known.used = limit.used;
+                    known.resets = limit.resets.or(known.resets);
+                }
                 None => self.0.push(limit),
             }
         }
@@ -138,6 +149,26 @@ mod tests {
         limits.merge(Limits(vec![limit("b", 50.), limit("c", 1.)]));
         let used: Vec<_> = limits.0.iter().map(|l| (&*l.key, l.used)).collect();
         assert_eq!(used, [("a", 6), ("b", 50), ("c", 1)]);
+    }
+
+    #[test]
+    fn a_limit_of_one_model_stays_so_when_an_update_says_less() {
+        let spark = Limit::new("s", "Weekly limit".into(), 80., Some(10)).of_model("Spark");
+        let mut limits = Limits(vec![spark]);
+        limits.merge(Limits(vec![Limit::new(
+            "s",
+            "Plan limit".into(),
+            90.,
+            None,
+        )]));
+        let [limit] = &limits.0[..] else {
+            panic!("{limits:?}");
+        };
+        assert_eq!(
+            (&*limit.name, limit.used, limit.resets),
+            ("Weekly limit for Spark", 90, Some(10))
+        );
+        assert!(limit.covers("gpt-6-spark") && !limit.covers("gpt-6.3-astra"));
     }
 
     #[test]

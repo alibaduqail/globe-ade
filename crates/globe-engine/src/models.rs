@@ -273,7 +273,7 @@ impl Catalog {
 /// What a CLI says without a prompt.
 pub enum Answer {
     Models(Vec<Group>),
-    /// How much of the user's plan is used. An account without a plan has no limits.
+    /// Every limit of the user's plan. An account without a plan has none.
     Limits(Limits),
 }
 
@@ -372,7 +372,9 @@ fn survey(
         entry.level = level.filter(|level| entry.efforts.contains(level));
         publish(Answer::Models(vec![group.clone()]));
     }
-    publish(Answer::Limits(claude::plan_limits(stdin, stdout)?));
+    if let Some(limits) = claude::plan_limits(stdin, stdout)? {
+        publish(Answer::Limits(limits));
+    }
     Ok(())
 }
 
@@ -412,41 +414,54 @@ fn claude_group(list: claude::ModelList) -> Group {
     group
 }
 
+/// Why Codex didn't answer a question.
+enum Failed {
+    /// It said no, with this code.
+    Refused(i64),
+    /// What came was no answer.
+    Silent,
+}
+
+/// JSON-RPC's code for a question that makes no sense, here for this account.
+const INVALID_REQUEST: i64 = -32600;
+
 /// Lists the models of Codex, then asks for the user's plan.
 fn discover(
     mut stdin: impl Write,
     mut stdout: impl BufRead,
     publish: &dyn Fn(Answer),
-) -> Result<(), ()> {
+) -> Result<(), Failed> {
     let mut id = 0;
-    let mut rpc = |method: &str, params: Value| -> Result<Value, ()> {
+    let mut rpc = |method: &str, params: Value| -> Result<Value, Failed> {
         id += 1;
         writeln!(
             stdin,
             "{}",
             json!({"id":id,"method":method,"params":params})
         )
-        .map_err(|_| ())?;
-        stdin.flush().map_err(|_| ())?;
+        .map_err(|_| Failed::Silent)?;
+        stdin.flush().map_err(|_| Failed::Silent)?;
         loop {
             let mut line = String::new();
             if stdout
                 .by_ref()
                 .take(2 * 1024 * 1024)
                 .read_line(&mut line)
-                .map_err(|_| ())?
+                .map_err(|_| Failed::Silent)?
                 == 0
                 || !line.ends_with('\n')
             {
-                return Err(());
+                return Err(Failed::Silent);
             }
-            let mut reply: Value = serde_json::from_str(&line).map_err(|_| ())?;
+            let mut reply: Value = serde_json::from_str(&line).map_err(|_| Failed::Silent)?;
             if reply["id"] == id {
                 if method == "initialize" {
                     writeln!(stdin, "{}", json!({"method":"initialized","params":{}}))
-                        .map_err(|_| ())?;
+                        .map_err(|_| Failed::Silent)?;
                 }
-                return reply.get_mut("result").map(Value::take).ok_or(());
+                let code = reply["error"]["code"].as_i64();
+                let refused = Failed::Refused(code.unwrap_or_default());
+                return reply.get_mut("result").map(Value::take).ok_or(refused);
             }
         }
     };
@@ -489,9 +504,9 @@ fn discover(
             let response = match rpc("model/list", params) {
                 Ok(r) => r,
                 Err(_) if group.backend.is_some() => break,
-                Err(_) => return Err(()),
+                Err(failed) => return Err(failed),
             };
-            for item in response["data"].as_array().ok_or(())? {
+            for item in response["data"].as_array().ok_or(Failed::Silent)? {
                 let Some(value) = item["model"].as_str() else {
                     continue;
                 };
@@ -540,9 +555,12 @@ fn discover(
         group.configure(configured.clone().or(recommended));
     }
     publish(Answer::Models(groups));
-    // It refuses an account that has no plan.
-    let plan = rpc("account/rateLimits/read", Value::Null)?;
-    publish(Answer::Limits(codex_limits(&plan)));
+    match rpc("account/rateLimits/read", Value::Null) {
+        Ok(plan) => publish(Answer::Limits(codex_limits(&plan))),
+        // The account has no plan. Any other error says nothing about it.
+        Err(Failed::Refused(INVALID_REQUEST)) => publish(Answer::Limits(Limits::default())),
+        Err(_) => {}
+    }
     Ok(())
 }
 

@@ -84,7 +84,7 @@ pub(crate) fn refresh(cx: &mut App) {
                     Answer::Models(groups) => cx.update_global(|catalog: &mut Catalog, _| {
                         catalog.accept(provider, Ok(groups))
                     }),
-                    Answer::Limits(limits) => crate::usage::heard(provider, limits, cx),
+                    Answer::Limits(limits) => crate::usage::listed(provider, limits, cx),
                 });
             }
             let failed = work.await.err();

@@ -24,7 +24,7 @@ use super::{
 use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
 use items::Items;
 use requests::Requests;
-use usage::Meter;
+use usage::Meters;
 pub use usage::limits;
 
 /// What [`Permissions`] mean to Codex.
@@ -76,7 +76,7 @@ pub(super) async fn exchange(
     let rules = Rules::new(launch.settings.permissions);
     let thread = server.connect(&launch, &rules, output).await?;
     let mut items = Items::new(launch.next_block);
-    let mut meter = Meter::new(launch.resume.is_some());
+    let mut meters = Meters::new(&thread, launch.resume.is_some());
     let mut active: Option<Turn> = None;
     let mut serial = 2;
     while let Some(incoming) = server.reader.next(Some(input), exited).await? {
@@ -196,12 +196,18 @@ pub(super) async fn exchange(
                         tell(output, Update::Limits(limits)).await?;
                         continue;
                     }
-                    "thread/tokenUsage/updated" if params["threadId"] == thread.id.as_str() => {
-                        let used = &params["tokenUsage"];
-                        if let Some(event) = meter.read(used, &thread.model, active.is_some()) {
+                    "thread/tokenUsage/updated" => {
+                        if let Some(event) = meters.read(params, active.is_some()) {
                             emit(output, event).await?;
                         }
                         continue;
+                    }
+                    "thread/started" => meters.started(&params["thread"]),
+                    // A subagent can go on after the turn that started it.
+                    "turn/completed" if active.is_none() => {
+                        for spent in meters.take() {
+                            tell(output, Update::Spent(spent)).await?;
+                        }
                     }
                     _ => {}
                 }
@@ -240,7 +246,7 @@ pub(super) async fn exchange(
                         }
                         active = None;
                         items.clear();
-                        if let Some(spent) = meter.take(&thread.model) {
+                        for spent in meters.take() {
                             tell(output, Update::Spent(spent)).await?;
                         }
                         emit(output, Event::TurnFinished { outcome }).await?;

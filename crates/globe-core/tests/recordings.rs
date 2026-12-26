@@ -419,7 +419,9 @@ fn plan_answers() -> String {
 #[test]
 fn the_plan_is_read_without_a_prompt() {
     let mut sent = Vec::new();
-    let limits = claude::plan_limits(&mut sent, plan_answers().as_bytes()).unwrap();
+    let limits = claude::plan_limits(&mut sent, plan_answers().as_bytes())
+        .unwrap()
+        .unwrap();
     let asked = records("plan-usage").into_iter().filter(|r| r.dir == "in");
     let asked: Vec<Value> = asked.map(|r| r.msg).collect();
     assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), asked[1]);
@@ -441,15 +443,27 @@ fn the_plan_is_read_without_a_prompt() {
 }
 
 #[test]
-fn an_account_without_a_plan_and_an_older_cli_have_no_limits() {
+fn no_plan_is_told_from_no_answer_and_an_unknown_limit_still_counts() {
     let answer = |response: Value| {
         let line = json!({"type":"control_response","response":response});
         claude::plan_limits(Vec::new(), format!("{line}\n").as_bytes()).unwrap()
     };
-    let known = json!({"subtype":"success","request_id":"usage","response":{"rate_limits":null}});
-    assert!(answer(known).0.is_empty());
+    let success = |response: Value| {
+        answer(json!({"subtype":"success","request_id":"usage","response":response}))
+    };
+    // As with an API key.
+    let none = success(json!({"rate_limits":null,"rate_limits_available":false}));
+    assert!(none.unwrap().0.is_empty());
+    // It has a plan and couldn't find out, or doesn't know the question.
+    assert_eq!(
+        success(json!({"rate_limits":null,"rate_limits_available":true})),
+        None
+    );
     let unknown = json!({"subtype":"error","request_id":"usage","error":"Unsupported"});
-    assert!(answer(unknown).0.is_empty());
+    assert_eq!(answer(unknown), None);
+    let new = json!({"kind":"monthly","percent":7});
+    let limits = success(json!({"rate_limits":{"limits":[new]}})).unwrap();
+    assert_eq!((&*limits.0[0].name, limits.0[0].used), ("Another limit", 7));
 }
 
 #[test]
@@ -461,8 +475,18 @@ fn a_session_knows_how_full_it_is_and_how_much_fits() {
     assert_eq!((context.used, context.window), (19_344, Some(1_000_000)));
 
     // A subagent fills a context of its own.
-    let subagent = common::replay(recording("subagent")).session;
-    assert_eq!(subagent.context().unwrap().used, 15);
+    let mut decoder = Decoder::new();
+    for event in [
+        json!({"type":"message_start","message":{"model":"m","usage":{"input_tokens":900}}}),
+        json!({"type":"message_delta","usage":{"output_tokens":5}}),
+    ] {
+        let line = json!({"type":"stream_event","api_message_id":"a","event":event,
+            "parent_tool_use_id":"call"});
+        assert_eq!(
+            decoder.decode(claude::parse(&line.to_string()).unwrap()),
+            []
+        );
+    }
 }
 
 #[test]

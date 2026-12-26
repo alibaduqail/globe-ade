@@ -926,17 +926,20 @@ pub fn model_effort(
     Ok(settings.applied.and_then(|applied| applied.effort))
 }
 
-/// Asks how much of the user's plan is used, which costs nothing. Empty for an
-/// account without a plan, and for a CLI that doesn't know the question.
-pub fn plan_limits(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Result<Limits> {
+/// Asks how much of the user's plan is used, which costs nothing. There are no
+/// limits without a plan, and no answer from a CLI that couldn't find out.
+pub fn plan_limits(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Result<Option<Limits>> {
     // Otherwise it first reads every transcript on the computer, for minutes.
     let usage = HostRequest::GetUsage {
         skip_behaviors: true,
     };
     let answer = query(&mut stdin, &mut stdout, "usage", usage)?;
+    if answer.rate_limits_available == Some(false) {
+        return Ok(Some(Limits::default()));
+    }
     let listed = answer.rate_limits["limits"].as_array();
-    let limits = listed.into_iter().flatten().filter_map(plan_limit);
-    Ok(Limits(limits.collect()))
+    let limits = |listed: &Vec<Value>| Limits(listed.iter().filter_map(plan_limit).collect());
+    Ok(listed.map(limits))
 }
 
 /// One limit, under the key that a line during a turn has for it.
@@ -954,7 +957,8 @@ fn plan_limit(limit: &Value) -> Option<Limit> {
             let key = format!("seven_day_{}", model.to_lowercase());
             Some(Limit::new(&key, WEEKLY.into(), used, resets).of_model(model))
         }
-        _ => None,
+        // One that this build doesn't know still counts.
+        kind => Some(Limit::new(kind, OTHER.into(), used, resets)),
     }
 }
 
@@ -1025,6 +1029,7 @@ struct AnswerFields {
     applied: Option<Applied>,
     #[serde(default)]
     rate_limits: Value,
+    rate_limits_available: Option<bool>,
     #[serde(skip)]
     refused: bool,
 }
@@ -1268,9 +1273,9 @@ struct Window {
 }
 
 const WEEKLY: &str = "Weekly limit";
+const OTHER: &str = "Another limit";
 
-/// A limit by the key that Claude has for it. There are more, which no plan that
-/// Globe has seen uses.
+/// A limit by the key that Claude has for it, if this build knows it.
 fn named_limit(key: &str, used: f64, resets: Option<i64>) -> Option<Limit> {
     let weekly = || Limit::new(key, WEEKLY.into(), used, resets);
     Some(match key {
@@ -1296,8 +1301,9 @@ impl RateLimit {
         if self.status.as_deref() == Some("rejected")
             && let Some(key) = &self.rate_limit_type
         {
-            let reached = named_limit(key, 100., self.resets_at);
-            limits.merge(Limits(reached.into_iter().collect()));
+            let other = || Limit::new(key, OTHER.into(), 100., self.resets_at);
+            let reached = named_limit(key, 100., self.resets_at).unwrap_or_else(other);
+            limits.merge(Limits(vec![reached]));
         }
         (!limits.0.is_empty()).then_some(limits)
     }

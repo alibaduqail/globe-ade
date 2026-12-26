@@ -3,23 +3,23 @@
 use super::{
     Board,
     channel::{Channel, Go, options},
-    rows::{self, Row, state_name},
+    rows::{self, Row, Thread},
+    words::Words,
 };
 use crate::{
     live::chunks::Body,
     logo, models,
-    press::{Press, Serial},
+    press::Serial,
     ui::{self, Shade, button},
 };
 use globe_core::readable::visible;
 use globe_engine::board::{Agent, By, Fact, Post, Seat, TaskId, TaskState};
 use gpui::{prelude::*, *};
-use gpui_component::text::{TextView, TextViewState};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::rc::Rc;
 
-const AVATAR: f32 = 30.;
-const GAP: f32 = 11.;
+const AVATAR: f32 = 40.;
+const GAP: f32 = 14.;
 /// A longer post shows its start until the user asks for the rest.
 const START_BYTES: usize = 2200;
 const START_LINES: usize = 26;
@@ -59,6 +59,10 @@ pub(super) fn state_dot(state: TaskState, working: bool) -> Div {
 
 /// The logo of an agent's provider and what the agent goes by, on one line.
 pub(super) fn who(board: &Board, who: Agent) -> Div {
+    let cloud = match who {
+        Agent::Task(id) => board.task(id).and_then(|task| task.cloud.as_ref()),
+        Agent::Main => None,
+    };
     let mark = board.seat(who).map(|seat| seat.model.provider);
     div()
         .min_w_0()
@@ -66,44 +70,107 @@ pub(super) fn who(board: &Board, who: Agent) -> Div {
         .items_center()
         .gap(px(5.))
         .children(mark.map(|provider| logo::mark(provider, px(12.))))
+        .children(cloud.map(|seat| logo::cloud(seat.maker, px(12.))))
         .child(div().min_w_0().truncate().child(board.label(who)))
 }
 
 /// An agent shows the logo of its provider, and the user their first letter.
-fn avatar(name: &str, by: By, seat: Option<&Seat>) -> Div {
+pub(super) fn picture(board: &Board, post: &Post, size: f32, badge: bool) -> Div {
+    if let By::Task(id) = post.by
+        && let Some(seat) = board.task(id).and_then(|task| task.cloud.as_ref())
+    {
+        let tile = logo::cloud(seat.maker, px(size));
+        return badged(tile, &seat.name, &seat.title, size, badge);
+    }
+    let name = author(board, post);
+    let seat = seat(board, post);
+    avatar(&name, post.by, seat, size, badge)
+}
+
+fn seat<'a>(board: &'a Board, post: &'a Post) -> Option<&'a Seat> {
+    post.seat.as_deref().or_else(|| {
+        board.seat(match post.by {
+            By::Main => Agent::Main,
+            By::Task(id) => Agent::Task(id),
+            _ => return None,
+        })
+    })
+}
+
+fn first_letter(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string()
+}
+
+/// A round logo. The badge tells apart the agents of one provider.
+fn badged(tile: Div, handle: &str, title: &str, size: f32, badge: bool) -> Div {
+    const COLORS: [u32; 6] = [0x246a4d, 0x9b461f, 0x3955a7, 0x85427d, 0x22666b, 0x9a3646];
+    let color = handle.bytes().fold(0_usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(byte as usize)
+    });
+    let title = if title.is_empty() { handle } else { title };
+    tile.size(ui::pt(size))
+        .rounded_full()
+        .relative()
+        .when(badge, |tile| {
+            tile.child(
+                div()
+                    .absolute()
+                    .right(px(-3.))
+                    .bottom(px(-3.))
+                    .size(ui::pt(19.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ui::CARD)
+                    .bg(rgb(COLORS[color % COLORS.len()]))
+                    .text_color(white())
+                    .text_size(ui::pt(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(first_letter(title)),
+            )
+        })
+}
+
+fn avatar(name: &str, by: By, seat: Option<&Seat>, size: f32, badge: bool) -> Div {
     if let Some(seat) = seat {
-        return logo::tile(seat.model.provider, px(AVATAR));
+        let tile = logo::tile(seat.model.provider, px(size));
+        return badged(tile, &seat.handle(), &seat.title, size, badge);
     }
     let color = match by {
         By::Globe => rgba(0xffffff1f),
         _ => rgb(0xe9e6f2),
     };
     let tile = div()
-        .size(px(AVATAR))
+        .size(ui::pt(size))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(9.))
+        .rounded_full()
         .bg(color)
         .text_color(rgb(0x1d1a26))
-        .text_size(px(14.))
+        .text_size(ui::pt(size * 0.425))
         .font_weight(FontWeight::BOLD);
     if by == By::Globe {
         return tile.child(
             svg()
                 .data(include_bytes!("../../../../../assets/globe-mark.svg"))
-                .size(px(18.))
+                .size(ui::pt(size * 0.6))
                 .text_color(rgb(0xe9e6f2)),
         );
     }
-    let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
-    tile.child(letter.to_uppercase().to_string())
+    tile.child(first_letter(name))
 }
 
 fn time(at_ms: u64, zone: &TimeZone) -> String {
     let at = Timestamp::from_millisecond(at_ms as i64).unwrap_or_default();
-    at.to_zoned(zone.clone()).strftime("%H:%M").to_string()
+    at.to_zoned(zone.clone()).strftime("%-I:%M %p").to_string()
 }
 
 fn day_name(date: Date, zone: &TimeZone) -> String {
@@ -156,6 +223,7 @@ pub(super) fn blocks(
     name: String,
     body: &Body,
     shown: usize,
+    format: Words<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -169,20 +237,17 @@ pub(super) fn blocks(
     for part in 0..shown {
         let words = body.part(part);
         let key = (name.clone(), part);
-        let state = window.use_keyed_state(key, cx, |_, cx| TextViewState::markdown(&words, cx));
         let gap = match part {
             0 => 0.,
             _ => body.row(part).gap.into(),
         };
-        column = column.child(
-            div().w_full().pt(px(gap)).child(
-                // Links open nothing and pictures aren't fetched.
-                TextView::new(&state)
-                    .link(|_, _| None)
-                    .image_source(|_| ImageSource::from("disabled-image"))
-                    .w_full(),
-            ),
-        );
+        column = column.child(div().w_full().pt(px(gap)).child(format.block(
+            key,
+            words,
+            body.row(part).code,
+            window,
+            cx,
+        )));
     }
     column
 }
@@ -208,17 +273,20 @@ pub(super) fn signed(
     board: &Board,
     post: &Post,
     when: String,
+    width: Pixels,
     aside: Option<Div>,
     content: AnyElement,
     cx: &App,
 ) -> Div {
-    let agent = match post.by {
-        By::Main => Some(Agent::Main),
-        By::Task(id) => Some(Agent::Task(id)),
-        By::User | By::Globe => None,
-    };
     let name = author(board, post);
-    let seat = post.seat.as_deref().or_else(|| board.seat(agent?));
+    let seat = seat(board, post);
+    let model = seat.map(|seat| models::name(&seat.model, cx));
+    let room = f32::from(width) / crate::text_size::scale(cx);
+    let name_and_avatar = 98. + name.chars().count() as f32 * 7.5;
+    let with_date = room <= 0. || room >= name_and_avatar + 120.;
+    let model = model.filter(|model| {
+        room <= 0. || room >= name_and_avatar + 128. + model.chars().count() as f32 * 6.5
+    });
     let quiet = |text: String| {
         div()
             .flex_shrink_0()
@@ -228,9 +296,8 @@ pub(super) fn signed(
     };
     div()
         .flex()
-        .gap(px(GAP))
-        .pt(px(8.))
-        .child(avatar(&name, post.by, seat).mt(px(2.)))
+        .gap(ui::pt(GAP))
+        .child(picture(board, post, AVATAR, true))
         .child(
             div()
                 .flex_1()
@@ -241,18 +308,34 @@ pub(super) fn signed(
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .gap(px(7.))
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(ui::pt(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .child(name),
                         )
-                        .children(seat.map(|seat| quiet(models::name(&seat.model, cx))))
-                        .child(quiet(when))
+                        .children(matches!(post.by, By::Main | By::Task(_)).then(|| {
+                            div()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(ui::BOARD_AGENT)
+                                .flex_shrink_0()
+                                .text_color(white())
+                                .text_size(ui::pt(10.))
+                                .line_height(ui::pt(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("AGENT")
+                        }))
+                        .children(
+                            model.map(|model| quiet(model).flex_shrink(4.).min_w_0().truncate()),
+                        )
+                        .children(
+                            with_date.then(|| quiet(when).flex_shrink(2.).min_w_0().truncate()),
+                        )
                         .children(aside),
                 )
                 .child(content),
@@ -270,18 +353,25 @@ impl Channel {
     fn text(
         &mut self,
         seq: u64,
-        by: By,
+        post: &Post,
         text: &str,
         whole: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let body = self.body(seq, by, text);
+        let body = self.body(seq, post.by, text);
         let start = start(&body);
         let long = !whole && start < body.len();
         let open = self.whole.contains(&seq);
         let shown = if long && !open { start } else { body.len() };
-        let column = blocks(format!("post-{seq}"), &body, shown, window, cx);
+        let format = Words {
+            board: &self.board,
+            seq,
+            entry: post,
+            prefix: self.place == super::Place::Main,
+            channel: Some(cx.weak_entity()),
+        };
+        let column = blocks(format!("post-{seq}"), &body, shown, format, window, cx);
         column.when(long, |column| {
             let title = if open { "Show less" } else { "Show more" };
             column.child(
@@ -300,17 +390,52 @@ impl Channel {
     /// What somebody wrote, under their name or under what they wrote before it.
     fn written(
         &self,
-        joined: bool,
+        entry: &rows::Line,
         post: &Post,
         aside: Option<Div>,
         content: AnyElement,
         cx: &App,
     ) -> Div {
-        if joined {
-            return div().pl(px(AVATAR + GAP)).pt(px(5.)).child(content);
+        if entry.joined {
+            return div()
+                .flex()
+                .gap(ui::pt(GAP))
+                .child(
+                    div()
+                        .w(ui::pt(AVATAR))
+                        .flex_shrink_0()
+                        .text_right()
+                        .whitespace_nowrap()
+                        .text_size(ui::pt(10.))
+                        .text_color(ui::FAINT)
+                        .pt(ui::pt(4.))
+                        .opacity(
+                            if self.actions.row_hover == Some(entry.seq)
+                                || self.actions.bar_hover == Some(entry.seq)
+                            {
+                                1.
+                            } else {
+                                0.
+                            },
+                        )
+                        .child(time(post.at_ms, &self.zone)),
+                )
+                .child(div().min_w_0().flex_1().child(content));
         }
-        let time = time(post.at_ms, &self.zone);
-        signed(self.board.read(cx), post, time, aside, content, cx)
+        let stamp = Timestamp::from_millisecond(post.at_ms as i64).unwrap_or_default();
+        let time = stamp
+            .to_zoned(self.zone.clone())
+            .strftime("%-m/%-d/%y, %-I:%M %p")
+            .to_string();
+        signed(
+            self.board.read(cx),
+            post,
+            time,
+            self.width,
+            aside,
+            content,
+            cx,
+        )
     }
 
     pub(super) fn row(
@@ -328,16 +453,19 @@ impl Channel {
             .px(px(18.))
             .when(index == 0, |line| line.pt(px(10.)))
             .when(last, |line| line.pb(px(12.)));
-        let seq = match &row {
-            Row::Day(date) => return line.child(self.day(*date)).into_any_element(),
+        let post_line = match row {
+            Row::Day(date) => return line.child(self.day(date)).into_any_element(),
             Row::Note { seq, text } => {
-                let time = self.board.read(cx).state().and_then(|s| s.posts.get(seq));
-                let time = time
-                    .map(|post| self::time(post.at_ms, &self.zone))
+                let time = self
+                    .board
+                    .read(cx)
+                    .state()
+                    .and_then(|s| s.posts.get(&seq))
+                    .map(|post| time(post.at_ms, &self.zone))
                     .unwrap_or_default();
-                let text = visible(text).into_owned();
+                let text = visible(&text).into_owned();
                 return line
-                    .pl(px(18. + AVATAR + GAP))
+                    .pl(ui::pt(18. + AVATAR + GAP))
                     .py(px(4.))
                     .text_size(ui::pt(12.))
                     .line_height(ui::pt(17.))
@@ -345,81 +473,148 @@ impl Channel {
                     .child(format!("{text} · {time}"))
                     .into_any_element();
             }
-            Row::Post { seq, .. } | Row::Question { seq, .. } => *seq,
-            Row::Card { id, .. } | Row::Prompt(id) => id.0,
+            Row::Post(post_line) => post_line,
         };
+        let seq = post_line.seq;
         let board = self.board.read(cx);
         let Some(post) = board.state().and_then(|s| s.posts.get(&seq)).cloned() else {
             return Empty.into_any_element();
         };
         let line = line.debug_selector(move || format!("post-{seq}"));
-        let row = match row {
-            Row::Card {
-                id,
-                joined,
-                state,
-                working,
-                replies,
-            } => {
-                let card = self.card(id, state, working, replies, cx);
-                self.written(joined, &post, None, card.into_any_element(), cx)
-            }
-            Row::Prompt(id) => self.prompt(id, &post, window, cx),
-            Row::Question { joined, answer, .. } => {
-                let (text, choices) = asked(board, seq, &post.fact);
-                let words = self.text(seq, post.by, &text, false, window, cx);
-                let buttons = (answer != rows::Answer::Skipped)
-                    .then(|| options(&self.board, seq, &choices, answer));
-                let content = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(words)
-                    .children(buttons);
-                self.written(joined, &post, None, content.into_any_element(), cx)
-            }
-            Row::Post {
-                joined, removed, ..
-            } => {
-                let words = if removed {
-                    div()
-                        .text_size(ui::pt(13.))
-                        .text_color(ui::MUTED)
-                        .child("You removed this post.")
-                } else {
-                    let text = post.fact.says().unwrap_or_default().to_owned();
-                    self.text(seq, post.by, &text, false, window, cx)
-                };
-                let words = words.debug_selector(move || format!("words-{seq}"));
-                let (moved, needs_user) = match post.fact {
-                    Fact::Moved { to, needs_user, .. } => (Some(to), needs_user),
-                    Fact::Posted { needs_user, .. } => (None, needs_user),
-                    _ => (None, false),
-                };
-                let joined = joined && moved.is_none();
-                let aside = moved.map(|to| chip(to, post.by));
-                let row = self.written(joined, &post, aside, words.into_any_element(), cx);
-                // The user finds what was meant for them while scrolling.
-                if needs_user && !removed {
-                    return line
-                        .child(
-                            div()
-                                .debug_selector(move || format!("mention-{seq}"))
-                                .mx(px(-10.))
-                                .px(px(10.))
-                                .pb(px(8.))
-                                .my(px(3.))
-                                .rounded(px(9.))
-                                .bg(ui::SELECTED)
-                                .child(row),
-                        )
-                        .into_any_element();
-                }
-                row
-            }
-            Row::Day(_) | Row::Note { .. } => return Empty.into_any_element(),
+        if let (super::Place::Task(id), Fact::Assigned { .. }) = (self.place, &post.fact) {
+            return line
+                .child(self.prompt(id, &post, window, cx))
+                .into_any_element();
+        }
+
+        let (text, choices) = if post_line.answer.is_some() {
+            asked(board, seq, &post.fact)
+        } else {
+            (post.fact.words().unwrap_or_default().to_owned(), Vec::new())
         };
-        line.child(row).into_any_element()
+        let words = if post_line.removed {
+            div()
+                .text_size(ui::pt(13.))
+                .text_color(ui::MUTED)
+                .child("You removed this post.")
+        } else {
+            self.text(seq, &post, &text, false, window, cx)
+        };
+        let buttons = post_line
+            .answer
+            .filter(|answer| *answer != rows::Answer::Skipped)
+            .map(|answer| options(&self.board, seq, &choices, answer));
+        let marks = (!post_line.removed
+            && (!post_line.seen.is_empty()
+                || !post_line.reactions.is_empty()
+                || self.actions.reactions == Some(seq)))
+        .then(|| self.marks(&post_line, cx));
+        let content = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(words.debug_selector(move || format!("words-{seq}")))
+            .children(
+                post_line
+                    .thread
+                    .as_ref()
+                    .map(|thread| self.card(thread, cx)),
+            )
+            .children(buttons)
+            .children(marks);
+        let row = self.written(&post_line, &post, None, content.into_any_element(), cx);
+        let needs_user = post_line.answer.is_some()
+            || match post.fact {
+                Fact::Posted { needs_user, .. } | Fact::Moved { needs_user, .. } => needs_user,
+                _ => false,
+            };
+        let focus = self.post_focus(seq, window, cx);
+        let show_bar = !post_line.removed
+            && post.fact.words().is_some()
+            && (self.actions.row_hover == Some(seq)
+                || self.actions.bar_hover == Some(seq)
+                || focus.contains_focused(window, cx));
+        let bar = show_bar.then(|| {
+            div()
+                .id(("board-bar", seq))
+                .absolute()
+                .right(px(16.))
+                .top(px(-16.))
+                .on_hover(cx.listener(move |this, over, _, cx| {
+                    Self::hover(&mut this.actions.bar_hover, seq, *over, cx);
+                }))
+                .child(self.post_bar(&post_line, &post, cx))
+        });
+        let line = line
+            .id(("board-post", seq))
+            .relative()
+            .track_focus(&focus)
+            .on_hover(cx.listener(move |this, over, _, cx| {
+                Self::hover(&mut this.actions.row_hover, seq, *over, cx);
+            }))
+            .py(px(4.))
+            .when(needs_user && !post_line.removed, |line| {
+                line.debug_selector(move || format!("mention-{seq}"))
+                    .bg(ui::BOARD_MENTION)
+                    .border_l_2()
+                    .border_color(ui::WARNING)
+                    .pl(px(16.))
+            })
+            .when(self.marked(seq), |line| line.bg(ui::SELECTED))
+            .children(post_line.reply.map(|reply| {
+                div()
+                    .flex()
+                    .items_center()
+                    .pl(ui::pt(19.))
+                    .gap(ui::pt(5.))
+                    .child(
+                        div()
+                            .w(ui::pt(28.))
+                            .h(ui::pt(11.))
+                            .border_l_2()
+                            .border_t_2()
+                            .border_color(ui::FAINT)
+                            .rounded_tl(px(7.))
+                            .flex_shrink_0(),
+                    )
+                    .child(self.quote(reply, cx))
+            }))
+            .child(row)
+            .children(bar);
+        // The list doesn't count a margin in the height of a row.
+        div()
+            .w_full()
+            .when(!post_line.joined, |space| space.pt(px(13.)))
+            .when(last, |space| space.pb(px(12.)))
+            .child(line)
+            .into_any_element()
+    }
+
+    fn hover(hover: &mut Option<u64>, seq: u64, over: bool, cx: &mut Context<Self>) {
+        if over {
+            *hover = Some(seq);
+        } else if *hover == Some(seq) {
+            *hover = None;
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn post_focus(&self, seq: u64, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
+        let channel = cx.weak_entity();
+        let focus = window.use_keyed_state(("board-post-focus", seq), cx, |window, cx| {
+            let focus = cx.focus_handle().tab_stop(true);
+            let blur = channel.clone();
+            let gained = window.on_focus_in(&focus, cx, move |_, cx| {
+                let _ = channel.update(cx, |_, cx| cx.notify());
+            });
+            let lost = window.on_focus_out(&focus, cx, move |_, _, cx| {
+                let _ = blur.update(cx, |_, cx| cx.notify());
+            });
+            (focus, gained, lost)
+        });
+        focus.read(cx).0.clone()
     }
 
     fn day(&self, date: Date) -> Div {
@@ -439,72 +634,33 @@ impl Channel {
             .child(rule())
     }
 
-    fn card(
-        &self,
-        id: TaskId,
-        state: TaskState,
-        working: bool,
-        replies: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let board = self.board.read(cx);
-        let (title, doing) = board.task(id).map_or_else(Default::default, |task| {
-            (visible(&task.title).into_owned(), rows::doing(task))
-        });
-        let agent = Agent::Task(id);
-        let name = board.label(agent);
+    fn card(&self, thread: &Thread, cx: &mut Context<Self>) -> impl IntoElement {
+        let Thread {
+            id,
+            state,
+            working,
+            doing,
+            replies,
+        } = *thread;
         let count = match replies {
             0 => "No replies".into(),
             1 => "1 reply".to_owned(),
             count => format!("{count} replies"),
         };
-        div()
-            .id(("task-card", id.0))
-            .debug_selector(move || format!("task-card-{id}"))
-            .role(Role::Button)
-            .aria_label(format!("Task: {title}, {name}, {doing}, {count}"))
-            .tab_index(0)
-            .focus_visible(|s| s.border_color(rgba(0xffffffb0)))
-            .mt(px(4.))
-            .max_w(px(520.))
-            .px(px(13.))
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .rounded(px(11.))
-            .border_1()
-            .border_color(ui::BORDER)
-            .bg(rgba(0xffffff0a))
-            .cursor_pointer()
-            .hover(|s| s.bg(ui::HOVER))
+        button(format!("task-card-{id}"), format!("Thread T{id}"))
+            .small()
+            .gap(px(7.))
+            .child(state_dot(state, working))
+            .child(format!("Thread T{id}"))
             .child(
                 div()
-                    .line_clamp(2)
-                    .text_size(ui::pt(14.))
-                    .line_height(ui::pt(19.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(ui::pt(12.))
                     .text_color(ui::MUTED)
-                    .child(state_dot(state, working))
-                    .child(who(board, agent))
-                    .child(div().flex_shrink_0().child(format!("· {doing}")))
-                    .child(div().flex_1())
-                    .child(div().flex_shrink_0().text_color(ui::ACCENT).child(count)),
+                    .child(format!("{doing} · {count}")),
             )
-            .acts_on((board_id(&self.board), Serial(id.0 as usize)))
-            .on_click(
-                cx.listener(|_, (_, Serial(id)): &(EntityId, Serial), _, cx| {
-                    cx.emit(Go::To(super::Place::Task(TaskId(*id as u64))));
-                }),
-            )
+            .acts_on(Serial(id.0 as usize))
+            .on_click(cx.listener(|_, id: &Serial, _, cx| {
+                cx.emit(Go::To(super::Place::Task(TaskId(id.0 as u64))));
+            }))
     }
 
     /// All that the agent was told, since the user may want to check it.
@@ -520,7 +676,7 @@ impl Channel {
             return div();
         };
         let (from, to) = (board.label(Agent::Main), board.label(Agent::Task(id)));
-        let words = self.text(id.0, post.by, &task.text, true, window, cx);
+        let words = self.text(id.0, post, &task.text, true, window, cx);
         let heading = format!(
             "Prompt from {from} to {to} · {}",
             time(post.at_ms, &self.zone)
@@ -555,26 +711,6 @@ pub(super) fn asked(board: &Board, seq: u64, fact: &Fact) -> (String, Vec<String
             vec!["Go on".into(), "Stop here".into()],
         ),
     }
-}
-
-fn board_id(board: &Entity<Board>) -> EntityId {
-    board.entity_id()
-}
-
-/// What a report did to its task.
-fn chip(to: TaskState, by: By) -> Div {
-    let words = match (to, by) {
-        (TaskState::Assigned, _) => "Sent back",
-        (to, _) => state_name(to),
-    };
-    div()
-        .flex_shrink_0()
-        .px(px(7.))
-        .rounded(px(5.))
-        .bg(Rgba::from(state_color(to)).opacity(0.16))
-        .text_size(ui::pt(11.))
-        .text_color(state_color(to))
-        .child(words)
 }
 
 pub(super) fn now_ms() -> u64 {

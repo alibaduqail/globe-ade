@@ -231,6 +231,14 @@ const scenarios: Record<string, (lines: Line[]) => Promise<void>> = {
     assert.equal(r.client.getState().places['space-1#5']!.posts.at(-1)!.text, 'Yes, please.');
     assert.deepEqual(r.client.getState().outbox, []);
   },
+  async 'board-post-actions'(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    const post = r.client.getState().places['space-1#5']!.posts.at(-1)!;
+    assert.equal(post.removed, true);
+    assert.equal(post.text, '');
+    assert.ok(results.some((result) => (result as Json)?.kind === 'result'));
+  },
   async 'board-repeated-post'(lines) {
     // Here the connection ends before the phone hears that the post arrived.
     const put = lines.findIndex((line) => line.message.type === 'put_post');

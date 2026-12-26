@@ -32,6 +32,7 @@ import {
   type Settings,
   type Space,
   type Thread,
+  type PostMark,
 } from './protocol.ts';
 import {
   COMPUTERS_KEY,
@@ -721,7 +722,7 @@ export function createClient(deps: ClientDeps) {
       const before = seen[space] ?? [];
       // Only those that the computer still lists, so that this can't grow.
       const now = (board?.mentions ?? [])
-        .filter((one) => one.task === task || before.includes(one.id))
+        .filter((one) => one.task === task || (task === undefined && one.in_main) || before.includes(one.id))
         .map((one) => one.id);
       if (now.every((id) => before.includes(id))) return;
       saveSeen({ ...seen, [space]: now });
@@ -731,9 +732,14 @@ export function createClient(deps: ClientDeps) {
       const { member, id } = find(space);
       await member?.computer.loadEarlierPosts(id, task);
     },
-    sendPost(space: string, task: number | undefined, text: string): string | null {
+    sendPost(space: string, task: number | undefined, text: string, reply?: number): string | null {
       const { computer, id } = mustFind(space);
-      return computer.sendPost(id, task, text);
+      return computer.sendPost(id, task, text, reply);
+    },
+    markPost(space: string, mark: PostMark): Promise<Reply> {
+      const { member, id } = find(space);
+      if (!member || !member.computer.features.includes('board_actions')) return Promise.resolve(notSent);
+      return member.computer.markPost(id, mark);
     },
     choose(space: string, question: number, choice: number): Promise<ActReply> | null {
       const { member, id } = find(space);

@@ -164,6 +164,25 @@ test('a post that is too long stays here with the reason', () => {
   assert.ok(!r.socket().sent.some((one) => one.op === 'post'));
 });
 
+test('replies and marks use the board actions advertised by the computer', async () => {
+  const r = open();
+  assert.equal(r.client.sendPost('space-1', undefined, 'Before support', 1), null);
+  assert.equal(r.client.getState().outbox.length, 0);
+  assert.deepEqual(await r.client.markPost('space-1', { op: 'pin_post', post: 1, on: true }), { kind: 'not_sent' });
+
+  r.socket().fail();
+  r.clock.advance(1_000);
+  signIn(r, ['board', 'board_actions']);
+  const id = r.client.sendPost('space-1', undefined, 'A reply', 1);
+  assert.deepEqual(r.socket().last('post'), { id, op: 'post', space: 'space-1', text: 'A reply', reply: 1 });
+  const pinned = r.client.markPost('space-1', { op: 'pin_post', post: 1, on: true });
+  assert.equal(r.socket().last('pin_post').post, 1);
+  r.socket().reply('pin_post');
+  assert.equal((await pinned).kind, 'result');
+  put(r, post(1, { details: { pinned: true, seen: ['Claude Builder'], reactions: ['👍'] } }));
+  assert.deepEqual(r.client.getState().places[HERE]?.posts[0]?.details?.seen, ['Claude Builder']);
+});
+
 test('a question is answered once', async () => {
   const r = open();
   const answer = r.client.choose('space-1', 41, 1);

@@ -16,6 +16,10 @@ import { createClient, type Client, type ClientState } from '../../../mobile/src
 import { memoryStore } from '../../../mobile/src/storage.ts';
 import { come, press, pushVars, startRelay, type Relay } from '../../../relay/test/support.ts';
 
+import { CHATGPT, Program, call, rpc } from '../../../relay/test/assistant-support.ts';
+
+const assistants = new Map<string, string>();
+
 const folder = fileURLToPath(new URL('../../../relay', import.meta.url));
 const data = mkdtempSync(join(tmpdir(), 'globe-relay-'));
 // Its own Worker is not used. That one keeps nothing when it stops.
@@ -222,6 +226,29 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (command === 'tls') {
     console.log(await overTls(link!));
+    continue;
+  }
+  if (command === 'assistant-connect') {
+    const relay = { origin } as Relay;
+    const program = new Program(relay, CHATGPT);
+    const tokens = await program.connect(link!);
+    assistants.set(person!, tokens.access_token);
+  }
+  if (command === 'assistant-read') {
+    const text = await call({ origin } as Relay, assistants.get(link!)!, 'board_read', person ? { task: person } : {});
+    console.log(JSON.stringify(text));
+    continue;
+  }
+  if (command === 'assistant-report') {
+    const text = await call({ origin } as Relay, assistants.get(link!)!, 'task_report', {
+      task: person, state: 'ready', text: 'Here is the research.',
+    });
+    console.log(JSON.stringify(text));
+    continue;
+  }
+  if (command === 'assistant-status') {
+    const response = await rpc({ origin } as Relay, assistants.get(link!)!, 'tools/list');
+    console.log(response.status);
     continue;
   }
   if (command === 'sign-in') await signIn(link!, Number(person));

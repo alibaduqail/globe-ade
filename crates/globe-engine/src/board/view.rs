@@ -1,7 +1,7 @@
 //! A board as a phone shows it. The words and the rules are the window's own.
 
 use super::{
-    Agent, Board, By, Fact, Post, Seat, State, TaskId, TaskState,
+    Agent, Board, By, Fact, Post, Seat, State, TaskId, TaskState, Whom,
     words::{self, clip},
 };
 use globe_protocol::{
@@ -20,6 +20,15 @@ impl Board {
         let id = format!("{PHONE}{}", id.as_str());
         if self.state.knows(&id) {
             return Ok(());
+        }
+        if let Fact::Removed { post } = &fact
+            && self
+                .state
+                .posts
+                .get(post)
+                .is_some_and(|post| post.by != By::User)
+        {
+            return Err(ErrorCode::Failed.into());
         }
         if self.state.limits(&fact).is_err() {
             return Err(ErrorCode::InvalidMessage.into());
@@ -73,6 +82,7 @@ impl Board {
         let mentions = mentions.drain(old..).map(|(id, post)| protocol::Mention {
             id,
             task: post.task.map(|task| task.0),
+            in_main: post.task.is_some() && post.in_main(),
             by: self.author(post.by, post.seat.as_deref()),
             text: clip(
                 post.fact.says().unwrap_or_default(),
@@ -141,7 +151,7 @@ impl Board {
         let older = self.state.posts.range(..before.unwrap_or(u64::MAX));
         let mut older = older
             .rev()
-            .filter(|(id, post)| belongs(**id, post, task))
+            .filter(|(_, post)| belongs(post, task))
             .filter_map(|(id, post)| self.show(*id, post, &chosen));
         let mut page = Vec::new();
         let mut bytes = 0;
@@ -160,24 +170,39 @@ impl Board {
         Some((page, earlier))
     }
 
-    /// The posts that an entry adds or changes, each with the task that it is
-    /// in. A task's first post is also in `#main-chat`.
-    pub fn changed(&self, entry: &super::Entry) -> Vec<(Option<u64>, protocol::Post)> {
-        let ids = match entry.fact {
-            Fact::Answered { question, .. } => [Some(question), Some(entry.seq)],
-            Fact::Removed { post } => [Some(post), None],
-            _ => [Some(entry.seq), None],
-        };
-        let chosen = match entry.fact {
-            Fact::Answered { question, choice } => HashMap::from([(question, choice)]),
-            _ => HashMap::new(),
-        };
+    /// What an entry adds or updates, in every place that shows it.
+    pub fn changed(
+        &self,
+        entry: &super::Entry,
+        mut receipts: Vec<u64>,
+    ) -> Vec<(Option<u64>, protocol::Post)> {
+        match entry.fact {
+            Fact::Answered { question, .. } => receipts.extend([question, entry.seq]),
+            Fact::Reacted { post, .. } | Fact::Pinned { post, .. } => receipts.push(post),
+            Fact::Removed { post } => {
+                receipts.push(post);
+                receipts.extend(self.state.posts.iter().filter_map(|(&id, reply)| {
+                    matches!(reply.fact, Fact::Posted { reply: Some(to), .. } if to == post)
+                        .then_some(id)
+                }));
+            }
+            _ => receipts.push(entry.seq),
+        }
+        receipts.sort_unstable();
+        receipts.dedup();
+        let mut chosen = None;
         let mut changed = Vec::new();
-        for id in ids.into_iter().flatten() {
-            if let Some(post) = self.state.posts.get(&id)
-                && let Some(shown) = self.show(id, post, &chosen)
-            {
-                if post.task.is_some() && belongs(id, post, None) {
+        for id in receipts {
+            let Some(post) = self.state.posts.get(&id) else {
+                continue;
+            };
+            let choices = if matches!(post.fact, Fact::Asked { .. }) || post.fact.asks_to_go_on() {
+                chosen.get_or_insert_with(|| self.state.choices())
+            } else {
+                &HashMap::new()
+            };
+            if let Some(shown) = self.show(id, post, choices) {
+                if post.task.is_some() && belongs(post, None) {
                     changed.push((None, shown.clone()));
                 }
                 changed.push((post.task.map(|task| task.0), shown));
@@ -221,6 +246,7 @@ impl Board {
                 }
             },
         };
+        let details = self.details(id, post, &kind, &text);
         let sent = post.id.as_deref().and_then(|id| id.strip_prefix(PHONE));
         Some(protocol::Post {
             id,
@@ -233,7 +259,98 @@ impl Board {
             kind,
             text: if post.removed { String::new() } else { text },
             removed: post.removed,
+            details: details.map(Box::new),
         })
+    }
+
+    fn details(
+        &self,
+        id: u64,
+        post: &Post,
+        kind: &PostKind,
+        text: &str,
+    ) -> Option<protocol::PostDetails> {
+        let mut details = protocol::PostDetails {
+            task: post.task.map(|task| task.0),
+            ..Default::default()
+        };
+        if post.removed {
+            return (details != protocol::PostDetails::default()).then_some(details);
+        }
+        let to = match (kind, post.task) {
+            (PostKind::Task { .. }, Some(task)) => Some(Agent::Task(task)),
+            (
+                PostKind::State {
+                    state: protocol::TaskState::Ready | protocol::TaskState::Blocked,
+                },
+                _,
+            ) => Some(Agent::Main),
+            (
+                PostKind::State {
+                    state: protocol::TaskState::Assigned | protocol::TaskState::Done,
+                },
+                Some(task),
+            ) => Some(Agent::Task(task)),
+            _ => None,
+        };
+        details.to = to.map(|who| self.agent(who).name);
+        details.for_you = match post.fact {
+            Fact::Posted { needs_user, .. } | Fact::Moved { needs_user, .. } => needs_user,
+            _ => matches!(kind, PostKind::Question { .. }),
+        };
+        details.pinned = post.marks.pinned;
+        details.reactions = post
+            .marks
+            .reactions
+            .iter()
+            .map(|emoji| (*emoji).into())
+            .collect();
+        if matches!(post.by, By::User | By::Main) {
+            details.seen = post
+                .marks
+                .seen
+                .iter()
+                .filter(|who| By::from(**who) != post.by)
+                .map(|who| self.agent(*who).name)
+                .collect();
+        }
+        for (at, whom) in self.state.whom(id, text, &self.user) {
+            let Some(handle) = text.get(at) else { continue };
+            if details
+                .names
+                .iter()
+                .any(|name| name.handle.eq_ignore_ascii_case(handle))
+            {
+                continue;
+            }
+            let name = match whom {
+                Whom::User => self.user.clone(),
+                Whom::Agent(who) => self.agent(who).name,
+            };
+            details.names.push(protocol::PostName {
+                handle: handle.to_owned(),
+                name,
+            });
+        }
+        if let Fact::Posted {
+            reply: Some(id), ..
+        } = post.fact
+            && let Some(quoted) = self.state.posts.get(&id)
+        {
+            let words = quoted.fact.words().unwrap_or_default();
+            details.reply = Some(protocol::QuotedPost {
+                id,
+                task: quoted.task.filter(|_| !quoted.in_main()).map(|task| task.0),
+                by: self.author(quoted.by, quoted.seat.as_deref()),
+                text: if quoted.removed {
+                    String::new()
+                } else {
+                    clip(words, 200)
+                },
+                removed: quoted.removed,
+            });
+        }
+        (details != protocol::PostDetails::default()).then_some(details)
     }
 
     /// Who wrote something, with what they ran as then.
@@ -255,6 +372,12 @@ impl Board {
             Agent::Main => None,
             Agent::Task(id) => self.state.tasks.get(&id),
         };
+        if let Some(seat) = task.and_then(|task| task.cloud.as_ref()) {
+            return protocol::Author {
+                provider: Some(seat.maker.word().into()),
+                ..person(kind, &seat.label())
+            };
+        }
         let planned = || match who {
             Agent::Main => Some(&self.team.main),
             Agent::Task(_) => {
@@ -292,8 +415,11 @@ impl State {
 }
 
 /// Whether a place shows a post. `#main-chat` also shows each task that starts.
-fn belongs(id: u64, post: &Post, task: Option<TaskId>) -> bool {
-    post.task == task || task.is_none() && post.task == Some(TaskId(id))
+fn belongs(post: &Post, task: Option<TaskId>) -> bool {
+    match task {
+        Some(task) => post.task == Some(task),
+        None => post.in_main() || matches!(post.fact, Fact::Answered { .. }),
+    }
 }
 
 /// What a question says, also after its answer.

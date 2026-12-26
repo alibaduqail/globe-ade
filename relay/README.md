@@ -35,7 +35,7 @@ Nobody has run these steps against the real services yet.
 1. Make an account at <https://dash.cloudflare.com/sign-up> and confirm your email address. Use the same account in the dashboard and in the terminal.
 2. For a free address, open **Workers & Pages** in the dashboard. Set **Your subdomain** to a name if it has none. That is the account's name within `workers.dev`. The Worker itself is named `globe-relay` in `wrangler.jsonc`.
 3. Follow **Run it here** through `pnpm check`. Stay in the `relay` folder for the rest of the commands. Run `pnpm wrangler login` on the computer with your browser. Approve the request, then return to Terminal. Use `pnpm wrangler whoami` to check the account. If you have several accounts, select the intended account when prompted or set `export CLOUDFLARE_ACCOUNT_ID=ACCOUNT_ID` first. Replace `ACCOUNT_ID` with the ID shown by `whoami`.
-4. Run `pnpm wrangler deploy`. It creates the Worker and its two SQLite Durable Object classes. If asked to register a `workers.dev` subdomain, choose **Yes** and enter the account subdomain you want. With the free address, it prints a URL like `https://globe-relay.yourname.workers.dev`.
+4. Run `pnpm wrangler deploy`. It creates the Worker and its four SQLite Durable Object classes. If asked to register a `workers.dev` subdomain, choose **Yes** and enter the account subdomain you want. With the free address, it prints a URL like `https://globe-relay.yourname.workers.dev`.
 
 #### Use your own domain, if you have one
 
@@ -197,6 +197,7 @@ In the dashboard, open **Workers & Pages**, select **globe-relay**, and open **M
 - For each account: the device list (device names, kinds, public keys and times) and a count of what the day has used.
 - For each phone that wants alerts: the address that Apple gave it, its public key for alerts and which alerts it wants, until it turns them off or is removed. A count of the alerts of the last day.
 - For each sign-in, for 15 minutes: the account, and the GitHub user name, or for Apple a few characters of the account name.
+- For each cloud assistant: tasks and recent posts, unheard replies, credential digests, and callback secrets used to authenticate deliveries. See [Cloud assistants](../docs/globe-connect.md#cloud-assistants).
 - Never: an email address, anything that passes through a stream, a token from GitHub or Apple, or a list of IP addresses.
 
 Deleting the account in Globe deletes the list at once. The day's allowance resets at midnight UTC.

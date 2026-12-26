@@ -229,3 +229,82 @@ fn a_memory_too_long_or_unreadable_is_not_sent(cx: &mut TestAppContext) {
     edit(&shell, cx);
     assert!(shows(cx, "memory-unreadable") && !shows(cx, "memory-text"));
 }
+
+#[gpui::test]
+fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
+    use globe_engine::board::{CloudAsk, CloudStatus, Maker, Told};
+
+    let (shell, script, cx) = profile("", cx);
+    click(cx, "add-cloud");
+    assert!(!shows(cx, "chatgpt"), "Globe Connect is needed");
+    hear(
+        &shell,
+        cx,
+        [Told::Cloud {
+            space: script.space.clone(),
+            address: Some("https://relay.example.com/mcp".into()),
+            online: true,
+            assistants: Vec::new(),
+        }],
+    );
+    click(cx, "chatgpt");
+    cx.simulate_input("Research");
+    let calls = said(&shell, cx, 1);
+    let Some(Say::Cloud {
+        ask: CloudAsk::Add {
+            assistant,
+            maker: Maker::Chatgpt,
+        },
+        ..
+    }) = calls.last()
+    else {
+        panic!("got {calls:?}");
+    };
+    click(cx, format!("{assistant}-address").leak());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("https://relay.example.com/mcp")
+    );
+    click(cx, format!("{assistant}-code").leak());
+    assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
+        ask: CloudAsk::Code { assistant: asked }, ..
+    }) if asked == assistant));
+    hear(
+        &shell,
+        cx,
+        [Told::Cloud {
+            space: script.space.clone(),
+            address: Some("https://relay.example.com/mcp".into()),
+            online: true,
+            assistants: vec![CloudStatus {
+                assistant: assistant.clone(),
+                maker: Some(Maker::Chatgpt),
+                code: Some(("KRX37WNQ".into(), globe_connect::relay::now() + 600_000)),
+                ..CloudStatus::default()
+            }],
+        }],
+    );
+    click(cx, format!("{assistant}-copy-code").leak());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("KRX37WNQ")
+    );
+    click(cx, "profile-save");
+    let team = shell.read_with(cx, |shell, _| shell.spaces[1].project.team());
+    assert!(team.seats.is_empty());
+    assert_eq!(team.cloud[0].assistant, *assistant);
+    assert_eq!(team.cloud[0].title, "Research");
+    edit(&shell, cx);
+    click(cx, format!("{assistant}-remove").leak());
+    assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
+        ask: CloudAsk::Remove { assistant: removed }, ..
+    }) if removed == assistant));
+    click(cx, "profile-save");
+    assert!(shell.read_with(cx, |shell, _| {
+        shell.spaces[1].project.team().cloud.is_empty()
+    }));
+}

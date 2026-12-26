@@ -18,6 +18,7 @@ fn posted(task: Option<u64>, text: &str) -> Fact {
         task: task.map(TaskId),
         text: text.into(),
         needs_user: false,
+        reply: None,
     }
 }
 
@@ -25,7 +26,7 @@ fn view(scene: &Scene) -> Value {
     serde_json::to_value(scene.board.view(|_| false).unwrap()).unwrap()
 }
 
-fn news(scene: &mut Scene) -> Vec<Entry> {
+fn news(scene: &mut Scene) -> Vec<(Entry, Vec<u64>)> {
     scene.board.news()
 }
 
@@ -93,7 +94,7 @@ fn a_question_gets_its_answer_and_both_are_told() {
     let answer = Fact::Answered { question, choice };
     scene.board.from_phone(&id(1), answer).unwrap();
     let entries = news(&mut scene);
-    let changed = scene.board.changed(&entries[0]);
+    let changed = scene.board.changed(&entries[0].0, entries[0].1.clone());
     let [(None, asked), (None, answer)] = &changed[..] else {
         panic!("{changed:?}");
     };
@@ -147,7 +148,7 @@ fn a_place_has_its_own_posts_in_pages() {
             .collect()
     };
     let (main, _) = scene.board.page(None, None).unwrap();
-    assert_eq!(kinds(main), ["text", "task", "task", "question"]);
+    assert_eq!(kinds(main), ["text", "task", "task", "text", "question"]);
     let (task, _) = scene.board.page(Some(5), None).unwrap();
     assert_eq!(kinds(task), ["task", "note", "text"]);
     assert_eq!(scene.board.page(Some(6), None), None);
@@ -161,7 +162,7 @@ fn a_place_has_its_own_posts_in_pages() {
     assert_eq!(latest.last().unwrap().text, "Post 59.");
     let (first, earlier) = scene.board.page(None, Some(latest[0].id)).unwrap();
     assert!(!earlier);
-    assert_eq!(first.len() + latest.len(), 64);
+    assert_eq!(first.len() + latest.len(), 65);
     assert!(first.last().unwrap().id < latest[0].id);
 
     // Long ones end the page sooner.
@@ -180,7 +181,7 @@ fn a_removed_post_loses_its_text_and_a_long_mention_is_cut() {
     news(&mut scene);
     scene.board.user("gone", Fact::Removed { post }).unwrap();
     let entries = news(&mut scene);
-    let changed = scene.board.changed(&entries[0]);
+    let changed = scene.board.changed(&entries[0].0, entries[0].1.clone());
     assert!(changed[0].1.removed && changed[0].1.text.is_empty());
 
     let text = format!("@sam {}", "ä".repeat(5000));
@@ -249,4 +250,38 @@ fn a_phone_hears_why_something_was_not_done() {
     assert_eq!(late.unwrap_err().code, RequestClosed);
     // The first one is known, so sending it again is no second answer.
     scene.board.from_phone(&id(1), answer(question, 0)).unwrap();
+}
+
+#[test]
+fn a_phone_receives_the_updated_post_for_each_mark() {
+    let mut scene = Scene::at_work();
+    scene.does(Agent::Main, "board_post", json!({"text": "Done."}));
+    let post = *scene.board.state().posts.keys().last().unwrap();
+    let before = view(&scene);
+    news(&mut scene);
+    let emoji = "👍".into();
+    let on = true;
+    for (id, fact) in [
+        ("react", Fact::Reacted { post, emoji, on }),
+        ("pin", Fact::Pinned { post, on }),
+    ] {
+        scene.board.user(id, fact).unwrap();
+    }
+    for (entry, receipts) in news(&mut scene) {
+        assert!(!scene.board.changed(&entry, receipts).is_empty());
+    }
+    assert_eq!(view(&scene), before);
+    let page = scene.board.page(None, None).unwrap().0;
+    let marks = page.last().unwrap().details.as_ref().unwrap();
+    assert!(marks.pinned);
+    assert_eq!(marks.reactions, ["👍"]);
+    let fact = Fact::Reacted {
+        post,
+        emoji: "✅".into(),
+        on: true,
+    };
+    scene.board.from_phone(&id(7), fact.clone()).unwrap();
+    scene.restart();
+    scene.board.from_phone(&id(7), fact).unwrap();
+    assert!(news(&mut scene).is_empty());
 }

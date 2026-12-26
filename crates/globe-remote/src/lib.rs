@@ -41,7 +41,7 @@ use futures_lite::FutureExt;
 use globe_connect::Members;
 use globe_engine::engine::Engine;
 use globe_protocol::{
-    BOARD, FEATURES, Hello, Host, HostId, VERSIONS,
+    BOARD, BOARD_ACTIONS, FEATURES, Hello, Host, HostId, VERSIONS,
     limits::{CONNECTIONS, SIGN_IN_LIMIT},
 };
 use std::{
@@ -190,7 +190,11 @@ impl Shared {
             host: self.host.clone(),
             globe: env!("CARGO_PKG_VERSION").into(),
             features: {
-                let board = self.boards.as_ref().map(|_| BOARD);
+                let board = self
+                    .boards
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|_| [BOARD, BOARD_ACTIONS]);
                 FEATURES
                     .into_iter()
                     .chain(board)

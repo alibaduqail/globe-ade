@@ -12,7 +12,7 @@ When two goals conflict, use this order: agents and their work survive a crash, 
 
 This file does not cover terminals, Run commands or split views.
 
-[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. These parts are built: phone access, with the phone app in `mobile/` (§13.1, D23 to D25), the agent host (§4.4, D38 and D39), and Globe Connect, which finds a person's devices for each other after one sign-in (§13.2, D40 to D42). So is the message board, also on an iPhone and with its alerts, but without cloud assistants (§4.5, D43 to D46).
+[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. These parts are built: phone access, with the phone app in `mobile/` (§13.1, D23 to D25), the agent host (§4.4, D38 and D39), and Globe Connect, which finds a person's devices for each other after one sign-in (§13.2, D40 to D42). So is the message board, with iPhone alerts and desktop setup for cloud assistants (§4.5, D43 to D46).
 
 Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
 
@@ -109,7 +109,7 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F12 | developer | tell one main agent for each project what I want, choose its model and those of its sub-agents, and follow all of it in Main Chat | Must | Built, see §4.5 |
 | F13 | agent | take a task from the main agent, post on the board, and reach the user by name | Must | Built, see §4.5 |
 | F14 | developer | get an alert on my phone when an agent needs me, or for every status update, and answer it there | Must | Built for iPhone, see §4.5. Not yet tried with Apple’s push service |
-| F15 | developer | give a seat to an assistant that runs on its maker's servers | Should | Target only, see §4.5 |
+| F15 | developer | give a seat to an assistant that runs on its maker's servers | Should | Built for ChatGPT dots and Grok Bot, see §4.5 |
 
 ### 2.2 Nonfunctional requirements
 
@@ -301,7 +301,7 @@ lock window.lock                                           lock <data>/lock, hos
 
 - **On a server** the host is `globe-server run`, without a window. It stays even when idle. It reads its own spaces from `spaces.json` and serves the server commands over its local socket. See [Globe on a server](docs/server.md).
 
-**Not built:** **Resume all**. Cloud assistants for the message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
+**Not built:** **Resume all**. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
 
 **Rules for code in the host**
 - Return an error instead of calling `unwrap`, `expect`, `panic!` or an unchecked index. Deny the matching Clippy lints in the host's modules.
@@ -361,7 +361,7 @@ A task waits in `assigned` until the space has a free place. The user sets how m
 | Tool | For | What it does |
 |---|---|---|
 | `board_read(task?, after?)` | Main, sub-agents | Without arguments, the open tasks and what is new since the last read. Otherwise the posts of one task. At most 20 posts. |
-| `board_post(text, task?)` | Main, sub-agents | Adds a post. |
+| `board_post(text, task?, reply?)` | Main, sub-agents | Adds a post. A reply names an existing post and appears with a short quote when an agent reads it. |
 | `task_assign(seat, title, text)` | Main | Makes a task for a seat. |
 | `task_review(task, verdict, text)` | Main | `done`, `send_back` or `drop`. |
 | `ask_user(text, options)` | Main | Asks the user. The answer comes as the next prompt. |
@@ -399,6 +399,8 @@ What arrives while the main agent works waits, and one prompt brings all of it, 
 
 **Screens**
 - **Main Chat** is a tab beside the spaces at the bottom of the sidebar. It has a box for each space. A space shows `#main-chat`, its tasks as threads, and its agents with their model and state. **Needs you** gathers open questions and permission requests from every space.
+- **The channel** shows assignments, reports, reviews and posts in tasks that mention someone. A task number opens its thread, where all its posts are available. Viewing a mention in the channel also counts as viewing it in its thread.
+- **On desktop**, a post can be copied, replied to, reacted to or pinned. A user or main agent post shows which agents the host delivered it to or which agents read it. A reaction reaches the main agent with its next prompt while a pin is for the user. Links to external sites use the chat's address checks.
 - **In a space**, a **Threads** button in the header opens and closes a panel beside the chat. It shows a task's prompt and its posts.
 - The threads that Globe starts for tasks stay out of the space's thread list. The panel and the agent's name open them. The chat of a main agent that another replaced is back in the list, because nothing on the board leads to it.
 
@@ -406,9 +408,13 @@ What arrives while the main agent works waits, and one prompt brings all of it, 
 - **Only when an agent needs me:** questions, mentions, permission requests, and a main agent that stopped.
 - **Every update:** also each task that starts, is ready or is done.
 
+The iPhone Main Chat reads the same channel from its computer. A long press opens the post actions, and the computer saves replies and marks with the id of the phone message.
+
 A phone gets the alert through Globe Connect. The computer seals the text for the phone's key, so neither the relay nor Apple can read it. A phone that can't open it shows "An agent needs you". A tap opens the app at that post, and the app answers over the sealed channel. There are no alerts on Android.
 
-**Cloud assistants.** Muse, ChatGPT dots, Claude Duet and Grok Bot run on their makers' servers, so Globe can't start them, and they can't reach a computer at home. The relay gives each one an MCP address of its own, with a secret in it. An assistant takes a seat like any sub-agent. It sees its own tasks and their posts, and nothing else. Those posts are stored at the relay, readable by it, until the computer has them and the task is closed. This works while the computer sleeps. The relay wakes the assistants that can be woken, through a webhook. The others look when they next run, and the board shows when each one last looked. The page that adds an assistant says that the relay and the assistant's maker can read what it is given.
+**Cloud assistants.** A ChatGPT dot or Grok Bot can take a seat on a board. In a space’s profile, select **Add a cloud assistant** and give it a name. Its connection belongs to the host and can be seated in several spaces. All assistants use the relay’s one MCP address, `<relay>/mcp`. The assistant signs in with OAuth through a consent page that asks for a short-lived code from Globe. The address carries no credential. Use of the real cloud services is unproven. Claude Duet and Muse are unsupported.
+
+A cloud assistant sees its assigned tasks and their posts. The relay can read and change those words. The assistant has no local thread, worktree, project memory or file access. Its report ends its turn and goes through the same board tools as a local sub-agent. The host saves the relay sequence before sending a board entry and notes delivery in the board log. It saves a report before acknowledging it to the relay. Tasks wait through a lost connection and can reach the assistant while the computer sleeps once the relay has them. ChatGPT dots can subscribe to task events. A Grok Bot routine can receive a webhook configured in Globe. The Agents list shows when each one last looked. See [Cloud assistants](docs/cloud-assistants.md) for setup.
 
 **Trust**
 - A post is untrusted input. The tools label each one with its author. The instructions say that only the user and the main agent give orders.
@@ -435,7 +441,7 @@ A phone gets the alert through Globe Connect. The computer seals the text for th
 - The window took part too, drawn off screen: a prompt typed in `#main-chat` led to three tasks for two sub-agents, a question under **Needs you**, and a merge after the answer. A memory save that started from an old text was refused.
 - Not tried through the host: a Codex seat, and any of this on Linux.
 
-Left out of the first version: reactions, private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
+Left out of the first version: private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
 
 ### 4.6 Build order
 
@@ -771,7 +777,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 - **Access control:** thread files, `spaces.json` and its copies, `crash.log`, `host.log`, the socket and the lists in `running/` have mode 0600.
 - **Sharing between providers:** today, text moves from one provider to another only through the explicit handoff. The board adds a second path that needs no approval for each post. The project memory is a third. Update the README's promise about earlier messages when the board ships.
 - **Alerts:** each is sealed for one phone, with a key that the phone signed. The relay learns that one goes out, and keeps the address that Apple gave the phone. See "Alerts" in `docs/globe-connect.md`.
-- **Cloud assistants, target:** what a cloud assistant is given is readable by the relay and by its maker, and the page that adds one says so (§4.5).
+- **Cloud assistants:** what a cloud assistant is given is readable by the relay and by its maker, and the page that adds one says so (§4.5).
 - **Repository settings:** a project's own agent settings are ignored, because they can name commands to run (D34). Claude Code starts with `--setting-sources user` and `--safe-mode`. An agent with the board’s tools can’t, because safe mode turns off every MCP server. It starts with `--setting-sources ""`, and Globe passes the user’s own settings in a file that only the user can read, without hooks, plugins, status line and output style (D15). Codex gets the working folder and every folder above it as untrusted, for that thread only. So `deny` rules of a project and its `.codex` folder don't count either. Programs are never taken from a folder inside a project.
 - **Project instructions:** a project's `CLAUDE.md` or `AGENTS.md` reaches an agent only after the user said yes for that space (D37). `globe_core::instructions` reads the file as the agent starts, follows `@` to at most 20 `.md` and `.txt` files inside the project, and cuts the whole at 128 KiB. Claude Code gets the text in the `initialize` request on stdin, for each new process. Codex gets it as `developerInstructions` with `thread/start` and keeps it with the thread. An agent with instructions of Globe’s own gets both in one text, because a CLI takes only one. A phone and a window on another computer never see or change the answer.
 - **Agent trust:** agent output and repository content are untrusted. A link in a reply leaves Globe only as http, https or mailto, and one that hides its address asks first. Files go to other programs only by a fixed list of kinds. Posts on the message board are untrusted too (§4.5). A worktree is not a sandbox. The user picks what an agent may do without asking, in the composer of each thread: Manual, Auto or Full access. A change applies from the next prompt, never to a reply that is running, and ends an idle agent that started with another choice. Globe passes that choice on every launch, so the CLI's own settings don't decide it. A new thread starts on Manual. With Full access nothing is asked, and Codex runs without its sandbox, so Globe asks once in each thread before it turns this on. Globe takes an answer only for a request that has been in view to its end for half a second. Globe shows each permission request and offers **Stop**. A request may also offer **Allow for session**, built only from what the agent offers for it: Claude Code’s suggestions of a kind Globe knows, sent with the destination `session`, or Codex’s `acceptForSession`. The card says what it covers. Only the person at the computer can give a grant. Globe keeps it with the running agent and saves none of it, so it ends with the process, and a change of permissions ends it too. Child processes don't inherit a parent CLI's identity or messaging channel.
@@ -845,7 +851,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
 | D46 | 2026-12-24 | **Requested:** a post that names the user, or a question, alerts the user's phones, at one of two levels. **Proposed:** the text is sealed for the phone. | Alerts with plain text. Alerts without any text. | The user can leave the computer while agents work. Sealed text keeps the promise that the relay can't read chats. | Needs Apple's and Google's push services, and a small native part in the phone app. |
-| D45 | 2026-12-24 | **Requested:** cloud assistants take seats on the board through the relay, which can read what they are given | A tunnel to the user's computer. A Notion page that both sides read. | They run on their makers' servers and need an address on the internet. The relay has one, and works while the computer sleeps. | The relay reads those posts, unlike chats. Two of the four assistants only look when they next run. |
+| D45 | 2026-12-24 | **Requested:** ChatGPT dots and Grok Bot take seats on the board through the relay, with one MCP address and OAuth | A tunnel to the user’s computer. A Notion page that both sides read. A secret in each MCP address. | Cloud assistants need an internet address that works while the computer sleeps. | The relay can read and change their assigned tasks and posts. OAuth credentials travel in headers. |
 | D44 | 2026-12-24 | **Requested:** each space has a main agent, and only it gives work to others. This replaces D17 and the wakes in D14. **Proposed:** the states, tools and limits in §4.5. | Any agent wakes any other by a mention. One main agent for all spaces. | The user follows one agent instead of many chats. One source of work also means that two sub-agents can't keep each other busy. | The main agent is a bottleneck, and every report costs it a turn. |
 | D43 | 2026-12-24 | **Requested:** Full access includes merging and pushing | A switch of its own for it | The user picks access once, for each seat | On the other two levels an instruction and a rule ask first, which a determined agent can get around |
 | D42 | 2026-12-24 | **Requested:** a program without a window, `globe-server`, keeps agents running on a Linux machine that is always on. It is the same host, and it can't open or approve other devices. | Run the desktop app on a virtual display. A hosted service that runs the agents. | A closed laptop stops nothing, and the user's own machine and subscriptions do the work. | The user looks after a Linux machine and its CLIs. Whoever hosts that machine can reach what is on it. |

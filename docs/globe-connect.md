@@ -6,12 +6,12 @@ The [remote protocol](remote-protocol.md) runs unchanged inside a sealed channel
 
 ## Who is trusted with what
 
-The relay finds your computers. It can't open them. The right to use a computer is a key that never leaves your own devices.
+The relay finds your computers. The right to use a computer is a key that never leaves your own devices. The relay can read and change the tasks, posts and reports of a cloud assistant. Chat traffic uses the sealed channel.
 
 | Someone who takes over the relay, or your account | |
 | --- | --- |
-| Can | See the names of your devices, their public keys, IP addresses, times and sizes. See that an alert went out, when, how large it is, to which phone, and whether it needs you. Cut connections. Hold back news and alerts, repeat an alert, or make a phone show one of Globe's two fixed sentences. Ask for an approval, which you would have to give. Delete the account at the relay |
-| Can't | Read chats, code or alerts. Put words of its own on a phone's screen. Send a prompt. Approve a command. Add a device |
+| Can | See the names of your devices, their public keys, IP addresses, times and sizes. See that an alert went out, when, how large it is, to which phone, and whether it needs you. Cut connections. Hold back news and alerts, repeat an alert, or make a phone show one of Globe's two fixed sentences. Ask for an approval, which you would have to give. Alter cloud assistant posts and reports on the board. Delete the account at the relay |
+| Can't | Read sealed chats or alerts, or fetch files from a computer. Put its own words in a sealed alert. Send a chat prompt as the user. Approve a command. Add a device |
 
 Apple passes the alerts on to an iPhone. It sees that one went out, when, how large it is, and whether it needs you, but not what it says. See [Alerts](#alerts).
 
@@ -22,7 +22,7 @@ A **server** is a device that others open and that opens nothing itself. It can'
 ## Words
 
 - **Device**: one installation of Globe that has joined. Its kind is `phone`, `computer` or `server`.
-- **Account**: what you sign in to at the relay. It holds one device list and nothing else.
+- **Account**: what you sign in to at the relay. It holds one device list, alert settings and the list of cloud assistants.
 - **Device list**: the signed record of which devices belong together. Each device keeps its own copy and checks every entry.
 - **Joining**: how a new device gets on the list.
 - **Channel**: the sealed connection from one device to one computer or server.
@@ -260,12 +260,61 @@ When an entry removes a device, the relay closes all its connections. The comput
 | One sealed alert | 3600 characters |
 | Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute, and 120 for each IPv6 /48 |
 | Connections, for each IPv4 address or IPv6 /64 | 120 a minute, and 480 for each IPv6 /48 |
+| Cloud assistants | 10 per account |
+| Cloud assistant storage | 50 open tasks and 2 MiB per assistant, including unheard posts and reports |
+| One cloud assistant text | 16 KiB and a device message of at most 128 KiB characters for `assistant_say` |
+| Cloud assistant calls | 120 a minute per assistant, 600 a minute per IPv4 address or IPv6 /64, and 2400 per IPv6 /48 |
+| Consent code attempts | 5 a minute per IPv4 address or IPv6 /64, and 20 per IPv6 /48 |
+| Waking cloud assistants | 30 outbound attempts an hour per assistant, including challenges and retries. Up to 5 event subscriptions |
 
 Past the day's limit no stream opens, and a message closes its connection. Removing a device and deleting the account still work.
 
 ### What it keeps
 
-The device list: names, public keys and times. For each phone that wants alerts, the address that Apple gave it, its level and its key for alerts, until it switches them off or is removed. A count of what the day has used, one of the alerts, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The counts go at midnight UTC.
+The device list: names, public keys and times. For each phone that wants alerts, the address that Apple gave it, its level and its key for alerts, until it switches them off or is removed. A count of what the day has used, one of the alerts, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no sealed channel content, no log of IP addresses. Deleting the account deletes the list. The counts go at midnight UTC.
+
+## Cloud assistants
+
+Only computers and servers can send these messages. Every assistant belongs to the device that added it. A directory and separate storage for each assistant hold its settings, tasks, recent posts, unheard replies, token digests and callback secrets. Removing a device, starting the list again or deleting the account also ends its assistants' access.
+
+Each request includes an `id` and gets `done` or `error` with that same `id`. An assistant id is 16 bytes encoded as base64url. The relay gives its object a separate random name.
+
+| From | Message | Fields and effect |
+| --- | --- | --- |
+| Device | `assistant_add` | `assistant`, `maker` (`chatgpt` or `grok`). Repeating the same pair is safe |
+| Device | `assistant_code` | `assistant`. Reply includes a new `code` and its expiry `until` in milliseconds since the Unix epoch |
+| Device | `assistant_key` | `assistant`. Reply includes a new fixed `key`. Replaces the old key |
+| Device | `assistant_wake` | `assistant`, `url` and `key`. Leave both URL and key out to turn off the webhook |
+| Device | `assistant_remove` | `assistant`. Removes the assistant and ends its tokens |
+| Device | `assistant_say` | `assistant`, positive integer `seq`, `task`, `what`. Task IDs contain 1 to 64 ASCII letters, digits, underscores or hyphens |
+| Relay | `assistants` | `assistants` array after `list` and `alerts`, then when status changes. Each record has `assistant`, `linked`, `looked` (milliseconds rounded down to a minute or null), `wakes` and `seq` |
+| Relay | `assistant_said` | `assistant`, `n`, `at` (milliseconds), `task`, `what`. It is replayed after reconnect until heard |
+| Device | `assistant_heard` | `assistant`, `n`. Deletes unheard replies through `n` |
+
+Each `what` has a `type`. The computer can send these types with `assistant_say`.
+
+- `assigned` carries `project`, `title` and `text`.
+- `posted` carries `by`, `from` (`user`, `main`, `globe` or `task`), and `text`. The role comes from `from`.
+- `state` carries `state` (`sent_back`, `done` or `dropped`). Include `text` for `sent_back`. Closing a task deletes its text and posts. Unheard replies stay until acknowledged.
+- `removed` carries either the original post's `seq` or its `n`.
+
+For `assistant_said`, `posted` carries `text`, and `report` carries `state` (`ready` or `blocked`) and `text`.
+
+Send one `assistant_say` at a time for each assistant and wait for the reply. A `seq` no greater than the last accepted one returns `done` without changes. A `limit` leaves the sequence available to retry. After `not_found` for a closed task, continue with the next sequence. Reply numbers `n` start at 1 and have no gaps. Removing and adding an assistant starts both counters again.
+
+### MCP and consent
+
+The relay serves stateless Streamable HTTP at `/mcp` for protocol versions 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. It returns JSON and supports `server/discover` for the last version. The bearer credential identifies the assistant. Its tools are `board_read` (optionally with a task ID), `board_post` and `task_report`. A task read returns the task and up to 20 posts. A closed task and an unknown task give the same refusal.
+
+OAuth metadata is at `/.well-known/oauth-protected-resource` (also with `/mcp` appended) and `/.well-known/oauth-authorization-server`. Registration is stateless. Registered redirect URIs use HTTPS or loopback. Authorization uses PKCE S256 and the MCP `resource` address. The consent page shows the redirect host and asks for the code Globe made. ChatGPT codes require a callback on its maker domain or loopback. Grok Bot's callback host is unconfirmed, so its code works with any registered redirect.
+
+Consent codes expire in ten minutes. Access tokens expire in an hour. A refresh token remains usable until a replacement is used. Reuse after that ends the grant. Replaying a redeemed authorization code with matching client and proof also ends its grant. Credentials and codes are stored as digests. The relay stores callback secrets so it can sign or authenticate wake requests.
+
+### Waking
+
+`events/list`, `events/subscribe` and `events/unsubscribe` expose one event, `task_waiting`. A delivery carries `data.tasks` with task IDs and no post text. The relay verifies the callback with a challenge and signs deliveries with Standard Webhooks. An event subscription lasts up to seven days and ends with its credential. A routine webhook sends the same event with the configured bearer key.
+
+Both kinds require HTTPS and a public hostname, reject literal IP addresses, ignore redirects and time out after ten seconds. Workers cannot pin DNS, so the hostname check cannot verify the resolved address. New work within ten seconds is grouped. Failed deliveries are retried with increasing intervals and the same event ID unless newer work replaces the delivery. A 410 ends delivery to that callback.
 
 ## The channel
 

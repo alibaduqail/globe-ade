@@ -48,7 +48,8 @@ impl Shell {
 
     pub(in crate::shell) fn hear_board(&mut self, told: Told, cx: &mut Context<Self>) {
         let id = match &told {
-            Told::Board { space, .. }
+            Told::Cloud { space, .. }
+            | Told::Board { space, .. }
             | Told::Entry { space, .. }
             | Told::Memory { space, .. }
             | Told::Refused { space, .. } => space,
@@ -278,6 +279,11 @@ impl Shell {
             Go::Back => self.show_talk(Spot::At(Place::Main), window, cx),
             Go::To(place) => self.show_talk(Spot::At(*place), window, cx),
             Go::Thread(id) => self.open_agent(id, window, cx),
+            Go::Post(place, seq) => {
+                self.follow(&Go::To(*place), window, cx);
+                let channel = self.channel(self.active, *place, window, cx);
+                channel.update(cx, |channel, cx| channel.go_to_post(*seq, cx));
+            }
         }
     }
 

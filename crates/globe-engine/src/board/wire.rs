@@ -2,15 +2,22 @@
 //! the files. A window adds the entries it gets to a [`State`] of its own, so
 //! both show the same board. Both ends come from the same build.
 
-use super::{Entry, Fact, Team};
+use super::{CloudAsk, CloudStatus, Entry, Fact, Team};
 use serde::{Deserialize, Serialize};
 
 /// What a window says.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Say {
+    Cloud {
+        space: String,
+        ask: CloudAsk,
+    },
     /// Who works in this space. A window says it for each space once it is
     /// linked, and again after a change. The answer is [`Told::Board`].
-    Team { space: String, team: Team },
+    Team {
+        space: String,
+        team: Team,
+    },
     /// What the agents of every space call the user. Without one, it only asks.
     /// The answer is [`Told::Name`].
     Name(Option<String>),
@@ -32,6 +39,12 @@ pub enum Say {
 /// What the host says.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Told {
+    Cloud {
+        space: String,
+        address: Option<String>,
+        online: bool,
+        assistants: Vec<CloudStatus>,
+    },
     /// The whole board, in place of what the window had.
     Board {
         space: String,
@@ -74,6 +87,7 @@ mod tests {
             task: None,
             text,
             needs_user: false,
+            reply: None,
         };
         let said = Say::Did {
             space: "s".into(),

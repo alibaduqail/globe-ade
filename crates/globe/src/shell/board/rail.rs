@@ -163,6 +163,18 @@ impl Shell {
         lines.push(Line::Agent(None));
         let seats = board.team().seats.iter();
         lines.extend(seats.map(|seat| Line::Agent(Some(seat.name.clone()))));
+        lines.extend(
+            board
+                .team()
+                .cloud
+                .iter()
+                .filter(|seat| {
+                    board
+                        .cloud_status(&seat.assistant)
+                        .map_or(!board.cloud_online, |status| !status.removing)
+                })
+                .map(|seat| Line::Agent(Some(seat.name.clone()))),
+        );
         lines
     }
 
@@ -314,11 +326,11 @@ impl Shell {
                 let running = |state: &State| state.running.contains(&Agent::Task(id));
                 let working = board.state().is_some_and(running);
                 let title = visible(&task.title).into_owned();
-                let label = format!("{title}, {}", doing(task));
+                let label = format!("{title}, {}", doing(board, id, task));
                 let tip = SharedString::from(format!(
                     "{title} · {} · {}",
                     board.label(Agent::Task(id)),
-                    doing(task)
+                    doing(board, id, task)
                 ));
                 let spot = Spot::At(Place::Task(id));
                 row(("task-line", id.0).into(), label, self.talk == Some(spot))
@@ -391,6 +403,26 @@ impl Shell {
             }),
         };
         let team = board.team();
+        if let Some(cloud) = team
+            .cloud
+            .iter()
+            .find(|cloud| Some(cloud.name.as_str()) == seat)
+        {
+            let name = cloud.label();
+            let time = super::super::team::cloud::last_look(board.cloud_status(&cloud.assistant));
+            let label = format!("{name}, {time}");
+            return row(
+                ElementId::Name(format!("agent-{}", cloud.name).into()),
+                label.clone(),
+                false,
+            )
+            .tooltip(Tip::view(SharedString::from(label)))
+            .child(logo::cloud(cloud.maker, px(14.)))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .cursor_default()
+            .tab_stop(false)
+            .into_any_element();
+        }
         let model = match seat {
             None => Some(&team.main),
             Some(name) => team.seats.iter().find(|seat| seat.name == name),

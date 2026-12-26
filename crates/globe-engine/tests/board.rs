@@ -115,6 +115,7 @@ impl Host {
             task,
             text,
             needs_user,
+            reply: None,
         };
         self.board.user(&id, post).unwrap();
     }
@@ -967,7 +968,7 @@ fn a_ready_task_names_its_branch_and_a_window_gets_every_entry_once() {
 
     // What was handed over as news and what the file has are the same.
     let mut window = State::default();
-    for entry in host.board.news() {
+    for (entry, _) in host.board.news() {
         window.apply(&entry);
     }
     assert_eq!(&window, host.board.state());
@@ -1189,4 +1190,225 @@ fn random_run(seed: u64) {
     settle(&mut host, open);
     let copy = Board::open(host.folder.path(), "space").unwrap();
     assert_eq!(copy.state(), host.board.state());
+}
+
+#[test]
+fn a_reply_says_what_it_answers() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    let long = format!("Done.\n> \"Merge\" it.\u{2028}{}", "x".repeat(300));
+    host.does(MAIN, "board_post", json!({"text": long}));
+    let post = *host.board.state().posts.keys().last().unwrap();
+    let answer = Fact::Posted {
+        task: None,
+        text: "Which one?".into(),
+        needs_user: false,
+        reply: Some(post),
+    };
+    host.board.user("answer", answer).unwrap();
+    let prompt = host.runs(MAIN);
+    let start = "Done. > 'Merge' it. ";
+    let rest = "x".repeat(200 - start.len());
+    let line = format!("(It answers #{post} by main: \"{start}{rest}…\")\n> Which one?");
+    assert!(prompt.contains(&line), "{prompt}");
+
+    // An agent can answer a post too, but only one that is there.
+    let asked = *host.board.state().posts.keys().last().unwrap();
+    let text = "The first.";
+    host.does(MAIN, "board_post", json!({"text": text, "reply": asked}));
+    let why = host.call(MAIN, "board_post", json!({"text": text, "reply": 999}));
+    assert!(why.unwrap_err().contains("no post"));
+}
+
+#[test]
+fn the_main_agent_hears_of_a_reaction_with_its_next_prompt() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    host.does(MAIN, "board_post", json!({"text": "Done."}));
+    let post = *host.board.state().posts.keys().last().unwrap();
+    let mut n = 0;
+    let mut react = |host: &mut Host, emoji: &str, on| {
+        n += 1;
+        let emoji = emoji.into();
+        let fact = Fact::Reacted { post, emoji, on };
+        host.board.user(&format!("react-{n}"), fact).unwrap();
+    };
+    react(&mut host, "👍", true);
+    react(&mut host, "👎", true);
+    react(&mut host, "👎", false);
+    host.board
+        .user("pin", Fact::Pinned { post, on: true })
+        .unwrap();
+    assert_eq!(host.steps(), [], "no reaction starts a turn");
+
+    host.say(None, "Go on.");
+    let line = format!("The user reacted 👍 to #{post}.");
+    let step = host.step();
+    assert!(prompt(&step).contains(&line), "{}", prompt(&step));
+    assert!(!prompt(&step).contains("👎") && !prompt(&step).contains("pin"));
+    // The same step comes again after a crash, and with a refusal it isn't lost.
+    host.restart();
+    let again = host.step();
+    assert_eq!(again, step);
+    host.refuse(&again, Refusal::Failed("No.".into()));
+    host.say(None, "Again.");
+    assert!(host.runs(MAIN).contains(&line));
+    host.ends(MAIN, End::Done);
+    host.say(None, "And now?");
+    assert!(!host.runs(MAIN).contains("reacted"), "it is told once");
+}
+
+#[test]
+fn a_refused_step_does_not_tell_what_was_taken_back() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    host.does(MAIN, "board_post", json!({"text": "Done."}));
+    let post = *host.board.state().posts.keys().last().unwrap();
+    let reacted = |on| Fact::Reacted {
+        post,
+        emoji: "👍".into(),
+        on,
+    };
+    host.board.user("on", reacted(true)).unwrap();
+    host.say(None, "Go on.");
+    let step = host.step();
+    host.board.user("off", reacted(false)).unwrap();
+    host.refuse(&step, Refusal::Failed("No.".into()));
+    host.say(None, "Again.");
+    assert!(!host.runs(MAIN).contains("reacted"));
+}
+
+#[test]
+fn a_cloud_task_is_carried_without_a_thread_and_its_report_survives_restart_once() {
+    use globe_engine::board::{CloudSeat, Maker};
+    let seat = CloudSeat {
+        assistant: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+        maker: Maker::Chatgpt,
+        name: "research".into(),
+        title: "Research".into(),
+    };
+    let team = Team {
+        cloud: vec![seat.clone()],
+        ..team(1, 40)
+    };
+    let mut host = Host::new(team, true).with_main();
+    host.board.save_memory("PRIVATE MEMORY", None).unwrap();
+    let task = TaskId(host.assign(&seat.name));
+    host.say(None, "PRIVATE CHAT");
+    host.say(Some(task), "Here is the context.");
+    for step in host.steps() {
+        assert_eq!(target(&step).1, MAIN);
+        host.done(&step);
+        host.ends(MAIN, End::Done);
+    }
+    let steps = host.board.cloud_steps().cloned().collect::<Vec<_>>();
+    assert_eq!(steps.len(), 2);
+    assert!(matches!(steps[0].fact, Fact::Assigned { .. }));
+    assert!(matches!(steps[1].fact, Fact::Posted { .. }));
+    assert!(!format!("{steps:?}").contains("PRIVATE"));
+    assert!(host.board.state().tasks[&task].thread.is_none());
+    assert_eq!(host.board.state().tasks[&task].state, TaskState::Assigned);
+
+    host.restart();
+    assert_eq!(host.board.cloud_steps().cloned().collect::<Vec<_>>(), steps);
+    host.board.cloud_carried(steps[0].entry, 10).unwrap();
+    host.board.cloud_carried(steps[1].entry, 11).unwrap();
+    assert!(host.board.cloud_said(
+        "someone-else",
+        task,
+        1,
+        Some(TaskState::Ready),
+        "Wrong seat"
+    ));
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 1, None, &"x".repeat(16_385))
+    );
+    assert_eq!(host.board.state().tasks[&task].state, TaskState::Assigned);
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 1, Some(TaskState::Ready), "Found it")
+    );
+    assert_eq!(host.board.state().tasks[&task].state, TaskState::Ready);
+    let count = host.board.state().posts.len();
+    host.restart();
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 1, Some(TaskState::Ready), "Found it")
+    );
+    assert_eq!(host.board.state().posts.len(), count);
+
+    host.does(
+        MAIN,
+        "task_review",
+        json!({"task": task.0, "verdict": "done", "text": "Thanks"}),
+    );
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 2, None, "Too late")
+    );
+    assert!(
+        host.board
+            .state()
+            .posts
+            .values()
+            .all(|post| post.fact.words() != Some("Too late"))
+    );
+    assert!(host.board.cloud_steps().any(|step| matches!(
+        step.fact,
+        Fact::Moved {
+            to: TaskState::Done,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn old_teams_load_without_cloud_seats() {
+    let mut team = serde_json::to_value(team(1, 40)).unwrap();
+    assert!(!team.as_object_mut().unwrap().contains_key("cloud"));
+    let read: Team = serde_json::from_value(team).unwrap();
+    assert!(read.cloud.is_empty());
+}
+
+#[test]
+fn a_delayed_cloud_task_can_wait_and_retract_posts_without_starting_a_local_turn() {
+    use globe_engine::board::{CloudSeat, Maker};
+    let assistant = "AAAAAAAAAAAAAAAAAAAAAA";
+    let team = Team {
+        cloud: vec![CloudSeat {
+            assistant: assistant.into(),
+            maker: Maker::Grok,
+            name: "review".into(),
+            title: "Review".into(),
+        }],
+        ..team(1, 40)
+    };
+    let mut host = Host::new(team, false).with_main();
+    let task = TaskId(host.assign("review"));
+    assert!(host.steps().is_empty());
+    host.board.cloud_delayed(task).unwrap();
+    host.board.cloud_delayed(task).unwrap();
+    assert!(host.steps().is_empty());
+    assert!(host.board.state().running.is_empty());
+    assert_eq!(
+        host.board
+            .state()
+            .posts
+            .values()
+            .filter(|post| matches!(post.fact, Fact::CloudDelayed { .. }))
+            .count(),
+        1
+    );
+    host.board.cloud_carried(task.0, 4).unwrap();
+    assert!(!host.board.state().tasks[&task].cloud_delayed);
+    assert!(
+        host.board
+            .cloud_said(assistant, task, 1, None, "Retract this.")
+    );
+    let post = *host.board.state().posts.keys().last().unwrap();
+    assert_eq!(host.board.state().cloud_reply(post), Some(1));
+    host.board.user("remove", Fact::Removed { post }).unwrap();
+    assert!(
+        host.board
+            .cloud_steps()
+            .any(|step| step.fact == Fact::Removed { post })
+    );
 }

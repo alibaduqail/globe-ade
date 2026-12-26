@@ -1,7 +1,7 @@
 //! The file that a board is read from. It only grows. An entry is on the disk
 //! before anybody hears that it was accepted.
 
-use super::state::Entry;
+use super::fact::Entry;
 use serde::Deserialize;
 use std::{
     fs::{self, File},

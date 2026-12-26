@@ -35,6 +35,22 @@ export const isOpen = ({ state }: BoardTask) => state !== 'done' && state !== 'd
 /** The name of an agent, of the user or of Globe. It comes from other people. */
 export const nameOf = ({ kind, name }: Author) => visible(name) || (kind === 'user' ? 'You' : 'Agent');
 
+/** A post where Markdown is not drawn. */
+export const plain = (text: string) => visible(text).replace(/\*\*|`/g, '');
+
+export const REACTIONS = ['👍', '✅', '❤️', '😂', '🎉', '👎'] as const;
+
+export function badgeLetter(by: Author): { letter: string; color: string } {
+  const name = nameOf(by);
+  const title = name.replace(/^(ChatGPT dot|Grok Bot|\S+)\s+/, '');
+  const handle = name.toLowerCase().replace(/\s+\(\d+\)$/, '')
+    .split(/[^a-z0-9_]+/).filter(Boolean).join('-');
+  const colors = ['#246a4d', '#9b461f', '#3955a7', '#85427d', '#22666b', '#9a3646'];
+  let index = 0;
+  for (const char of handle) index = (index * 31 + char.charCodeAt(0)) % colors.length;
+  return { letter: (/[\p{L}\p{N}]/u.exec(title)?.[0] ?? '?').toUpperCase(), color: colors[index]! };
+}
+
 /** For an agent without a logo here, the letter is its provider's. */
 export function initial(by: Author): string {
   const word = (by.kind !== 'user' && by.provider) || nameOf(by);
@@ -109,6 +125,9 @@ const JOIN_MS = 5 * 60_000;
 const clock = (at: number) =>
   new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
+const postTime = (at: number) =>
+  `${new Date(at).toLocaleDateString('en-US', { month: 'numeric', day: 'numeric', year: '2-digit' })}, ${clock(at)}`;
+
 export function dayName(at: number, now: number): string {
   const day = new Date(at).toDateString();
   if (day === new Date(now).toDateString()) return 'Today';
@@ -142,6 +161,7 @@ export function postLines(
   let before: Post | null = null;
   let day = '';
   for (const post of posts) {
+    if (post.kind === 'answer') continue;
     const { id, at_ms: at, by, kind, text } = post;
     const today = new Date(at).toDateString();
     if (today !== day) {
@@ -149,9 +169,9 @@ export function postLines(
       before = null;
       lines.push({ type: 'day', key: `day-${id}`, label: dayName(at, now) });
     }
-    if (kind === 'note' || kind === 'unknown') {
+    if (kind === 'note' || kind === 'unknown' || (kind === 'state' && !text)) {
       before = null;
-      lines.push({ type: 'note', key: `${id}`, text: `${visible(text)} · ${clock(at)}` });
+      lines.push({ type: 'note', key: `${id}`, text: `${kind === 'state' ? movedTo(post.state) : visible(text)} · ${clock(at)}` });
     } else if (kind === 'task' && task) {
       before = null;
       const to = nameOf(task.by);
@@ -160,9 +180,10 @@ export function postLines(
     } else {
       // What a task became stands beside the name.
       const joined: boolean =
-        before !== null && kind !== 'state' && sameAuthor(before.by, by) && at - before.at_ms < JOIN_MS;
-      const forYou = by.kind !== 'user' && mentions(text, username);
-      lines.push({ type: 'post', key: `${id}`, post, joined, time: clock(at), forYou });
+        before !== null && !post.details?.reply && sameAuthor(before.by, by) && at - before.at_ms < JOIN_MS;
+      const forYou = !post.removed && (kind === 'question' || (by.kind !== 'user' &&
+        (post.details ? !!post.details.for_you : mentions(text, username))));
+      lines.push({ type: 'post', key: `${id}`, post, joined, time: postTime(at), forYou });
       before = post;
     }
   }

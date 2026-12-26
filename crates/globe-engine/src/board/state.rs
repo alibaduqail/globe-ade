@@ -1,243 +1,23 @@
 //! What the entries of a board add up to. Nothing here reads a clock, a disk,
 //! a thread or the team, so the same entries always give the same state.
 
-use super::{Seat, mention, words};
-use serde::{Deserialize, Serialize};
+use super::{
+    Seat,
+    fact::{Agent, By, End, Entry, Fact, Refusal, TaskId, TaskState},
+    marks::Marks,
+    mention, words,
+};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt,
     sync::Arc,
 };
-
-/// The most a post, a task or the project memory may hold, in bytes.
-pub(super) const TEXT: usize = 16 << 10;
-const TITLE: usize = 120;
-const OPTION: usize = 40;
-const OPEN_TASKS: usize = 200;
-
-/// A task is known by the number of the entry that made it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TaskId(pub u64);
-
-impl fmt::Display for TaskId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-/// An agent that the board can start a turn for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Agent {
-    Main,
-    /// The sub-agent that has this task.
-    Task(TaskId),
-}
-
-/// Who wrote an entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum By {
-    User,
-    Globe,
-    Main,
-    Task(TaskId),
-}
-
-impl From<Agent> for By {
-    fn from(agent: Agent) -> Self {
-        match agent {
-            Agent::Main => Self::Main,
-            Agent::Task(id) => Self::Task(id),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskState {
-    Assigned,
-    Working,
-    Ready,
-    Blocked,
-    Done,
-    Dropped,
-}
-
-impl TaskState {
-    pub fn open(self) -> bool {
-        !matches!(self, Self::Done | Self::Dropped)
-    }
-
-    /// Every legal move, and who may make it. A `Task` here is the sub-agent
-    /// that has the task.
-    pub(super) fn may_move(self, to: Self, by: By) -> bool {
-        use TaskState::{Assigned, Blocked, Done, Dropped, Ready, Working};
-        match (self, to) {
-            (Assigned | Blocked, Working) => by == By::Globe,
-            (Assigned, Blocked) => by == By::Globe,
-            (Working, Blocked) => matches!(by, By::Globe | By::Task(_)),
-            (Working, Ready) => matches!(by, By::Task(_)),
-            (Ready | Blocked, Assigned) | (Ready, Done) => by == By::Main,
-            (from, Dropped) if from.open() => matches!(by, By::Main | By::User),
-            _ => false,
-        }
-    }
-}
-
-/// How a turn ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum End {
-    Done,
-    Failed,
-    Stopped,
-}
-
-/// Why a step was not carried out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Refusal {
-    /// The thread was busy. The step comes again when its turn ends.
-    Busy,
-    /// The thread is not there any more. The next step starts another.
-    Gone,
-    Failed(String),
-}
-
-/// What an entry says. Never rename one or its fields: older and newer builds
-/// read the same file. See `SYSTEM_DESIGN.md` §7.2.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "fact", rename_all = "snake_case")]
-pub enum Fact {
-    /// Without a task, it is in `#main-chat`.
-    Posted {
-        #[serde(default)]
-        task: Option<TaskId>,
-        text: String,
-        /// It mentions the user by the name they had then.
-        #[serde(default)]
-        needs_user: bool,
-    },
-    Asked {
-        text: String,
-        options: Vec<String>,
-    },
-    /// `choice` is a position in the options of that question.
-    Answered {
-        question: u64,
-        choice: usize,
-    },
-    Assigned {
-        /// The seat it is for.
-        seat: String,
-        /// What its agent is called while it is open.
-        name: String,
-        title: String,
-        text: String,
-    },
-    Moved {
-        task: TaskId,
-        to: TaskState,
-        text: String,
-        #[serde(default)]
-        needs_user: bool,
-    },
-    /// The agent's thread began a turn that no step asked for.
-    Began {
-        who: Agent,
-    },
-    /// The agent's turn ended.
-    Ended {
-        who: Agent,
-        how: End,
-        #[serde(default)]
-        why: String,
-    },
-    /// A step was handed out. The entry's number names it.
-    Took {
-        to: Agent,
-        /// What the agent runs as, from this turn on.
-        seat: Seat,
-        /// It starts a thread. Otherwise it is a prompt.
-        starts: bool,
-        /// The posts it brings.
-        entries: Vec<u64>,
-    },
-    /// The step was carried out in this thread. For the main agent's start,
-    /// that thread is the main agent from now on.
-    Carried {
-        step: u64,
-        thread: String,
-    },
-    Refused {
-        step: u64,
-        why: Refusal,
-    },
-    /// The agent saw these posts.
-    Read {
-        entries: Vec<u64>,
-    },
-    /// The board starts no turn until the user says something.
-    Paused {
-        why: String,
-    },
-    Removed {
-        post: u64,
-    },
-    /// Where the agent of a task works, once it has a worktree.
-    Placed {
-        task: TaskId,
-        branch: String,
-        folder: String,
-    },
-    /// The user's devices were told of this entry.
-    Alerted {
-        entry: u64,
-    },
-}
-
-impl Fact {
-    /// The words of somebody who wrote in a task.
-    pub fn says(&self) -> Option<&str> {
-        match self {
-            Self::Posted { text, .. } | Self::Asked { text, .. } => Some(text),
-            Self::Moved { text, .. } if !text.trim().is_empty() => Some(text),
-            _ => None,
-        }
-    }
-
-    /// What Globe says about an agent whose turn went wrong.
-    pub fn note(&self, agent: &str) -> Option<String> {
-        words::note(self, agent)
-    }
-
-    /// Whether the entry is one that Globe asks "go on?" about.
-    pub fn asks_to_go_on(&self) -> bool {
-        matches!(
-            self,
-            Self::Paused { .. } | Self::Ended { .. } | Self::Refused { .. }
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Entry {
-    pub seq: u64,
-    pub at_ms: u64,
-    /// The same id again adds nothing.
-    pub id: String,
-    pub by: By,
-    #[serde(flatten)]
-    pub fact: Fact,
-}
 
 /// An entry that people and agents can read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Post {
     pub at_ms: u64,
-    /// The entry's id, if the user wrote it.
+    /// The entry's id when it came from another client.
     pub(super) id: Option<String>,
     pub by: By,
     /// What the agent that wrote it ran as. The user can change the seat later.
@@ -247,6 +27,9 @@ pub struct Post {
     pub fact: Fact,
     /// The user removed it. Agents no longer get its text.
     pub removed: bool,
+    /// Its text mentions the user, the main agent or the agent of a task.
+    pub mentions: bool,
+    pub marks: Marks,
 }
 
 /// An open question to the user.
@@ -263,6 +46,9 @@ type Unread = BTreeMap<u64, bool>;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Task {
+    pub cloud: Option<super::CloudSeat>,
+    pub cloud_started: bool,
+    pub cloud_delayed: bool,
     pub seat: String,
     pub name: String,
     pub title: String,
@@ -291,6 +77,8 @@ pub(super) struct Taken {
     /// The seat, if it starts a thread.
     pub seat: Option<Seat>,
     pub entries: Vec<u64>,
+    /// The user's reactions that it tells of.
+    pub reactions: Vec<(u64, &'static str)>,
 }
 
 /// The board as it is now.
@@ -311,12 +99,16 @@ pub struct State {
     /// What each agent runs as, once it has had a turn.
     seats: BTreeMap<Agent, Arc<Seat>>,
     pub(super) last: u64,
+    pub(super) cloud_pending: BTreeMap<u64, super::CloudStep>,
+    pub(super) cloud_sent: BTreeMap<u64, u64>,
     /// The ids of what the user did.
     ids: HashSet<String>,
     unread: Unread,
     /// The main agent's turns since the user last said something.
     pub(super) turns: usize,
     pub(super) taken: BTreeMap<u64, Taken>,
+    /// The user's reactions that the main agent wasn't told of, in order.
+    pub(super) reactions: Vec<(u64, &'static str)>,
     /// Entries that the user's devices weren't told of. `true` needs the user.
     pub(super) alerts: BTreeMap<u64, bool>,
 }
@@ -414,183 +206,27 @@ impl State {
         }
     }
 
-    /// Whether `by` may say this now. The refusal tells an agent what to do instead.
-    pub(super) fn allowed(&self, by: By, fact: &Fact) -> Result<(), String> {
-        let only = |who: By, does: &str| match by == who {
-            true => Ok(()),
-            false => Err(words::only(who, does)),
-        };
-        let no = |why: &str| Err(why.to_owned());
-        match fact {
-            Fact::Posted { task, .. } => {
-                match (by, task) {
-                    (By::User | By::Main, _) => {}
-                    (By::Task(own), Some(task)) if own == *task => {}
-                    (By::Task(own), _) => return Err(words::own_task(own)),
-                    (By::Globe, _) => return no("Globe writes no posts."),
-                }
-                task.map_or(Ok(()), |task| self.open_task(task).map(drop))
-            }
-            Fact::Asked { .. } => only(By::Main, "ask the user a question with buttons"),
-            Fact::Answered { question, choice } => {
-                only(By::User, "answer a question")?;
-                match self.questions.get(question) {
-                    Some(open) if *choice < open.options.len() => Ok(()),
-                    Some(_) => no("That question has no such answer."),
-                    None => no("That question is not open any more."),
-                }
-            }
-            Fact::Assigned { name, .. } => {
-                only(By::Main, "hand out tasks")?;
-                match self.open_tasks().any(|(_, task)| task.name == *name) {
-                    true => Err(format!("An open task is already called {name}.")),
-                    false => Ok(()),
-                }
-            }
-            Fact::Moved { task, to, .. } => {
-                if let By::Task(own) = by
-                    && own != *task
-                {
-                    return Err(words::own_task(own));
-                }
-                let from = self.open_task(*task)?.state;
-                match from.may_move(*to, by) {
-                    true => Ok(()),
-                    false => Err(words::illegal(*task, from, *to, by)),
-                }
-            }
-            Fact::Began { who } => match by {
-                By::User | By::Globe => self.exists(*who),
-                _ => no("Only Globe records turns."),
-            },
-            Fact::Ended { who, .. } => {
-                only(By::Globe, "record turns")?;
-                match self.running.contains(who) {
-                    true => Ok(()),
-                    false => no("That agent is in no turn."),
-                }
-            }
-            Fact::Took { to, .. } => {
-                only(By::Globe, "take steps")?;
-                if self.running.contains(to) {
-                    return no("That agent is in a turn.");
-                }
-                match to {
-                    Agent::Main => Ok(()),
-                    Agent::Task(id) => self.open_task(*id).map(drop),
-                }
-            }
-            Fact::Carried { step, .. } | Fact::Refused { step, .. } => {
-                only(By::Globe, "take steps")?;
-                match self.taken.contains_key(step) {
-                    true => Ok(()),
-                    false => no("That step is not waiting for a result."),
-                }
-            }
-            Fact::Read { entries } => {
-                let unread = match by {
-                    By::Main => self.unread(Agent::Main),
-                    By::Task(id) => self.unread(Agent::Task(id)),
-                    By::User | By::Globe => return no("Only agents have unread posts."),
-                };
-                match entries.iter().all(|entry| unread.contains_key(entry)) {
-                    true => Ok(()),
-                    false => no("Those posts are not unread."),
-                }
-            }
-            Fact::Paused { .. } => {
-                only(By::Globe, "pause the board")?;
-                match self.paused {
-                    true => no("The board is paused."),
-                    false => Ok(()),
-                }
-            }
-            Fact::Removed { post } => {
-                only(By::User, "remove a post")?;
-                match self.posts.get(post) {
-                    Some(post) if !post.removed && matches!(post.fact, Fact::Posted { .. }) => {
-                        Ok(())
-                    }
-                    _ => no("That post can't be removed."),
-                }
-            }
-            Fact::Placed { task, .. } => {
-                only(By::Globe, "say where a task is")?;
-                self.exists(Agent::Task(*task))
-            }
-            Fact::Alerted { entry } => {
-                only(By::Globe, "alert the user")?;
-                match self.alerts.contains_key(entry) {
-                    true => Ok(()),
-                    false => no("That entry has no alert waiting."),
-                }
-            }
+    fn cloud_entry(&self, entry: &Entry) -> bool {
+        match entry.by {
+            By::Task(id) => self
+                .tasks
+                .get(&id)
+                .and_then(|task| task.cloud.as_ref())
+                .is_some_and(|seat| {
+                    entry
+                        .id
+                        .strip_prefix("cloud-")
+                        .and_then(|id| id.rsplit_once('-'))
+                        .is_some_and(|(assistant, _)| assistant == seat.assistant)
+                }),
+            _ => false,
         }
-    }
-
-    fn exists(&self, who: Agent) -> Result<(), String> {
-        match who {
-            Agent::Task(id) if !self.tasks.contains_key(&id) => {
-                Err(format!("There is no task {id}."))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether an entry keeps to the size limits. Only new ones are held to
-    /// them, so that a build with other limits still reads an old file.
-    pub(super) fn limits(&self, fact: &Fact) -> Result<(), String> {
-        let text = match fact {
-            Fact::Posted { text, .. } | Fact::Asked { text, .. } => text,
-            Fact::Moved { text, .. } | Fact::Assigned { text, .. } => text,
-            _ => return Ok(()),
-        };
-        // The user drops a task with one click.
-        let silent = matches!(
-            fact,
-            Fact::Moved {
-                to: TaskState::Dropped,
-                ..
-            }
-        );
-        if !(silent && text.is_empty()) {
-            fits(text)?;
-        }
-        match fact {
-            Fact::Asked { options, .. } => {
-                let fits =
-                    |option: &String| single_line(option) && option.chars().count() <= OPTION;
-                let distinct: HashSet<&String> = options.iter().collect();
-                if !(2..=4).contains(&options.len())
-                    || !options.iter().all(fits)
-                    || distinct.len() < options.len()
-                {
-                    return Err(format!(
-                        "Give 2 to 4 different options of one line and at most {OPTION} characters each. Put the details in the text."
-                    ));
-                }
-            }
-            Fact::Assigned { title, .. } => {
-                if !single_line(title) || title.chars().count() > TITLE {
-                    return Err(format!(
-                        "Give the task a title of one line and at most {TITLE} characters. Put the details in the text."
-                    ));
-                }
-                if self.open_tasks().count() >= OPEN_TASKS {
-                    return Err(format!(
-                        "{OPEN_TASKS} tasks are open, which is the limit. Finish or drop some with task_review first."
-                    ));
-                }
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Adds an entry. One that isn't allowed keeps its number and changes nothing.
     pub fn apply(&mut self, entry: &Entry) {
         self.last = self.last.max(entry.seq);
-        if entry.by == By::User {
+        if entry.by == By::User || self.cloud_entry(entry) {
             self.ids.insert(entry.id.clone());
         }
         if self.allowed(entry.by, &entry.fact).is_err() {
@@ -602,10 +238,14 @@ impl State {
                 task,
                 text,
                 needs_user,
+                ..
             } => {
                 let main = by == By::User && task.is_none()
                     || matches!(by, By::Task(_)) && mention::mentions(text, "main");
                 self.show(entry, *task, main, matches!(by, By::User | By::Main));
+                if let Some(task) = task.filter(|_| matches!(by, By::User | By::Main)) {
+                    self.queue_cloud(seq, task, &entry.fact);
+                }
                 if *needs_user && by != By::User {
                     self.alerts.insert(seq, true);
                 }
@@ -613,6 +253,8 @@ impl State {
                     self.heard();
                 }
             }
+            Fact::Reacted { post, emoji, on } => self.react(*post, emoji, *on),
+            Fact::Pinned { post, on } => self.pin(*post, *on),
             Fact::Asked { text, options } => {
                 self.show(entry, None, false, false);
                 self.ask(seq, by, text, options.clone());
@@ -628,11 +270,15 @@ impl State {
             }
             Fact::Assigned {
                 seat,
+                cloud,
                 name,
                 title,
                 text,
             } => {
                 let task = Task {
+                    cloud: cloud.clone(),
+                    cloud_started: false,
+                    cloud_delayed: false,
                     seat: seat.clone(),
                     name: name.clone(),
                     title: title.clone(),
@@ -657,6 +303,9 @@ impl State {
                 let report = matches!(by, By::Task(_) | By::Globe);
                 self.show(entry, Some(*task), report, *to == TaskState::Assigned);
                 self.set_state(*task, *to);
+                if matches!(by, By::User | By::Main) {
+                    self.queue_cloud(seq, *task, &entry.fact);
+                }
                 if *needs_user || matches!(to, TaskState::Ready | TaskState::Done) {
                     self.alerts.insert(seq, *needs_user);
                 }
@@ -700,6 +349,10 @@ impl State {
                     to: *to,
                     seat: starts.then(|| seat.clone()),
                     entries: held.unwrap_or_default(),
+                    reactions: match to {
+                        Agent::Main => std::mem::take(&mut self.reactions),
+                        Agent::Task(_) => Vec::new(),
+                    },
                 };
                 self.taken.insert(seq, taken);
                 if let Agent::Task(id) = to
@@ -707,6 +360,31 @@ impl State {
                 {
                     self.set_state(*id, TaskState::Working);
                 }
+            }
+            Fact::CloudTook { task } => {
+                if let Some(work) = self.tasks.get_mut(task) {
+                    work.cloud_started = true;
+                }
+                let assigned = self.posts.get(&task.0).map(|post| post.fact.clone());
+                if let Some(assigned) = assigned {
+                    self.queue_cloud(task.0, *task, &assigned);
+                }
+            }
+            Fact::CloudCarried { entry, sequence } => {
+                if let Some(step) = self.cloud_pending.remove(entry) {
+                    if *sequence > 0 && matches!(step.fact, Fact::Posted { .. }) {
+                        self.cloud_sent.insert(*entry, *sequence);
+                    }
+                    if let Some(task) = self.tasks.get_mut(&step.task) {
+                        task.cloud_delayed = false;
+                    }
+                }
+            }
+            Fact::CloudDelayed { task } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.cloud_delayed = true;
+                }
+                self.post(entry, Some(*task), false);
             }
             Fact::Carried { step, thread } => self.carried(entry, *step, thread),
             Fact::Refused { step, why } => self.refused(entry, *step, why),
@@ -717,6 +395,9 @@ impl State {
                 };
                 // One that is in no turn still gets a prompt for what it read.
                 let turn = self.running.contains(&who);
+                if turn {
+                    self.saw(who, entries);
+                }
                 let mut word = false;
                 if let Some(unread) = self.unread_mut(who) {
                     for entry in entries {
@@ -737,7 +418,12 @@ impl State {
             Fact::Removed { post } => {
                 if let Some(post) = self.posts.get_mut(post) {
                     post.removed = true;
+                    post.marks.pinned = false;
                 }
+                if let Some(task) = self.posts.get(post).and_then(|post| post.task) {
+                    self.queue_cloud(seq, task, &entry.fact);
+                }
+                self.reactions.retain(|(on, _)| on != post);
                 self.alerts.remove(post);
                 self.unread.remove(post);
                 for task in self.tasks.values_mut() {
@@ -767,6 +453,9 @@ impl State {
         if let Some(task) = self.tasks.get_mut(&id) {
             task.state = state;
             if !state.open() {
+                if !task.cloud_started {
+                    self.cloud_pending.retain(|_, step| step.task != id);
+                }
                 task.unread.clear();
             }
         }
@@ -801,21 +490,32 @@ impl State {
         {
             task.unread.insert(entry.seq, own);
         }
-        if let Fact::Posted { text, .. } | Fact::Moved { text, .. } = &entry.fact {
-            for (id, other) in &mut self.tasks {
-                if other.state.open()
-                    && entry.by != By::Task(*id)
-                    && mention::mentions(text, &other.name)
-                {
+        let mut mentions = false;
+        if let Fact::Posted {
+            text, needs_user, ..
+        }
+        | Fact::Moved {
+            text, needs_user, ..
+        } = &entry.fact
+        {
+            let found = mention::find(text);
+            let means = |name: &str| found.iter().any(|(_, found)| mention::is(found, name));
+            mentions = *needs_user || means("main");
+            for (id, other) in self.tasks.iter_mut().filter(|_| !found.is_empty()) {
+                if !means(&other.name) {
+                    continue;
+                }
+                mentions = true;
+                if other.state.open() && entry.by != By::Task(*id) {
                     // A mention alone starts no turn.
                     other.unread.entry(entry.seq).or_insert(false);
                 }
             }
         }
-        self.post(entry, task);
+        self.post(entry, task, mentions);
     }
 
-    fn post(&mut self, entry: &Entry, task: Option<TaskId>) {
+    fn post(&mut self, entry: &Entry, task: Option<TaskId>, mentions: bool) {
         let agent = match entry.by {
             By::Main => Some(Agent::Main),
             By::Task(id) => Some(Agent::Task(id)),
@@ -823,12 +523,14 @@ impl State {
         };
         let post = Post {
             at_ms: entry.at_ms,
-            id: (entry.by == By::User).then(|| entry.id.clone()),
+            id: (entry.by == By::User || self.cloud_entry(entry)).then(|| entry.id.clone()),
             by: entry.by,
             seat: agent.and_then(|agent| self.seats.get(&agent).cloned()),
             task,
             fact: entry.fact.clone(),
             removed: false,
+            mentions,
+            marks: Marks::default(),
         };
         self.posts.insert(entry.seq, post);
     }
@@ -865,6 +567,7 @@ impl State {
         let Some(taken) = self.taken.remove(&step) else {
             return;
         };
+        self.saw(taken.to, &taken.entries);
         match (taken.to, taken.seat) {
             (Agent::Main, seat) => {
                 self.turns += 1;
@@ -884,8 +587,10 @@ impl State {
                     if task.state.open() {
                         self.alerts.insert(entry.seq, false);
                     }
+                    // Its first prompt brought the task itself.
+                    self.saw(taken.to, &[id.0]);
                     // For the screen. No agent has to read it.
-                    self.post(entry, Some(id));
+                    self.post(entry, Some(id), false);
                 }
             }
             (Agent::Task(_), None) => {}
@@ -904,6 +609,7 @@ impl State {
         if let Some(unread) = self.unread_mut(taken.to) {
             unread.extend(taken.entries.iter().map(|entry| (*entry, wakes)));
         }
+        self.untold(taken.reactions);
         if busy {
             // Still in `running`, so the board tries again when that turn ends.
             return;
@@ -933,22 +639,4 @@ impl State {
             _ => drop(self.unread_mut(taken.to).map(BTreeMap::clear)),
         }
     }
-}
-
-/// Whether text has something to say and stays within the limit.
-pub(super) fn fits(text: &str) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Err("The text is empty. Say something in it.".into());
-    }
-    if text.len() > TEXT {
-        return Err(format!(
-            "The text is {} bytes and the limit is {TEXT}. Shorten it, or put the details in a file and name the file.",
-            text.len()
-        ));
-    }
-    Ok(())
-}
-
-fn single_line(text: &str) -> bool {
-    !text.trim().is_empty() && !text.contains(|c: char| c.is_control() || words::breaks_line(c))
 }

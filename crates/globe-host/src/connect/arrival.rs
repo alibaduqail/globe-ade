@@ -163,11 +163,11 @@ impl Arrival {
                 self.joiner.listed(&entries);
                 Arrived::NotYet
             }
-            Said::Done { id: FIRST } => {
+            Said::Done { id: FIRST, .. } => {
                 let first = values(self.first.as_slice());
                 List::check(&first).map_or(Arrived::NotYet, Arrived::Joined)
             }
-            Said::Done { id: AGAIN } => self.begin(control),
+            Said::Done { id: AGAIN, .. } => self.begin(control),
             Said::Error { code, .. } if code == "too_many" => Arrived::Failed(TOO_MANY),
             // Such as a list that another device began just now. The next hello
             // has it.

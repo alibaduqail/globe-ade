@@ -229,7 +229,7 @@ const board = object({
     object({ id: count, by: author, text: string, options: list(string), at_ms: count }),
   ),
   mentions: list(
-    object({ id: count, task: optional(count), by: author, text: string, at_ms: count }),
+    object({ id: count, task: optional(count), in_main: optional(boolean), by: author, text: string, at_ms: count }),
   ),
   tasks: list(
     object({
@@ -256,6 +256,19 @@ const postCases = {
   note: nothing,
   unknown: nothing,
 };
+const quotedPost = object({
+  id: count, task: optional(count), by: author, text: string, removed: boolean,
+});
+const postDetails = object({
+  task: optional(count),
+  to: optional(string),
+  for_you: optional(boolean),
+  pinned: optional(boolean),
+  reactions: optional(list(string)),
+  seen: optional(list(string)),
+  names: optional(list(object({ handle: string, name: string }))),
+  reply: optional(quotedPost),
+});
 const postKind = union('kind', postCases);
 const post = both(
   object({
@@ -265,6 +278,7 @@ const post = both(
     post_id: optional(string),
     text: string,
     removed: boolean,
+    details: optional(postDetails),
   }),
   /** A kind from a newer computer still has a text to show. */
   (value) => {
@@ -375,6 +389,11 @@ export type Answer =
   | { kind: 'deny'; message?: string }
   | { kind: 'choices'; choices: string[][] };
 
+export type PostMark =
+  | { op: 'react'; post: number; emoji: string; on: boolean }
+  | { op: 'pin_post'; post: number; on: boolean }
+  | { op: 'remove_post'; post: number };
+
 /** What the phone sends, without the id that every message also has. */
 export type Op =
   | { op: 'pair'; protocol: number; code: string; name: string }
@@ -402,7 +421,8 @@ export type Op =
   | { op: 'watch_boards' }
   | { op: 'watch_posts'; space: string; task?: number }
   | { op: 'load_earlier_posts'; space: string; task?: number; before: number }
-  | { op: 'post'; space: string; task?: number; text: string }
+  | { op: 'post'; space: string; task?: number; text: string; reply?: number }
+  | ({ space: string } & PostMark)
   | { op: 'choose'; space: string; question: number; choice: number }
   | { op: 'set_username'; username: string }
   | { op: 'outcome'; of: string }

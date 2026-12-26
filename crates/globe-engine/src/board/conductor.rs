@@ -3,7 +3,9 @@
 
 use super::{
     Board, By, Seat, Team,
-    state::{Agent, End, Fact, Refusal, State, TEXT, TaskId, TaskState},
+    fact::{Agent, End, Fact, Refusal, TaskId, TaskState},
+    rules::TEXT,
+    state::State,
     words,
 };
 
@@ -115,11 +117,34 @@ fn next(state: &State, team: &Team, git: bool) -> Option<Fact> {
     }
     let running = |id| state.running.contains(&Agent::Task(id));
     let busy = state.tasks.iter();
-    let busy = busy.filter(|(id, task)| task.state == TaskState::Working || running(**id));
+    let busy = busy.filter(|(id, task)| {
+        task.state == TaskState::Working
+            || running(**id)
+            || task.cloud_started && task.state == TaskState::Assigned
+    });
     let busy = busy.count();
     // Without Git, two agents would edit the same files.
     let places = if git { team.at_once.max(1) } else { 1 };
     for (id, task) in state.open_tasks().filter(|(id, _)| !running(*id)) {
+        if let Some(cloud) = &task.cloud {
+            if !team
+                .cloud
+                .iter()
+                .any(|seat| seat.assistant == cloud.assistant)
+                && task.state == TaskState::Assigned
+            {
+                return Some(Fact::Moved {
+                    task: id,
+                    to: TaskState::Blocked,
+                    text: words::seat_gone(&task.seat),
+                    needs_user: false,
+                });
+            }
+            if !task.cloud_started && task.state == TaskState::Assigned && busy < places {
+                return Some(Fact::CloudTook { task: id });
+            }
+            continue;
+        }
         let waits = matches!(task.state, TaskState::Assigned | TaskState::Blocked);
         if waits && busy >= places {
             continue;
@@ -178,8 +203,7 @@ impl Board {
             let (change, to) = (self.change(*seq), taken.to);
             // Not what came later, so that the step is the same after a restart.
             let more = state.unread(to).range(..*seq).count();
-            let starts = taken.seat.is_some();
-            let prompt = words::prompt(state, to, starts, &taken.entries, more);
+            let prompt = words::prompt(state, taken, more);
             steps.push(match &taken.seat {
                 Some(seat) => Step::Start {
                     change,
@@ -306,7 +330,7 @@ impl Board {
             } => {
                 let answer = words::clip(&text, TEXT);
                 if (who, how, by_user) == (Agent::Main, End::Done, true) && !answer.is_empty() {
-                    let said = self.post(None, answer);
+                    let said = self.post(None, answer, None);
                     self.add(By::Main, said)?;
                 }
                 // What a turn of the board said is the agent's to post.

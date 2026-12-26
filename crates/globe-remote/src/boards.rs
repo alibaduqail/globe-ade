@@ -140,31 +140,52 @@ impl Watches {
                 let page = page.map(|(posts, earlier)| Response::EarlierPosts { posts, earlier });
                 done(page.ok_or_else(missing));
             }
-            Op::Post { space, task, text } => {
-                let fact = Fact::Posted {
+            Op::Post {
+                space,
+                task,
+                text,
+                reply,
+            } => done(write(
+                boards,
+                &id,
+                &space,
+                Fact::Posted {
                     task: task.map(TaskId),
                     text,
                     needs_user: false,
-                };
-                let board = boards.board(space.as_str());
-                let said = board.map(|board| board.from_phone(&id, fact));
-                done(
-                    said.unwrap_or_else(|| Err(missing()))
-                        .map(|()| Response::Done),
-                );
+                    reply,
+                },
+            )),
+            Op::React {
+                space,
+                post,
+                emoji,
+                on,
+            } => {
+                done(write(
+                    boards,
+                    &id,
+                    &space,
+                    Fact::Reacted { post, emoji, on },
+                ));
+            }
+            Op::PinPost { space, post, on } => {
+                done(write(boards, &id, &space, Fact::Pinned { post, on }));
+            }
+            Op::RemovePost { space, post } => {
+                done(write(boards, &id, &space, Fact::Removed { post }));
             }
             Op::Choose {
                 space,
                 question,
                 choice,
             } => {
-                let fact = Fact::Answered { question, choice };
-                let board = boards.board(space.as_str());
-                let said = board.map(|board| board.from_phone(&id, fact));
-                done(
-                    said.unwrap_or_else(|| Err(missing()))
-                        .map(|()| Response::Done),
-                );
+                done(write(
+                    boards,
+                    &id,
+                    &space,
+                    Fact::Answered { question, choice },
+                ));
             }
             Op::SetUsername { username } => {
                 let set = boards.call_user(&username);
@@ -179,7 +200,7 @@ impl Watches {
     }
 
     /// Tells the phones that watch a place of what an entry changed there.
-    pub fn news(&self, space: &str, board: &Board, entry: &Entry) {
+    pub fn news(&self, space: &str, board: &Board, entry: &Entry, receipts: Vec<u64>) {
         let places = || {
             let places = self.watches.iter();
             let places = places.filter_map(|one| Some((one, one.place.as_ref()?)));
@@ -188,7 +209,7 @@ impl Watches {
         if places().next().is_none() {
             return;
         }
-        for (task, post) in board.changed(entry) {
+        for (task, post) in board.changed(entry, receipts) {
             for (one, _) in places().filter(|(_, place)| place.task == task) {
                 let (watch, post) = (one.id.clone(), post.clone());
                 tell(&one.to, HostMessage::PutPost { watch, post });
@@ -250,4 +271,15 @@ fn all(boards: &mut dyn Boards) -> BTreeMap<SpaceId, protocol::Board> {
         }
     }
     all
+}
+
+fn write(
+    boards: &mut dyn Boards,
+    id: &MessageId,
+    space: &SpaceId,
+    fact: Fact,
+) -> Result<Response, protocol::Error> {
+    let board = boards.board(space.as_str()).ok_or(ErrorCode::NotFound)?;
+    board.from_phone(id, fact)?;
+    Ok(Response::Done)
 }

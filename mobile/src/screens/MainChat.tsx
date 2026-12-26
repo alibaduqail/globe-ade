@@ -17,6 +17,7 @@ import {
   mainState,
   nameOf,
   needs,
+  plain,
   replies,
   whenLabel,
   TASK_STATES,
@@ -311,7 +312,7 @@ function NeedCard({
   const by: Author = need.type === 'chat' ? need.by : post!.by;
   const task = need.type === 'mention' ? need.mention.task : undefined;
   const text = post
-    ? visible(post.text)
+    ? plain(post.text)
     : need.type === 'chat' && need.title
       ? `Its chat about “${need.title}” needs a permission or an answer.`
       : 'Its chat needs a permission or an answer.';

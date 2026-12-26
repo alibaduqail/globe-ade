@@ -1,6 +1,9 @@
 //! The time while this device is on the list: the connection to the relay, the
 //! devices that come in over it, the ones that want to join, and leaving.
 
+use super::cloud::{
+    Done as CloudDone, News as CloudNews, Online as CloudOnline, Request as CloudRequest,
+};
 use super::{
     Ask, CANNOT_REACH, Fix, Joined, NOT_CONNECTED, Next, Request, State, Woken, Worker, pause,
 };
@@ -83,6 +86,8 @@ struct Line {
     later: Option<Instant>,
     tries: Backoff,
     ids: u64,
+    cloud: Option<(u64, Instant, CloudRequest)>,
+    cloud_news: Option<CloudNews>,
 }
 
 impl Line {
@@ -102,7 +107,22 @@ impl Line {
             later: None,
             tries: Backoff::default(),
             ids: 0,
+            cloud: None,
+            cloud_news: None,
         }
+    }
+
+    fn cloud_news(&mut self, cloud: &super::cloud::CloudLink, news: CloudNews) {
+        if let Err(async_channel::TrySendError::Full(news)) = cloud.news.try_send(news) {
+            self.cloud_news = Some(news);
+        }
+    }
+
+    fn cloud_send(&mut self, mut request: CloudRequest) {
+        let id = self.id();
+        request.message.number_assistant(id);
+        self.control.send(&request.message);
+        self.cloud = Some((id, Instant::now() + Duration::from_secs(20), request));
     }
 
     fn requests(&self) -> Vec<Request> {
@@ -414,6 +434,8 @@ impl Worker {
 
     /// Serves over one connection to the relay until it ends.
     async fn online(&mut self, joined: &Joined, line: &mut Line) -> Ended {
+        let cloud = self.cloud.clone();
+        let _online = cloud.as_deref().map(CloudOnline);
         let members = &joined.members;
         loop {
             if !members.on() || !members.is_listed() || members.stopped() == Some(Stopped::Forked) {
@@ -433,18 +455,64 @@ impl Worker {
             self.adding = members.adding();
             self.requests = line.requests();
             self.alert_next(members, line);
-            let later = line.later;
-            let next = async { Some(line.control.next().await) }.or(async {
+            let cloud_ready = line.ready && members.stopped().is_none();
+            if let Some(cloud) = &cloud {
+                cloud.connected(cloud_ready.then(|| members.id()));
+            }
+            let empty = line.cloud.is_none();
+            let deadline = line.cloud.as_ref().map(|(_, at, _)| *at);
+            if deadline.is_some_and(|at| at <= Instant::now()) {
+                return Ended::Lost;
+            }
+            let later = [line.later, deadline].into_iter().flatten().min();
+            enum NextMessage {
+                Relay(Option<Said>),
+                Cloud(CloudRequest),
+                News,
+                Timer,
+            }
+            let queued = line.cloud_news.clone();
+            let next = async {
+                if let Some(news) = queued
+                    && let Some(cloud) = &cloud
+                {
+                    let _ = cloud.news.send(news).await;
+                    NextMessage::News
+                } else {
+                    NextMessage::Relay(line.control.next().await)
+                }
+            }
+            .or(async {
                 match later {
                     Some(later) => async_io::Timer::at(later).await,
                     None => std::future::pending().await,
                 };
-                None
+                NextMessage::Timer
+            })
+            .or(async {
+                if let Some(cloud) = &cloud
+                    && cloud_ready
+                    && empty
+                    && let Ok(request) = cloud.asked.recv().await
+                {
+                    return NextMessage::Cloud(request);
+                }
+                std::future::pending().await
             });
             let said = match self.or(next).await {
-                Woken::Done(Some(Some(said))) => said,
-                Woken::Done(Some(None)) => return Ended::Lost,
-                Woken::Done(None) => continue,
+                Woken::Done(NextMessage::Relay(Some(said))) => said,
+                Woken::Done(NextMessage::Relay(None)) => return Ended::Lost,
+                Woken::Done(NextMessage::Timer) => continue,
+                Woken::Done(NextMessage::News) => {
+                    line.cloud_news = None;
+                    continue;
+                }
+                Woken::Done(NextMessage::Cloud(request)) => {
+                    if request.device == members.id() {
+                        line.cloud_send(request);
+                    }
+                    continue;
+                }
                 Woken::Asked(ask) => {
                     if let Some(next) = self.asked(joined, Some(line), ask) {
                         return Ended::Next(next);
@@ -502,7 +570,52 @@ impl Worker {
             Said::Stream { stream, .. } if members.serves() => channels.answer(stream),
             Said::Gone => return Some(Ended::Gone),
             Said::Alerts { phones } => line.phones = Some(phones),
-            Said::Done { id } => {
+            Said::Assistants { assistants } => {
+                if assistants.len() <= 10
+                    && let Some(cloud) = &self.cloud
+                {
+                    line.cloud_news(cloud, CloudNews::Status(assistants));
+                }
+            }
+            Said::AssistantSaid {
+                assistant,
+                n,
+                task,
+                what,
+            } => {
+                use globe_connect::assistant::{self, Said};
+                if !assistant::valid_id(&assistant) {
+                    return None;
+                }
+                let task = if task.len() <= 64 {
+                    task
+                } else {
+                    String::new()
+                };
+                let what = serde_json::from_value::<Said>(what)
+                    .ok()
+                    .filter(|said| match said {
+                        Said::Posted { text } | Said::Report { text, .. } => {
+                            text.len() <= 16 * 1024
+                        }
+                        Said::Unknown => false,
+                    });
+                if let Some(cloud) = &self.cloud {
+                    line.cloud_news(
+                        cloud,
+                        CloudNews::Said {
+                            assistant,
+                            n,
+                            task,
+                            what,
+                        },
+                    );
+                }
+            }
+            Said::Done { id, code, until } => {
+                if let Some((_, _, request)) = line.cloud.take_if(|(sent, _, _)| *sent == id) {
+                    let _ = request.reply.send(Ok(CloudDone { code, until }));
+                }
                 if let Some((_, alert)) = line.alerting.take_if(|(sent, _)| *sent == id) {
                     self.alerted(line, &alert, None);
                 }
@@ -530,6 +643,9 @@ impl Worker {
                 }
             }
             Said::Error { id: Some(id), code } => {
+                if let Some((_, _, request)) = line.cloud.take_if(|(sent, _, _)| *sent == id) {
+                    let _ = request.reply.send(Err(code.clone()));
+                }
                 if let Some((_, alert)) = line.alerting.take_if(|(sent, _)| *sent == id) {
                     self.alerted(line, &alert, Some(&code));
                 }
@@ -648,7 +764,7 @@ async fn goodbye(relay: &Relay, members: &Members) -> Option<()> {
                 members.merge(&[entry]).ok()?;
                 continue;
             }
-            Said::Done { id } => {
+            Said::Done { id, .. } => {
                 let Some(sent) = sent(id) else { continue };
                 members
                     .merge(&values(std::slice::from_ref(&sent.entry)))

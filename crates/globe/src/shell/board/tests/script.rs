@@ -2,7 +2,7 @@
 use globe_engine::board::{Agent, By, Entry, Fact, Seat, State, TaskId, Team, Told};
 
 pub(in crate::shell) struct Script {
-    space: String,
+    pub space: String,
     entries: Vec<Entry>,
     told: usize,
     pub state: State,
@@ -20,6 +20,7 @@ pub(in crate::shell) fn posted(text: &str, needs_user: bool) -> Fact {
         task: None,
         text: text.into(),
         needs_user,
+        reply: None,
     }
 }
 
@@ -64,6 +65,7 @@ impl Script {
             false => name.trim_end_matches(|c: char| c == '-' || c.is_ascii_digit()),
         };
         let fact = Fact::Assigned {
+            cloud: None,
             seat: seat.into(),
             name: name.into(),
             title: title.into(),

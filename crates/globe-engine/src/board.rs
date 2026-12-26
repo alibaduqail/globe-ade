@@ -9,9 +9,13 @@
     clippy::indexing_slicing
 )]
 
+mod cloud;
 mod conductor;
+mod fact;
 mod log;
+mod marks;
 mod mention;
+mod rules;
 #[cfg(feature = "test-support")]
 mod scene;
 mod state;
@@ -23,16 +27,17 @@ mod wire;
 mod words;
 
 use crate::{models::Model, saved_file};
+pub use cloud::{CloudAsk, CloudSeat, CloudStatus, CloudStep, Maker};
 pub use conductor::{Seen, Step};
+pub use fact::{Agent, By, End, Entry, Fact, Refusal, TaskId, TaskState};
 use globe_core::runtime::Permissions;
 use log::Log;
+pub use marks::{REACTIONS, Whom};
+use rules::{TEXT, fits};
 #[cfg(feature = "test-support")]
 pub use scene::Scene;
 use serde::{Deserialize, Serialize};
-pub use state::{
-    Agent, By, End, Entry, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
-};
-use state::{TEXT, fits};
+pub use state::{Main, Post, Question, State, Task};
 use std::{
     collections::{BTreeSet, HashSet},
     fs, io,
@@ -84,6 +89,8 @@ impl Seat {
 pub struct Team {
     pub main: Seat,
     pub seats: Vec<Seat>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cloud: Vec<CloudSeat>,
     /// How many tasks run at once.
     pub at_once: usize,
     /// How many turns the main agent takes without a word from the user.
@@ -99,6 +106,7 @@ impl Default for Team {
                 ..Seat::default()
             },
             seats: Vec::new(),
+            cloud: Vec::new(),
             at_once: 3,
             turns: 40,
         }
@@ -110,19 +118,41 @@ impl Team {
     pub fn check(&self, user: &str) -> Result<(), String> {
         let mut names = HashSet::from(["main", "globe", "user", "all"]);
         let user = user.to_lowercase();
-        for Seat { title, .. } in self.seats.iter().chain([&self.main]) {
+        for title in self
+            .seats
+            .iter()
+            .chain([&self.main])
+            .map(|seat| &seat.title)
+            .chain(self.cloud.iter().map(|seat| &seat.title))
+        {
             let plain = |c: char| !c.is_control() && !words::breaks_line(c);
             if title.chars().count() > 24 || !title.chars().all(plain) {
                 return Err("A name is one line of at most 24 characters.".into());
             }
         }
-        for Seat { name, .. } in &self.seats {
+        for name in self
+            .seats
+            .iter()
+            .map(|seat| &seat.name)
+            .chain(self.cloud.iter().map(|seat| &seat.name))
+        {
             let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c);
             if !(1..=32).contains(&name.len()) || !name.chars().all(fits) {
                 return Err("Name a seat with 1 to 32 characters: a to z, 0 to 9, - and _.".into());
             }
             if *name == user || !names.insert(name) {
                 return Err(format!("The name {name} is taken. Choose another."));
+            }
+        }
+        let mut assistants = HashSet::new();
+        for seat in &self.cloud {
+            let valid = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+            if seat.assistant.len() != 22
+                || !seat.assistant.chars().all(valid)
+                || !assistants.insert(&seat.assistant)
+                || seat.title.trim().is_empty()
+            {
+                return Err("Choose a distinct cloud assistant and give it a name.".into());
             }
         }
         Ok(())
@@ -165,7 +195,7 @@ pub struct Board {
     /// What the last run left open is dealt with.
     recovered: bool,
     /// The entries since [`Board::news`].
-    news: Vec<Entry>,
+    news: Vec<(Entry, Vec<u64>)>,
 }
 
 impl Board {
@@ -221,8 +251,8 @@ impl Board {
         &self.state
     }
 
-    /// The entries that are new since this was last called.
-    pub fn news(&mut self) -> Vec<Entry> {
+    /// New entries and the posts whose receipts they update on screen.
+    pub fn news(&mut self) -> Vec<(Entry, Vec<u64>)> {
         std::mem::take(&mut self.news)
     }
 
@@ -237,7 +267,8 @@ impl Board {
         self.unreadable
     }
 
-    /// What the user did: a post, an answer, a dropped task or a removed post.
+    /// What the user did: a post, an answer, a dropped task, or a mark on
+    /// a post.
     /// The same `id` again does nothing.
     pub fn user(&mut self, id: &str, fact: Fact) -> Result<(), String> {
         if self.state.knows(id) {
@@ -267,19 +298,35 @@ impl Board {
         };
         let saved = self.log.append(&entry);
         saved.map_err(|_| words::UNSAVED.to_owned())?;
+        let seen = match &entry.fact {
+            Fact::Carried { step, .. } => {
+                self.state.taken.get(step).map_or_else(Vec::new, |taken| {
+                    let mut posts = taken.entries.clone();
+                    if taken.seat.is_some()
+                        && let Agent::Task(task) = taken.to
+                    {
+                        posts.push(task.0);
+                    }
+                    posts
+                })
+            }
+            Fact::Read { entries } => entries.clone(),
+            _ => Vec::new(),
+        };
         self.state.apply(&entry);
         let seq = entry.seq;
-        self.news.push(entry);
+        self.news.push((entry, seen));
         Ok(seq)
     }
 
     /// A post by an agent, marked if it mentions the user.
-    fn post(&self, task: Option<TaskId>, text: String) -> Fact {
+    fn post(&self, task: Option<TaskId>, text: String, reply: Option<u64>) -> Fact {
         let needs_user = mention::mentions(&text, &self.user);
         Fact::Posted {
             task,
             text,
             needs_user,
+            reply,
         }
     }
 

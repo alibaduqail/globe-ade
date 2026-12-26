@@ -3,6 +3,7 @@
 //! engine, tells each board what became of its agents, and carries out the
 //! steps that follow. It never waits for an agent, a worktree or a window.
 
+mod cloud;
 mod kits;
 
 use crate::{
@@ -125,6 +126,7 @@ pub(crate) struct Boards {
     front: Arc<Front>,
     /// What waits for Globe Connect.
     pub alerts: Arc<Alerts>,
+    pub cloud: Arc<crate::connect::cloud::CloudLink>,
     /// Gone after [`Boards::shutdown`].
     running: Mutex<Option<(Server, JoinHandle<()>)>>,
 }
@@ -181,9 +183,11 @@ impl Boards {
             }
         }));
         let folder = data.join("board").join("v1");
+        let cloud = Arc::new(crate::connect::cloud::CloudLink::new());
         let keeper = Keeper {
             engine,
             username: saved_username(&folder.join(USERNAME), &log),
+            cloud: cloud::Cloud::open(&folder, cloud.clone()),
             folder,
             kits,
             front: front.clone(),
@@ -197,6 +201,7 @@ impl Boards {
         Ok(Arc::new(Self {
             front,
             alerts,
+            cloud,
             running: Mutex::new(Some((server, keep))),
         }))
     }
@@ -472,6 +477,7 @@ fn saved_username(file: &Path, log: &Log) -> Option<String> {
 /// The loop, and all that only it has.
 struct Keeper {
     engine: Engine,
+    cloud: cloud::Cloud,
     /// Holds a folder for each space.
     folder: PathBuf,
     kits: Arc<Kits>,
@@ -593,6 +599,10 @@ impl Keeper {
 
     fn said(&mut self, say: Say) {
         let (space, id, done) = match say {
+            Say::Cloud { space, ask } => {
+                let done = self.cloud.ask(&space, ask);
+                (space, None, done)
+            }
             Say::Name(name) => {
                 let problem = name.map(|name| phones::Boards::call_user(self, &name));
                 // A name that was taken is told already.
@@ -629,7 +639,12 @@ impl Keeper {
     }
 
     /// A window says who works in a space, which also opens its board.
-    fn team(&mut self, space: &str, team: Team) -> Result<(), String> {
+    fn team(&mut self, space: &str, mut team: Team) -> Result<(), String> {
+        self.cloud.show_again(space);
+
+        team.cloud
+            .retain(|seat| self.cloud.has(&seat.assistant, seat.maker));
+
         let user = self.username.clone().unwrap_or_default();
         // A phone can choose a name while this board is closed. A sub-agent that
         // has it already keeps it, and the board opens.
@@ -712,6 +727,8 @@ impl Keeper {
     /// Goes through every board: what became of its steps and its agents, then
     /// what follows from that.
     fn advance(&mut self) {
+        self.cloud();
+
         let here: HashMap<String, PathBuf> = {
             let spaces = self.engine.spaces().into_iter();
             spaces.map(|space| (space.id(), space.root)).collect()
@@ -727,12 +744,34 @@ impl Keeper {
                 self.alerts.keep(|_, alert| alert.space != space);
                 continue;
             }
+            let count = open.team.cloud.len();
+            open.team
+                .cloud
+                .retain(|seat| self.cloud.has(&seat.assistant, seat.maker));
+            if count != open.team.cloud.len() {
+                open.board.remove_cloud_seats(&open.team.cloud);
+                open.brief = open.board.brief();
+                self.outfit(&open);
+            }
             // Until its threads are here, a step or a thread can look gone.
             if !self.engine.loading(Some(&open.project)) {
                 // An error is a full disk. All of it comes again.
                 let _ = self.go_on(&space, &mut open);
                 let running = &open.board.state().running;
                 active |= !open.carrying.is_empty() || !running.is_empty();
+            }
+            if self.cloud.delayed() {
+                let delayed: Vec<_> = open
+                    .board
+                    .cloud_steps()
+                    .filter_map(|step| {
+                        let at = open.board.state().posts.get(&step.task.0)?.at_ms;
+                        (now().saturating_sub(at) >= 60_000).then_some(step.task)
+                    })
+                    .collect();
+                for task in delayed {
+                    let _ = open.board.cloud_delayed(task);
+                }
             }
             self.remember(&space, &mut open);
             self.publish(&space, &mut open);
@@ -795,7 +834,7 @@ impl Keeper {
         if news.is_empty() {
             return;
         }
-        for entry in news {
+        for (entry, receipts) in news {
             if let Fact::Moved {
                 task,
                 to: TaskState::Dropped,
@@ -807,7 +846,7 @@ impl Keeper {
             }
             let watches = self.watches.lock();
             let watches = watches.unwrap_or_else(PoisonError::into_inner);
-            watches.news(space, &open.board, &entry);
+            watches.news(space, &open.board, &entry, receipts);
             drop(watches);
             let space = space.into();
             self.tell(Told::Entry { space, entry });

@@ -142,6 +142,7 @@ fn claude_receives_the_selected_settings() {
         (Permissions::Plan, "plan"),
         (Permissions::Manual, "manual"),
         (Permissions::Auto, "auto"),
+        (Permissions::Edits, "acceptEdits"),
         (Permissions::Bypass, "bypassPermissions"),
     ] {
         let dir = tempdir().expect("project");

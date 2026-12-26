@@ -732,6 +732,7 @@ fn flag(permissions: Permissions) -> String {
     match permissions {
         Permissions::Plan => "plan",
         Permissions::Manual => "manual",
+        Permissions::Edits => "acceptEdits",
         Permissions::Auto => "auto",
         Permissions::Bypass => "bypassPermissions",
     }
@@ -867,6 +868,43 @@ fn a_client_can_write_to_a_thread_that_plans_first() {
     client.until(answered(2));
     assert_eq!(thread.record().permissions, Permissions::Plan);
     assert_eq!(launched(&host), [flag(Permissions::Plan)]);
+}
+
+/// The thread was to allow edits until somebody chose a Codex model, so it asks now. A
+/// client reads that, and picks Claude Code again.
+#[test]
+fn a_client_never_brings_back_a_mode_that_it_was_not_told_of() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    thread.desk_with(|t| t.record_mut().permissions = Permissions::Edits);
+    let codex = Model {
+        provider: Provider::Codex,
+        ..Model::default()
+    };
+    thread.desk(Action::SetModel(codex.clone())).unwrap();
+    assert_eq!(thread.record().permissions, Permissions::Manual);
+    let seen = Settings {
+        model: codex,
+        ..thread.read(|t| under(t.record().permissions))
+    };
+    let sent = host
+        .engine
+        .send_prompt("back", thread.id(), "More", settings(), &seen);
+    assert_eq!(verdict(sent), Ok(Accepted::Started));
+    host.release("release");
+    replied(&thread, 1);
+    assert_eq!(launched(&host), [flag(Permissions::Manual)]);
+}
+
+/// It has no word for the mode, and mustn't read that it answers each request.
+#[test]
+fn a_client_hears_that_edits_run_without_asking() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    let allowed = |t: &ThreadHandle| Client::new(t).status.allowed_for_session;
+    assert!(!allowed(&thread));
+    thread.desk_with(|t| t.record_mut().permissions = Permissions::Edits);
+    assert!(allowed(&thread));
 }
 
 #[test]

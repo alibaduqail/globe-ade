@@ -17,17 +17,17 @@ const SMALL: f32 = 30.;
 const MARGIN: Pixels = px(8.);
 const WARNING: u32 = 0xffcc81;
 
-/// The most careful first. Only Claude Code can plan before it begins.
+/// The most careful first.
 pub(crate) fn choices(provider: Provider) -> &'static [Permissions] {
-    const ALL: [Permissions; 4] = [
-        Permissions::Plan,
-        Permissions::Manual,
-        Permissions::Auto,
-        Permissions::Bypass,
-    ];
     match provider {
-        Provider::Claude => &ALL,
-        Provider::Codex => &ALL[1..],
+        Provider::Claude => &[
+            Permissions::Plan,
+            Permissions::Manual,
+            Permissions::Edits,
+            Permissions::Auto,
+            Permissions::Bypass,
+        ],
+        Provider::Codex => &[Permissions::Manual, Permissions::Auto, Permissions::Bypass],
     }
 }
 
@@ -35,6 +35,7 @@ pub(crate) fn name(permissions: Permissions) -> &'static str {
     match permissions {
         Permissions::Plan => "Plan first",
         Permissions::Manual => "Manual",
+        Permissions::Edits => "Allow edits",
         Permissions::Auto => "Auto",
         Permissions::Bypass => "Bypass permissions",
     }
@@ -44,6 +45,7 @@ pub(crate) fn detail(permissions: Permissions, provider: Provider) -> &'static s
     match (permissions, provider) {
         (Permissions::Plan, _) => "Shows you a plan and waits. Asks as on Manual",
         (Permissions::Manual, Provider::Claude) => "Asks you before edits and most commands",
+        (Permissions::Edits, _) => "Edits files in its folder. Asks before most commands",
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",
         (Permissions::Auto, Provider::Claude) => "Claude Code checks risky steps for you",
         (Permissions::Auto, Provider::Codex) => "Codex reviews its own requests for you",
@@ -55,6 +57,7 @@ fn mark(permissions: Permissions) -> Svg {
     let (icon, color) = match permissions {
         Permissions::Plan => (glyph::PLAN, 0xbdb8cb),
         Permissions::Manual => (glyph::ASKS, 0xbdb8cb),
+        Permissions::Edits => (glyph::EDITS, 0xbdb8cb),
         Permissions::Auto => (glyph::REVIEWS, 0xbdb8cb),
         Permissions::Bypass => (glyph::NEVER_ASKS, WARNING),
     };
@@ -113,12 +116,14 @@ impl Chat {
         let current = self.thread.read(|thread| thread.record().permissions);
         let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
+        let roomy = window.viewport_size().height > ui::pt(400.).to_pixels(window.rem_size());
         let items = choices(provider).iter().map(|&choice| {
             let chat = chat.clone();
             let chosen = choice == current;
             // The menu's own check mark is an icon file, and Globe doesn't load those.
             let label = if chosen { ", selected" } else { "" };
-            PopupMenuItem::element(move |_, _| row(choice, provider, chosen))
+            let detail = roomy.then(|| detail(choice, provider));
+            PopupMenuItem::element(move |_, _| row(choice, detail, chosen))
                 .accessibility_label(format!("{}{label}", name(choice)))
                 .on_click(move |_, window, cx| {
                     let _ = chat.update(cx, |chat, cx| chat.pick_permissions(choice, window, cx));
@@ -290,7 +295,8 @@ impl Chat {
     }
 }
 
-fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
+/// Without its `detail`, all of them fit into a low window.
+fn row(permissions: Permissions, detail: Option<&'static str>, chosen: bool) -> Div {
     div()
         .debug_selector(move || format!("permissions-{permissions:?}").to_lowercase())
         .flex()
@@ -312,13 +318,13 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
                         .font_weight(FontWeight::MEDIUM)
                         .child(name(permissions)),
                 )
-                .child(
+                .children(detail.map(|detail| {
                     div()
                         .truncate()
                         .text_size(ui::pt(12.))
                         .text_color(rgb(0xaaa7b7))
-                        .child(detail(permissions, provider)),
-                ),
+                        .child(detail)
+                })),
         )
         .child(
             div()

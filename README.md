@@ -82,8 +82,9 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Bypass permissions** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
 
-- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
+- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit until its process ends. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
+- **Allow edits** is like Manual, but Claude Code changes files in its folder without asking. It can delete some there too. It still asks before most commands, and before it writes anywhere else. In a thread with a copy, your project stays as it is until you add the work. Codex doesn't need this, because Manual lets it edit already.
 - **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
 - **Bypass permissions** never asks, except when the agent makes a plan by itself. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
 

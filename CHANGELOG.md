@@ -32,7 +32,8 @@
 - **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
 - **Usage** says what its chart leaves out, and a limit that is used up says when it starts again.
 - **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently. What you say about a plan stays in the thread.
-- **Choose what new threads start on.** **Edit space…** has **Plan first**, **Manual** and **Auto** beside the model, for each project.
+- **Allow edits** is a new choice beside the model. Claude Code then changes files in its folder without asking, and still asks before most commands.
+- **Choose what new threads start on.** **Edit space…** has **Plan first**, **Manual**, **Allow edits** and **Auto** beside the model, for each project.
 - **Try something another way.** Right-click a prompt and choose **New thread from here**. The new thread knows what was said before it, has your files as they were then, and holds the prompt for you to change. The other thread stays as it is. Each knows where it came from, and once one is in your project, one button settles the others. **Use again** puts an earlier prompt back into the composer.
 - **Continue when a limit starts again.** When a limit of your plan stops a thread, press **Continue at 2:06 AM**, or whenever yours starts again. Globe sends the message then, also with the window closed. If several threads stopped, one button in the sidebar does it for all, and one takes it back. More messages can join it, and if you choose another model meanwhile, **Use what is selected now** sends them to that one.
 - **The computer stays awake** while an agent works or a thread waits to continue, if it has power. **Settings → Notifications** turns that off.
@@ -47,7 +48,7 @@
 
 Good to know:
 
-- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends. 0.3.0 can’t read a thread that is on **Plan first**, and leaves it out until you open a newer Globe again, so choose **Manual** there before.
+- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends. 0.3.0 can’t read a thread that is on **Plan first** or **Allow edits**, and leaves it out until you open a newer Globe again, so choose **Manual** there before.
 - Quit the version you have now before you open this one. The two don't know of each other, and both would write your threads.
 - The terminal and the commands of **Run** still end with the window.
 

@@ -186,7 +186,7 @@ impl Shell {
             add("Choose model", "Action", Destination::Model);
         }
         if current.can_change_permissions(cx) {
-            let modes = "Action · Plan first, Manual, Auto or Bypass";
+            let modes = "Action · Plan first, Manual, Allow edits, Auto or Bypass";
             add("Choose permissions", modes, Destination::Permissions);
         }
         if current.can_open_tool(cx) {

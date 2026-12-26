@@ -485,7 +485,12 @@ fn an_import_never_replaces_a_thread() {
 fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
     let disk = Disk::new();
     let project = Path::new("/a/globe");
-    let all = [Permissions::Plan, Permissions::Auto, Permissions::Bypass];
+    let all = [
+        Permissions::Plan,
+        Permissions::Edits,
+        Permissions::Auto,
+        Permissions::Bypass,
+    ];
     for permissions in all {
         let mut record = Record::new(project.to_owned());
         record.permissions = permissions;
@@ -495,7 +500,7 @@ fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
     for permissions in all {
         assert!(records.iter().any(|r| r.permissions == permissions));
     }
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 4);
     for record in records {
         assert_ne!(record.permissions, Permissions::Manual);
         assert!(!record.vacant());

@@ -599,6 +599,7 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
         for permissions in [
             Permissions::Plan,
             Permissions::Manual,
+            Permissions::Edits,
             Permissions::Auto,
             Permissions::Bypass,
         ] {
@@ -617,7 +618,7 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
             let rules = &settings[0]["permissions"];
             let answer = match (own, permissions) {
                 (Own::Nothing, _) => "deny",
-                (_, Permissions::Plan | Permissions::Manual) => "ask",
+                (_, Permissions::Plan | Permissions::Manual | Permissions::Edits) => "ask",
                 _ => "",
             };
             for how in ["deny", "ask"] {

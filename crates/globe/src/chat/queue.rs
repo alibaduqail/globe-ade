@@ -203,7 +203,7 @@ impl Chat {
         let asks = |thread: &Thread| {
             matches!(
                 thread.record().permissions,
-                Permissions::Manual | Permissions::Plan
+                Permissions::Manual | Permissions::Plan | Permissions::Edits
             )
         };
         let why = if other {

@@ -166,6 +166,10 @@ pub struct Fork {
     pub from: String,
 }
 
+fn is_manual(permissions: &Permissions) -> bool {
+    *permissions == Permissions::Manual
+}
+
 /// A change that a remote client asked for, kept so that asking again does not
 /// send it again. It is written before the prompt goes to the agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -293,6 +297,9 @@ pub struct Record {
     /// Chosen in the composer. It applies to the prompts sent after the choice.
     #[serde(default)]
     pub permissions: Permissions,
+    /// What the space started the thread on. Anything else is the user's own choice.
+    #[serde(default, skip_serializing_if = "is_manual")]
+    pub started_on: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +337,7 @@ impl Record {
             model: None,
             effort: None,
             permissions: Permissions::default(),
+            started_on: Permissions::default(),
             sources: BTreeMap::new(),
             fork: None,
             deliveries: Vec::new(),
@@ -465,8 +473,8 @@ impl Record {
         self.draft_pictures = pictures;
     }
 
-    /// A new thread the user has not written in, named or pinned. Choosing a
-    /// model does not count.
+    /// A new thread the user has not written in, named or pinned, and that is on the
+    /// permissions it started with. Choosing a model does not count.
     pub fn bare(&self) -> bool {
         self.unsent()
             && !self.drafted()
@@ -474,7 +482,7 @@ impl Record {
             && self.untitled()
             && self.origin.is_none()
             && !self.pinned
-            && self.permissions == Permissions::Manual
+            && self.permissions == self.started_on
     }
 
     /// A bare thread that also has no folder of its own, so nothing is lost
@@ -550,6 +558,7 @@ impl Record {
             model,
             effort,
             permissions,
+            started_on,
             sources,
             fork,
             deliveries,
@@ -572,6 +581,7 @@ impl Record {
             && *model == other.model
             && *effort == other.effort
             && *permissions == other.permissions
+            && *started_on == other.started_on
             && *sources == other.sources
             && *fork == other.fork
             && *deliveries == other.deliveries

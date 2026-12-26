@@ -1,11 +1,14 @@
 use super::{Panel, Project, Shell, Theme};
 use crate::{
+    chat::permissions,
     glyph, logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
     press::{Fixed, Press},
+    spaces::starts_on,
     ui::{self, Tip, button},
 };
+use globe_core::runtime::Permissions;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -26,6 +29,7 @@ pub(super) struct Editor {
     name: Entity<InputState>,
     symbol: String,
     model: Model,
+    permissions: Permissions,
     instructions: Option<bool>,
     picker: Option<Entity<ModelPicker>>,
     from_sidebar: bool,
@@ -116,6 +120,7 @@ impl Shell {
             name,
             symbol: project.profile.symbol.clone(),
             model: project.profile.model.clone(),
+            permissions: project.profile.permissions,
             instructions: project.instructions,
             picker: None,
             from_sidebar,
@@ -131,7 +136,17 @@ impl Shell {
             let profile = &mut self.spaces[self.active].project.profile;
             profile.name = editor.name.read(cx).value().trim().to_owned();
             profile.symbol = editor.symbol;
+            let before = profile.starts_on();
+            profile.permissions = editor.permissions;
+            // First, because the model decides what a thread can start on.
             self.set_default(editor.model, cx);
+            let space = &self.spaces[self.active];
+            let now = space.project.profile.starts_on();
+            if now != before {
+                for chat in &space.threads {
+                    chat.update(cx, |chat, cx| chat.start_on(now, cx));
+                }
+            }
             self.set_instructions(self.active, editor.instructions, cx);
         }
         if editor.from_sidebar {
@@ -214,6 +229,31 @@ impl Editor {
                     ))
                     .child(NAME),
             )
+    }
+
+    /// Bypass is left out, because each thread asks for it by itself.
+    fn permissions_choice(&self, cx: &mut Context<Shell>) -> Div {
+        let provider = self.model.provider;
+        let chosen = starts_on(self.permissions, provider);
+        let choices = permissions::choices(provider).iter().copied();
+        let choices = choices.filter(|choice| *choice != Permissions::Bypass);
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(choices.map(|choice| {
+                let name = permissions::name(choice);
+                button(SharedString::from(format!("profile-{choice:?}")), name)
+                    .selected(chosen == choice)
+                    .tip(permissions::detail(choice, provider))
+                    .acts_on(name)
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = &mut shell.profile {
+                            editor.permissions = choice;
+                            cx.notify();
+                        }
+                    }))
+            }))
     }
 
     pub(super) fn view(&self, project: &Project, cx: &mut Context<Shell>) -> Div {
@@ -335,29 +375,43 @@ impl Editor {
             )
             .child(div().child(caption("Symbol")).child(symbols))
             .child(
-                // The open panel covers the caption, except where its corner is round.
+                // In one line, because the smallest window has no room for another.
                 div()
+                    .flex()
+                    .gap(px(14.))
                     .child(
-                        caption("Model for new threads")
-                            .when(self.picker.is_some(), |el| el.opacity(0.)),
+                        // The open panel covers the caption, except where its corner is round.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                caption("Model for new threads")
+                                    .when(self.picker.is_some(), |el| el.opacity(0.)),
+                            )
+                            .child(
+                                button("profile-model", "Choose the model for new threads")
+                                    .h(px(36.))
+                                    .children(self.picker.as_ref().map(popover))
+                                    .child(logo::mark(self.model.provider, px(15.)).mr(px(8.)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(models::name(&self.model, cx)),
+                                    )
+                                    .child(glyph::OPEN.draw(px(16.), ui::MUTED))
+                                    .acts_on(Fixed)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_default(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
-                        button("profile-model", "Choose the model for new threads")
-                            .h(px(36.))
-                            .children(self.picker.as_ref().map(popover))
-                            .child(logo::mark(self.model.provider, px(15.)).mr(px(8.)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(models::name(&self.model, cx)),
-                            )
-                            .child(glyph::OPEN.draw(px(16.), ui::MUTED))
-                            .acts_on(Fixed)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose_default(window, cx)),
-                            ),
+                        div()
+                            .flex_shrink_0()
+                            .child(caption("They start on"))
+                            .child(self.permissions_choice(cx)),
                     ),
             )
             .child(

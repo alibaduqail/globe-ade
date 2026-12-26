@@ -18,7 +18,7 @@ const MARGIN: Pixels = px(8.);
 const WARNING: u32 = 0xffcc81;
 
 /// The most careful first. Only Claude Code can plan before it begins.
-fn choices(provider: Provider) -> &'static [Permissions] {
+pub(crate) fn choices(provider: Provider) -> &'static [Permissions] {
     const ALL: [Permissions; 4] = [
         Permissions::Plan,
         Permissions::Manual,
@@ -31,7 +31,7 @@ fn choices(provider: Provider) -> &'static [Permissions] {
     }
 }
 
-fn name(permissions: Permissions) -> &'static str {
+pub(crate) fn name(permissions: Permissions) -> &'static str {
     match permissions {
         Permissions::Plan => "Plan first",
         Permissions::Manual => "Manual",
@@ -40,7 +40,7 @@ fn name(permissions: Permissions) -> &'static str {
     }
 }
 
-fn detail(permissions: Permissions, provider: Provider) -> &'static str {
+pub(crate) fn detail(permissions: Permissions, provider: Provider) -> &'static str {
     match (permissions, provider) {
         (Permissions::Plan, _) => "Shows you a plan and waits. Asks as on Manual",
         (Permissions::Manual, Provider::Claude) => "Asks you before edits and most commands",
@@ -184,6 +184,12 @@ impl Chat {
             .accessibility_label("Keep asking me"),
         ];
         self.permissions_menu("Turn on Bypass permissions?", items, window, cx);
+    }
+
+    /// The space starts its threads on something else now. See [`Thread::start_on`].
+    pub(crate) fn start_on(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
+        let _ = self.thread.desk(Action::StartOn(permissions));
+        self.follow_quiet(cx);
     }
 
     fn set_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {

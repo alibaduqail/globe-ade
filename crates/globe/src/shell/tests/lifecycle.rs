@@ -547,6 +547,28 @@ fn a_week_without_activity_settles_a_thread(cx: &mut TestAppContext) {
     assert!(pinned.read_with(w, |chat, _| chat.summary().settled));
 }
 
+/// An empty thread is there until the list is read. It is on what the space says too,
+/// and that is nothing the user did.
+#[gpui::test]
+fn a_space_that_plans_first_opens_on_a_saved_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    saved.history().save(&saved.record("Last", DAY)).unwrap();
+    let (shell, w) = window(cx);
+    shell.update(w, |shell, _| {
+        let mut project = shell.spaces[0].project.clone();
+        project.root = saved.root();
+        project.profile.permissions = globe_core::runtime::Permissions::Plan;
+        shell.removed.push(project);
+    });
+    saved.open(&shell, w);
+    let open = selected(&shell, w);
+    assert_eq!(
+        open.read_with(w, |chat, _| chat.summary().title.into_owned()),
+        "Last"
+    );
+}
+
 #[gpui::test]
 fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     cx.executor().allow_parking();

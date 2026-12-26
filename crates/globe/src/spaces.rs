@@ -1,8 +1,8 @@
 use crate::{
-    icon::Icon, models::Model, motion::Motion, placement::Placement, saved_file,
-    text_size::TextSize, theme::Theme,
+    accounts::Provider, history::Record, icon::Icon, models::Model, motion::Motion,
+    placement::Placement, saved_file, text_size::TextSize, theme::Theme,
 };
-use globe_core::runtime::Own;
+use globe_core::runtime::{Own, Permissions};
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,7 +19,30 @@ pub struct Profile {
     pub name: String,
     pub symbol: String,
     pub model: Model,
+    /// What a new thread may do without asking.
+    #[serde(skip_serializing_if = "is_manual")]
+    pub permissions: Permissions,
     pub environment: crate::environment::Environment,
+}
+
+impl Profile {
+    /// What a new thread runs with. That is [`Profile::permissions`] where the model can
+    /// do it, and never what each thread asks for itself.
+    pub fn starts_on(&self) -> Permissions {
+        starts_on(self.permissions, self.model.provider)
+    }
+}
+
+pub fn starts_on(chosen: Permissions, provider: Provider) -> Permissions {
+    match chosen {
+        Permissions::Bypass => Permissions::Manual,
+        Permissions::Plan if provider == Provider::Codex => Permissions::Manual,
+        chosen => chosen,
+    }
+}
+
+fn is_manual(permissions: &Permissions) -> bool {
+    *permissions == Permissions::Manual
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +65,14 @@ pub struct Project {
 }
 
 impl Project {
+    /// An empty thread here, on what the space starts its threads on.
+    pub fn new_thread(&self) -> Record {
+        let mut record = Record::new(self.root.clone());
+        record.permissions = self.profile.starts_on();
+        record.started_on = record.permissions;
+        record
+    }
+
     pub fn name(&self) -> String {
         match self.profile.name.trim() {
             "" => self.folder_name(),

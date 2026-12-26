@@ -588,7 +588,10 @@ impl ThreadHandle {
             return Ok(if kept { Done::Yes } else { Done::No });
         }
         // So are the settings of the space, which a window sets before it has a link.
-        if matches!(action, Action::SetDefault(_) | Action::SetInstructions(_)) {
+        if matches!(
+            action,
+            Action::SetDefault(_) | Action::StartOn(_) | Action::SetInstructions(_)
+        ) {
             return self.act(By::Desk, |inner| {
                 let catalog = self.engine.catalog();
                 inner.thread.perform(&catalog, action.clone())

@@ -673,7 +673,10 @@ fn a_second_device_joins_and_works_with_a_thread() {
     let status = phone.until(|s| s.devices.len() == 2 && s.devices[0].online);
     let this = status.devices.iter().find(|d| d.this).unwrap();
     assert_eq!(this.added_by.as_deref(), Some("Test computer"));
-    assert_eq!(computer.last.devices[0].let_in, [this.id.clone()]);
+    assert_eq!(
+        computer.last.devices[0].let_in,
+        std::slice::from_ref(&this.id)
+    );
     assert!(status.who.is_some());
 
     let mut app = phone.opens(&computer.id(), cloud).unwrap();

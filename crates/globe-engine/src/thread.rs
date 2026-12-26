@@ -129,6 +129,10 @@ pub struct Summary<'a> {
     pub unsent: bool,
     /// How many prompts wait for a reply to end, or for the user.
     pub queued: usize,
+    /// They go out only once the user says so.
+    pub paused: bool,
+    /// Since when it has waited for an answer, in milliseconds since 1970.
+    pub asked_ms: Option<u64>,
     /// When they go out by themselves, in milliseconds since 1970.
     pub goes_on_ms: Option<u64>,
     /// How many files of its copy aren't in the project yet, as far as Globe knows.
@@ -369,6 +373,8 @@ pub struct Thread {
     counted_at: Option<String>,
     /// It was on **Plan first** until a Codex model was chosen.
     plan_lost: bool,
+    /// See [`Summary::asked_ms`].
+    asked_ms: Option<u64>,
 }
 
 // An owner on any OS thread can hold one.
@@ -412,6 +418,7 @@ impl Thread {
             kept: None,
             counted_at: None,
             plan_lost: false,
+            asked_ms: None,
         };
         thread.plan_only_with_claude();
         // Nothing may start because Globe does, so a time that has passed is over.
@@ -664,6 +671,8 @@ impl Thread {
             note: self.note(),
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
+            paused: self.record.queue.paused() && self.record.goes_on_ms.is_none(),
+            asked_ms: self.asked_ms,
             goes_on_ms: self.record.goes_on_ms,
             outside: self.outside(),
             used_ms: self.record.updated_ms,
@@ -992,6 +1001,9 @@ impl Thread {
             self.unsaved.push(Row::new(seq, event.clone()));
         }
         self.record.session.apply(event);
+        let waits = self.record.session.status() == Status::WaitingOnUser;
+        let now = || millis(SystemTime::now());
+        self.asked_ms = waits.then(|| self.asked_ms.unwrap_or_else(now));
         if let (Some(log), Some(before)) = (&mut self.log, before) {
             log.push(before, &self.record.session);
         }

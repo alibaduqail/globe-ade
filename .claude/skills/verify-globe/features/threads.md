@@ -32,6 +32,10 @@ A draft can be settled too. It keeps its text, loses its orange line, and any ed
 
 Globe settles a thread a week after its last prompt or finished turn. It checks when a space loads, when another thread opens and once an hour. It skips the open thread, pins, groups, unread replies, replies that failed or were cut off, unsent text, queued messages, terminals and run panels.
 
+### Order and queues in the sidebar
+
+Let three threads ask something, the lowest one first. Under **Needs you** it is on top, and ⇧⌘A opens it first. Queue a message behind a running reply: the row says **1 queued** before the step. Stop the reply, and it says **1 paused**, also after a restart. While the thread asks something, the question comes first.
+
 ## Permission requests and tool rows
 
 A request shows the tool's input as text, never as JSON. A file inside the thread's folder is named from there. The title is a question, such as **Run this command?** or **Edit src/hours.ts?**, and the card says when a file would be replaced or a link leads out of the folder. An edit shows removed lines in orange and added lines in blue, a command keeps its line breaks, and every other field is listed by name, also ones Globe doesn't know. One-line fields come before long ones. Characters that don't show or that change the direction of text are written out, such as `\u{202e}`. A request with more out of view says **More below** until it is scrolled to the end, and **Allow once** reads **Read on** until then. An answered question stays in the transcript with its answer.

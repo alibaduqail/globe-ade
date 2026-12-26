@@ -31,6 +31,7 @@ pub(crate) struct Live {
     notice: Option<String>,
     save_error: bool,
     lost: bool,
+    asked_ms: Option<u64>,
     default_model: Model,
     instructions: Option<bool>,
 }
@@ -80,6 +81,7 @@ impl Thread {
             kept: _,
             counted_at: _,
             plan_lost: _,
+            asked_ms,
         } = self;
         Live {
             queue: record.queue.course(),
@@ -102,6 +104,7 @@ impl Thread {
             notice: notice.clone(),
             save_error: *save_error,
             lost: *lost,
+            asked_ms: *asked_ms,
             default_model: default_model.clone(),
             instructions: *instructions,
         }
@@ -132,6 +135,7 @@ impl Thread {
         self.notice = live.notice;
         self.save_error = live.save_error;
         self.lost = live.lost;
+        self.asked_ms = live.asked_ms;
         self.default_model = live.default_model;
         self.instructions = live.instructions;
     }

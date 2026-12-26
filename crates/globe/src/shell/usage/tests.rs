@@ -466,7 +466,7 @@ fn a_thread_that_a_limit_stopped_offers_to_go_on_when_it_starts_again(cx: &mut T
     assert!(days.contains(&&*says), "{says}");
     click(cx, "queue-stay");
     cx.run_until_parked();
-    assert_eq!(line(cx), "You've hit your weekly limit");
+    assert_eq!(line(cx), "1 paused · You've hit your weekly limit");
     assert!(cx.debug_bounds("queue-stay").is_none());
     assert!(cx.debug_bounds("go-on-later").is_some());
 }

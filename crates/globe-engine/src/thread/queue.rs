@@ -246,7 +246,6 @@ impl Thread {
             && !self.record.queue.sending
             && !self.stopping
             && self.preparing.is_none()
-            && !self.archived()
             && self.next_matches(catalog)
     }
 
@@ -283,8 +282,6 @@ impl Thread {
             Some(Refusal::Sending)
         } else if self.busy() {
             Some(Refusal::Busy)
-        } else if self.archived() {
-            Some(Refusal::Archived)
         } else if self.held() {
             Some(Refusal::Held)
         } else if let Some(error) = &self.error {

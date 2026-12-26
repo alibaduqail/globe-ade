@@ -273,7 +273,7 @@ impl Thread {
             record.title = "Imported chat".into();
         }
         record.pinned = options.organization && self.pinned;
-        record.archived = self.archived;
+        record.settled = self.archived;
         let mut origin = Origin {
             t3,
             native_ids: self
@@ -370,6 +370,22 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_that_was_archived_elsewhere_comes_settled() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let history = History::new(temp.path().into());
+        let mut data = fixture(&project);
+        data.threads.truncate(1);
+        data.threads[0].archived = true;
+        let projects = std::slice::from_ref(&project);
+        assert_eq!(
+            persist(data, &history, projects, Options::default()).imported,
+            1
+        );
+        assert!(history.load(&project).unwrap()[0].settled);
+    }
+
+    #[test]
     fn overlapping_histories_keep_one_private_snapshot_and_preserve_local_edits() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().canonicalize().unwrap();
@@ -386,7 +402,7 @@ mod tests {
         assert_eq!(result.imported, 1);
         assert_eq!(result.profiles[&project].model.provider, Provider::Codex);
         let mut saved = history.load(&project).unwrap().remove(0);
-        assert!(saved.pinned && !saved.archived);
+        assert!(saved.pinned && !saved.settled);
         assert_eq!(saved.session.status(), Status::Exited);
         assert!(saved.session.requests().is_empty());
         let turn = &saved.session.turns()[0];

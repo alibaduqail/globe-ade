@@ -1011,9 +1011,7 @@ fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &m
 }
 
 #[gpui::test]
-fn a_thread_with_messages_starts_on_manual_and_an_archived_one_has_no_button(
-    cx: &mut TestAppContext,
-) {
+fn a_thread_with_messages_starts_on_manual(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let tmp = tempfile::tempdir().unwrap();
@@ -1035,7 +1033,4 @@ fn a_thread_with_messages_starts_on_manual_and_an_archived_one_has_no_button(
     let (chat, w) = open(cx, record, &worker);
     assert_eq!(permissions(&chat, w), Permissions::Manual);
     assert!(w.debug_bounds("choose-permissions").is_some());
-    w.update(|window, cx| chat.update(cx, |c, cx| c.toggle_archive(window, cx)));
-    w.run_until_parked();
-    assert!(w.debug_bounds("choose-permissions").is_none());
 }

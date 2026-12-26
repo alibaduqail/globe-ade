@@ -369,7 +369,7 @@ fn a_right_click_manages_a_thread_without_opening_it(cx: &mut TestAppContext) {
     choose(w, "down enter");
     assert!(w.debug_bounds("split-right").is_none());
     choose(w, "up enter");
-    assert!(first.read_with(w, |chat, _| chat.summary().archived));
+    assert!(first.read_with(w, |chat, _| chat.summary().settled));
 }
 
 #[gpui::test]

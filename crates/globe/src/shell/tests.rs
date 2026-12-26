@@ -688,7 +688,7 @@ fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext) {
+fn drafts_rename_and_settle_follow_the_selected_thread(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.update(|_, app| app.set_reduce_motion(true));
@@ -700,7 +700,7 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
             (
                 space.threads.len(),
                 chat.summary().title.into_owned(),
-                chat.summary().archived,
+                chat.summary().settled,
             )
         })
     };
@@ -720,14 +720,12 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     cx.simulate_input("discarded");
     cx.simulate_keystrokes("escape");
     assert_eq!(selected(cx).1, "First change");
-    pick(cx, "archive");
-    assert!(cx.debug_bounds("composer").is_none());
-    click(cx, "new-thread");
+    pick(cx, "settle");
     assert_eq!(selected(cx), (2, "New thread".into(), false));
-    click(cx, "archived");
+    click(cx, "settled");
     click(cx, "thread-1");
     assert!(selected(cx).2);
-    pick(cx, "archive");
+    pick(cx, "settle");
     assert!(!selected(cx).2);
     click(cx, "graph-toggle");
     click(cx, "back");
@@ -1308,7 +1306,7 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     let (shell, cx) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let root = shell.read_with(cx, |s, _| s.spaces[0].project.root.clone());
-    for title in ["One conversation", "Another conversation"] {
+    for title in ["One conversation", "Another conversation", "A third"] {
         let mut saved = Record::new(root.clone());
         saved.title = title.into();
         History::new(storage.path().into()).save(&saved).unwrap();
@@ -1322,11 +1320,12 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
         })
     });
     cx.run_until_parked();
+    click(cx, "thread-2");
     let row = cx.debug_bounds("thread-0").unwrap().center();
     cx.simulate_mouse_down(row, Left, Modifiers::default());
-    let [pressed, other] =
-        shell.read_with(cx, |s, _| [0, 1].map(|i| s.spaces[0].threads[i].clone()));
-    cx.update(|w, cx| pressed.update(cx, |chat, cx| chat.toggle_archive(w, cx)));
+    let [pressed, other, open] =
+        shell.read_with(cx, |s, _| [0, 1, 2].map(|i| s.spaces[0].threads[i].clone()));
+    pressed.update(cx, |chat, cx| chat.toggle_settled(cx));
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("thread-1").unwrap().center(), row);
     cx.simulate_mouse_up(row, Left, Modifiers::default());
@@ -1338,7 +1337,7 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
             space.threads[space.selected].clone()
         })
     };
-    assert_eq!(selected(cx), pressed);
+    assert_eq!(selected(cx), open);
     click(cx, "thread-1");
     assert_eq!(selected(cx), other);
 }

@@ -188,15 +188,15 @@ fn what_became_of_a_change_comes_before_a_transcript() {
 }
 
 #[test]
-fn a_new_list_leaves_out_archived_threads() {
+fn a_new_list_says_which_threads_are_settled() {
     let computer = Computer::new(&replay(TEXT, &[]));
     let mut ids = Vec::new();
-    for archived in [false, true] {
+    for settled in [false, true] {
         let mut record = Record::new(computer.project());
         record
             .session
             .import_exchange("Question".into(), "Answer".into());
-        record.archived = archived;
+        record.settled = settled;
         let thread = computer.engine.adopt(record, Default::default());
         ids.push(thread.id().to_owned());
     }
@@ -205,8 +205,13 @@ fn a_new_list_leaves_out_archived_threads() {
     phone.reply(&watch);
     let list = phone.next();
     let threads = list["threads"].as_array().unwrap();
-    assert_eq!(threads.len(), 1, "{list}");
-    assert_eq!(threads[0]["id"], ids[0].as_str());
+    for (id, settled) in ids.iter().zip([false, true]) {
+        let thread = threads.iter().find(|t| t["id"] == id.as_str());
+        let thread = thread.unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(thread["settled"], settled);
+        // An app from before threads could only be settled needs it.
+        assert_eq!(thread["archived"], false);
+    }
 }
 
 /// A CLI that asks to run the tests and offers to stop asking about them.

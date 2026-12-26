@@ -945,17 +945,12 @@ fn a_clients_allow_is_for_one_request_even_when_a_grant_is_offered() {
 #[test]
 fn a_grant_ends_with_the_agents_process() {
     type End = fn(&Host, &ThreadHandle);
-    let ends: [(&str, End); 7] = [
+    let ends: [(&str, End); 6] = [
         ("ask again", |_, thread| {
             thread.desk(Action::AskAgain).unwrap();
         }),
         ("settle", |_, thread| {
             thread.desk(Action::ToggleSettled).unwrap();
-        }),
-        ("archive", |_, thread| {
-            thread.desk(Action::ToggleArchive).unwrap();
-            assert!(!holds_a_grant(thread));
-            thread.desk(Action::ToggleArchive).unwrap();
         }),
         ("start fresh", |_, thread| {
             thread.desk(Action::StartFresh(0)).unwrap();

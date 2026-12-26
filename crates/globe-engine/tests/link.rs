@@ -923,7 +923,7 @@ fn background_work_shows_in_the_next_window_and_stops_from_there() {
     same(&copy, &owner);
     assert_eq!(copy.state(), State::Background);
     assert!(copy.read(|t| t.at_work() && !t.busy()));
-    assert_eq!(copy.desk(Action::ToggleArchive), Err(Refusal::Busy));
+    assert_eq!(copy.desk(Action::ToggleSettled), Err(Refusal::Busy));
     let events = copy.read(|t| t.record().session.event_count());
     copy.desk(Action::Stop).unwrap();
     // Stop returns before the runtime records sending the interrupt.
@@ -982,6 +982,8 @@ fn a_reply_that_nobody_saw_is_unread_in_the_next_window_and_after_a_restart() {
     let copy = again.engine.adopt(record, Model::default());
     copy.drain_saves();
     let owner = host.engine.thread(copy.id()).unwrap();
+    // The copy came with its transcript, so the engine reads its own.
+    assert!(owner.opened().recv_blocking().is_err());
     assert!(unread(&copy) && unread(&owner));
     copy.desk(Action::MarkRead).unwrap();
     same(&copy, &owner);
@@ -1138,12 +1140,7 @@ fn alike(thread: &Thread) -> String {
     format!(
         "{:#?}",
         (
-            (
-                &record.title,
-                record.pinned,
-                record.archived,
-                record.settled
-            ),
+            (&record.title, record.pinned, record.settled),
             (
                 thread.summary().unread,
                 &record.draft,
@@ -1290,9 +1287,8 @@ fn every_action_does_the_same_to_a_copy() {
             },
             now,
         );
-        step(Action::ToggleArchive, now);
-        step(Action::Rename("Archived".into()), now);
-        step(Action::ToggleArchive, now);
+        step(Action::Rename("Settled".into()), now);
+        step(Action::ToggleSettled, now);
         step(Action::StartFresh(0), now);
         step(Action::OpenFolder, &|t| !t.busy());
 

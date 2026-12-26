@@ -616,7 +616,7 @@ fn the_name_opens_a_menu_and_escape_returns_to_the_draft(cx: &mut TestAppContext
     conversations(&shell, w, 1);
     click(w, "thread-name");
     w.run_until_parked();
-    for line in ["pin", "rename", "run", "settle", "archive"] {
+    for line in ["pin", "rename", "run", "settle"] {
         assert!(w.debug_bounds(line).is_some(), "{line}");
     }
     w.simulate_keystrokes("escape");
@@ -656,17 +656,63 @@ fn leaving_right_after_clearing_a_draft_forgets_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_archived_draft_loses_its_highlight(cx: &mut TestAppContext) {
+fn globe_does_not_open_on_a_settled_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut put_away = saved.record("Put away", 0);
+    put_away.settled = true;
+    let current = saved.record("Current", 1000);
+    for record in [&put_away, &current] {
+        saved.history().save(record).unwrap();
+    }
+    let (shell, w) = window(cx);
+    saved.open_on(Some(&put_away), &shell, w);
+    let title = selected(&shell, w).read_with(w, |chat, _| chat.summary().title.into_owned());
+    assert_eq!(title, "Current");
+}
+
+#[gpui::test]
+fn a_settled_draft_loses_its_highlight_until_it_is_edited(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     w.simulate_input("Later");
     w.run_until_parked();
     assert!(w.debug_bounds("draft-line-0").is_some());
-    pick(w, "archive");
-    assert!(w.debug_bounds("thread-0").is_some());
-    assert!(w.debug_bounds("draft-line-0").is_none());
-    pick(w, "archive");
+    let put_away = |w: &mut VisualTestContext| {
+        pick(w, "settle");
+        assert!(selected(&shell, w).read_with(w, |chat, _| chat.summary().vacant));
+        assert_eq!(titles(&shell, w, |chat| chat.settled), ["Later"]);
+        w.simulate_keystrokes(COMMANDS);
+        w.simulate_input("Later");
+        w.simulate_keystrokes("enter");
+        w.run_until_parked();
+        // Looking at it leaves it settled.
+        assert!(w.debug_bounds("thread-0").is_some());
+        assert!(w.debug_bounds("draft-line-0").is_none());
+        assert!(w.debug_bounds("settled-note").is_some());
+    };
+    put_away(w);
+    pick(w, "settle");
     assert!(w.debug_bounds("draft-line-0").is_some());
     assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Later"]);
+
+    put_away(w);
+    w.simulate_input(" on");
+    w.run_until_parked();
+    assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Later on"]);
+
+    // Clearing one in a single step leaves an empty new thread, not a settled one.
+    pick(w, "settle");
+    click(w, "undo");
+    pick(w, "settle");
+    w.simulate_keystrokes(COMMANDS);
+    w.simulate_input("Later on");
+    w.simulate_keystrokes("enter");
+    w.simulate_keystrokes(CLEAR);
+    w.run_until_parked();
+    let cleared = selected(&shell, w);
+    assert!(cleared.read_with(w, |chat, _| chat.summary().vacant
+        && !chat.summary().settled));
+    assert!(w.debug_bounds("settled-note").is_none());
 }
 
 #[gpui::test]

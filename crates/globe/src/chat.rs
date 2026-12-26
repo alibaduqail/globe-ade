@@ -55,10 +55,8 @@ impl EventEmitter<Changed> for Chat {}
 pub(crate) struct Settled;
 impl EventEmitter<Settled> for Chat {}
 
-/// The user settled or archived the chat, and nothing has moved yet.
-pub(crate) struct Closing {
-    pub archived: bool,
-}
+/// The user settled the chat, and nothing has moved yet.
+pub(crate) struct Closing;
 impl EventEmitter<Closing> for Chat {}
 
 /// The user moved into this chat's pane.
@@ -424,15 +422,13 @@ impl Chat {
     }
 
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.thread.archived() || self.rename.is_some() {
-            self.draft_focus(window, cx).focus(window, cx);
-        }
+        self.draft_focus(window, cx).focus(window, cx);
     }
 
     /// Back to the composer from something in it. A tool beside the chat has no
     /// part in that, and the next words must not go to its shell.
     fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tools.docked && self.picker.is_none() && !self.thread.archived() {
+        if self.tools.docked && self.picker.is_none() {
             self.draft(window, cx).focus_handle(cx).focus(window, cx);
         } else {
             self.focus(window, cx);
@@ -478,7 +474,6 @@ impl Chat {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.hold()
-            && !self.thread.archived()
             && let Some(request) = self.replying_to(cx)
         {
             return self.answer(&request, requests::Verdict::Deny, window, cx);
@@ -705,24 +700,12 @@ impl Chat {
         cx.notify();
     }
 
-    pub fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.desk(Action::ToggleArchive).is_err() {
-            return;
-        }
-        if self.thread.archived() {
-            cx.emit(Closing { archived: true });
-        }
-        self.tools = Tools::default();
-        self.follow_quiet(cx);
-        self.focus(window, cx);
-    }
-
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
         if self.thread.desk(Action::ToggleSettled).is_err() {
             return;
         }
         if self.thread.settled() {
-            cx.emit(Closing { archived: false });
+            cx.emit(Closing);
         }
         self.follow_quiet(cx);
         if self.thread.settled() {

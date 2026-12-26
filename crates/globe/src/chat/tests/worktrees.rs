@@ -333,10 +333,10 @@ fn cancelling_a_prompt_during_its_checkout_never_starts_the_agent(cx: &mut TestA
         assert_eq!(chat.thread.error(), None);
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
     });
-    pick(w, "archive");
+    pick(w, "settle");
     worker.finish();
     let record = History::new(storage).load(&root).unwrap().remove(0);
-    assert!(record.archived);
+    assert!(record.settled);
     assert!(record.session.turns().is_empty());
 }
 

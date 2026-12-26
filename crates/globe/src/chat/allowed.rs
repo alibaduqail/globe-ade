@@ -58,8 +58,8 @@ impl Chat {
     ) -> Button {
         let provider = self.thread.read(Thread::active_provider).name();
         let hint = format!(
-            "{provider} forgets this when it restarts, as when you settle or archive \
-             the thread, change its model, effort or permissions, or quit Globe"
+            "{provider} forgets this when it restarts, as when you settle the thread, \
+             change its model, effort or permissions, or quit Globe"
         );
         button("allow-session", "Allow for session")
             .map(|allow| match partly {

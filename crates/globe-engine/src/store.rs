@@ -518,6 +518,7 @@ impl History {
             project,
             folder.file_name().and_then(|n| n.to_str()),
         )?;
+        record.settle_archived();
         record.queue.release(&record.deliveries);
         if record.updated_ms == 0 {
             record.updated_ms = v1::modified(&folder.join(META))?;

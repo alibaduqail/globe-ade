@@ -104,7 +104,6 @@ pub struct Summary<'a> {
     pub branch: Option<Cow<'a, str>>,
     pub state: State,
     pub pinned: bool,
-    pub archived: bool,
     pub settled: bool,
     /// Unsent text puts a new thread at the top of the list.
     pub drafted: bool,
@@ -169,9 +168,8 @@ impl Summary<'_> {
         }
     }
 
-    /// Neither settled nor archived.
     pub fn open(&self) -> bool {
-        !self.settled && !self.archived
+        !self.settled
     }
 
     pub fn into_owned(self) -> Summary<'static> {
@@ -188,7 +186,6 @@ impl Summary<'_> {
 /// Why an operation did nothing, or could not finish.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
-    Archived,
     Settled,
     /// A reply, a stop or a worktree step is in the way.
     Busy,
@@ -208,7 +205,7 @@ pub enum Refusal {
     /// The first queued prompt is on its way.
     Sending,
     Paused,
-    /// The thread has no prompts yet.
+    /// There is nothing in the thread, not even text.
     Unsent,
     /// The thread has started, and only the computer changes this now.
     Sent,
@@ -518,16 +515,12 @@ impl Thread {
         self.retiring = true;
     }
 
-    pub fn archived(&self) -> bool {
-        self.record.archived
-    }
-
     pub fn settled(&self) -> bool {
-        self.record.settled && !self.archived()
+        self.record.settled
     }
 
     pub fn open(&self) -> bool {
-        !self.settled() && !self.archived()
+        !self.settled()
     }
 
     pub fn vacant(&self) -> bool {
@@ -535,8 +528,7 @@ impl Thread {
     }
 
     fn needs_attention(&self) -> bool {
-        !self.archived()
-            && !self.stopping
+        !self.stopping
             && self.pending.is_none()
             && self.record.session.status() == Status::WaitingOnUser
     }
@@ -579,7 +571,6 @@ impl Thread {
             branch: self.branch_name().map(Cow::from),
             state: self.state(),
             pinned: self.record.pinned,
-            archived: self.archived(),
             settled: self.settled(),
             drafted: self.record.drafted() && self.open() && !self.busy(),
             vacant: self.vacant(),
@@ -672,9 +663,6 @@ impl Thread {
     }
 
     pub fn toggle_pin(&mut self) -> Result<(), Refusal> {
-        if self.archived() {
-            return Err(Refusal::Archived);
-        }
         if self.settled() {
             return Err(Refusal::Settled);
         }
@@ -707,33 +695,17 @@ impl Thread {
         Ok(())
     }
 
-    /// Archives the thread, or restores it.
-    pub fn toggle_archive(&mut self) -> Result<(), Refusal> {
-        if self.at_work() {
-            return Err(Refusal::Busy);
-        }
-        self.agent = None;
-        self.record.queue.paused = true;
-        self.record.archived = !self.record.archived;
-        if !self.archived() {
-            self.record.touch();
-        }
-        self.save();
-        self.changed();
-        Ok(())
-    }
-
+    /// Drafts too, but not a new thread that holds nothing yet.
     pub fn can_settle(&self) -> bool {
-        !self.record.unsent() && !self.archived() && !self.at_work()
+        !self.record.bare() && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
     pub fn toggle_settled(&mut self) -> Result<(), Refusal> {
         if !self.can_settle() {
-            return Err(match () {
-                () if self.record.unsent() => Refusal::Unsent,
-                () if self.archived() => Refusal::Archived,
-                () => Refusal::Busy,
+            return Err(match self.record.bare() {
+                true => Refusal::Unsent,
+                false => Refusal::Busy,
             });
         }
         if self.settled() {
@@ -787,7 +759,8 @@ impl Thread {
             return false;
         }
         self.record.set_draft(message);
-        if self.record.drafted() {
+        // A prompt reopens a thread that has started. Before that, any edit does.
+        if self.record.unsent() {
             self.record.settled = false;
         }
         self.dirty = true;

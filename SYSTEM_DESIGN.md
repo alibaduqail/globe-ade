@@ -101,7 +101,7 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F4 | developer | run a thread in its own Git worktree, review its changes, then stage, commit, merge or push | Must | `globe_core::git`, `review.rs` |
 | F5 | developer | quit, or close a space, and find every thread, prompt and partial reply when I reopen it | Must | `archive.rs`, `history.rs`, `Space::shutdown` |
 | F6 | developer | switch providers in a thread and pass context through an explicit, editable handoff | Should | `history::Source`, `model_picker.rs` |
-| F7 | developer | pin, rename, settle and archive threads, and find unsent new threads at the top of the sidebar | Should | `chat.rs`, `thread.rs`, `shell/threads.rs` |
+| F7 | developer | pin, rename and settle threads, and find unsent new threads at the top of the sidebar | Should | `chat.rs`, `thread.rs`, `shell/threads.rs` |
 | F8 | developer | see a map of how a project's files reference each other | Should | `index.rs`, `graph.rs` |
 | F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
 | F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
@@ -123,7 +123,7 @@ The scale target is about 10 times a heavy user today: 1,500 threads, 5 GB of tr
 | **Open a thread** | p95 under 300 ms for a 50 MB thread | Read when it is first shown. Opening a 38 MB thread then takes 58 to 62 ms of UI thread time (Apple M2, release build, three runs on 2026-12-25 while the machine was busy). |
 | **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Partly met. A window crash loses nothing. For a crash of the host, a save is asked for 1.5 s after the first unsaved text, also when the agent then goes quiet, and adds only what is new. A checkpoint (prompt queued or sent, turn started, request opened, turn finished, process exited) queues a save at once. A save waits only behind other archive jobs, which are file work. Text that an agent writes after the host crashes never reaches Globe's transcript. |
 | **Disk writes while streaming** | Proportional to the bytes streamed | Met. A save appends the new events (§3). |
-| **Concurrent agents** | 10 running at once without UI slowdown. An idle agent holds no process. | A chat keeps its CLI process until the process exits, the chat is settled or archived, or the host ends. There is no limit. |
+| **Concurrent agents** | 10 running at once without UI slowdown. An idle agent holds no process. | A chat keeps its CLI process until the process exits, the chat is settled, or the host ends. There is no limit. |
 | **Availability** | Globe works offline, except for the agents' own model calls. | Met. |
 | **Maintainability** | One developer and agents maintain it. Every code rule has a test in CI. `globe-core` builds and tests without GPUI. | Met. See the code rules in CLAUDE.md. |
 | **Security and privacy** | Single user. Transcripts stay local. Agent output and repository content are untrusted. | Transcripts are unencrypted. See §13. |
@@ -194,7 +194,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 ### 4.2 Key questions
 
 - **System of record vs derived data.** Three systems of record each own different facts.
-  - Globe's data dir owns what the user saw and chose: transcripts as displayed, titles, pins, settled and archive state, unsent text, model choices, the worktree for each thread and the project list.
+  - Globe's data dir owns what the user saw and chose: transcripts as displayed, titles, pins, which threads are settled, unsent text, model choices, the worktree for each thread and the project list.
   - The provider owns the agent's own context. Globe stores only the provider's session id in `Source.session` and resumes with it. If the provider has lost that session, Globe keeps the old id and does not start a fresh session on its own. With Claude the turn fails, as the fixture `resume-missing.jsonl` shows. With Codex no turn starts (§8). A failed resume says so and offers **Start fresh**, which clears the id (§8). After that, the user can pass context with the explicit handoff.
   - Git owns the code. Globe never copies file contents into its store.
 
@@ -207,7 +207,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 
 Four changes remove the limits from §3. §4.4 moved the agents and the archive worker out of the window's process. Each change ships on its own and ends with a test that proves it.
 
-1. **Thread store v2: metadata apart from the transcript, and transcripts loaded on open. Built.** Each thread has a folder. A small `meta.json` holds the title, settled and archive state, pin, draft, queue, model, effort, permissions, sources, worktree, origin and `updated_ms`, with an outline of the transcript: how many turns it has and how the last one ended. A list reads only the `meta.json` files, so its cost doesn't depend on how long the transcripts are. `Record::outline` stands in for the transcript until it is read, and a save of such a record writes only `meta.json`.
+1. **Thread store v2: metadata apart from the transcript, and transcripts loaded on open. Built.** Each thread has a folder. A small `meta.json` holds the title, whether it is settled, pin, draft, queue, model, effort, permissions, sources, worktree, origin and `updated_ms`, with an outline of the transcript: how many turns it has and how the last one ended. A list reads only the `meta.json` files, so its cost doesn't depend on how long the transcripts are. `Record::outline` stands in for the transcript until it is read, and a save of such a record writes only `meta.json`.
    - A chat reads its transcript when it is first shown. The thread on screen at launch comes with its transcript, so that the first frame shows it.
    - The transcript is read on a thread of its own, because the archive worker may be busy. Reading changes nothing on disk, so it needs no turn.
    - A prompt to a thread that isn't open yet, as from a phone, waits in `Preparation::Opening` until it is.
@@ -221,7 +221,7 @@ Four changes remove the limits from §3. §4.4 moved the agents and the archive 
    - Each row adds about 60 bytes to its chunk of text. Snapshots add at most about twice the log's bytes.
    - A checkout runs on a thread of its own, so a slow one delays no save.
 3. **Agent process lifecycle.** End an agent's CLI process after 10 minutes idle, when the session status is `Idle` and no request is open. The next prompt resumes the provider session with the saved id, the same way `Record::resume` resumes after a restart. Show the count of running agents in the sidebar. Add a hard limit only if 10 running agents measurably slow the UI.
-4. **Worktree lifecycle.** Add a **Remove checkout** action for archived or merged threads. It runs `git worktree remove`, which refuses a dirty tree, then `git worktree prune`. Never remove a worktree that has unmerged commits or uncommitted changes without the user's confirmation. The data dir lock is built: the agent host holds it (§4.4).
+4. **Worktree lifecycle.** Add a **Remove checkout** action for settled or merged threads. It runs `git worktree remove`, which refuses a dirty tree, then `git worktree prune`. Never remove a worktree that has unmerged commits or uncommitted changes without the user's confirmation. The data dir lock is built: the agent host holds it (§4.4).
 
 Not planned: a database, an async runtime or a plugin system for providers. §6 names the condition that would justify SQLite.
 
@@ -393,7 +393,7 @@ Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id
 Profile(name, symbol, model: Model, environment: Environment)
 Environment(setup, build, launch, variables, setup_worktrees)     the commands of Run. Variables are plain text.
 Model(provider: Claude | Codex, id?, backend?)
-Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  folder: threads/v2/<UUIDv5 of project path>/<id>/
+Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived (always false), pinned,  folder: threads/v2/<UUIDv5 of project path>/<id>/
        settled, unread, updated_ms, draft?,
        model?, effort?, permissions: Manual | Auto | Bypass, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
        deliveries: [Delivery], queue: [Queued], copied_ms?,
@@ -465,7 +465,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 
 ### 5.5 Normalization
 
-- A record holds its title, pin, settled and archive state, draft, model, effort and permissions, and nothing else holds them. `updated_ms` is the time of the last prompt, finished turn or reopening. A record from before that field takes the time of its file. A thread that settles after a week is not saved for it, because `updated_ms` gives the same answer at the next launch. `Project.last_thread` in `spaces.json` repeats one thread id. If that thread is missing, Globe shows the latest thread.
+- A record holds its title, pin, whether it is settled, draft, model, effort and permissions, and nothing else holds them. Earlier versions could also archive a thread. Loading settles such a record, and `archived` is still written, as false, because version 0.3.0 can't read a record without it. `updated_ms` is the time of the last prompt, finished turn or reopening. A record from before that field takes the time of its file. A thread that settles after a week is not saved for it, because `updated_ms` gives the same answer at the next launch. `Project.last_thread` in `spaces.json` repeats one thread id. If that thread is missing, Globe shows the latest thread.
 - The provider keeps its own copy of the conversation, and Globe never syncs the two. They differ by design. Globe keeps what it displayed, and the provider keeps what the model saw.
 - `meta.json` repeats the turn count and the end of the last turn from the transcript. The archive worker writes both in the same job. Only a list uses them. Once a thread is open, Globe goes by the transcript, and the next save writes them again.
 
@@ -684,7 +684,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 
 - **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. It stays on the local disk, unencrypted. A paired phone gets copies of transcripts, with each tool input and output cut at 4 KiB.
 - **Data minimization:** Globe stores no account data. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
-- **Retention & deletion:** **Now**, a user can archive a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
+- **Retention & deletion:** **Now**, a user can settle a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
 - **Deleting a board post, target:** this removes the post from the board log and nothing else. The delete dialog says that copies may remain in the threads of agents that posted, read or were woken by the post, and with the providers that received it.
   - In Globe: such a thread holds the text as `board_post` input, as a `board_read` result or in the wake prompt. Those copies stay until the user deletes each thread (F10).
   - Outside Globe: the agent's CLI may keep its own transcript of that thread, and its model provider received the text. Globe can't delete either.
@@ -745,6 +745,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D41 | 2026-12-25 | **Requested:** settling is the only way to put a thread away. What was archived is settled. **Built:** drafts can be settled too. | Keep Archive for what should stay closed. Delete the archived threads. | Both folded a thread at the bottom of the list, and nobody could say when to use which. | Nothing refuses a prompt any more, so a message to an old thread reopens it. A phone lists what was archived among the settled threads. |
 | D40 | 2026-12-26 | **Requested:** the host notifies while no window is open, by the same rule as a window (`Summary::alert`) | Open the window. Tell only paired phones. | An agent that waits costs time until someone notices, and nothing else is on screen then. The host calls the system itself, with crates that GPUI already brings. | On a Mac this works only in the app bundle, and a click reaches a new window only if it asks for clicks before it has finished launching. On Linux a notification stays after the thread is read. |
 | D39 | 2026-12-25 | **Requested:** the agents and phone access run in `globe host`, which outlives the window. Quit means stop, and closing only closes. This is the host of D13. | Keep one process. Keep phone access in the window. | A window crash or close costs no agent, and phones stay connected. | A process that can be running with nothing on screen. A host crash still interrupts every turn. |
 | D38 | 2026-12-25 | **Requested:** a window can link to an engine in another process. It holds copies of the threads, which take the same session events, and sends every change as a value. | A window that keeps no sessions and asks for what it draws. Send the events after the last `Seq` the window has. | Drawing code stays as it is and reads a thread without waiting. Sending a thread whole is simpler than proving that two processes agree about which events a number stands for after a crash. | Each process holds every thread, but a transcript only once somebody needs it. One that differs is sent whole. Both processes must be one build. |
@@ -819,7 +820,7 @@ Status on 2026-12-21. A checked box means the red flag is present.
 - [ ] A cache with no invalidation plan. The project graph rescans on file events.
 - [ ] A schema change that old rows can't handle. Fields default, and load upgrades old records.
 - [x] Averages instead of percentiles for latency. The experiments report frame rates from single runs. Report p95 for open and save times once Globe measures them.
-- [x] Personal data with no deletion path. Threads can only be archived. The fix is F10.
+- [x] Personal data with no deletion path. Threads can only be settled. The fix is F10.
 - [x] Nobody has tried restoring a backup. The target restore test is in §8.
 
 ## Appendix C: Chapter map (DDIA 2nd ed.)

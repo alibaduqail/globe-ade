@@ -776,6 +776,7 @@ impl Review {
             text,
             words,
             odd,
+            code,
         } = line;
         let number = |number: &Option<u32>| {
             div()
@@ -793,7 +794,21 @@ impl Review {
             let marks = marks.iter();
             marks.map(|r| r.start + shift..r.end + shift).collect()
         };
-        let shown = side.text(from_left(text), &shifted(words), &shifted(odd), &[]);
+        let code = code.iter();
+        let code = code.map(|(at, ink)| {
+            let style = match side {
+                Side::Same => ink.style(),
+                Side::Added | Side::Removed => ink.on_a_change(),
+            };
+            (at.start + shift..at.end + shift, style)
+        });
+        let shown = side.text(
+            from_left(text),
+            &shifted(words),
+            &shifted(odd),
+            code.collect(),
+            &[],
+        );
         let spot = snapshot.file().and_then(|file| Spot::of(file, line));
         let said = spot.as_ref().map(|spot| self.comments_at(spot, cx));
         let row = row

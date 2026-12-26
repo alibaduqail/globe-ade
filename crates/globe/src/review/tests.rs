@@ -632,6 +632,11 @@ fn added_and_removed_lines_stay_apart_without_red_and_green() {
         assert!(apart(grounds[0], grounds[1]) > 0.15, "{grounds:?}");
         let words = [ui::REMOVED_WORDS, ui::ADDED_WORDS];
         for (ground, words) in grounds.into_iter().zip(words) {
+            for ink in crate::live::Ink::ALL {
+                let color = ink.on_a_change().color.expect("a colour").into();
+                let contrast = ui::tests::contrast(color, ground);
+                assert!(contrast > 4.5, "{contrast} for {ink:?} on {ground:?}");
+            }
             for ground in [ground, ground.blend(words.into())] {
                 let contrast = ui::tests::contrast(ui::TEXT.into(), ground);
                 assert!(contrast > 4.5, "{contrast} on {ground:?}");

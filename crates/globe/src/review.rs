@@ -161,7 +161,7 @@ impl Body {
         match git::diff(place, file) {
             Ok(Preview { change, patch }) => {
                 let body = match patch {
-                    Ok(text) => Self::Patch(Patch::new(&text)),
+                    Ok(text) => Self::Patch(Patch::new(&change.path, &text)),
                     Err(why) => Self::Note(why),
                 };
                 (Some(change), body)

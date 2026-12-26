@@ -21,6 +21,7 @@
 - **A thread whose copy was deleted** gets a new one from the project as it is now, and not from where the thread began.
 - **Add to project** also warns when a thread wrote a file that Git runs by itself, such as a hook in `.husky`, or one that a hook of yours starts, such as `scripts/check.sh` or the scripts in `package.json`. When Globe saves a thread’s work, it runs the hooks as your project has them, and not as the agent changed them.
 - **Comment on the changes.** Point at a line, choose **Comment**, and go on reading. All comments go into one message for the agent, each with its line. This takes the place of **Quote in chat**.
+- **Code in Changes has the colours of its language,** as it has in a reply. The words that an edit changed keep the plain colour on their own ground.
 - **Read only what is new.** After you sent work back, **Since your last message** in **Changes** shows what the agent changed after that, and not the whole work again.
 - **Changes also works in your project folder,** where every imported chat and every thread without a copy works. It lists what isn’t committed there, your own edits included.
 - **The thread that has waited longest for you comes first** in the sidebar, and each thread says how many messages are queued behind its reply, or paused until you resume them.

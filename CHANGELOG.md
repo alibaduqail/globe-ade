@@ -15,6 +15,8 @@
 
 **Also new:**
 
+- **Your own skills and commands.** Turn them on in **Settings → Accounts**, then type **/** to pick one. Your agents, plugins, your own `CLAUDE.md` and Claude Code’s memory come along. A second switch adds your hooks and the MCP servers you added for all projects. What a project brings stays off, as before.
+- **Shorten a conversation** of Claude Code with **/compact**. The thread also says when Claude Code did so by itself.
 - **See how much is used.** The line under the composer says how full a thread’s context is, and names a limit of your plan once 75% of it is used. **Settings → Usage** shows your limits with the time each starts again, and the tokens of your threads by day, model and project. Globe counts from now on.
 - **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
 - **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.

@@ -502,7 +502,10 @@ impl Shell {
         self.welcome = Some(step);
         window.focus(&self.focus, cx);
         match step {
-            Step::Accounts => self.subscriptions.update(cx, |view, cx| view.refresh(cx)),
+            Step::Accounts => self.subscriptions.update(cx, |view, cx| {
+                view.in_settings = false;
+                view.refresh(cx);
+            }),
             Step::Projects if self.picker.is_none() => self.refresh_projects(cx),
             Step::Projects => {}
             Step::New => self.open_new_project(window, cx),

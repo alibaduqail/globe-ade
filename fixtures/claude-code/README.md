@@ -192,6 +192,17 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - `system` `compact_boundary` says that a summary took the place of the conversation, with its size in `compact_metadata.post_tokens`. No recording has one.
 - With `skip_behaviors: true`, the answer came in 0.3 seconds. Without it, the CLI first reads every transcript on the computer, and no answer came within 45 seconds.
 
+### The user's own setup
+
+Seen in 2.1.358 with an empty account and a throwaway home folder. `hostile_repository.rs` checks the first two.
+
+- With `--setting-sources user` alone, the user's skills, commands, agents, rules, `CLAUDE.md`, hooks and MCP servers load, and nothing of the project's.
+- With `--strict-mcp-config` and `--settings '{"disableAllHooks":true}'` as well, the texts still load and no program starts.
+- The `initialize` answer has `commands`, each with `name`, `description`, `argumentHint` and, for the CLI's own, `builtin: true`.
+- A prompt that starts with `/name` runs that command or skill. A session that began in safe mode knows them once it is resumed without it.
+- `/compact` ends with an empty `result`. Before that come `system` `compact_boundary`, with `trigger` and `post_tokens`, and `user` lines whose `content` is a plain text.
+- `system` `hook_started` and `hook_response` come before `init`.
+
 ### A prompt sent during a turn
 
 - A second prompt written while a reply is streaming does not join the open turn. The first reply finishes and gets its `result`. Then the second prompt runs as its own turn, with its own `init` and a `result` with `result_index: 1`.

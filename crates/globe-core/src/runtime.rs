@@ -70,6 +70,20 @@ pub enum Permissions {
     Bypass,
 }
 
+/// What Claude Code gets of what the user has set up for it. It never gets what a
+/// project brings. Codex is started without such a choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Own {
+    #[default]
+    Nothing,
+    /// Skills, commands, agents and `CLAUDE.md`. They are text, so none of them
+    /// starts anything by itself.
+    Skills,
+    /// Hooks and MCP servers too. Those are programs, which start with each agent.
+    All,
+}
+
 /// What the user picked for an agent, passed on every launch. Without a model
 /// or an effort, the CLI's own setting applies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +94,8 @@ pub struct Settings {
     /// The user lets this project's `CLAUDE.md` or `AGENTS.md` instruct its agents.
     /// Codex takes them only as a thread starts.
     pub instructions: bool,
+    /// For Claude Code only.
+    pub own: Own,
 }
 
 struct CodexLaunch {
@@ -388,7 +404,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
-    process.args(claude::ARGS);
+    process.args(claude::args(settings.own));
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",

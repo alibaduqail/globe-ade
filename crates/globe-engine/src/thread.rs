@@ -1167,6 +1167,7 @@ impl Thread {
             }
         }
         self.retire_agent();
+        self.retire_setup(catalog.own());
         if !self.left_running() {
             self.error.take_if(|error| error == prompts::LEFT_RUNNING);
         }

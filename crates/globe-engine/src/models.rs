@@ -2,9 +2,10 @@
 //! lists a model by name.
 use crate::accounts::{self, Provider};
 use globe_core::{
-    claude, login_shell,
+    claude::{self, ListedCommand},
+    login_shell,
     process::stop_group,
-    runtime::{CLAUDE_EFFORTS, codex},
+    runtime::{CLAUDE_EFFORTS, Own, codex},
     usage::Limits,
 };
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,8 @@ pub struct Group {
     /// What the CLI runs when it is not given a model.
     pub configured: Option<String>,
     pub state: State,
+    /// What a message can start with, after a `/`.
+    pub commands: Vec<ListedCommand>,
 }
 
 impl Group {
@@ -112,6 +115,7 @@ impl Group {
             entries: Vec::new(),
             configured: None,
             state,
+            commands: Vec::new(),
         }
     }
 
@@ -137,9 +141,31 @@ impl Group {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     groups: Vec<Group>,
+    /// What the user lets Claude Code have of their own setup. It is here because
+    /// every prompt is checked against the catalog, wherever it comes from.
+    own: Own,
 }
 
 impl Catalog {
+    pub fn own(&self) -> Own {
+        self.own
+    }
+
+    /// Counts from the next prompt of each thread. The lists are to be read again
+    /// for the commands, and until then there are only the ones that are always there.
+    pub fn set_own(&mut self, own: Own) {
+        if std::mem::replace(&mut self.own, own) != own {
+            for group in &mut self.groups {
+                group.commands.retain(|command| command.builtin);
+            }
+        }
+    }
+
+    /// What a message to this provider can start with, after a `/`.
+    pub fn commands(&self, model: &Model) -> &[ListedCommand] {
+        self.group(model).map_or(&[], |group| &group.commands)
+    }
+
     pub fn groups(&self) -> &[Group] {
         &self.groups
     }
@@ -247,6 +273,7 @@ impl Catalog {
             groups: [Provider::Claude, Provider::Codex]
                 .map(|provider| Group::new(provider, State::Loading))
                 .into(),
+            own: Own::default(),
         }
     }
 
@@ -282,11 +309,23 @@ pub type Answers = async_channel::Sender<Answer>;
 /// Asks a provider's CLI, so call it off the thread that owns the lists. It publishes the
 /// list as soon as it is known, and again as the levels of its models come in. What is used
 /// of the plan comes last, because the CLI asks its service for that.
-pub fn load(provider: Provider, known: Vec<Entry>, publish: &Answers) -> Result<(), &'static str> {
+///
+/// With `own`, the commands include the user's. Nothing of theirs that is a program starts
+/// only for a list.
+pub fn load(
+    provider: Provider,
+    own: Own,
+    known: Vec<Entry>,
+    publish: &Answers,
+) -> Result<(), &'static str> {
+    let own = match own {
+        Own::Nothing => Own::Nothing,
+        Own::Skills | Own::All => Own::Skills,
+    };
     match provider {
         Provider::Claude => ask(
             provider,
-            &[&claude::ARGS[..], &["--no-session-persistence"]].concat(),
+            &[&claude::args(own)[..], &["--no-session-persistence"]].concat(),
             publish,
             move |stdin, stdout, publish| {
                 let _ = survey(stdin, stdout, &known, publish);
@@ -382,8 +421,17 @@ fn one_line(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
+/// Nobody reads more of it in a list, and some skills have pages of it.
+const DESCRIPTION: usize = 300;
+
 fn claude_group(list: claude::ModelList) -> Group {
     let mut group = Group::new(Provider::Claude, State::Ready);
+    group.commands = list.commands;
+    for command in &mut group.commands {
+        let start: String = command.description.chars().take(DESCRIPTION).collect();
+        command.description = one_line(&start);
+        command.hint = one_line(&command.hint);
+    }
     for model in list.models {
         if group.model(&model.value).validate().is_ok() {
             group.entries.push(Entry {

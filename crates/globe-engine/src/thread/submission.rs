@@ -2,10 +2,11 @@
 //! user can pick another model while it does.
 use super::{Message, Thread};
 use crate::{
+    accounts::Provider,
     history::Delivered,
     models::{Catalog, Model},
 };
-use globe_core::runtime::{Permissions, Settings};
+use globe_core::runtime::{Own, Permissions, Settings};
 use serde::{Deserialize, Serialize};
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
@@ -26,6 +27,10 @@ pub(super) struct Submission {
     model: Model,
     effort: Option<String>,
     permissions: Permissions,
+    /// What Claude Code had of the user's own setup. It decides which programs run
+    /// without a question, so it counts like the permissions.
+    #[serde(default)]
+    own: Own,
 }
 
 /// A prompt that still goes to the model, effort and permissions shown when it was submitted.
@@ -45,6 +50,7 @@ impl Submission {
             chosen: thread.record.effort.clone(),
             effort: thread.level(catalog),
             permissions: thread.record.permissions,
+            own: catalog.own(),
         }
     }
 
@@ -67,6 +73,7 @@ impl Submission {
         (self.model == *thread.choice() || self.model == thread.model(catalog))
             && (self.chosen == thread.record.effort || self.effort == thread.level(catalog))
             && self.permissions == thread.record.permissions
+            && (self.own == catalog.own() || self.model.provider == Provider::Codex)
     }
 
     pub(super) fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {
@@ -77,6 +84,10 @@ impl Submission {
                 effort: self.effort,
                 permissions: self.permissions,
                 instructions: thread.instructions == Some(true),
+                own: match self.model.provider {
+                    Provider::Claude => self.own,
+                    Provider::Codex => Own::default(),
+                },
             },
             model: self.model,
         })

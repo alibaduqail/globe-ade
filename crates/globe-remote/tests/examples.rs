@@ -893,6 +893,7 @@ fn catalog() -> Catalog {
         ],
         configured: Some("opus".into()),
         state: State::Ready,
+        commands: Vec::new(),
     };
     let mut catalog = Catalog::loading();
     catalog.accept(Provider::Claude, Ok(vec![claude]));

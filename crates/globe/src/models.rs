@@ -1,6 +1,7 @@
 //! The model lists the window holds, and their refresh. `globe_engine::models` reads them.
 
 use crate::accounts::Provider;
+use globe_core::runtime::Own;
 pub(crate) use globe_engine::models as engine;
 pub(crate) use globe_engine::models::{Entry, Group, Model, State};
 use globe_engine::{
@@ -42,6 +43,15 @@ impl DerefMut for Catalog {
     }
 }
 
+/// Lets Claude Code have this much of the user's own setup from the next prompt on, and asks
+/// it which commands that brings.
+pub(crate) fn use_own(own: Own, cx: &mut App) {
+    if cx.global::<Catalog>().own() != own {
+        cx.update_global(|catalog: &mut Catalog, _| catalog.set_own(own));
+        refresh(cx);
+    }
+}
+
 pub(crate) fn name(model: &Model, cx: &App) -> String {
     cx.global::<Catalog>().name(model)
 }
@@ -74,11 +84,12 @@ pub(crate) fn refresh(cx: &mut App) {
         if !catalog.refreshing.insert(provider) {
             continue;
         }
+        let own = catalog.own();
         let known = catalog.groups().iter().filter(|g| g.provider == provider);
         let known = known.flat_map(|g| g.entries.clone()).collect();
         cx.spawn(async move |cx| {
             let (publish, answers) = async_channel::unbounded();
-            let work = cx.background_spawn(async move { load(provider, known, &publish) });
+            let work = cx.background_spawn(async move { load(provider, own, known, &publish) });
             while let Ok(answer) = answers.recv().await {
                 cx.update(|cx| match answer {
                     Answer::Models(groups) => cx.update_global(|catalog: &mut Catalog, _| {
@@ -89,12 +100,17 @@ pub(crate) fn refresh(cx: &mut App) {
             }
             let failed = work.await.err();
             cx.update(|cx| {
-                cx.update_global(|catalog: &mut Catalog, _| {
+                let changed = cx.update_global(|catalog: &mut Catalog, _| {
                     catalog.refreshing.remove(&provider);
                     if let Some(reason) = failed {
                         catalog.accept(provider, Err(reason));
                     }
-                })
+                    catalog.own() != own
+                });
+                if changed {
+                    // The user chose while the CLI was answering, so its commands are old.
+                    refresh(cx);
+                }
             });
         })
         .detach();

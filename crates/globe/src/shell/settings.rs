@@ -189,7 +189,10 @@ impl Shell {
         } else if panel == Panel::GitHub {
             self.github_account.update(cx, |view, cx| view.check(cx));
         } else if panel == Panel::Subscriptions {
-            self.subscriptions.update(cx, |view, cx| view.refresh(cx));
+            self.subscriptions.update(cx, |view, cx| {
+                view.in_settings = true;
+                view.refresh(cx);
+            });
         } else if panel == Panel::Usage {
             self.refresh_usage(cx);
         } else if panel == Panel::Import {

@@ -5,9 +5,10 @@ mod common;
 
 use common::{Line, recording, recording_names, records, replay, transcript};
 use globe_core::claude::{self, Decoder};
+use globe_core::runtime::Own;
 use globe_core::session::{
-    Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session, ToolCall, ToolCallId,
-    ToolInput,
+    BlockContent, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session, ToolCall,
+    ToolCallId, ToolInput,
 };
 use serde_json::{Value, json};
 
@@ -521,7 +522,14 @@ fn a_summary_empties_the_context() {
         used: 40,
         window: None,
     };
-    assert_eq!(decode(boundary), [filled]);
+    let [first, Event::BlockCompleted { content, .. }] = &decode(boundary)[..] else {
+        panic!("no word about the summary");
+    };
+    assert_eq!(*first, filled);
+    assert!(matches!(content, BlockContent::Text(text) if text.contains("summary")));
+    // What the CLI prints about it is for a terminal.
+    let printed = json!({"type":"user","message":{"role":"user","content":"Compacted"}});
+    assert_eq!(decode(printed), []);
     // The end of the turn must not bring the old size back.
     let result =
         json!({"type":"result","model_usage_since_last_result":{"m":{"contextWindow":100}}});
@@ -545,4 +553,73 @@ fn a_count_in_an_unknown_shape_only_goes_uncounted() {
     ] {
         assert_eq!(decode(line.clone()), [], "{line}");
     }
+}
+
+#[test]
+fn the_users_own_commands_are_listed_and_most_of_claudes_are_not() {
+    let answer = |id: &str, body: Value| {
+        let response = json!({"subtype":"success","request_id":id,"response":body});
+        format!(
+            "{}\n",
+            json!({"type":"control_response","response":response})
+        )
+    };
+    let commands = json!([
+        {"name":"compact","description":"Summarize","argumentHint":"[how]","builtin":true},
+        {"name":"model","description":"Set the model","builtin":true},
+        {"name":"bakery:bake","description":"(bakery) Bake","argumentHint":"<bread>"},
+        {"name":"two words"},
+        {"name":""},
+    ]);
+    let model = json!({"value":"opus","resolvedModel":"claude-opus-5-6"});
+    let answers = answer("models", json!({"models":[model],"commands":commands}))
+        + &answer("settings", json!({}));
+    let list = claude::list_models(Vec::new(), answers.as_bytes()).unwrap();
+    let names: Vec<_> = list.commands.iter().map(|c| (&*c.name, &*c.hint)).collect();
+    assert_eq!(names, [("compact", "[how]"), ("bakery:bake", "<bread>")]);
+}
+
+#[test]
+fn only_the_highest_choice_starts_programs_of_the_user() {
+    for (own, safe, hooks, servers) in [
+        (Own::Nothing, true, false, false),
+        (Own::Skills, false, false, false),
+        (Own::All, false, true, true),
+    ] {
+        let args = claude::args(own);
+        // Nothing of a project's, whatever the choice.
+        assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
+        assert_eq!(args.contains(&"--safe-mode"), safe, "{own:?}");
+        assert_eq!(!args.contains(&"--strict-mcp-config"), servers, "{own:?}");
+        let off = args.contains(&r#"{"disableAllHooks":true}"#) || safe;
+        assert_eq!(!off, hooks, "{own:?}");
+    }
+}
+
+/// The turn ends as if nothing were wrong, so this is all the user would see.
+#[test]
+fn a_hook_that_refuses_a_prompt_says_so_in_the_thread() {
+    let mut decoder = Decoder::new();
+    let mut told = |outcome: Value| {
+        let line = json!({"type":"system","subtype":"informational","level":"warning",
+            "content":"UserPromptSubmit operation blocked by hook","prompt_submit_outcome":outcome});
+        let events = decoder.decode(claude::parse(&line.to_string()).unwrap());
+        events
+            .into_iter()
+            .map(|event| match event {
+                Event::BlockCompleted {
+                    content: BlockContent::Text(text),
+                    ..
+                } => text,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let refused = json!({"kind":"blocked_by_hook","prompt_kept":false,"reason":"No bread today"});
+    assert_eq!(
+        told(refused),
+        ["*One of your hooks refused this message:* No bread today"]
+    );
+    assert!(told(json!({"kind":"sent"})).is_empty());
+    assert!(told(Value::Null).is_empty());
 }

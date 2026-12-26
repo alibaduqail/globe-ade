@@ -347,6 +347,7 @@ impl Engine {
     /// The model lists the desktop read.
     pub fn set_models(&self, catalog: Catalog) {
         self.tell_engine(|| link::Up::Models(catalog.clone()));
+        let own = catalog.own();
         {
             let held = self.0.catalog.write();
             *held.unwrap_or_else(PoisonError::into_inner) = catalog;
@@ -356,7 +357,8 @@ impl Engine {
         for slot in self.slots() {
             let handle = self.handle(slot);
             let mut inner = handle.lock();
-            if inner.thread.look_for_provider() {
+            // Also what an idle agent was given and may no longer have.
+            if inner.thread.retire_setup(own) | inner.thread.look_for_provider() {
                 handle.carry_out(&mut inner, By::Engine);
             } else {
                 handle.publish(&mut inner);

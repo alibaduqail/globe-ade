@@ -154,7 +154,7 @@ fn claude_receives_the_selected_settings() {
                 model: Some("opus".into()),
                 effort: Some("xhigh".into()),
                 permissions,
-                instructions: false,
+                ..Settings::default()
             },
             Box::new(|_| ()),
         );

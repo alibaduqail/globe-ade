@@ -15,6 +15,7 @@
 
 **Also new:**
 
+- **Agents no longer write Claude Code's memory without a question.** Later sessions read it, also in a terminal, so a text hidden in a project could have planted something there.
 - **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently.
 - **Your own skills and commands.** Turn them on in **Settings → Accounts**, then type **/** to pick one. Your agents, plugins, your own `CLAUDE.md` and Claude Code’s memory come along. A second switch adds your hooks and the MCP servers you added for all projects. What a project brings stays off, as before.
 - **Shorten a conversation** of Claude Code with **/compact**. The thread also says when Claude Code did so by itself.

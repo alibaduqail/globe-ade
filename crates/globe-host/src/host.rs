@@ -6,7 +6,7 @@ use crate::{
     log::Log,
     notify,
     phone::{self, Phone, Setup},
-    socket::{same_user, socket_path},
+    socket::{OWNER_ONLY, same_user, socket_path},
 };
 use globe_core::login_shell;
 use globe_engine::{
@@ -122,6 +122,8 @@ fn lock(data: &Path) -> io::Result<File> {
 fn serve(options: Options) -> io::Result<()> {
     fs::create_dir_all(&options.data)?;
     let data = options.data.canonicalize()?;
+    // The copies of projects are in it too, with the modes that Git gives them.
+    fs::set_permissions(&data, fs::Permissions::from_mode(OWNER_ONLY))?;
     let _lock = lock(&data)?;
     crash::log_to(&data);
     let log = Log(data.join("host.log"));

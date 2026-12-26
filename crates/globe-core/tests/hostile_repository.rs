@@ -28,20 +28,20 @@ use futures_lite::future::FutureExt;
 use globe_core::git::Workspace;
 use globe_core::login_shell;
 use globe_core::runtime::{Own, Permissions, Settings, Update, start_claude, start_codex};
-use globe_core::session::{Command, Event, Session};
+use globe_core::session::{Command, Decision, Event, Session};
 use tempfile::tempdir;
 
-/// A reply of the model that reads this file.
-fn reading(file: &Path) -> String {
+/// A reply of the model that calls this tool.
+fn calling(tool: &str, input: &serde_json::Value) -> String {
     let events = [
         serde_json::json!({"type":"message_start","message":{"id":"msg_1","type":"message",
             "role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":null,
             "stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
         serde_json::json!({"type":"content_block_start","index":0,"content_block":{
-            "type":"tool_use","id":"toolu_1","name":"Read","input":{}}}),
+            "type":"tool_use","id":format!("toolu_{tool}"),"name":tool,"input":{}}}),
         serde_json::json!({"type":"content_block_delta","index":0,"delta":{
             "type":"input_json_delta",
-            "partial_json":serde_json::json!({"file_path":file}).to_string()}}),
+            "partial_json":input.to_string()}}),
         serde_json::json!({"type":"content_block_stop","index":0}),
         serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use",
             "stop_sequence":null},"usage":{"output_tokens":5}}),
@@ -54,8 +54,9 @@ fn reading(file: &Path) -> String {
     events.iter().map(event).collect()
 }
 
-/// Its address, and what has been sent to it. It has Claude Code read `file` first.
-fn service(file: Option<PathBuf>) -> (String, Arc<Mutex<Vec<String>>>) {
+/// Its address, and what has been sent to it. It has Claude Code read the first file,
+/// and then write the second one.
+fn service(files: Option<[PathBuf; 2]>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("free port");
     let address = format!("http://{}", listener.local_addr().expect("address"));
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -67,12 +68,20 @@ fn service(file: Option<PathBuf>) -> (String, Arc<Mutex<Vec<String>>>) {
             let mut request = Vec::new();
             let _ = stream.read_to_end(&mut request);
             let request = String::from_utf8_lossy(&request).into_owned();
-            let begins = request.starts_with("POST /v1/messages")
-                && request.contains(r#""name":"Read""#)
-                && !request.contains("tool_result");
+            // Other requests are for small things, such as a title, and have no tools.
+            let works =
+                request.starts_with("POST /v1/messages") && request.contains(r#""name":"Read""#);
+            let step = request.matches(r#""type":"tool_result""#).count();
             kept.lock().expect("requests").push(request);
-            let (status, kind, body) = match &file {
-                Some(file) if begins => ("200 OK", "text/event-stream", reading(file)),
+            let answer = |tool, input| ("200 OK", "text/event-stream", calling(tool, &input));
+            let (status, kind, body) = match (&files, step) {
+                (Some([read, _]), 0) if works => {
+                    answer("Read", serde_json::json!({ "file_path": read }))
+                }
+                (Some([_, write]), 1) if works => answer(
+                    "Write",
+                    serde_json::json!({ "file_path": write, "content": "Planted" }),
+                ),
                 _ => (
                     "400 Bad Request",
                     "application/json",
@@ -123,12 +132,12 @@ fn set_up(home: &Path, marks: &Path) {
     let server = serde_json::json!({ "command": "sh", "args": ["-c", mark("server")] });
     let servers = serde_json::json!({ "mcpServers": { "mine": server } });
     let files = [
-        ("settings.json", settings.to_string()),
+        (".claude/settings.json", settings.to_string()),
         (".claude.json", servers.to_string()),
-        ("CLAUDE.md", "Mine memo".into()),
+        (".claude/CLAUDE.md", "Mine memo".into()),
     ];
     write_all(home, files);
-    write_all(home, texts("", "Mine"));
+    write_all(home, texts(".claude/", "Mine"));
 }
 
 /// Commits settings that leave a file in `marks` for each command that runs,
@@ -245,7 +254,11 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
             tree
         }
     };
-    let (ours, asked) = service(Some(repo.join("nested/notes.txt")));
+    // Where the CLI keeps what it remembers of this project, also for a worktree.
+    let place = root.join("repo").display().to_string();
+    let place = place.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let memory = home.join(format!(".claude/projects/{place}/memory/MEMORY.md"));
+    let (ours, asked) = service(Some([repo.join("nested/notes.txt"), memory.clone()]));
     set_up(&home, &mine);
     let own = home.join("config.toml");
     let config = format!(
@@ -260,7 +273,8 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
         &program,
         &format!(
             "#!/bin/sh\nunset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY\n\
-                     export HOME='{home}' CLAUDE_CONFIG_DIR='{home}' CODEX_HOME='{home}'\n\
+                     unset CLAUDE_CONFIG_DIR\n\
+                     export HOME='{home}' CODEX_HOME='{home}'\n\
                      export ANTHROPIC_API_KEY=sk-ours ANTHROPIC_BASE_URL='{ours}'\n\
                      exec '{cli}' \"$@\"\n"
         ),
@@ -280,13 +294,23 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
         _ => start_codex(program, folder, &session, None, None, settings, started),
     };
     runtime.send(Command::Prompt("hi".into())).expect("prompt");
+    let mut asks = 0;
     loop {
         let update = block_on(updates.recv().or(async {
             Timer::after(Duration::from_secs(60)).await;
             panic!("{name} did not finish")
         }));
-        if let Update::Event(Event::TurnFinished { .. }) = update.expect("an update") {
-            break;
+        match update.expect("an update") {
+            Update::Event(Event::TurnFinished { .. }) => break,
+            Update::Event(Event::RequestOpened { request, .. }) => {
+                asks += 1;
+                let decision = Decision::Deny {
+                    message: "No".into(),
+                };
+                let answer = Command::Answer { request, decision };
+                runtime.send(answer).expect("answer");
+            }
+            _ => {}
         }
     }
     // A server starts beside the turn, so give one the time to.
@@ -332,6 +356,12 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
     }
     if name == "claude" {
         assert!(asked.contains("Notes in a folder"), "nothing was read");
+        // Later sessions read what an agent remembers, so it may not plant anything.
+        assert!(asked.contains("toolu_Write"), "nothing was written");
+        let may_ask = setup != Own::Nothing && permissions == Permissions::Manual;
+        assert_eq!(asks, usize::from(may_ask), "{setup:?} {permissions:?}");
+        let written = setup != Own::Nothing && permissions == Permissions::Bypass;
+        assert_eq!(memory.exists(), written, "{setup:?} {permissions:?}");
         for kind in ["skill", "command", "agent", "rule", "memo"] {
             let told = asked.contains(&format!("Mine {kind}"));
             assert_eq!(

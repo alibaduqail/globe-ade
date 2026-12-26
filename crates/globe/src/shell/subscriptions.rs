@@ -480,7 +480,8 @@ impl Subscriptions {
             .child(
                 "Counts from the next message of each thread. A project’s own skills, commands, \
                  hooks and servers stay off, because anyone can have written them. Its CLAUDE.md \
-                 counts once you say so in that project.",
+                 counts once you say so in that project. Codex always starts the MCP servers in \
+                 your own config.",
             )
     }
 }

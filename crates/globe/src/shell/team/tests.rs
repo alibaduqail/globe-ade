@@ -260,14 +260,14 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
     else {
         panic!("got {calls:?}");
     };
-    click(cx, &format!("{assistant}-address"));
+    click(cx, format!("{assistant}-address").leak());
     assert_eq!(
         cx.read_from_clipboard()
             .and_then(|item| item.text())
             .as_deref(),
         Some("https://relay.example.com/mcp")
     );
-    click(cx, &format!("{assistant}-code"));
+    click(cx, format!("{assistant}-code").leak());
     assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
         ask: CloudAsk::Code { assistant: asked }, ..
     }) if asked == assistant));
@@ -286,7 +286,7 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
             }],
         }],
     );
-    click(cx, &format!("{assistant}-copy-code"));
+    click(cx, format!("{assistant}-copy-code").leak());
     assert_eq!(
         cx.read_from_clipboard()
             .and_then(|item| item.text())
@@ -299,7 +299,7 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
     assert_eq!(team.cloud[0].assistant, *assistant);
     assert_eq!(team.cloud[0].title, "Research");
     edit(&shell, cx);
-    click(cx, &format!("{assistant}-remove"));
+    click(cx, format!("{assistant}-remove").leak());
     assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
         ask: CloudAsk::Remove { assistant: removed }, ..
     }) if removed == assistant));

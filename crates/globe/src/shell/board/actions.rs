@@ -98,6 +98,7 @@ impl Channel {
         )
     }
 
+    /// One line of a post, which goes to that post.
     pub(super) fn quote(&self, reply: (u64, bool), cx: &mut Context<Self>) -> Div {
         let (seq, removed) = reply;
         let board = self.board.read(cx);
@@ -107,38 +108,23 @@ impl Channel {
         } else {
             post.map(summary).unwrap_or_default()
         };
-        div()
-            .flex()
-            .items_center()
-            .pl(ui::pt(19.))
-            .gap(ui::pt(5.))
-            .child(
-                div()
-                    .w(ui::pt(28.))
-                    .h(ui::pt(11.))
-                    .border_l_2()
-                    .border_t_2()
-                    .border_color(ui::FAINT)
-                    .rounded_tl(px(7.))
-                    .flex_shrink_0(),
-            )
-            .child(
-                button(format!("board-quote-{seq}"), format!("Go to post {seq}"))
-                    .quiet()
-                    .small()
-                    .justify_start()
-                    .gap(ui::pt(6.))
-                    .min_w_0()
-                    .flex_shrink_1()
-                    .text_color(ui::MUTED)
-                    .children(post.map(|post| picture(board, post, 16., false)))
-                    .children(post.map(|post| div().flex_shrink_0().child(author(board, post))))
-                    .child(div().min_w_0().truncate().child(preview))
-                    .acts_on(Serial(seq as usize))
-                    .on_click(
-                        cx.listener(|this, seq: &Serial, _, cx| this.go_to_post(seq.0 as u64, cx)),
-                    ),
-            )
+        div().flex().items_center().min_w_0().child(
+            button(format!("board-quote-{seq}"), format!("Go to post {seq}"))
+                .quiet()
+                .small()
+                .justify_start()
+                .gap(ui::pt(6.))
+                .min_w_0()
+                .flex_shrink_1()
+                .text_color(ui::MUTED)
+                .children(post.map(|post| picture(board, post, 16., false)))
+                .children(post.map(|post| div().flex_shrink_0().child(author(board, post))))
+                .child(div().min_w_0().truncate().child(preview))
+                .acts_on(Serial(seq as usize))
+                .on_click(
+                    cx.listener(|this, seq: &Serial, _, cx| this.go_to_post(seq.0 as u64, cx)),
+                ),
+        )
     }
 
     pub(super) fn pin_button(&self, cx: &mut Context<Self>) -> Div {
@@ -393,6 +379,7 @@ fn summary(post: &Post) -> String {
     let text = post.fact.words().unwrap_or_default();
     text.lines()
         .find(|line| !line.trim().is_empty())
-        .map(|line| visible(line).chars().take(200).collect())
+        .map(|line| visible(line).replace("**", "").replace('`', ""))
+        .map(|line| line.chars().take(200).collect())
         .unwrap_or_default()
 }

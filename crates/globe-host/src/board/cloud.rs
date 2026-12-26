@@ -639,6 +639,15 @@ impl Keeper {
         self.cloud.retry.retain(|_, until| *until > now);
         let step = if let Some(pending) = &pending {
             let Some(open) = self.open.get(&pending.space) else {
+                // The numbers go out in order, so this one holds up every space.
+                // It waits for a board that is about to open, and for no other.
+                let spaces = self.engine.spaces();
+                let known = spaces.iter().any(|space| space.id() == pending.space);
+                if !self.open.is_empty()
+                    && (!known || Board::open(&self.folder, &pending.space).is_err())
+                {
+                    let _ = self.cloud.save(|saved| saved.pending = None);
+                }
                 return;
             };
             let step = open

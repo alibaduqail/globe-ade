@@ -1842,6 +1842,14 @@ fn a_cloud_report_is_heard_once_even_if_the_host_dies_before_acknowledging() {
     fixture.ended();
     fs::remove_file(kill).unwrap();
     window.engine.shutdown();
+    // The host also ended while it sent something from a project that is gone.
+    let saved = fixture.data.join("board/v1/assistants.json");
+    let mut assistants: Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    let number = assistants["last"].as_u64().unwrap() + 1;
+    assistants["last"] = number.into();
+    assistants["pending"] =
+        json!({ "space": "gone", "entry": 1, "number": number, "assistant": assistant });
+    fs::write(&saved, assistants.to_string()).unwrap();
     fixture.host();
     let mut window = Window::new(&fixture, &team);
     window.until("saved report", |state| {
@@ -1862,6 +1870,12 @@ fn a_cloud_report_is_heard_once_even_if_the_host_dies_before_acknowledging() {
             .count(),
         1
     );
+    window.post(Some(task), "Name the source too.");
+    until("a post after the lost project", || {
+        cloud
+            .tell(&format!("assistant-read research {id}"))
+            .contains("Name the source too.")
+    });
     window.say(Say::Cloud {
         space: window.space.clone(),
         ask: CloudAsk::Remove { assistant },

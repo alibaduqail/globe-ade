@@ -79,9 +79,8 @@ pub(super) fn picture(board: &Board, post: &Post, size: f32, badge: bool) -> Div
     if let By::Task(id) = post.by
         && let Some(seat) = board.task(id).and_then(|task| task.cloud.as_ref())
     {
-        return logo::cloud(seat.maker, px(size))
-            .size(ui::pt(size))
-            .rounded_full();
+        let tile = logo::cloud(seat.maker, px(size));
+        return badged(tile, &seat.name, &seat.title, size, badge);
     }
     let name = author(board, post);
     let seat = seat(board, post);
@@ -106,41 +105,42 @@ fn first_letter(name: &str) -> String {
         .to_string()
 }
 
+/// A round logo. The badge tells apart the agents of one provider.
+fn badged(tile: Div, handle: &str, title: &str, size: f32, badge: bool) -> Div {
+    const COLORS: [u32; 6] = [0x246a4d, 0x9b461f, 0x3955a7, 0x85427d, 0x22666b, 0x9a3646];
+    let color = handle.bytes().fold(0_usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(byte as usize)
+    });
+    let title = if title.is_empty() { handle } else { title };
+    tile.size(ui::pt(size))
+        .rounded_full()
+        .relative()
+        .when(badge, |tile| {
+            tile.child(
+                div()
+                    .absolute()
+                    .right(px(-3.))
+                    .bottom(px(-3.))
+                    .size(ui::pt(19.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ui::CARD)
+                    .bg(rgb(COLORS[color % COLORS.len()]))
+                    .text_color(white())
+                    .text_size(ui::pt(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(first_letter(title)),
+            )
+        })
+}
+
 fn avatar(name: &str, by: By, seat: Option<&Seat>, size: f32, badge: bool) -> Div {
     if let Some(seat) = seat {
-        const COLORS: [u32; 6] = [0x246a4d, 0x9b461f, 0x3955a7, 0x85427d, 0x22666b, 0x9a3646];
-        let color = seat.handle().bytes().fold(0_usize, |hash, byte| {
-            hash.wrapping_mul(31).wrapping_add(byte as usize)
-        });
-        let title = if seat.title.is_empty() {
-            &seat.name
-        } else {
-            &seat.title
-        };
-        return logo::tile(seat.model.provider, px(size))
-            .size(ui::pt(size))
-            .rounded_full()
-            .relative()
-            .when(badge, |tile| {
-                tile.child(
-                    div()
-                        .absolute()
-                        .right(px(-3.))
-                        .bottom(px(-3.))
-                        .size(ui::pt(19.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(ui::CARD)
-                        .bg(rgb(COLORS[color % COLORS.len()]))
-                        .text_color(white())
-                        .text_size(ui::pt(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(first_letter(title)),
-                )
-            });
+        let tile = logo::tile(seat.model.provider, px(size));
+        return badged(tile, &seat.handle(), &seat.title, size, badge);
     }
     let color = match by {
         By::Globe => rgba(0xffffff1f),
@@ -308,7 +308,7 @@ pub(super) fn signed(
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .gap(px(7.))
                         .child(
                             div()
@@ -318,7 +318,7 @@ pub(super) fn signed(
                                 .font_weight(FontWeight::BOLD)
                                 .child(name),
                         )
-                        .children(seat.map(|_| {
+                        .children(matches!(post.by, By::Main | By::Task(_)).then(|| {
                             div()
                                 .px(px(5.))
                                 .rounded(px(4.))
@@ -561,7 +561,24 @@ impl Channel {
                     .pl(px(16.))
             })
             .when(self.marked(seq), |line| line.bg(ui::SELECTED))
-            .children(post_line.reply.map(|reply| self.quote(reply, cx)))
+            .children(post_line.reply.map(|reply| {
+                div()
+                    .flex()
+                    .items_center()
+                    .pl(ui::pt(19.))
+                    .gap(ui::pt(5.))
+                    .child(
+                        div()
+                            .w(ui::pt(28.))
+                            .h(ui::pt(11.))
+                            .border_l_2()
+                            .border_t_2()
+                            .border_color(ui::FAINT)
+                            .rounded_tl(px(7.))
+                            .flex_shrink_0(),
+                    )
+                    .child(self.quote(reply, cx))
+            }))
             .child(row)
             .children(bar)
             .into_any_element()

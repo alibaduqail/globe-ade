@@ -386,6 +386,11 @@ impl Shell {
                     shell.save();
                 }
             }
+            // Whoever gave it another time has decided about it, whatever comes after.
+            if chat_state.goes_on_ms.is_some() {
+                let id = chat.entity_id();
+                shell.stayed.retain(|(stayed, _)| *stayed != id);
+            }
             shell.mark_read(window, cx);
             shell.watch_selected(cx);
             cx.notify();

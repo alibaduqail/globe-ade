@@ -309,6 +309,7 @@ pub struct Shell {
     covered: bool,
     /// The threads from which **Don’t** for all took the time.
     stayed: limits::Stopped,
+    stayed_at: Option<Instant>,
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
@@ -421,6 +422,7 @@ impl Shell {
             side_focus: cx.focus_handle(),
             covered: false,
             stayed: Vec::new(),
+            stayed_at: None,
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
             rests: None,

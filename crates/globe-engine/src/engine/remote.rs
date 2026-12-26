@@ -39,7 +39,6 @@ pub enum Accepted {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rejection {
     NotFound,
-    Archived,
     /// The model, effort or permissions are not what the client saw.
     SettingsChanged,
     /// The request was answered or withdrawn.
@@ -78,7 +77,6 @@ pub enum Answer {
 impl From<Refusal> for Rejection {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::Archived => Self::Archived,
             Refusal::SettingsChanged => Self::SettingsChanged,
             Refusal::NotOpen | Refusal::Answering => Self::RequestClosed,
             Refusal::Unsaved => Self::CouldNotSave,
@@ -362,9 +360,6 @@ fn prompt(
     seen: &Settings,
 ) -> Result<Option<Accepted>, Rejection> {
     let thread = &mut inner.thread;
-    if thread.archived() {
-        return Err(Rejection::Archived);
-    }
     let queued = thread.can_queue();
     // Refuse before the settings change for a prompt that would not go.
     if inner.closed || thread.held() || (!queued && thread.busy()) {
@@ -425,9 +420,6 @@ fn fits(choices: &[Vec<String>], questions: &[Question]) -> bool {
 
 fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Answer) -> Verdict {
     let thread = &mut inner.thread;
-    if thread.archived() {
-        return Err(Rejection::Archived);
-    }
     let open = (thread.request_id().as_ref() == Some(request) && thread.pending().is_none())
         .then(|| thread.record().session.request(request))
         .flatten()

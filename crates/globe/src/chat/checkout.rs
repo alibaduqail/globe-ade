@@ -135,7 +135,7 @@ impl Chat {
     /// Opens Changes once the folder is checked, so that a deleted one is said,
     /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ready = |t: &Thread| !t.busy() && !t.archived() && t.target().is_some();
+        let ready = |t: &Thread| !t.busy() && t.target().is_some();
         if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
             self.picker = None;
             self.hold();

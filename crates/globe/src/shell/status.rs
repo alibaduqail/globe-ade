@@ -291,7 +291,7 @@ impl Space {
         let mut tally = Tally::default();
         for thread in &self.threads {
             let mark = thread.read(cx).with_summary(|chat| {
-                let shown = !chat.archived && (chat.at_work || chat.unread);
+                let shown = chat.at_work || chat.unread;
                 shown.then(|| Mark::of(&chat)).flatten()
             });
             if let Some(mark) = mark {

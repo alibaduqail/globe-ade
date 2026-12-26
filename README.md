@@ -200,11 +200,11 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
 
-### Settle, archive and undo
+### Settle and undo
 
-**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. **Archive** puts it away until you restore it.
+**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. You can settle a draft too, and it keeps its text.
 
-For ten seconds **Undo** takes back settling, archiving or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
+For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
 
 ## Bring the work into your project
 
@@ -288,7 +288,7 @@ Press **⌘/** to see this list in Globe.
 | Next or previous thread | ⌥⌘↓ or ⌥⌘↑ | Ctrl+Page Down or Ctrl+Page Up |
 | Next thread that needs you | ⇧⌘A | Ctrl+Shift+A |
 | Settle or reopen the thread | ⇧⌘S | Ctrl+Shift+S |
-| Undo settling or archiving | ⌘Z | Ctrl+Z |
+| Undo settling | ⌘Z | Ctrl+Z |
 | Allow or deny what the agent asks for | ⌘↩ or ⌘D | Ctrl+Enter or Ctrl+D |
 | Stop the reply | ⌘. | Ctrl+. |
 | Previous or next prompt | ⌥↑ or ⌥↓ | Alt+↑ or Alt+↓ |

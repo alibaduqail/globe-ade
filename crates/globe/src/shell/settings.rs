@@ -76,7 +76,6 @@ impl Shell {
             // An import covers the page, and its result is closed with a key.
             && self.importing.is_none()
             && space.page == Page::Chat
-            && !space.threads[space.selected].read(cx).summary().archived
         {
             space.threads[space.selected].update(cx, |chat, cx| {
                 chat.draft_focus(window, cx).focus(window, cx);

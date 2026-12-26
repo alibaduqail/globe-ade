@@ -207,7 +207,7 @@ impl Shell {
         }
     }
 
-    /// Takes a settled or archived thread out of its group.
+    /// Takes a settled thread out of its group.
     pub(super) fn remove_closed_member(
         &mut self,
         thread: &Entity<Chat>,

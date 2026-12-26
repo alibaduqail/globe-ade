@@ -80,7 +80,6 @@ fn keys_step_through_the_sidebar_and_skip_closed_threads(cx: &mut TestAppContext
             ("alpha", |_| {}),
             ("bravo", |r| r.pinned = true),
             ("charlie", |r| r.settled = true),
-            ("delta", |r| r.archived = true),
             ("echo", |_| {}),
         ],
     );
@@ -282,11 +281,11 @@ fn the_command_bar_offers_what_the_thread_header_does(cx: &mut TestAppContext) {
         shell.read_with(w, |s, cx| {
             let space = &s.spaces[s.active];
             let chat = space.threads[space.selected].read(cx).summary();
-            (chat.pinned, chat.archived)
+            (chat.pinned, chat.settled)
         })
     };
-    // An empty new thread has no row to pin or archive, and no tool to leave.
-    for title in ["Pin thread", "Archive thread", "Back to chat"] {
+    // An empty new thread has nothing to pin or settle, and no tool to leave.
+    for title in ["Pin thread", "Settle thread", "Back to chat"] {
         assert!(!command(w, title), "{title}");
     }
 
@@ -323,11 +322,11 @@ fn the_command_bar_offers_what_the_thread_header_does(cx: &mut TestAppContext) {
     w.run_until_parked();
     assert_eq!(focused_text(w), "half a prompt");
 
-    assert!(command(w, "Archive thread"));
+    assert!(command(w, "Settle thread"));
+    assert_eq!(selected(&shell, w), "New thread");
+    assert!(command(w, "Tides"));
     assert_eq!(facts(&shell, w), (false, true));
-    assert!(!command(w, "Choose model"));
-    // The composer is gone, and the shortcuts still work.
-    assert!(command(w, "Restore thread"));
+    assert!(command(w, "Reopen thread"));
     assert_eq!(facts(&shell, w), (false, false));
     assert_eq!(focused_text(w), "half a prompt");
 }

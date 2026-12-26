@@ -26,9 +26,7 @@ impl Shell {
         }
         let chat = thread.read(cx);
         let Summary {
-            archived,
             pinned,
-            busy,
             settled,
             can_settle,
             ..
@@ -44,9 +42,6 @@ impl Shell {
                 let _ = shell.update(cx, |shell, cx| act(shell, thread.clone(), window, cx));
             })
         };
-        let archive: Act = |_, thread, window, cx| {
-            thread.update(cx, |chat, cx| chat.toggle_archive(window, cx));
-        };
         let settle: Act = |_, thread, _, cx| {
             thread.update(cx, |chat, cx| chat.toggle_settled(cx));
         };
@@ -58,15 +53,10 @@ impl Shell {
         let view = PopupMenu::build(window, cx, |menu, _, _| {
             // Closing the menu gives the focus back.
             let menu = menu.action_context(focus);
-            if archived {
-                return menu.item(item("Restore", archive));
-            }
             if settled {
                 return menu
                     .item(item("Reopen", settle).disabled(!can_settle))
-                    .item(item("Rename…", rename))
-                    .separator()
-                    .item(item("Archive", archive).disabled(busy));
+                    .item(item("Rename…", rename));
             }
             let menu = if grouped {
                 menu.item(item(
@@ -91,7 +81,6 @@ impl Shell {
                 .item(item("Rename…", rename))
                 .separator()
                 .item(item("Settle", settle).disabled(!can_settle))
-                .item(item("Archive", archive).disabled(busy))
         });
         let closed = cx.subscribe_in(&view, window, |this, view, _: &DismissEvent, _, cx| {
             if this.thread_menu.as_ref().is_some_and(|m| &m.view == view) {

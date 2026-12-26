@@ -643,14 +643,7 @@ impl Connection<'_> {
         let watch = self.shared.engine.watch_threads();
         let catalog = self.shared.engine.models();
         let spaces = watch.spaces.iter();
-        // The app lists no archived thread, and a long history of them
-        // would hold up everything after it on a slow link.
-        let threads: Vec<_> = watch
-            .threads
-            .iter()
-            .filter(|listed| !listed.summary.archived)
-            .filter_map(convert::listed)
-            .collect();
+        let threads: Vec<_> = watch.threads.iter().filter_map(convert::listed).collect();
         let sent = threads.iter().map(|t| (t.id.clone(), t.clone())).collect();
         let list = HostMessage::List {
             watch: id.clone(),

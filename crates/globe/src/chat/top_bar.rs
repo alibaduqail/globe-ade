@@ -44,7 +44,6 @@ impl Chat {
             act,
         };
         let idle = self.thread.preparing().is_none();
-        let archived = self.thread.archived();
         let (is_open, pinned, can_settle) = self
             .thread
             .read(|thread| (thread.open(), thread.record().pinned, thread.can_settle()));
@@ -58,16 +57,13 @@ impl Chat {
                 chat.start_rename(w, cx)
             }));
         }
-        let mut tools = Vec::new();
-        if !archived {
-            tools.push(line("run", "Run commands", |chat, w, cx| {
-                chat.open_tool(Tool::Run, w, cx)
+        let mut tools = vec![line("run", "Run commands", |chat, w, cx| {
+            chat.open_tool(Tool::Run, w, cx)
+        })];
+        if self.supports_github() {
+            tools.push(line("github", "GitHub", |chat, w, cx| {
+                chat.open_tool(Tool::GitHub, w, cx)
             }));
-            if self.supports_github() {
-                tools.push(line("github", "GitHub", |chat, w, cx| {
-                    chat.open_tool(Tool::GitHub, w, cx)
-                }));
-            }
         }
         tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
             chat.hand_over(open::Task::Show, cx)
@@ -89,15 +85,6 @@ impl Chat {
             end.push(Line {
                 keys: settle_keys(cx),
                 ..line("settle", title, |chat, _, cx| chat.toggle_settled(cx))
-            });
-        }
-        // The bar itself has Restore.
-        if !archived {
-            end.push(Line {
-                enabled: !self.thread.read(|thread| thread.at_work()),
-                ..line("archive", "Archive", |chat, w, cx| {
-                    chat.toggle_archive(w, cx)
-                })
             });
         }
         [name, tools, end]
@@ -214,7 +201,6 @@ impl Chat {
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
                 );
         }
-        let archived = self.thread.archived();
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
                 w.zoom_window()
@@ -228,17 +214,9 @@ impl Chat {
                 .min_w_0()
                 .child(self.name_button(window, cx)),
         )
-        .when(archived, |bar| {
-            bar.child(
-                button("archive", "Restore")
-                    .small()
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
-            )
-        })
         .children(self.commands_button(cx))
         .children(self.changes_button(cx))
-        .when(tools && !archived, |bar| {
+        .when(tools, |bar| {
             bar.child(
                 button("github-shortcut", "GitHub")
                     .acts_on(match self.supports_github() {
@@ -333,9 +311,9 @@ impl Chat {
     }
 
     fn changes_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let shown = self.thread.read(|thread| {
-            thread.record().worktree().is_some() && !thread.busy() && !thread.archived()
-        });
+        let shown = self
+            .thread
+            .read(|thread| thread.record().worktree().is_some() && !thread.busy());
         shown.then(|| {
             button("git-changes", "Changes")
                 .small()

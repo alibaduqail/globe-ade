@@ -162,7 +162,6 @@ struct Space {
     reveal: bool,
     restore_latest: bool,
     show_settled: bool,
-    show_archived: bool,
 }
 
 impl Space {
@@ -554,7 +553,6 @@ impl Shell {
             // The thread on screen may be what Globe can't draw.
             restore_latest: self.crashed.is_none(),
             show_settled: false,
-            show_archived: false,
         });
     }
 

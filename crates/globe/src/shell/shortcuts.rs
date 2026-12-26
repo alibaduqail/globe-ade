@@ -72,7 +72,7 @@ fn table(linux: bool) -> Vec<Shortcut> {
         ),
         entry(
             threads,
-            "Undo settling or archiving",
+            "Undo settling",
             &["secondary-z"],
             Box::new(TakeBack),
         ),

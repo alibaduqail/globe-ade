@@ -6,6 +6,7 @@ use crate::{
     press::Fixed,
     ui::{self, button},
 };
+use globe_core::git::github::{Checks, Stage};
 use gpui::{prelude::*, *};
 use std::{collections::HashMap, time::Duration};
 
@@ -195,7 +196,7 @@ pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App)
     }
     parts.extend(queued(chat));
     if !(chat.unsent || chat.queued > 0) {
-        parts.extend(not_added(chat));
+        parts.extend(pull(chat).or_else(|| not_added(chat)));
         parts.extend(age(chat.used_ms, now_ms));
         let branch = chat.branch.as_deref();
         parts.extend(branch.filter(|b| !b.starts_with("globe/")).map(Into::into));
@@ -231,6 +232,25 @@ fn not_added(chat: &Summary) -> Option<String> {
     }
 }
 
+/// The pull request of a thread. One that was closed says nothing about its work.
+fn pull(chat: &Summary) -> Option<String> {
+    let pull = chat.pull.as_deref()?;
+    let says = match (pull.stage, &pull.checks) {
+        (Stage::Closed, _) => return None,
+        (Stage::Merged, _) => "merged",
+        (_, Checks::Failed(_)) => "checks failed",
+        (_, Checks::Running) => "checks running",
+        (Stage::Draft, _) => "is a draft",
+        (Stage::Open, Checks::Passed) => "checks passed",
+        (Stage::Open, Checks::None) => "open",
+    };
+    let more = match chat.beyond && pull.open() {
+        true => ", more to push",
+        false => "",
+    };
+    Some(format!("#{} {says}{more}", pull.number))
+}
+
 /// One word for a thread, the same one that a space and the command bar use.
 pub(super) fn state(chat: &Summary) -> &'static str {
     match Mark::of(chat) {
@@ -247,6 +267,7 @@ pub(super) fn tip(chat: &Summary, now_ms: u64, cx: &App) -> String {
     lines.extend(chat.note.as_ref().map(ToString::to_string));
     let state = [Some(state(chat).to_owned()), age(chat.used_ms, now_ms)];
     lines.push(state.into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    lines.extend(pull(chat).map(|says| format!("Pull request {says}")));
     if chat.outside > 0 {
         let files = if chat.outside == 1 { "file" } else { "files" };
         lines.push(format!(

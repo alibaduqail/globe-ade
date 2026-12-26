@@ -2,23 +2,27 @@
 //! lack, and what a thread did that the project doesn't have yet, with one way to
 //! bring that in. Git answers in the background, never while drawing.
 use super::{
-    Chat,
+    Chat, Tool,
     again::{ReviewNext, SettleOthers},
     going_in::GoingIn,
 };
 use crate::{
     open,
     press::{Fixed, Serial},
-    ui::{self, button},
+    ui::{self, Button, button},
 };
 use globe_core::{
-    git::{self, Changes, Merged, Outside, Standing, Stop},
+    git::{
+        self, Changes, Merged, Outside, Standing, Stop,
+        github::{Checks, PullRequest, Stage},
+    },
     instructions,
+    readable::visible,
 };
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Default)]
 pub(super) struct Folders {
@@ -664,6 +668,7 @@ impl Chat {
                 .on_click(cx.listener(|this, _, _, cx| this.undo_adding(cx)))
         };
         Some(match &self.folders.step {
+            Step::Idle if self.pull().is_some() => self.pull_bar(bar, says, review(), serial, cx),
             Step::Idle => {
                 let work = self.folders.work.as_ref()?;
                 let changed = files(work).len();
@@ -799,6 +804,102 @@ impl Chat {
                 })
                 .child(close("Close")),
         })
+    }
+
+    /// The pull request of this thread, while that is where its work goes on.
+    fn pull(&self) -> Option<PullRequest> {
+        let pull = self
+            .thread
+            .read(|t| t.summary().pull.map(Cow::into_owned))?;
+        (pull.stage != Stage::Closed && !self.thread.settled()).then_some(pull)
+    }
+
+    fn pull_bar(
+        &self,
+        bar: Div,
+        says: impl Fn(String) -> Stateful<Div>,
+        review: Button,
+        serial: Serial,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(PullRequest {
+            number,
+            stage,
+            checks,
+            ..
+        }) = self.pull()
+        else {
+            return bar;
+        };
+        let beyond = self.summary().beyond;
+        let open = button("bring-pull", format!("Open #{number}"))
+            .small()
+            .acts_on(serial)
+            .on_click(cx.listener(|this, _, w, cx| this.open_tool(Tool::GitHub, w, cx)));
+        if stage == Stage::Merged {
+            return bar
+                .child(says(format!("Pull request #{number} was merged.")).text_color(ui::GOOD))
+                .child(review)
+                .child(
+                    button("bring-settle", "Settle")
+                        .small()
+                        .main()
+                        .tip("Puts this thread away. It keeps its work")
+                        .acts_on(serial)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
+                );
+        }
+        let is = if stage == Stage::Draft {
+            "is a draft"
+        } else {
+            "is open"
+        };
+        let (told, failed) = match checks {
+            Checks::None => (String::new(), None),
+            Checks::Running => (" Its checks are running.".into(), None),
+            Checks::Passed => (" All checks passed.".into(), None),
+            Checks::Failed(names) => {
+                // They were written by whoever set up the checks.
+                let names: Vec<_> = names.iter().map(|name| visible(name)).collect();
+                let names = names.join(", ");
+                let (told, which) = match names.is_empty() {
+                    true => (" Its checks failed.".to_owned(), String::new()),
+                    false => (
+                        format!(" These checks failed: {names}."),
+                        format!(": {names}"),
+                    ),
+                };
+                let request = format!(
+                    "The checks of pull request #{number} failed{which}. Find out why, and fix it."
+                );
+                (told, Some(request))
+            }
+        };
+        let bad = failed.is_some();
+        let more = match beyond {
+            true => " This thread has more work, which isn’t pushed yet.",
+            false => "",
+        };
+        bar.child(
+            says(format!("Pull request #{number} {is}.{told}{more}"))
+                .when(bad, |text| text.text_color(ui::DANGER)),
+        )
+        .child(if beyond && !bad {
+            review.main()
+        } else {
+            review
+        })
+        .child(if bad || beyond { open } else { open.main() })
+        .children(failed.map(|request| {
+            button("bring-fix", "Ask the agent to fix it")
+                .small()
+                .main()
+                .tip("Puts the request into your message, so that you can change it first")
+                .acts_on(serial)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.ask_to(request.clone(), w, cx);
+                }))
+        }))
     }
 
     fn question(

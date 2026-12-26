@@ -5,6 +5,7 @@
 use super::{Effect, Message, Refusal, Reply, Thread};
 use crate::models::{Catalog, Model};
 use globe_core::{
+    git::github::PullRequest,
     runtime::Permissions,
     session::{Picture, RequestId},
 };
@@ -17,6 +18,8 @@ pub enum Action {
     LookForRepository,
     /// How many files of its copy the project lacks.
     NoteOutside(usize),
+    /// What GitHub says about its branch.
+    NotePull(Option<PullRequest>),
     /// Something may have come into the project, or gone out of it, so its threads with
     /// a copy are counted again.
     CountOutside,
@@ -98,6 +101,7 @@ impl Action {
             Self::OpenTranscript
                 | Self::LookForRepository
                 | Self::NoteOutside(_)
+                | Self::NotePull(_)
                 | Self::CountOutside
                 | Self::MarkRead
                 | Self::Hold(_)
@@ -126,6 +130,7 @@ impl Action {
             Self::OpenTranscript
                 | Self::LookForRepository
                 | Self::NoteOutside(_)
+                | Self::NotePull(_)
                 | Self::CountOutside
                 | Self::MarkRead
                 | Self::Hold(_)
@@ -179,6 +184,7 @@ impl Thread {
             Action::Report(error) => self.report(error),
             Action::LookForRepository => return did(self.look_for_repository()),
             Action::NoteOutside(count) => return did(self.note_outside(count, None)),
+            Action::NotePull(pull) => return did(self.note_pull(pull)),
             Action::CountOutside => {
                 let project = self.record.project.clone();
                 self.effects.push(Effect::Count(project));

@@ -216,7 +216,7 @@ impl Chat {
         )
         .children(self.commands_button(cx))
         .children(self.changes_button(cx))
-        .when(tools, |bar| {
+        .when(tools && self.github_can_help(), |bar| {
             bar.child(
                 button("github-shortcut", "GitHub")
                     .acts_on(match self.supports_github() {
@@ -231,7 +231,9 @@ impl Chat {
                         }
                     })),
             )
-            .child(self.tool_icon(
+        })
+        .when(tools, |bar| {
+            bar.child(self.tool_icon(
                 "files",
                 "Files",
                 "Files".into(),

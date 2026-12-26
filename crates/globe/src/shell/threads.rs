@@ -1,4 +1,9 @@
-use super::{Page, Shell, Space, startup::Threads, status::Twins, thread_groups::Row};
+use super::{
+    Page, Shell, Space,
+    startup::Threads,
+    status::{Mark, Twins},
+    thread_groups::Row,
+};
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Settled, Summary,
@@ -223,6 +228,19 @@ impl Space {
                 .with_summary(|c| c.needs_attention)
         };
         rows.filter(waits).collect()
+    }
+
+    /// Threads with news that nobody has seen: what failed first, then what finished.
+    pub(super) fn news(&self, cx: &App) -> Vec<(Mark, usize)> {
+        let threads = self.threads.iter().enumerate();
+        let news = threads.filter_map(|(i, thread)| {
+            let mark = thread.read(cx).with_summary(|chat| {
+                let mark = Mark::of(&chat).filter(|_| chat.unread);
+                mark.filter(|mark| matches!(mark, Mark::Failed | Mark::CutOff | Mark::Done))
+            });
+            Some((mark?, i))
+        });
+        news.collect()
     }
 
     fn grouped(&self, chat: &Chat) -> bool {
@@ -558,6 +576,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.open_now();
+        if from.entity_id() != id {
+            self.last = Some(from);
+        }
         let space = &mut self.spaces[self.active];
         let Some(index) = space.threads.iter().position(|t| t.entity_id() == id) else {
             return;

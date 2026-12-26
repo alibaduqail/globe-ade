@@ -4,7 +4,7 @@ Use a disposable Git repository with a first commit. Give it an uncommitted edit
 
 ## Create and reopen a thread
 
-1. Open the project. A new thread proposes a branch named after it, such as `globe/fix-the-login-a400`. **Set up…** lets you name it, choose a local base branch and create the worktree without sending a prompt.
+1. Open the project. A new thread proposes a branch named after it, such as `globe/fix-the-login-a400`. **Change branch…** lets you name it, choose a local base branch and create the worktree without sending a prompt.
 2. The first prompt otherwise creates the branch from the current commit. The original checkout keeps uncommitted files, and the page of a new thread names them. A slow checkout has a **Stop**. A project without a commit is worked in directly. If you opened a subfolder, the agent starts in the matching subfolder of the worktree.
 3. Click the thread’s name, then **Show in Finder** to locate the checkout. Edit a file there and verify the selected thread’s project graph follows that folder. Check that a second thread starts with its own copy of the committed file.
 4. Settle and reopen the thread, then close and reopen the project. Check that the same thread retains its branch and changes. Globe keeps the worktree under `~/Library/Application Support/Globe ADE/worktrees/<thread-id>`. Removing a space or settling a thread leaves the checkout on disk.
@@ -34,7 +34,7 @@ Keys: ↑ ↓ or J K choose a file, S stages or unstages, Space scrolls, C goes 
 The reason appears in red above the commit box. It keeps line breaks, opens at its end, and holds at most the last 40 lines. A URL is shown as `(URL hidden)`.
 
 - A `pre-commit` hook that prints several lines and exits 1 shows what it printed, not just the first line.
-- A branch name that already exists in **Set up…** shows `fatal: a branch named '…' already exists`.
+- A branch name that already exists in **Change branch…** shows `fatal: a branch named '…' already exists`.
 - Unstage everything outside Globe with `git reset`, then **Commit**: it says that nothing is staged.
 - Push to the thread branch from a second clone, commit in Globe, then **Push…**: it says that origin has commits the branch doesn’t, and names the `git pull --rebase` command to run in **Terminal**.
 - A `pre-receive` hook on the bare remote shows its `remote:` lines. It isn't reported as missing commits.

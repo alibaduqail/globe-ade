@@ -419,7 +419,12 @@ fn a_slash_at_the_start_lists_the_commands_of_the_user(cx: &mut TestAppContext) 
     w.simulate_input("/");
     w.run_until_parked();
     assert!(w.debug_bounds("turn-on-skills").is_some());
-    w.simulate_input("Users");
+    // It may be the name of one, typed from memory.
+    w.simulate_input("deploy");
+    w.run_until_parked();
+    assert!(w.debug_bounds("turn-on-skills").is_some());
+    clear(w);
+    w.simulate_input("/Users/");
     w.run_until_parked();
     assert!(w.debug_bounds("mentions").is_none(), "this is a path");
     clear(w);

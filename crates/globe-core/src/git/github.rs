@@ -6,7 +6,12 @@ use super::{
 };
 use crate::login_shell;
 use serde_json::Value;
-use std::{ffi::OsStr, path::PathBuf, process::Command, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 #[cfg(test)]
 mod tests;
@@ -91,6 +96,13 @@ fn repository(url: &str) -> Result<String, String> {
         return Err(ORIGIN.into());
     }
     Ok(repo.to_owned())
+}
+
+/// Whether the project's `origin` is on GitHub.com. Without one, or with one
+/// elsewhere, there are no pull requests to show.
+pub fn hosts(project: &Path) -> bool {
+    let origin = ["remote", "get-url", "--all", "origin"].map(OsStr::new);
+    text(project, &origin).is_ok_and(|url| repository(&url).is_ok())
 }
 
 fn local(target: &Target) -> Result<Snapshot, String> {

@@ -20,6 +20,9 @@ pub(super) struct Form {
     git: Option<bool>,
     making: bool,
     error: Option<String>,
+    /// It was opened from the app and not from the welcome, so that is where Back
+    /// goes.
+    pub(super) within: bool,
 }
 
 impl Form {
@@ -94,6 +97,7 @@ impl Shell {
             git: None,
             making: false,
             error: None,
+            within: false,
         });
         cx.spawn(async move |this, cx| {
             let installed = cx.background_spawn(async { git::installed() }).await;
@@ -111,8 +115,10 @@ impl Shell {
         if self.new_project.as_ref().is_some_and(|form| form.making) {
             return;
         }
-        self.new_project = None;
-        self.welcome_step(Step::Projects, window, cx);
+        match self.new_project.take() {
+            Some(form) if form.within => self.finish_welcome(window, cx),
+            _ => self.welcome_step(Step::Projects, window, cx),
+        }
     }
 
     fn start_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {

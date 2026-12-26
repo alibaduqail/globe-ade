@@ -154,7 +154,7 @@ Press **⇧⌘F** and type a few words of it. Globe looks through what you and y
 
 ### Find the thread that needs you
 
-Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project.
+Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project, and then goes through those that failed or finished since you looked. **⌘B** goes back to the thread you were in.
 
 While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
 
@@ -306,6 +306,7 @@ Press **⌘/** to see this list in Globe.
 | New thread | ⌘N | Ctrl+N |
 | Next or previous thread | ⌥⌘↓ or ⌥⌘↑ | Ctrl+Page Down or Ctrl+Page Up |
 | Next thread that needs you | ⇧⌘A | Ctrl+Shift+A |
+| Back to the last thread | ⌘B | Ctrl+B |
 | Settle or reopen the thread | ⇧⌘S | Ctrl+Shift+S |
 | Undo settling | ⌘Z | Ctrl+Z |
 | Allow or deny what the agent asks for | ⌘↩ or ⌘D | Ctrl+Enter or Ctrl+D |
@@ -328,9 +329,10 @@ Press **⌘/** to see this list in Globe.
 | Settings | ⌘, | Ctrl+, |
 | Larger, smaller or usual text | ⌘+, ⌘− or ⌘0 | Ctrl++, Ctrl+− or Ctrl+0 |
 | Keyboard shortcuts | ⌘/ | Ctrl+/ |
+| Close the window | ⌘W | Ctrl+W |
 | Quit | ⌘Q | Ctrl+Q |
 
-Escape goes from a tool back to the chat, except in the terminal, where the program gets it. On Linux, programs in the terminal also get Ctrl with K, N, J and Q. Add Shift to reach Globe.
+Escape goes from a tool back to the chat, except in the terminal, where the program gets it. On Linux, programs in the terminal also get Ctrl with B, J, K, N, Q and W. Add Shift to reach Globe.
 
 ## When something goes wrong
 

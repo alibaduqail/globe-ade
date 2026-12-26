@@ -346,7 +346,7 @@ impl Shell {
                     editor.view(&self.spaces[self.active].project, cx)
                 } else {
                     actions = actions.child(
-                        button("add-space", "Add project…")
+                        button("add-space", "Open folder…")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
                     );

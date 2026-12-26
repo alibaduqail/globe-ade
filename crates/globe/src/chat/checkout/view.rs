@@ -40,7 +40,7 @@ impl Chat {
             }))
             .when(can_edit, |line| {
                 line.child(
-                    button("git-setup", "Set up…")
+                    button("git-setup", "Change branch…")
                         .quiet()
                         .small()
                         // The line is 18 high, and a pointer needs 24.

@@ -3,7 +3,7 @@
 //! changes. That runs in the host, or in this process when there is none.
 
 use crate::{
-    press::{Fixed, Press},
+    press::Fixed,
     ui::{self, button},
 };
 use globe_engine::engine::Engine;

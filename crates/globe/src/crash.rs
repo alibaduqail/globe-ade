@@ -103,7 +103,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let (timeout, limit) = (Duration::from_secs(60), Limit::Complete(0));
-        capture(&mut command, timeout, limit, Leftovers::Stop, || false).unwrap();
+        capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).unwrap();
 
         let file = folder.path().join(FILE);
         let log = fs::read_to_string(&file).unwrap();

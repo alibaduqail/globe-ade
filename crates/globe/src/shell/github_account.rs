@@ -1,6 +1,6 @@
 //! One GitHub.com account for the desktop, shared with GitHub CLI.
 use crate::press::Fixed;
-use crate::ui::button;
+use crate::ui::{self, button};
 use globe_core::git::github::{self, Account};
 use gpui::{prelude::*, *};
 use std::sync::{
@@ -12,6 +12,8 @@ use std::sync::{
 pub(super) struct AccountView {
     state: State,
     cancel_flag: Arc<AtomicBool>,
+    /// Closes once the sign-in that was started last has ended its process.
+    finished: Option<async_channel::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -24,6 +26,21 @@ enum State {
 }
 
 impl AccountView {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        // Globe would otherwise be gone before `gh` was told to end.
+        cx.on_app_quit(|this, _| {
+            this.cancel();
+            let finished = this.finished.take();
+            async move {
+                if let Some(finished) = finished {
+                    let _ = finished.recv().await;
+                }
+            }
+        })
+        .detach();
+        Self::default()
+    }
+
     pub(super) fn cancel(&mut self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
         self.state = State::Checking;
@@ -46,10 +63,15 @@ impl AccountView {
         if cx.background_executor().is_test() {
             return;
         }
+        let (done, finished) = async_channel::bounded::<()>(1);
+        if login {
+            self.finished = Some(finished);
+        }
         cx.spawn(async move |this, cx| {
             let (send, receive) = async_channel::bounded(1);
             let cancelled = flag.clone();
             let task = cx.background_spawn(async move {
+                let _done = done;
                 if login {
                     github::sign_in(
                         || cancelled.load(Ordering::Relaxed),
@@ -96,7 +118,7 @@ impl Drop for AccountView {
 impl Render for AccountView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div().w_full().flex().flex_col().gap(px(16.))
-            .text_size(px(14.)).line_height(px(21.)).text_color(rgb(0xe9e7ef))
+            .text_size(px(14.)).line_height(px(21.)).text_color(ui::TEXT)
             .debug_selector(|| "github-account-panel".into())
             .child("Use GitHub.com to open pull requests, check builds and review comments across your projects.");
         let mut controls = div().flex().flex_wrap().items_center().gap(px(8.));
@@ -106,7 +128,8 @@ impl Render for AccountView {
             State::Ready(Account::Missing) => "Install GitHub CLI to sign in".to_owned(),
             State::Ready(Account::SignedOut) => "Signed out".to_owned(),
             State::Ready(Account::Unavailable) => {
-                "Couldn’t verify your account. Check your connection and refresh.".to_owned()
+                "Couldn’t check your account. Refresh once you are online, or sign in again."
+                    .to_owned()
             }
             State::SigningIn(None) => "Requesting a sign-in code…".to_owned(),
             State::SigningIn(Some(_)) => {
@@ -123,7 +146,7 @@ impl Render for AccountView {
             .gap(px(12.))
             .p(px(16.))
             .rounded(px(12.))
-            .bg(rgba(0x15151ddd))
+            .bg(ui::SUNKEN)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
         match &self.state {
             State::SigningIn(code) => {
@@ -134,11 +157,10 @@ impl Render for AccountView {
                             .line_height(px(30.))
                             .child(code.clone()),
                     );
-                    let code = code.clone();
                     controls = controls.child(
                         button("github-device", "Copy code and open GitHub")
-                            .acts_on(Fixed)
-                            .on_click(move |_, _, cx| {
+                            .acts_on(code.clone())
+                            .on_click(|code: &String, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
                                 cx.open_url("https://github.com/login/device");
                             }),
@@ -169,11 +191,11 @@ impl Render for AccountView {
                         let url = format!("https://github.com/{name}");
                         controls = controls.child(
                             button("github-profile", "View profile")
-                                .acts_on(Fixed)
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                                .acts_on(url)
+                                .on_click(|url: &String, _, cx| cx.open_url(url)),
                         );
                     }
-                    State::Ready(Account::SignedOut) | State::Incomplete => {
+                    State::Ready(Account::SignedOut | Account::Unavailable) | State::Incomplete => {
                         controls = controls.child(
                             button("github-login", "Sign in with GitHub")
                                 .main()
@@ -191,7 +213,7 @@ impl Render for AccountView {
             }
         }
         panel = panel.child(card.child(controls));
-        panel.child(div().text_size(px(13.)).text_color(rgb(0xbab7c9))
+        panel.child(div().text_size(px(13.)).text_color(ui::MUTED)
             .child("Globe uses the active GitHub CLI account on this computer. Signing in also connects the CLI. GitHub CLI manages the credentials."))
             .child("Open a Git project and click GitHub in the thread toolbar to review a pull request.")
     }
@@ -205,11 +227,12 @@ mod tests {
 
     #[gpui::test]
     fn sign_in_requires_a_click_and_leaving_discards_the_code(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| AccountView::default());
+        let (view, cx) = cx.add_window_view(|_, cx| AccountView::new(cx));
         cx.simulate_resize(size(px(392.), px(420.)));
         for (account, control) in [
             (Account::Missing, "github-install"),
             (Account::Connected("octocat".into()), "github-profile"),
+            (Account::Unavailable, "github-login"),
             (Account::SignedOut, "github-login"),
         ] {
             view.update(cx, |view, cx| {

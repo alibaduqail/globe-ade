@@ -20,7 +20,7 @@ fn nothing_the_listener_builds_on_is_gpui_or_tokio() {
         Duration::from_secs(60),
         Limit::Complete(1 << 20),
         Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .expect("run cargo tree");
     assert!(

@@ -30,7 +30,7 @@ fn git(path: &Path, args: &[&str]) -> String {
     let timeout = Duration::from_secs(30);
     let limit = Limit::Complete(1 << 20);
     let out =
-        capture(&mut command, timeout, limit, Leftovers::Stop, || false).expect("run fixture Git");
+        capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).expect("run fixture Git");
     assert!(
         out.status.success(),
         "{args:?}: {}",

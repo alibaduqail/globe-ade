@@ -61,26 +61,17 @@ pub enum Leftovers {
 }
 
 /// Capture the streams configured with Stdio::piped(). Run off the UI thread.
+///
+/// Asks `cancelled` all the time whether to end the command, and shows it what
+/// stderr has said so far, for a command that waits for the user.
 pub fn capture(
     command: &mut Command,
     timeout: Duration,
     limit: Limit,
     leftovers: Leftovers,
-    cancelled: impl Fn() -> bool,
+    mut cancelled: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<Output> {
-    capture_with_progress(command, timeout, limit, leftovers, cancelled, |_| {})
-}
-
-/// Report cumulative stderr while a command is waiting for user interaction.
-pub(crate) fn capture_with_progress(
-    command: &mut Command,
-    timeout: Duration,
-    limit: Limit,
-    leftovers: Leftovers,
-    cancelled: impl Fn() -> bool,
-    mut progress: impl FnMut(&[u8]),
-) -> io::Result<Output> {
-    if cancelled() {
+    if cancelled(&[]) {
         return Err(io::Error::other("Command cancelled."));
     }
     let deadline = Instant::now() + timeout;
@@ -96,13 +87,11 @@ pub(crate) fn capture_with_progress(
             let exited = waitid(WaitId::Pid(pid), options)?.is_some();
             let out = limit.drain(&mut child.stdout, &mut stdout)?;
             let err = limit.drain(&mut child.stderr, &mut stderr)?;
-            if err {
-                progress(&stderr);
-            }
+            let cancelled = cancelled(&stderr);
             if exited {
                 return Ok(());
             }
-            if cancelled() {
+            if cancelled {
                 return Err(io::Error::other("Command cancelled."));
             }
             if Instant::now() >= deadline {
@@ -179,7 +168,7 @@ fn read_birth(id: Pid) -> Option<String> {
         .stderr(Stdio::null());
     let timeout = Duration::from_secs(2);
     let limit = Limit::Complete(4096);
-    let output = capture(&mut ps, timeout, limit, Leftovers::Stop, || false).ok()?;
+    let output = capture(&mut ps, timeout, limit, Leftovers::Stop, |_| false).ok()?;
     let time = String::from_utf8(output.stdout).ok()?;
     Some(time.trim().to_owned()).filter(|time| !time.is_empty())
 }

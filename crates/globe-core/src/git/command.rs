@@ -177,7 +177,7 @@ fn stoppable(
         timeout,
         Limit::Complete(LIMIT),
         Leftovers::Keep,
-        || stop.stopped(),
+        |_| stop.stopped(),
     )
     .map_err(|e| match stop.stopped() {
         true => "Stopped.".into(),

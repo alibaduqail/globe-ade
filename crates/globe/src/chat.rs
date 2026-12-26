@@ -607,7 +607,8 @@ impl Chat {
                     }
                 }
                 Notice::Declined(message) => {
-                    if message == globe_engine::thread::denial(&self.draft_value(cx)) {
+                    let said = globe_engine::thread::said_against(&message);
+                    if said == Some(self.draft_value(cx).trim()) {
                         self.clear_draft(window, cx);
                     }
                 }

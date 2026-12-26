@@ -1,7 +1,10 @@
 //! Draws the blocks of [`globe_core::readable`], the same way on a permission
 //! request and in the transcript, and the lines of a diff for them and Changes.
 
-use crate::ui::{self, Shade};
+use crate::{
+    plan,
+    ui::{self, Shade},
+};
 use globe_core::readable::{Block, Tone, changed_words};
 use gpui::{prelude::*, *};
 use std::ops::Range;
@@ -162,9 +165,22 @@ pub(crate) struct Piece {
     words: Vec<Range<usize>>,
     /// It starts in the middle of a line, whose sign is on the piece before.
     goes_on: bool,
+    /// The text is this line of a plan.
+    pub plan: Option<plan::Line>,
 }
 
 impl Piece {
+    pub fn of_plan(line: plan::Line) -> Self {
+        Self {
+            tone: Tone::Field,
+            name: None,
+            text: line.source.clone(),
+            words: Vec::new(),
+            goes_on: false,
+            plan: Some(line),
+        }
+    }
+
     /// The part of `block` at `place`. `words` are the ones that changed in all of it.
     pub fn new(
         block: &Block,
@@ -201,6 +217,7 @@ impl Piece {
             text: text.into(),
             words,
             goes_on,
+            plan: None,
         }
     }
 

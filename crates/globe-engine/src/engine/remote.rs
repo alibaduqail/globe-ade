@@ -449,7 +449,9 @@ fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Ans
             let carried = message
                 .as_deref()
                 .filter(|_| thread.decline_carries_reply());
-            Some(denial(carried.unwrap_or_default()))
+            let open = thread.record().session.request(request);
+            let plan = open.is_some_and(|request| request.ask.plan().is_some());
+            Some(denial(carried.unwrap_or_default(), plan))
         }
         _ => None,
     };

@@ -9,7 +9,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::{
-    readable::visible,
+    readable::{Work, visible},
     session::{ItemContent, Outcome, Session, Turn, TurnState},
 };
 use gpui::{prelude::*, *};
@@ -225,6 +225,7 @@ impl Section {
     }
 
     fn search(&self, query: &search::Key, found: &mut Vec<Match>) {
+        let before = found.len();
         for part in 0..self.len() {
             let places = self.places(part, query);
             if places.is_empty() {
@@ -236,6 +237,29 @@ impl Section {
                 part,
                 depth: depth(&text, range.start),
                 range,
+            }));
+        }
+        self.search_across(query, found);
+        found[before..].sort_by_key(|found| (found.part, found.range.start));
+    }
+
+    /// Finds words that go on in the next line of a plan, where each line is a row. The
+    /// first of the two shows where they begin.
+    fn search_across(&self, query: &search::Key, found: &mut Vec<Match>) {
+        let details = self.details.as_ref();
+        let Some(details) = details.filter(|d| d.work == Some(Work::Plan)) else {
+            return;
+        };
+        for (i, pair) in details.input.windows(2).enumerate() {
+            let (first, next) = (&pair[0].text, &pair[1].text);
+            let both = format!("{first}\n{next}");
+            let places = search::places(query, &both, false).into_iter();
+            let across = places.filter(|at| at.start < first.len() && at.end > first.len() + 1);
+            found.extend(across.map(|at| Match {
+                key: self.key,
+                part: i + 1,
+                depth: depth(first, at.start),
+                range: at.start..first.len(),
             }));
         }
     }

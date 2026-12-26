@@ -18,7 +18,7 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
-    pictures,
+    pictures, plan,
     press::Fixed,
     readable::{Found, Piece, found_ground, highlights, with_words},
     text_size,
@@ -37,6 +37,7 @@ use globe_core::{
         ToolInput, Turn, TurnState,
     },
 };
+use globe_engine::thread::said_against;
 use gpui::{prelude::*, *};
 use gpui_base::{SelectableText, TextSelection};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
@@ -447,8 +448,17 @@ impl Section {
                 did = summary(input, folders);
             }
             let chose = !tool.answers.is_empty();
-            // A plan is what the rest of the thread follows, so it stays open too.
-            answered = chose || (work == Some(Work::Plan) && tool.result.is_some());
+            // The plan that the rest of the thread follows stays open too. One that
+            // was turned down gives its place to what the user said about it.
+            let plan = work == Some(Work::Plan);
+            answered = chose || (plan && tool.result.is_some() && !tool.declined);
+            if plan
+                && tool.declined
+                && let Some(result) = &tool.result
+                && let Some(words) = said_against(&printed(&result.output))
+            {
+                did = format!("You said: {}", visible(words).replace('\n', " "));
+            }
             if chose {
                 did = visible(&tool.answers.join(" · ")).replace('\n', " ");
             }
@@ -521,11 +531,36 @@ impl Section {
                             .as_ref()
                             .map(|r| Body::plain(&printed(&r.output)));
                     }
-                    details.input = pieces(asked.unwrap_or_else(|| blocks(input, folders)));
+                    // The line has room for the first words of it only.
+                    if details.work == Some(Work::Plan)
+                        && tool.declined
+                        && let Some(result) = &tool.result
+                        && let Some(words) = said_against(&printed(&result.output))
+                    {
+                        details.output = Some(Body::plain(&visible(words)));
+                    }
+                    let shown = asked.unwrap_or_else(|| blocks(input, folders));
+                    details.input = match details.work {
+                        Some(Work::Plan) => plan_pieces(shown),
+                        _ => pieces(shown),
+                    };
                 }
             }
         }
     }
+}
+
+/// The lines of a plan, and whatever else the agent sent with it.
+fn plan_pieces(blocks: Vec<Block>) -> Vec<Piece> {
+    let pieces = blocks.into_iter().flat_map(|block| match &block.name {
+        // Only the plan itself has no name.
+        None => plan::lines(&block.text)
+            .into_iter()
+            .map(Piece::of_plan)
+            .collect(),
+        Some(_) => pieces(vec![block]),
+    });
+    pieces.collect()
 }
 
 /// Blocks cut into pieces that are each short enough to draw alone.
@@ -1157,7 +1192,11 @@ impl Live {
                             )
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
-                        ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
+                        match &piece.plan {
+                            // A search counts the signs too, so it marks the plan as written.
+                            Some(line) if found.is_empty() => ("Input", line.view(window, cx), 1.),
+                            _ => ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.),
+                        }
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();

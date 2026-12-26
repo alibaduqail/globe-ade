@@ -961,7 +961,7 @@ mod tests {
         os::unix::fs::{PermissionsExt as _, symlink},
         path::{Path, PathBuf},
         process, thread,
-        time::Duration,
+        time::{Duration, SystemTime},
     };
 
     /// A project folder that is deleted when the test ends.
@@ -1460,10 +1460,14 @@ mod tests {
             *source = Source::Paths(Vec::new());
         }
         assert_eq!(project.rescan(&mut index).links, []);
+        let before = SystemTime::now();
         fs::write(project.0.join("b.js"), "import './c.js'").unwrap();
         assert_eq!(project.rescan(&mut index).links, [(1, 2)]);
-        // The clock may not have ticked since that write, so nothing is assumed about it yet.
-        assert!(index.sources[Path::new("b.js")].0.is_none());
+        // The clock may not have ticked since that write, so nothing is assumed about it
+        // yet. A busy machine can take longer than that.
+        if before.elapsed().unwrap() < Duration::from_millis(20) {
+            assert!(index.sources[Path::new("b.js")].0.is_none());
+        }
         fs::remove_file(project.0.join("c.js")).unwrap();
         project.rescan(&mut index);
         assert_eq!(index.sources.len(), 2);

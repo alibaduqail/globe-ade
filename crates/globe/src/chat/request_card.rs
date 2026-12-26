@@ -3,6 +3,7 @@
 use super::Chat;
 use crate::{
     live::pieces,
+    plan,
     readable::Piece,
     ui::{self, Shade},
     work::{self, Part},
@@ -106,6 +107,8 @@ pub(super) enum Row {
     Says(SharedString, Shade),
     /// Part of a block, and whether it goes on with the row before.
     Piece(Piece, bool),
+    /// A line of a plan.
+    Plan(plan::Line),
     /// The line above what "Allow for session" covers.
     Offer(SharedString),
     Grant(SharedString, Option<SharedString>),
@@ -258,6 +261,11 @@ fn rows(
         block.text = unmistakable(&block.text, block.tone);
     }
     for block in blocks {
+        // Only the plan itself has no name.
+        if asked.plan && block.name.is_none() {
+            rows.extend(plan::lines(&block.text).into_iter().map(Row::Plan));
+            continue;
+        }
         let pieces = pieces(vec![block]).into_iter().enumerate();
         rows.extend(pieces.map(|(i, piece)| Row::Piece(piece, i > 0)));
     }
@@ -287,6 +295,7 @@ impl Row {
     fn spoken(&self) -> SharedString {
         match self {
             Self::Title(text, _) | Self::Says(text, _) | Self::Offer(text) => text.clone(),
+            Self::Plan(line) => line.source.clone(),
             Self::Piece(piece, _) => match &piece.name {
                 Some(name) => format!("{name}: {}", piece.text).into(),
                 None => piece.text.clone(),
@@ -299,12 +308,17 @@ impl Row {
     fn size(&self) -> usize {
         // A blank line takes room as well.
         let lines = |text: &str| text.len() + 40 * text.matches('\n').count();
-        lines(&self.spoken())
+        let own = lines(&self.spoken());
+        // Each line of a plan is a row of its own.
+        own + if matches!(self, Self::Plan(_)) { 40 } else { 0 }
     }
 
     /// Whether `next` goes on with the same change or the same text, so that no
     /// gap belongs between them.
     fn runs_into(&self, next: Option<&Self>) -> bool {
+        if matches!((self, next), (Self::Plan(_), Some(Self::Plan(_)))) {
+            return true;
+        }
         let (Self::Piece(this, _), Some(Self::Piece(next, goes_on))) = (self, next) else {
             return false;
         };
@@ -328,6 +342,7 @@ impl Row {
                 .child(titled(text, name.as_ref(), window, cx)),
             Self::Says(text, shade) => row.text_color(*shade).child(text.clone()),
             Self::Piece(piece, _) => row.child(piece.view(&[], cx)),
+            Self::Plan(line) => row.child(line.view(window, cx)),
             Self::Offer(text) => row
                 .debug_selector(|| "session-offer".into())
                 .mt(px(4.))

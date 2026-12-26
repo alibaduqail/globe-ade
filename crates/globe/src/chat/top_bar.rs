@@ -19,6 +19,8 @@ use gpui_component::{
 use std::path::PathBuf;
 
 const MARGIN: Pixels = px(8.);
+/// The page that the GitHub button opens for a thread with a branch.
+const PULL_REQUEST: &str = "pull request";
 
 type Act = fn(&mut Chat, &mut Window, &mut Context<Chat>);
 
@@ -239,9 +241,12 @@ impl Chat {
         .when(tools && !archived, |bar| {
             bar.child(
                 button("github-shortcut", "GitHub")
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.supports_github() {
+                    .acts_on(match self.supports_github() {
+                        true => PULL_REQUEST,
+                        false => "account",
+                    })
+                    .on_click(cx.listener(|this, page: &&str, window, cx| {
+                        if *page == PULL_REQUEST {
                             this.open_tool(Tool::GitHub, window, cx);
                         } else {
                             window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx);

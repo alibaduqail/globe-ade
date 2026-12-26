@@ -20,7 +20,7 @@ fn nothing_the_engine_builds_on_is_gpui() {
         Duration::from_secs(60),
         Limit::Complete(1 << 20),
         Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .expect("run cargo tree");
     assert!(

@@ -146,7 +146,7 @@ fn agents(folder: &Path) -> Vec<String> {
         Duration::from_secs(10),
         globe_core::process::Limit::Complete(4 << 20),
         globe_core::process::Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .unwrap();
     let script = folder.join("agent");
@@ -792,7 +792,7 @@ fn memory(pid: u32) -> u64 {
         Duration::from_secs(10),
         globe_core::process::Limit::Complete(4096),
         globe_core::process::Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()

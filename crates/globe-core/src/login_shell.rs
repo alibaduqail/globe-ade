@@ -308,7 +308,7 @@ fn ask(shell: &Path, home: &Path, limit: Duration) -> Option<Variables> {
         limit,
         Limit::Prefix(4 * 1024 * 1024),
         Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .ok()?;
     parse(&output.stdout)

@@ -12,6 +12,12 @@
 - **A second window** says that Globe is already open, and changes nothing.
 - **A loss of power costs less text.** Globe saves a running reply after 1.5 seconds instead of two.
 
+**Also new:**
+
+- **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
+- **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
+- **A title bar on Linux** that covers nothing, also where the desktop draws none.
+
 Good to know:
 
 - Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends.

@@ -313,7 +313,7 @@ impl Shell {
             page_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
-            github_account: cx.new(|_| github_account::AccountView::default()),
+            github_account: cx.new(github_account::AccountView::new),
             swipe: Swipe::default(),
             answer_down: None,
             slide: None,

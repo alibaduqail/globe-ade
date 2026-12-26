@@ -171,16 +171,26 @@ fn quit_on_signals(cx: &App) {
     .detach();
 }
 
+/// Whether the window goes through X11 on a Wayland desktop. GNOME draws its own
+/// title bar for an X11 window and none for a Wayland one. Other desktops draw
+/// one for both, and on a scaled screen X11 can look blurred.
+#[cfg(any(target_os = "linux", test))]
+fn wants_x11(variable: impl Fn(&str) -> Option<String>) -> bool {
+    let gnome = |desktop: String| {
+        let mut names = desktop.split(':');
+        names.any(|name| name.eq_ignore_ascii_case("gnome"))
+    };
+    variable("XDG_CURRENT_DESKTOP").is_some_and(gnome)
+        && variable("DISPLAY").is_some_and(|display| !display.is_empty())
+        && variable("GPUI_HEADLESS").is_none()
+}
+
 /// Starts the app and blocks until it quits.
 pub fn run() {
     let started = std::time::Instant::now();
     let (startup, already_open) = begin();
-    // GNOME supplies its standard title bar to XWayland windows. Native Wayland
-    // can require client decorations even when we request server decorations.
     #[cfg(target_os = "linux")]
-    let app = if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
-        && std::env::var_os("GPUI_HEADLESS").is_none()
-    {
+    let app = if wants_x11(|name| std::env::var(name).ok()) {
         gpui_platform::linux(WindowingModes::X11)
     } else {
         gpui_platform::application()
@@ -247,7 +257,30 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::APP_ID;
+    use super::{APP_ID, wants_x11};
+
+    #[test]
+    fn only_gnome_on_wayland_gets_an_x11_window() {
+        let on = |desktop: &str, display: &str| {
+            let set = [("XDG_CURRENT_DESKTOP", desktop), ("DISPLAY", display)];
+            wants_x11(|name| {
+                let found = set
+                    .iter()
+                    .find(|(key, value)| *key == name && *value != "unset");
+                found.map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert!(on("GNOME", ":0") && on("ubuntu:GNOME", ":1"));
+        for (desktop, display) in [
+            ("KDE", ":0"),
+            ("sway", ":0"),
+            ("unset", ":0"),
+            ("GNOME", ""),
+            ("GNOME", "unset"),
+        ] {
+            assert!(!on(desktop, display), "{desktop} {display}");
+        }
+    }
 
     #[test]
     fn the_launcher_the_bundle_and_the_window_share_one_name() {

@@ -3,13 +3,14 @@
 //! bring that in. Git answers in the background, never while drawing.
 use super::Chat;
 use crate::{
+    files::may_hold_a_secret,
     open,
     press::Serial,
     ui::{self, button},
 };
 use globe_core::{
-    git::{self, Area, Changes, Standing, Stop},
-    instructions,
+    git::{self, Area, Change, Changes, Standing, Stop},
+    instructions, readable,
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
@@ -50,13 +51,45 @@ struct Question {
 }
 
 /// The files that the project doesn't have as they are here.
-fn files(work: &Changes) -> BTreeSet<&PathBuf> {
-    let missing = work
-        .files
-        .iter()
-        .filter(|file| file.area != Area::Committed || !work.merged);
-    missing.map(|file| &file.path).collect()
+fn missing(work: &Changes) -> impl Iterator<Item = &Change> {
+    let files = work.files.iter();
+    files.filter(|file| file.area != Area::Committed || !work.merged)
 }
+
+fn files(work: &Changes) -> BTreeSet<&PathBuf> {
+    missing(work).map(|file| &file.path).collect()
+}
+
+/// A file of the question, as its list shows it.
+struct Listed<'a> {
+    file: &'a Change,
+    /// Its name says that it usually holds passwords or keys.
+    secret: bool,
+}
+
+/// Every file of the question once. What needs a look comes first: secrets, then
+/// edited files, then new ones, which can be left over from a build or a test.
+fn listed(work: &Changes) -> Vec<Listed<'_>> {
+    let mut seen = BTreeSet::new();
+    let files = missing(work).filter(|file| seen.insert(&file.path));
+    let mut listed: Vec<_> = files
+        .map(|file| Listed {
+            file,
+            secret: file.kind != 'D' && may_hold_a_secret(&file.path),
+        })
+        .collect();
+    let new = |file: &Change| matches!(file.kind, '?' | 'A');
+    listed.sort_by_key(|one| (!one.secret, new(one.file)));
+    listed
+}
+
+/// Whether the project and the thread changed the same lines, as Git's merge says.
+fn conflicts(why: &str) -> bool {
+    why.contains(" and this thread conflict in ")
+}
+
+/// More rows than anyone reads here. **Review** has them all.
+const ROWS: usize = 200;
 
 fn count(files: usize) -> String {
     match files {
@@ -230,36 +263,45 @@ impl Chat {
                     (work, refused)
                 })
                 .await;
-            let _ =
-                this.update_in(cx, |chat, window, cx| {
-                    if chat.thread.busy() {
-                        return;
-                    }
-                    let title = chat.thread.read(|t| t.record().heading().into_owned());
-                    let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
-                    cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
-                        match event {
-                            InputEvent::PressEnter { .. } => chat.bring(w, cx),
-                            InputEvent::Change => cx.notify(),
-                            _ => {}
+            let _ = this.update_in(cx, |chat, window, cx| {
+                if chat.thread.busy() {
+                    return;
+                }
+                let title = chat.thread.read(|t| t.record().heading().into_owned());
+                let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
+                cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
+                    match event {
+                        // A key pressed out of habit must not put a password into Git.
+                        InputEvent::PressEnter { .. } if !chat.asks_about_secrets() => {
+                            chat.bring(w, cx)
                         }
-                    })
-                    .detach();
-                    if refused.is_none() {
-                        message.update(cx, |input, cx| input.select_all(window, cx));
-                        message.focus_handle(cx).focus(window, cx);
+                        InputEvent::Change => cx.notify(),
+                        _ => {}
                     }
-                    chat.folders.work = Some(work.clone());
-                    chat.set_step(
-                        Step::Asking(Question {
-                            work,
-                            message,
-                            refused,
-                        }),
-                        cx,
-                    );
-                });
+                })
+                .detach();
+                if refused.is_none() {
+                    message.update(cx, |input, cx| input.select_all(window, cx));
+                    message.focus_handle(cx).focus(window, cx);
+                }
+                chat.folders.work = Some(work.clone());
+                chat.set_step(
+                    Step::Asking(Question {
+                        work,
+                        message,
+                        refused,
+                    }),
+                    cx,
+                );
+            });
         }));
+    }
+
+    fn asks_about_secrets(&self) -> bool {
+        let Step::Asking(question) = &self.folders.step else {
+            return false;
+        };
+        listed(&question.work).iter().any(|one| one.secret)
     }
 
     fn bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -291,6 +333,20 @@ impl Chat {
             });
         })
         .detach();
+    }
+
+    /// Writes the request, and leaves it to the user to send it.
+    fn ask_to_resolve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base = self.thread.read(|thread| {
+            let tree = thread.record().worktree();
+            tree.and_then(|tree| tree.base.clone()).unwrap_or_default()
+        });
+        self.set_step(Step::Idle, cx);
+        self.quote(
+            &format!("Merge {base} into this branch and resolve the conflicts. Keep what both sides were meant to do, and tell me what you chose."),
+            window,
+            cx,
+        );
     }
 
     fn drop_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,13 +444,26 @@ impl Chat {
             Step::Failed(why) => bar
                 .items_start()
                 .child(
-                    says(why.clone())
+                    says(match conflicts(why) {
+                        // The merge comes last, so the commit before it was made.
+                        true => format!("{why} Your changes are saved in this thread, and your project is as it was."),
+                        false => why.clone(),
+                    })
                         .id("bring-failed")
                         .debug_selector(|| "bring-failed".into())
                         .max_h(ui::pt(90.))
                         .overflow_y_scroll()
                         .text_color(ui::DANGER),
                 )
+                .when(conflicts(why), |bar| {
+                    bar.child(
+                        button("bring-resolve", "Ask the agent to resolve it")
+                            .small()
+                            .main()
+                            .acts_on(serial)
+                            .on_click(cx.listener(|this, _, w, cx| this.ask_to_resolve(w, cx))),
+                    )
+                })
                 .child(review())
                 .child(close("Close")),
         })
@@ -421,10 +490,23 @@ impl Chat {
         let text = match refused {
             Some(why) => div().text_color(ui::WARNING).child(why.clone()),
             None => div().text_color(ui::MUTED).child(format!(
-                "{} will be saved in Git and added to {project}, on branch {base}. Git keeps the version you have now.",
-                names(changed.iter().copied())
+                "They will be saved in Git and added to {project}, on branch {base}. Git keeps the version you have now."
             )),
         };
+        let listed = listed(work);
+        let secrets = listed.iter().filter(|one| one.secret).count();
+        let warning = (secrets > 0 && refused.is_none()).then(|| {
+            let they = match secrets {
+                1 => "1 file looks",
+                _ => "Some files look",
+            };
+            note(
+                "bring-secrets",
+                format!("{they} like a place for passwords or keys. Git keeps it for good, for everyone who gets the project. To leave it out, delete it in this thread’s copy or name it in .gitignore."),
+                ui::WARNING,
+            )
+        });
+        let list = refused.is_none().then(|| file_list(&listed));
         let empty = message.read(cx).value().trim().is_empty();
         let cancel = if refused.is_some() { "Close" } else { "Cancel" };
         let buttons = div()
@@ -439,7 +521,7 @@ impl Chat {
             .when(refused.is_none(), |row| {
                 row.child(
                     button("bring-confirm", format!("Add {}", count(changed.len())))
-                        .main()
+                        .when(secrets == 0, |button| button.main())
                         .when(empty, |button| {
                             button.off("Say in a few words what changed")
                         })
@@ -459,6 +541,8 @@ impl Chat {
                     }),
             )
             .child(text.debug_selector(|| "bring-text".into()))
+            .children(list)
+            .children(warning)
             .when(refused.is_none(), |bar| {
                 bar.child(
                     div()
@@ -480,5 +564,105 @@ impl Chat {
                     cx.stop_propagation();
                 }
             }))
+    }
+}
+
+/// Every file by name, so that nothing goes along unseen.
+fn file_list(files: &[Listed]) -> Stateful<Div> {
+    let row = |one: &Listed| {
+        let Listed { file, secret } = one;
+        let what = match file.kind {
+            '?' | 'A' => "New",
+            'D' => "Deleted",
+            'R' => "Renamed",
+            _ => "Edited",
+        };
+        let lines = file.lines.as_ref();
+        div()
+            .flex()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w(ui::pt(58.))
+                    .flex_shrink_0()
+                    .text_color(ui::MUTED)
+                    .child(what),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    // The end of a path tells it from others.
+                    .text_ellipsis_start()
+                    .when(*secret, |name| name.text_color(ui::WARNING))
+                    .child(readable::visible(&file.path.to_string_lossy()).into_owned()),
+            )
+            .children(lines.map(|lines| {
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_color(ui::ADDED)
+                            .child(format!("+{}", lines.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(ui::REMOVED)
+                            .child(format!("−{}", lines.removed)),
+                    )
+            }))
+    };
+    let more = files.len().saturating_sub(ROWS);
+    div()
+        .id("bring-files")
+        .debug_selector(|| "bring-files".into())
+        .role(Role::List)
+        .aria_label("Files to add")
+        .max_h(ui::pt(140.))
+        .overflow_y_scroll()
+        .p(px(8.))
+        .rounded(px(8.))
+        .bg(ui::SUNKEN)
+        .text_size(ui::pt(12.))
+        .line_height(ui::pt(19.))
+        .children(files.iter().take(ROWS).map(row))
+        .when(more > 0, |list| {
+            list.child(
+                div()
+                    .text_color(ui::MUTED)
+                    .child(format!("{} more. Review lists them all.", more)),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_hold_a_secret;
+    use std::path::Path;
+
+    #[test]
+    fn names_that_hold_secrets_are_known() {
+        for name in [
+            ".env",
+            "a/.env.local",
+            "zz.env",
+            "id_rsa",
+            "certs/site.pem",
+            "credentials.json",
+        ] {
+            assert!(may_hold_a_secret(Path::new(name)), "{name}");
+        }
+        for name in [
+            ".env.example",
+            "src/secrets.rs",
+            "environment.md",
+            "keys.ts",
+            "a.txt",
+        ] {
+            assert!(!may_hold_a_secret(Path::new(name)), "{name}");
+        }
     }
 }

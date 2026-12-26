@@ -621,6 +621,44 @@ fn a_deleted_folder_comes_back_on_its_branch() {
     assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), task.tree.start);
 }
 
+/// People tidy up once a thread is merged. The next prompt must not begin with
+/// the project as it was before that.
+#[test]
+fn a_merged_thread_that_was_tidied_up_goes_on_from_its_base() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let mut task = start(&original, "task");
+    commit(&task.root, "first", "one");
+    merge(&task).expect("merge");
+    commit(&original, "later", "two");
+    git(
+        &original,
+        &["worktree", "remove", task.root.to_str().expect("path")],
+    );
+    git(&original, &["branch", "-d", "task"]);
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("from main as it is now"), "{why}");
+    task.tree = recreate(&task, &Stop::default()).expect("recreate");
+    let newest = git(&original, &["rev-parse", "main"]);
+    assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), newest);
+    assert_eq!(task.tree.start, newest);
+    assert!(task.root.join("first").exists() && task.root.join("later").exists());
+
+    // A base that was rewritten lacks what the thread began with.
+    fs::remove_dir_all(&task.root).expect("delete");
+    git(&original, &["worktree", "prune"]);
+    git(&original, &["branch", "-D", "task"]);
+    git(&original, &["reset", "-q", "--hard", "HEAD~1"]);
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("the commit the thread started at"), "{why}");
+    recreate(&task, &Stop::default()).expect("recreate");
+    assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), newest);
+}
+
 /// The user can rename the branch in a terminal, and Globe hears of it only when
 /// it looks at the folder again.
 #[test]

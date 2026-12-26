@@ -176,7 +176,7 @@ impl Chat {
     }
 
     /// Puts a line of the changes into the message, on lines of its own.
-    fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.draft(window, cx).update(cx, |draft, cx| {
             let value = draft.value();
             let before = value.get(..draft.cursor()).unwrap_or_default();

@@ -328,6 +328,19 @@ fn in_git(root: &Path) -> bool {
     git::checkout_root(root).is_some()
 }
 
+/// A file of the settings that a program starts with, and not an example of one.
+fn environment(name: &str) -> bool {
+    let example = [".example", ".sample", ".template"];
+    let settings = name == ".env" || name == ".envrc" || name.starts_with(".env.");
+    settings && !example.iter().any(|end| name.ends_with(end))
+}
+
+/// Whether a file of this name usually holds passwords or keys.
+pub(crate) fn may_hold_a_secret(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    environment(&name) || crate::index::names_a_secret(path)
+}
+
 /// Files that Globe never names. Git lists `.github`, but also a `.env` that
 /// someone forgot to ignore.
 fn hidden(path: &Path, git: bool) -> bool {
@@ -337,9 +350,7 @@ fn hidden(path: &Path, git: bool) -> bool {
             .any(|name| name.as_encoded_bytes().starts_with(b"."));
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let example = [".example", ".sample", ".template"];
-    let secret = name == ".env" || name == ".envrc" || name.starts_with(".env.");
-    name == ".DS_Store" || secret && !example.iter().any(|end| name.ends_with(end))
+    name == ".DS_Store" || environment(&name)
 }
 
 /// Picks `most` files so that every part of a project is there: files near the

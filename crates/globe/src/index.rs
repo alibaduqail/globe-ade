@@ -222,16 +222,23 @@ fn pick(listing: &Listing) -> (Vec<PathBuf>, usize) {
     (files.into_iter().cloned().collect(), total)
 }
 
-fn is_listed(path: &Path) -> bool {
+/// Whether a file is a key or a list of passwords, going by its name.
+pub(crate) fn names_a_secret(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let name = name.to_ascii_lowercase();
     let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
-    let is_secret = SECRET_EXTENSIONS.contains(&extension)
-        || (SECRET_STEMS.contains(&stem) && Language::of(path).is_none());
+    SECRET_EXTENSIONS.contains(&extension)
+        || (SECRET_STEMS.contains(&stem) && Language::of(path).is_none())
+}
+
+fn is_listed(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.to_ascii_lowercase();
+    let (_, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
     let is_generated = GENERATED_SUFFIXES
         .iter()
         .any(|suffix| name.ends_with(suffix));
-    !is_secret && !is_generated && !BINARY_EXTENSIONS.contains(&extension)
+    !names_a_secret(path) && !is_generated && !BINARY_EXTENSIONS.contains(&extension)
 }
 
 /// A kind of file that can reference other files.

@@ -641,6 +641,49 @@ pub fn outside(target: &Target, work: &Changes) -> Result<Outside, String> {
     })
 }
 
+/// [`outside`] for a thread whose folder is gone. What was committed is still on its
+/// branch, and the thread can have it back.
+pub fn outside_on_branch(target: &Target) -> Result<usize, String> {
+    let project = &target.project;
+    let Some(head) = tip(project, &target.tree.branch)? else {
+        return Ok(0);
+    };
+    let base = base_tip(target)?;
+    if ancestor(project, &head, &base)? || brings_nothing(project, &base, &head) {
+        return Ok(0);
+    }
+    let from = text(project, &["merge-base", &base, &head].map(OsStr::new))?;
+    let names = |range: [&str; 2]| -> Result<BTreeSet<Vec<u8>>, String> {
+        let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+        args.extend(DIFF);
+        args.extend(range);
+        args.push("--");
+        let args: Vec<_> = args.into_iter().map(OsStr::new).collect();
+        let names = git(project, &args)?;
+        let names = names.split(|b| *b == 0).filter(|name| !name.is_empty());
+        Ok(names.map(<[u8]>::to_vec).collect())
+    };
+    let (changed, differ) = (names([&from, &head])?, names([&base, &head])?);
+    Ok(changed.intersection(&differ).count())
+}
+
+/// Whether everything in a thread's copy is committed, and that commit is in the pull
+/// request whose newest one is `head`.
+pub fn all_in(target: &Target, work: &Changes, head: &str) -> bool {
+    let open = work.files.iter().any(|file| file.area != Area::Committed);
+    // The commits that somebody added on GitHub may not be here.
+    let pushed = work
+        .branch
+        .as_ref()
+        .map(|name| format!("refs/remotes/origin/{name}"));
+    let later = [Some(head.to_owned()), pushed].into_iter().flatten();
+    !open
+        && (work.head == head
+            || later
+                .into_iter()
+                .any(|later| ancestor(&target.root, &work.head, &later).unwrap_or(false)))
+}
+
 /// How many of these files, which Git doesn't know here, are in that commit as they are.
 fn same_as_in(root: &Path, commit: &str, files: &BTreeSet<&Path>) -> Result<usize, String> {
     // So many are what a program made, and nobody looks at their number.

@@ -150,7 +150,9 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $branch:String!, $qu
 }"#;
 
 mod account;
+mod requests;
 pub use account::{Account, account, sign_in};
+pub use requests::{Asked, Checks, PullRequest, Stage, requests};
 
 struct Gh(PathBuf);
 

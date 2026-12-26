@@ -1,4 +1,4 @@
-use super::{Gh, repository};
+use super::{Checks, Gh, PullRequest, Stage, repository};
 use crate::git::{Stop, Target, command::text, create};
 use serde_json::{Value, json};
 use std::{ffi::OsStr, fs, path::Path};
@@ -42,6 +42,11 @@ test "$3" = --hostname
 test "$4" = github.com
 case "$2" in
   graphql)
+    case "$6" in *fragment*)
+      printf '%s\n' "$@" > "$dir/asked"
+      cat "$dir/response"
+      exit
+    esac
     test "$8" = owner=team
     test "${10}" = name=app
     test "${12}" = branch=globe/task
@@ -245,4 +250,62 @@ fn stalled_and_oversized_cli_responses_are_stopped() {
     )
     .expect_err("limit");
     assert!(error.contains("exceeds"));
+}
+
+#[test]
+fn a_list_of_threads_learns_what_became_of_each_pushed_branch() {
+    let (dir, target, gh) = fixture();
+    let project = &target.project;
+    let names = ["globe/task", "globe/merged", "globe/fork", "globe/never"];
+    let asked = names.map(|name| (name.to_owned(), false));
+    assert!(super::requests::pushed(project, &asked).is_empty());
+    // GitHub deletes a branch after the merge, and Git can forget it then.
+    let known = [("globe/task".to_owned(), true)];
+    assert_eq!(super::requests::pushed(project, &known), ["globe/task"]);
+    for branch in ["globe/task", "globe/merged", "globe/fork", "main"] {
+        let reference = format!("refs/remotes/origin/{branch}");
+        git(project, &["update-ref", &reference, "HEAD"]);
+    }
+    let pushed = super::requests::pushed(project, &asked);
+    assert_eq!(pushed, names[..3]);
+
+    let pull = |number: u64, state: &str, from: &str, rollup: Value| {
+        json!({"number":number,"state":state,"isDraft":false,"headRefOid":"abc",
+            "headRepository":{"nameWithOwner":from},
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":rollup}}]}})
+    };
+    let failed = json!({"state":"FAILURE","contexts":{"nodes":[
+        {"name":"test","conclusion":"FAILURE"},
+        {"name":"lint","conclusion":"SUCCESS"},
+        {"name":"slow","conclusion":null},
+        {"context":"ci/deploy","state":"ERROR"}]}});
+    let response = json!({"data":{"repository":{"nameWithOwner":"Team/App",
+        // The newer one was given up, and work goes on in the older one.
+        "b0":{"nodes":[pull(9, "CLOSED", "team/app", Value::Null), pull(7, "OPEN", "team/app", failed)]},
+        "b1":{"nodes":[pull(5, "MERGED", "team/app", json!({"state":"SUCCESS","contexts":{"nodes":[]}}))]},
+        "b2":{"nodes":[pull(3, "OPEN", "someone/app", Value::Null)]}}}});
+    fs::write(dir.path().join("response"), response.to_string()).expect("response");
+    let found = gh.requests(project, &pushed).expect("requests");
+    let failed = ["test", "ci/deploy"].map(str::to_owned).to_vec();
+    assert_eq!(
+        found["globe/task"],
+        Some(PullRequest {
+            number: 7,
+            stage: Stage::Open,
+            checks: Checks::Failed(failed),
+            head: "abc".into(),
+        })
+    );
+    let merged = found["globe/merged"].as_ref().expect("merged");
+    assert_eq!(
+        (merged.stage, &merged.checks),
+        (Stage::Merged, &Checks::Passed)
+    );
+    assert_eq!(found["globe/fork"], None, "that is somebody else's");
+    assert_eq!(found.len(), 3, "nobody asked about the last one");
+    // A name is a value beside the question, and not a part of it.
+    let asked = fs::read_to_string(dir.path().join("asked")).expect("asked");
+    let (question, values) = asked.split_once("owner=team").expect("both");
+    assert!(!question.contains("globe/"), "{question}");
+    assert!(values.contains("b1=globe/merged"), "{values}");
 }

@@ -1,5 +1,5 @@
 //! The setup and review pages of a thread's folder.
-use super::{Chat, tools::Opening};
+use super::{Chat, again::Published, tools::Opening};
 use crate::review::{Closed, Commented, Quote, Renamed, Review, Source};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Message, Thread};
@@ -257,6 +257,7 @@ impl Chat {
         self.page = Page::Chat;
         self.hold();
         self.look_at_folders(cx);
+        cx.emit(Published);
         self.focus(window, cx);
         cx.notify();
     }

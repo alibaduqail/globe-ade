@@ -1,5 +1,6 @@
 use super::{
     Page, Shell, Space,
+    pulls::Why,
     startup::Threads,
     status::{Mark, Twins},
     thread_groups::Row,
@@ -7,7 +8,7 @@ use super::{
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Home, Settled, Summary,
-        again::{BranchOff, OpenParent, ReviewNext, SettleOthers},
+        again::{BranchOff, OpenParent, Published, ReviewNext, SettleOthers},
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
@@ -402,6 +403,10 @@ impl Shell {
             shell.open_parent(chat, window, cx);
         })
         .detach();
+        cx.subscribe(&chat, |shell, _, _: &Published, cx| {
+            shell.look_for_pulls(Why::Published, cx)
+        })
+        .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &ReviewNext, w, cx| {
             if let Some(next) = shell.next_to_review(cx) {
                 shell.open_thread(&next, w, cx);
@@ -430,6 +435,12 @@ impl Shell {
             let summary = chat.read(cx).summary();
             if shown != summary {
                 shell.tell(&chat, &shown, &summary, window, cx);
+                // The agent can have pushed, or made the pull request itself. The engine
+                // finds out a moment later that it is on another branch.
+                let ended = shown.at_work && !summary.at_work;
+                if ended || shown.branch != summary.branch {
+                    shell.look_for_pulls(Why::Reply, cx);
+                }
                 shown = summary;
                 cx.notify();
             }

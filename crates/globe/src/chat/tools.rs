@@ -1,4 +1,4 @@
-use super::{Changed, Chat, Page};
+use super::{Changed, Chat, Page, again::Published};
 use crate::{
     environment::{Note, RunPanel},
     press::Fixed,
@@ -261,7 +261,9 @@ impl Chat {
     }
 
     pub(crate) fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tools.active = None;
+        if self.tools.active.take() == Some(Tool::GitHub) {
+            cx.emit(Published);
+        }
         self.tools.docked = false;
         self.focus(window, cx);
         cx.notify();

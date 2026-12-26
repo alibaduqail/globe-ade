@@ -120,7 +120,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 - Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
 - With your own Claude Code setup on, your `CLAUDE.md`, the names and descriptions of your skills, and what Claude Code remembers of the project go to Anthropic with your messages.
-- Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command.
+- Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command. Globe also asks GitHub by itself what became of the branches that were pushed, with the names of these branches and your `gh` account. It does that when you come back to its window, when a reply ends, and each minute while checks run.
 - Claude Code and Codex ask their own services how much of your plan is used, when Globe starts and when you open the list of models or **Settings → Usage**.
 - A phone or another computer gets your threads only after you [pair it](#use-globe-from-your-phone) or approve it in Globe Connect.
 
@@ -276,6 +276,8 @@ You need a project on GitHub.com.
 3. Check the base branch and the text, then create a draft or a ready pull request.
 
 The page then shows the checks and recent feedback. **Add to chat** copies feedback into your draft. Globe shows you a comment once more before it posts it.
+
+From then on the thread's row says how it stands, such as **#7 checks failed**, also if an agent opened the pull request. In place of **Add to project**, the bar above the message has **Open #7**. If checks failed, **Ask the agent to fix it** puts their names into your message. Once it was merged, one click settles the thread.
 
 ## Closing and quitting
 

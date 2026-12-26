@@ -18,8 +18,8 @@ mod project;
 mod worktree;
 
 pub use changes::{
-    Shown, base_tip, changes, commit, diff, discard, outside, preview, push, recheck, stage,
-    unstage,
+    Shown, all_in, base_tip, changes, commit, diff, discard, outside, outside_on_branch, preview,
+    push, recheck, stage, unstage,
 };
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};

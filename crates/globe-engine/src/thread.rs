@@ -15,7 +15,10 @@ use crate::{
 };
 use checkout::Purpose;
 use globe_core::{
-    git::{Again, Checked, Kept, Stop, Workspace},
+    git::{
+        Again, Checked, Kept, Stop, Workspace,
+        github::{Checks, PullRequest, Stage},
+    },
     readable,
     runtime::{ACCOUNTS, Permissions, Runtime, Settings, Update},
     session::{
@@ -141,6 +144,11 @@ pub struct Summary<'a> {
     pub goes_on_ms: Option<u64>,
     /// How many files of its copy aren't in the project yet, as far as Globe knows.
     pub outside: usize,
+    /// The pull request of its branch, as far as Globe knows. One that was merged counts
+    /// only while it has all of the thread's work.
+    pub pull: Option<Cow<'a, PullRequest>>,
+    /// Some of the work isn't in the pull request.
+    pub beyond: bool,
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
@@ -210,9 +218,16 @@ impl Summary<'_> {
         !self.settled
     }
 
-    /// Nothing holds it up any more, and the project lacks some of its work.
+    /// Nothing holds it up any more, and the project lacks some of its work. What has a
+    /// pull request goes on there, unless its checks failed.
     pub fn to_review(&self) -> bool {
-        self.outside > 0 && self.open() && !self.at_work && !self.needs_attention
+        let there = |pull: &PullRequest| match pull.stage {
+            Stage::Merged => true,
+            Stage::Closed => false,
+            Stage::Draft | Stage::Open => !self.beyond && !matches!(pull.checks, Checks::Failed(_)),
+        };
+        let there = self.pull.as_deref().is_some_and(there);
+        self.outside > 0 && self.open() && !self.at_work && !self.needs_attention && !there
     }
 
     pub fn into_owned(self) -> Summary<'static> {
@@ -220,6 +235,7 @@ impl Summary<'_> {
             title: self.title.into_owned().into(),
             branch: self.branch.map(|branch| branch.into_owned().into()),
             note: self.note.map(|note| note.into_owned().into()),
+            pull: self.pull.map(|pull| Cow::Owned(pull.into_owned())),
             model: Cow::Owned(self.model.into_owned()),
             ..self
         }
@@ -687,6 +703,11 @@ impl Thread {
         }
     }
 
+    fn pull(&self) -> Option<&PullRequest> {
+        let pull = self.record.pull.as_ref();
+        pull.filter(|pull| pull.open() || !self.record.beyond)
+    }
+
     pub fn summary(&self) -> Summary<'_> {
         Summary {
             title: self.record.heading(),
@@ -714,6 +735,8 @@ impl Thread {
             asked_ms: self.asked_ms,
             goes_on_ms: self.record.goes_on_ms,
             outside: self.outside(),
+            pull: self.pull().map(Cow::Borrowed),
+            beyond: self.record.beyond,
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
         }
@@ -882,6 +905,7 @@ impl Thread {
 
     /// What [`Thread::settle_if_idle`] would do.
     pub fn would_settle(&self, now_ms: u64, in_use: bool) -> bool {
+        let merged = self.pull().is_some_and(|pull| pull.stage == Stage::Merged);
         self.open()
             && (self.record.bare() || self.record.idle(now_ms))
             && !self.at_work()
@@ -891,7 +915,7 @@ impl Thread {
             && !self.record.has_draft()
             && self.record.queue.is_empty()
             // Nobody would think of it again.
-            && self.outside() == 0
+            && (self.outside() == 0 || merged)
     }
 
     fn settle(&mut self) {

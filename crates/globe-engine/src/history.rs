@@ -5,7 +5,7 @@ use crate::{
     thread::{Message, Queue, opening},
 };
 use globe_core::{
-    git::{Kept, Worktree},
+    git::{Kept, Worktree, github::PullRequest},
     runtime::{Permissions, Resume},
     session::{Outcome, Picture, Session, SessionId, TurnState},
 };
@@ -278,6 +278,12 @@ pub struct Record {
     /// looked. None while nobody has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outside: Option<usize>,
+    /// What became of the thread's branch on GitHub, when somebody last asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pull: Option<PullRequest>,
+    /// The thread's copy has work that the pull request doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) beyond: bool,
     /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
@@ -343,6 +349,8 @@ impl Record {
             unread: false,
             updated_ms: 0,
             outside: None,
+            pull: None,
+            beyond: false,
             draft: String::new(),
             draft_pictures: Vec::new(),
             queue: Queue::default(),
@@ -409,6 +417,8 @@ impl Record {
         match &mut self.worktree {
             Some(tree) if tree.branch != name => {
                 tree.branch = name.to_owned();
+                // That was about the other branch.
+                self.pull = None;
                 true
             }
             _ => false,
@@ -595,6 +605,8 @@ impl Record {
             updated_ms,
             unread,
             outside,
+            pull,
+            beyond,
             draft,
             draft_pictures,
             queue,
@@ -638,6 +650,8 @@ impl Record {
             && *copied_ms == other.copied_ms
             && *goes_on_ms == other.goes_on_ms
             && *outside == other.outside
+            && *pull == other.pull
+            && *beyond == other.beyond
     }
 
     pub(crate) fn valid_id(&self) -> bool {

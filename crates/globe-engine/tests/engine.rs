@@ -6,7 +6,10 @@ mod common;
 
 use common::{RESULT, limited, offering, replay};
 use globe_core::{
-    git::Stop,
+    git::{
+        Stop,
+        github::{Checks, PullRequest, Stage},
+    },
     runtime::{ACCOUNTS, Own, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
@@ -2173,6 +2176,77 @@ fn only_what_the_button_is_beside_goes_on() {
     assert_eq!(refused, Err(Refusal::NothingQueued));
 }
 
+/// The user merged it on GitHub, and then went on in the thread.
+#[test]
+fn a_merged_pull_request_says_nothing_about_newer_work() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "Take a note");
+    replied(&thread, 1);
+    until(&thread, |t| t.outside() > 0);
+    let copy = thread.read(|t| t.working_directory());
+    git(&copy, &["add", "."]);
+    git(&copy, &["commit", "-m", "Notes"]);
+    let pull = |stage| {
+        Action::NotePull(Some(PullRequest {
+            number: 7,
+            stage,
+            checks: Checks::Passed,
+            head: {
+                let head = ["rev-parse", "HEAD"];
+                let output = Command::new("git").current_dir(&copy).args(head).output();
+                String::from_utf8(output.unwrap().stdout)
+                    .unwrap()
+                    .trim()
+                    .into()
+            },
+        }))
+    };
+    let says = |t: &Thread| {
+        let summary = t.summary();
+        let stage = summary.pull.as_ref().map(|pull| pull.stage);
+        (stage, summary.beyond, summary.to_review())
+    };
+    thread.desk(pull(Stage::Merged)).unwrap();
+    until(&thread, |t| says(t) == (Some(Stage::Merged), false, false));
+    thread.desk(Action::MarkRead).unwrap();
+    assert!(thread.read(|t| t.would_settle(u64::MAX, false)));
+
+    submit(&thread, "Another one");
+    replied(&thread, 2);
+    until(&thread, |t| says(t) == (None, true, true));
+    thread.desk(Action::MarkRead).unwrap();
+    assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
+    // An open one goes on, and says that there is more.
+    thread.desk(Action::NotePull(None)).unwrap();
+    thread.desk(pull(Stage::Open)).unwrap();
+    until(&thread, |t| says(t) == (Some(Stage::Open), true, true));
+    // On another branch, nobody knows of any.
+    git(&copy, &["switch", "-c", "elsewhere"]);
+    thread.desk(Action::LookForRepository).unwrap();
+    until(&thread, |t| says(t).0.is_none());
+}
+
+/// The branch can still have the work, and the thread can get its folder back.
+#[test]
+fn work_still_counts_after_its_folder_is_gone() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "Take a note");
+    replied(&thread, 1);
+    until(&thread, |t| t.outside() > 0);
+    let files = thread.read(|t| t.outside());
+    let copy = thread.read(|t| t.working_directory());
+    git(&copy, &["add", "."]);
+    git(&copy, &["commit", "-m", "Notes"]);
+    fs::remove_dir_all(copy).unwrap();
+    thread.desk(Action::LookForRepository).unwrap();
+    // Nobody says when the look is over.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(thread.read(|t| t.outside()), files);
+    assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
+}
+
 /// No window has to look for that.
 #[test]
 fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
@@ -2196,6 +2270,23 @@ fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
     thread.desk(Action::ToggleSettled).unwrap();
     assert!(host.engine.left_outside(&host.project(), "").is_empty());
     thread.desk(Action::ToggleSettled).unwrap();
+    // Work that came in on GitHub is no reason to keep it, although the folder lacks it.
+    let pull = |stage| PullRequest {
+        number: 7,
+        stage,
+        checks: Checks::Passed,
+        head: "abc".into(),
+    };
+    for (stage, goes) in [(Stage::Open, false), (Stage::Merged, true)] {
+        thread.desk(Action::NotePull(Some(pull(stage)))).unwrap();
+        assert_eq!(thread.read(|t| t.would_settle(u64::MAX, false)), goes);
+    }
+    drop(thread);
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let said = thread.read(|t| t.summary().pull.map(|pull| pull.into_owned()));
+    assert_eq!(said, Some(pull(Stage::Merged)));
+    thread.desk(Action::NotePull(None)).unwrap();
     thread.desk(Action::NoteOutside(0)).unwrap();
     assert!(thread.read(|t| t.would_settle(u64::MAX, false)));
 

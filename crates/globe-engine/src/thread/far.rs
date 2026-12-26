@@ -155,6 +155,7 @@ impl Action {
             | Self::StartFresh(_) => !(there && organize),
             Self::ChangePermissionsAtTheComputer(permissions) => there || permissions.only_claude(),
             Self::NoteOutside(_)
+            | Self::NotePull(_)
             | Self::CountOutside
             | Self::GoOnAt { .. }
             | Self::Stay
@@ -288,6 +289,7 @@ impl Thread {
             | Action::RemoveQueued(_)
             | Action::StartFresh(_) => return self.organize_far(action, line, wishes),
             Action::NoteOutside(_)
+            | Action::NotePull(_)
             | Action::CountOutside
             | Action::GoOnAt { .. }
             | Action::Stay

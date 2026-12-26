@@ -273,6 +273,7 @@ pub struct Shell {
     question: Option<leave::Question>,
     undo: Option<undo::Undo>,
     notify: notify::Notify,
+    pulls: pulls::Pulls,
     text_size: TextSize,
     motion: Motion,
     /// What Claude Code gets of the user's own setup, as it was last saved.
@@ -372,6 +373,7 @@ impl Shell {
             question: None,
             undo: None,
             notify: notify::Notify::new(settings.notify, settings.stay_awake),
+            pulls: pulls::Pulls::default(),
             text_size: settings.text_size,
             motion: settings.motion,
             own: settings.own,
@@ -477,6 +479,7 @@ impl Shell {
         })
         .detach();
         Self::follow_attention(window, cx);
+        Self::follow_pulls(window, cx);
         if let Some(preferences) = &this.preferences {
             let folders = startup::scratch_folders(preferences);
             cx.set_global(crate::chat::scratch::Scratch(folders));
@@ -1606,6 +1609,7 @@ mod pane;
 mod peek;
 mod phone;
 mod profile;
+mod pulls;
 mod reading;
 mod recall;
 mod settings;

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 **Agents go on when the window closes or crashes.** They now run in a process of their own, `globe host`, which Globe starts and stops for you.
 
@@ -17,6 +17,7 @@
 
 - **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
 - **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
+- **Settings that are easier to scan.** The title stays in place, and everything in Appearance fits on one page.
 - **A title bar on Linux** that covers nothing, also where the desktop draws none.
 
 Good to know:

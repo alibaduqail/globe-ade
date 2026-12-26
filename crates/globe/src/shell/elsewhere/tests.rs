@@ -18,6 +18,7 @@ use crate::{
 };
 use async_channel::Receiver;
 use computer::{ALLOW, Computer, INTERRUPT, TEXT, replay};
+use globe_connect::list::Kind;
 use globe_engine::{
     engine::{Auth, ThreadHandle},
     history::Record,
@@ -291,6 +292,36 @@ fn a_prompt_runs_there_and_the_reply_is_read_here(cx: &mut TestAppContext) {
         read(&shell, cx, |chat, _| chat.summary().title.to_string()),
         thread.read(|thread| thread.summary().title.to_string())
     );
+}
+
+/// What the system showed after a reply on another device of this kind, while
+/// another app was in front.
+fn told_by(kind: Kind, cx: &mut TestAppContext) -> usize {
+    let desk = Desk::new([("laptop", There::new(&replay(TEXT, &[(" second (", "go")])))]);
+    let (shell, cx) = desk.at(cx);
+    let one = Device {
+        kind,
+        ..device("laptop", None)
+    };
+    desk.say(&shell, cx, &joined(vec![one]));
+    until(cx, |cx| line(&shell, cx).is_none());
+    send(cx, "What is a git worktree?");
+    until(cx, |cx| busy(&shell, cx));
+    cx.deactivate_window();
+    desk.there["laptop"].computer.release("go");
+    until(cx, |cx| !busy(&shell, cx));
+    cx.run_until_parked();
+    cx.shown_system_notifications().len()
+}
+
+#[gpui::test]
+fn this_window_tells_for_a_server_which_has_no_screen(cx: &mut TestAppContext) {
+    assert_eq!(told_by(Kind::Server, cx), 1);
+}
+
+#[gpui::test]
+fn another_computer_tells_for_itself(cx: &mut TestAppContext) {
+    assert_eq!(told_by(Kind::Computer, cx), 0);
 }
 
 #[gpui::test]

@@ -113,10 +113,13 @@ impl Shell {
         let Some(news) = after.alert(before) else {
             return;
         };
-        let mut spaces = self.spaces[..self.own_spaces()].iter();
+        let mut spaces = self.spaces.iter();
         let Some(space) = spaces.find(|space| space.threads.contains(chat)) else {
             return;
         };
+        if !self.speaks_for(space, cx) {
+            return;
+        }
         let notification = SystemNotification {
             tag: id.to_owned().into(),
             title: after.title.to_string().into(),

@@ -66,6 +66,17 @@ impl Shell {
         self.spaces.partition_point(|space| !space.is_elsewhere())
     }
 
+    /// Whether this window tells what happens in the space. Another computer
+    /// tells it on its own screen, but a server has none.
+    pub(super) fn speaks_for(&self, space: &Space, cx: &App) -> bool {
+        let Some(computer) = &space.computer else {
+            return true;
+        };
+        let id = &computer.read(cx).id;
+        let mut devices = self.connect.read(cx).status().devices.iter();
+        devices.any(|device| device.id == *id && device.kind == Kind::Server)
+    }
+
     /// The space of this computer that a window opens with next time.
     pub(super) fn own_active(&self) -> usize {
         let own = self.own_spaces();

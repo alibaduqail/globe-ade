@@ -1,5 +1,5 @@
 use crate::git::{
-    Stop, Target, Workspace, changes, commit, create,
+    Area, Stop, Target, Workspace, changes, commit, create,
     project::tests::{add, run, website},
     stage,
 };
@@ -13,7 +13,8 @@ fn hook(folder: &Path, word: &str, said: &Path) {
 }
 
 fn named(target: &Target) -> Vec<String> {
-    let runs = changes(target).unwrap().runs.into_iter();
+    let runs = changes(target).unwrap().runs;
+    let runs = runs.files.union(&runs.called);
     runs.map(|path| path.display().to_string()).collect()
 }
 
@@ -256,6 +257,65 @@ fn a_copy_takes_the_hooks_of_a_project_whose_repository_is_elsewhere() {
     assert_eq!(fs::read_to_string(&said).unwrap(), "theirs\n");
 }
 
+/// The hook is the project's own, and what it starts is the agent's.
+#[test]
+fn a_file_that_a_hook_names_is_named_too() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    for file in [
+        "scripts/check.sh",
+        "scripts/other.sh",
+        "test",
+        "web/package.json",
+        "Makefile",
+        "tools/lint",
+    ] {
+        let path = target.root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let runs = || {
+        let runs = changes(&target).unwrap().runs;
+        let called = runs.called.iter().map(|path| path.display().to_string());
+        (runs.hooks, called.collect::<Vec<_>>())
+    };
+    let hooks = project.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let cases: [(&str, &[&str]); 7] = [
+        ("cargo test", &[]),
+        ("# ./scripts/check.sh", &[]),
+        ("sh ./scripts/check.sh --all", &["scripts/check.sh"]),
+        (
+            "exec \"$(git rev-parse --show-toplevel)/scripts/check.sh\"",
+            &["scripts/check.sh"],
+        ),
+        ("npm test", &["web/package.json"]),
+        ("./test && tools/lint", &["test", "tools/lint"]),
+        ("(make lint)", &["Makefile"]),
+    ];
+    let own = hooks.join("pre-commit");
+    for (line, called) in cases {
+        let _ = fs::remove_file(&own);
+        globe_testing::script(&own, &format!("#!/bin/sh\n{line}\n"));
+        let (names, found) = runs();
+        assert!(names.iter().eq(["pre-commit"]), "{names:?}");
+        assert_eq!(found, called, "{line}");
+    }
+    // Git passes over one that isn't a program.
+    fs::remove_file(&own).unwrap();
+    fs::write(&own, "npm test\n").unwrap();
+    assert_eq!(runs(), Default::default());
+    // Husky's are ordinary files, and Git starts them through its own.
+    fs::create_dir_all(project.join(".husky/_")).unwrap();
+    globe_testing::script(&project.join(".husky/_/commit-msg"), "#!/bin/sh\n");
+    globe_testing::script(&project.join(".husky/_/pre-commit"), "#!/bin/sh\n");
+    fs::write(project.join(".husky/pre-commit"), "npm test\n").unwrap();
+    run(&project, &["config", "core.hooksPath", ".husky/_"]);
+    let (names, called) = runs();
+    assert!(names.iter().eq(["pre-commit"]), "{names:?}");
+    assert_eq!(called, ["web/package.json"]);
+}
+
 /// Another thread can write there while the user reads.
 #[test]
 fn a_commit_refuses_a_hook_that_nobody_was_shown() {
@@ -287,4 +347,19 @@ fn a_commit_refuses_a_hook_that_nobody_was_shown() {
     fs::remove_file(target.root.join("lefthook.yml")).unwrap();
     commit(&copy, "Page", &shown, &Stop::default()).unwrap();
     assert!(!fs::read_to_string(&said).unwrap().contains("copy"));
+
+    // The hook starts a script, and there it takes the one of the copy.
+    fs::write(target.root.join("index.html"), "newest").unwrap();
+    let mut open = changes(&copy).unwrap().files;
+    open.retain(|file| file.area == Area::Working);
+    stage(&copy, &open).unwrap();
+    fs::remove_file(project.join(".hooks/pre-commit")).unwrap();
+    let hook = "#!/bin/sh\nsh scripts/check.sh\n";
+    globe_testing::script(&project.join(".hooks/pre-commit"), hook);
+    let shown = changes(&copy).unwrap();
+    fs::create_dir_all(target.root.join("scripts")).unwrap();
+    fs::write(target.root.join("scripts/check.sh"), "exit 0\n").unwrap();
+    let why = commit(&copy, "Page", &shown, &Stop::default()).unwrap_err();
+    assert!(why.contains("runs by itself"), "{why}");
+    commit(&copy, "Page", &changes(&copy).unwrap(), &Stop::default()).unwrap();
 }

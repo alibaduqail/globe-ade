@@ -4,7 +4,8 @@
 //! among its files. An agent may edit files where it may not run commands, so its edit
 //! must not turn into a program that starts without a word. Somebody who may run
 //! commands can also change the settings of the repository, and this has no answer to
-//! that. Nor does it follow what a hook starts, such as the tests of the project.
+//! that. It reads which files a hook names, and follows them no further: a hook that
+//! starts the tests of the project runs what the agent wrote there.
 use super::{
     Change,
     command::{HOOKS, git, text},
@@ -13,7 +14,8 @@ use super::{
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fs,
+    fs::{self, File},
+    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -44,6 +46,41 @@ const STARTED: [&str; 11] = [
     "reference-transaction",
 ];
 
+/// Programs that take from a file what a word such as `test` starts.
+const RUNNERS: [(&str, &str); 9] = [
+    ("npm", "package.json"),
+    ("npx", "package.json"),
+    ("pnpm", "package.json"),
+    ("yarn", "package.json"),
+    ("bun", "package.json"),
+    ("bunx", "package.json"),
+    ("make", "makefile"),
+    ("just", "justfile"),
+    ("task", "taskfile.yml"),
+];
+
+/// No hook that somebody wrote by hand is longer.
+const LONGEST: u64 = 256 * 1024;
+
+/// What Git can start in a project, and with what.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Started {
+    /// Files that are a hook, or part of the way to one, once the project has them.
+    pub files: BTreeSet<PathBuf>,
+    /// Files that a hook of the project reads or starts in the folder that Git works in.
+    /// That is so in a thread's copy too, where everything else comes from the project.
+    pub called: BTreeSet<PathBuf>,
+    /// The hooks that the project has, such as `pre-commit`.
+    pub hooks: BTreeSet<String>,
+}
+
+impl Started {
+    /// Whether everything here was in what somebody was shown.
+    pub(super) fn known(&self, shown: &Self) -> bool {
+        self.files.is_subset(&shown.files) && self.called.is_subset(&shown.called)
+    }
+}
+
 /// Paths are in the repository, and in small letters, because a disk can take
 /// `.Husky` for `.husky`.
 #[derive(Debug, Default)]
@@ -55,6 +92,10 @@ pub(super) struct Hooks {
     ways: BTreeSet<PathBuf>,
     /// There is a hook, so it can be the one of a tool.
     any: bool,
+    /// Those that Git starts.
+    names: BTreeSet<String>,
+    /// Every word in them, in small letters.
+    words: BTreeSet<String>,
 }
 
 impl Hooks {
@@ -80,9 +121,51 @@ impl Hooks {
         for file in settings(root) {
             follow(&file);
         }
+        // Husky makes one of each kind, and each does nothing without the one beside it.
+        let written = named.parent().filter(|_| made).unwrap_or(&named);
+        for name in STARTED {
+            let hook = written.join(name);
+            if made || can_run(&hook) {
+                hooks.read(name, &hook);
+            }
+        }
         hooks.folders = [ends, beside].into_iter().flatten().collect();
         hooks.any = any;
         Ok(hooks)
+    }
+
+    fn read(&mut self, name: &str, hook: &Path) {
+        // Opening a pipe would wait for somebody to write.
+        if !hook.is_file() {
+            return;
+        }
+        let mut text = Vec::new();
+        let file = File::open(hook).map(|file| file.take(LONGEST));
+        // One that can't be read has a name, at least.
+        let _ = file.and_then(|mut file| file.read_to_end(&mut text));
+        self.names.insert(name.to_owned());
+        let text = String::from_utf8_lossy(&text).to_lowercase();
+        let lines = text.lines().filter(|line| !line.trim().starts_with('#'));
+        let ends = |c: char| c.is_whitespace() || "\"'`;|&()<>{}=$,".contains(c);
+        let words = lines.flat_map(|line| line.split(ends));
+        let words = words.filter(|word| !word.is_empty());
+        self.words.extend(words.map(str::to_owned));
+    }
+
+    /// Whether a hook names this file, or a program that reads it.
+    fn call(&self, path: &Path) -> bool {
+        let path = small(path);
+        let name = path.file_name().unwrap_or_default();
+        let path = path.to_string_lossy();
+        // `test` is a word of `npm test` too, and `./test` is a file.
+        let clear = path.contains(['/', '.']);
+        let named = self.words.iter().any(|word| {
+            let rest = word.strip_suffix(&*path);
+            rest.is_some_and(|before| before.ends_with('/') || clear && before.is_empty())
+        });
+        let runner =
+            |(program, file): &(&str, &str)| name == *file && self.words.contains(*program);
+        named || RUNNERS.iter().any(runner) || self.any && of_a_tool(Path::new(&*path))
     }
 
     fn start(&self, path: &Path) -> bool {
@@ -94,22 +177,40 @@ impl Hooks {
             true => STARTED.iter().any(|hook| path == Path::new(hook)),
             false => path.starts_with(folder),
         };
-        !prose && self.folders.iter().any(within)
-            || self.ways.contains(path)
-            || self.any && of_a_tool(path)
+        !prose && self.folders.iter().any(within) || self.ways.contains(path)
     }
 
-    /// Those of these files that Git runs by itself once the project has them.
-    pub fn among<'a>(&self, files: impl IntoIterator<Item = &'a Change>) -> BTreeSet<PathBuf> {
-        let new = files.into_iter().filter(|file| file.kind != 'D');
-        let paths = new.map(|file| &file.path);
-        paths.filter(|path| self.start(path)).cloned().collect()
+    /// Those of these files that Git runs by itself, now or once the project has them.
+    pub fn among<'a>(self, files: impl IntoIterator<Item = &'a Change>) -> Started {
+        let mut started = Started::default();
+        for file in files.into_iter().filter(|file| file.kind != 'D') {
+            let path = &file.path;
+            if self.start(path) {
+                started.files.insert(path.clone());
+            }
+            if self.call(path) {
+                started.called.insert(path.clone());
+            }
+        }
+        started.hooks = self.names;
+        started
     }
 }
 
-/// Whether a tool reads this file in the folder that Git works in. That is so in a
-/// thread's copy too, where everything else comes from the project.
-pub fn of_a_tool(path: &Path) -> bool {
+#[cfg(unix)]
+fn can_run(hook: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    // Git passes over the others.
+    fs::metadata(hook).is_ok_and(|hook| hook.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn can_run(hook: &Path) -> bool {
+    hook.is_file()
+}
+
+/// Whether one of the tools reads this file in the folder that Git works in.
+fn of_a_tool(path: &Path) -> bool {
     let path = small(path);
     if path.starts_with(".lefthook") {
         return true;

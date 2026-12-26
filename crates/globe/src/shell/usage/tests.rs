@@ -418,6 +418,10 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
             .map(|chat| chat.read_with(cx, |chat, _| chat.summary().goes_on_ms.is_some()))
     };
     assert_eq!(waits(cx), [true, false, true]);
+    let asks = |cx: &VisualTestContext| {
+        [&first, &other, &second].map(|chat| chat.read_with(cx, |chat, _| chat.asks_later()))
+    };
+    assert_eq!(asks(cx), [true, false, true], "nobody is there to answer");
     // One look before going to bed, with a way to take all of it back. Nobody is asked
     // again after that.
     assert!(cx.debug_bounds("later-note").is_some());
@@ -464,6 +468,10 @@ fn a_thread_that_a_limit_stopped_offers_to_go_on_when_it_starts_again(cx: &mut T
     let says = line(cx);
     let days = ["Continues on January 1", "Continues on December 31"];
     assert!(days.contains(&&*says), "{says}");
+    assert!(
+        cx.debug_bounds("queue-resume").is_none(),
+        "it would only meet the limit again"
+    );
     click(cx, "queue-stay");
     cx.run_until_parked();
     assert_eq!(line(cx), "1 paused · You've hit your weekly limit");
@@ -479,9 +487,13 @@ fn a_thread_that_a_limit_stopped_offers_to_go_on_when_it_starts_again(cx: &mut T
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(cx.debug_bounds("queue-stay").is_none(), "it would not go");
-    click(cx, "queue-adopt");
+    let there = cx.debug_bounds("queue-adopt").unwrap().center();
+    cx.simulate_click(there, Default::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("queue-adopt").is_none());
+    // A second click sends nothing.
+    cx.simulate_click(there, Default::default());
+    cx.run_until_parked();
     let says = line(cx);
     assert!(days.contains(&&*says), "{says}");
     click(cx, "queue-stay");

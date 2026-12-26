@@ -11,7 +11,7 @@ use globe_core::{
         github::{Checks, PullRequest, Stage},
     },
     runtime::{ACCOUNTS, Own, Permissions, Update},
-    session::{BlockState, Item, ItemContent, RequestId, TurnState},
+    session::{self, BlockState, Event, Item, ItemContent, Outcome, RequestId, TurnState},
 };
 use globe_engine::{
     accounts::Provider,
@@ -1404,8 +1404,10 @@ fn a_deleted_folder_comes_back_with_the_newest_files_that_were_kept_or_none() {
         submit(&thread, prompt);
         replied(&thread, i + 1);
     }
+    // Also what the last reply did.
+    until(&thread, Thread::kept_last_reply);
     let root = again(&thread);
-    assert_eq!(runs(&thread), 1);
+    assert_eq!(runs(&thread), 2);
 
     // A new thread from there has them too, before it has sent anything.
     let new = go_back(&host, &thread, 1);
@@ -1982,6 +1984,75 @@ fn a_time_that_was_given_up_does_not_come_back_with_other_messages() {
         assert_eq!(thread.read(|t| t.goes_on_ms()), None, "{give_up:?}");
         host.engine.shutdown();
     }
+}
+
+/// They changed their mind, and think of one more thing.
+#[test]
+fn a_message_waits_as_long_as_the_limit_does_whatever_else_was_decided() {
+    let auto = || Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    for decided in [Action::Stay, auto()] {
+        let host = Host::new(&limited());
+        let thread = stopped(&host, Duration::from_secs(60));
+        thread.desk(decided).unwrap();
+        submit(&thread, "And one more thing");
+        let all = ["What is a git worktree?", "And one more thing"].map(str::to_owned);
+        assert_eq!(waiting(&thread), (all.to_vec(), false));
+        assert_eq!(thread.record().session.turns().len(), 1);
+        host.engine.shutdown();
+    }
+}
+
+/// Such as after a restart, when nobody knows of the limit any more.
+#[test]
+fn a_second_message_that_a_limit_stopped_waits_behind_the_first() {
+    let mut host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_millis(100));
+    let id = thread.id().to_owned();
+    drop(thread);
+    host.engine.shutdown();
+    std::thread::sleep(Duration::from_millis(150));
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    thread.opened().recv_blocking().unwrap_err();
+    assert!(thread.read(Thread::tries_again));
+    let sent = host.received();
+    thread.desk_with(|t| {
+        // The same limit stops the next one too.
+        let events = [
+            Event::Sent(session::Command::Prompt("And then?".into())),
+            Event::TurnFinished {
+                outcome: Outcome::Failed { errors: Vec::new() },
+            },
+        ];
+        t.receive(&Catalog::loading(), events.into_iter().map(Update::Event));
+    });
+    assert_eq!(host.received(), sent);
+    assert!(!thread.read(Thread::tries_again), "that one is new");
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(60));
+    thread.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
+    let both = ["What is a git worktree?", "And then?"].map(str::to_owned);
+    assert_eq!(waiting(&thread), (both.to_vec(), true));
+    assert!(thread.read(Thread::tries_again));
+}
+
+/// The prompt was written for an agent without the user's own skills. Nobody touches the
+/// thread itself.
+#[test]
+fn another_setup_takes_the_time_at_once_and_a_no_stays_a_no() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(60));
+    let choose = |own: Own| {
+        let mut catalog = host.engine.models();
+        catalog.set_own(own);
+        host.engine.set_models(catalog);
+        thread.read(|t| t.goes_on_ms().is_some())
+    };
+    assert!(!choose(Own::Skills));
+    assert!(choose(Own::Nothing));
+    // Also for a time that a change had taken away already.
+    assert!(!choose(Own::Skills));
+    thread.desk(Action::Stay).unwrap();
+    assert!(!choose(Own::Nothing));
 }
 
 /// Such as from the button in the sidebar for all of them.

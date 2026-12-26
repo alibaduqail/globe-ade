@@ -194,6 +194,7 @@ impl Chat {
     }
 
     pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
+        self.filled = None;
         self.track_reply(cx);
         self.keep_draft(cx);
         cx.notify();

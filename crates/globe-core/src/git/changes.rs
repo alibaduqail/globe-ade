@@ -1,7 +1,7 @@
 use super::{
     Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
     command::{error, git, lines, run, run_hooked, succeeded, tail, text},
-    hooks::{self, Hooks},
+    hooks::{self, Hooks, Started},
     validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
@@ -519,7 +519,7 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
         newer,
         has_origin: has_origin(root)?,
         markers,
-        runs: BTreeSet::new(),
+        runs: Started::default(),
     };
     changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
     Ok(changes)
@@ -1095,8 +1095,10 @@ pub fn commit(
     let mut starts = Hooks::of(project)?.among(&now.files);
     // Nothing else of a copy's own runs there.
     let copy = matches!(place, Workspace::Worktree(_));
-    starts.retain(|path| !copy || hooks::of_a_tool(path));
-    if !starts.is_subset(&reviewed.runs) {
+    if copy {
+        starts.files.clear();
+    }
+    if !starts.known(&reviewed.runs) {
         return Err(
             "A file that Git runs by itself changed after it was shown. Review it, then commit."
                 .into(),

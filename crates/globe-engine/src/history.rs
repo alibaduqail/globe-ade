@@ -150,6 +150,9 @@ pub struct Source {
     /// Why there is no `kept`, if Globe tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<String>,
+    /// How the copy was once the reply had ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Kept>,
 }
 
 /// The session of another thread that a new one goes on from. The first turn of its

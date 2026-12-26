@@ -441,13 +441,54 @@ impl Thread {
         self.gone.is_some() && self.gone == self.error && !self.busy()
     }
 
-    /// How the copy was before the last prompt, or as the thread began if it has sent
-    /// none. Nothing if that isn't known, because anything older lacks what was done
-    /// since.
+    /// Writes down how the copy is after a reply, in case somebody deletes it. The next
+    /// prompt does that too, but nobody knows when that comes.
+    pub(super) fn keep_after(&mut self) {
+        let turn = self.record.session.turns().len().checked_sub(1);
+        let stores = self.archive.as_ref().map(Archive::kept_folder);
+        if let Some(((target, stores), turn)) = self.target().zip(stores).zip(turn)
+            && !self.keeps_slowly()
+        {
+            let stop = Stop::default();
+            self.keeping = Some(stop.clone());
+            self.effects.push(Effect::Keep(target, stores, turn, stop));
+        }
+    }
+
+    /// The result of an [`Effect::Keep`]. It counts only until something else has begun
+    /// there.
+    pub(crate) fn kept_after(&mut self, turn: usize, kept: Result<Kept, String>) {
+        self.keeping = None;
+        let last = turn + 1 == self.record.session.turns().len() && !self.replying();
+        if let Ok(kept) = kept
+            && last
+            && let Some(source) = self.record.sources.get_mut(&turn)
+        {
+            source.after = Some(kept);
+            self.save();
+            self.changed();
+        }
+    }
+
+    /// What took too long once would hold up every prompt.
+    fn keeps_slowly(&self) -> bool {
+        let last = self.record.sources.values().next_back();
+        last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW))
+    }
+
+    /// Whether [`Self::last_kept`] has the last reply too.
+    pub fn kept_last_reply(&self) -> bool {
+        let last = self.record.sources.values().next_back();
+        last.is_some_and(|last| last.after.is_some())
+    }
+
+    /// How the copy was after the last reply, or before the last prompt, or as the thread
+    /// began if it has sent none. Nothing if that isn't known, because anything older lacks
+    /// what was done since.
     pub fn last_kept(&self) -> Option<Kept> {
         let own = self.record.parent().map_or(0, |parent| parent.turn);
         match self.record.sources.range(own..).next_back() {
-            Some((_, last)) => last.kept.clone(),
+            Some((_, last)) => last.after.as_ref().or(last.kept.as_ref()).cloned(),
             None => self.record.began_with.clone(),
         }
     }
@@ -542,9 +583,11 @@ impl Thread {
         let prompt = matches!(purpose, Purpose::Prompt(_)) && !self.replying();
         let stop = Stop::default();
         let stores = self.archive.as_ref().map(Archive::kept_folder);
-        // What took too long once would hold up every prompt.
-        let last = self.record.sources.values().next_back();
-        let slow = last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW));
+        let slow = self.keeps_slowly();
+        // Two at once would write to the same store, and this one is newer.
+        if let Some(older) = self.keeping.take() {
+            older.now();
+        }
         let keep = stores.filter(|_| prompt && !slow);
         let keep = keep.map(|stores| (stores, stop.clone()));
         self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));

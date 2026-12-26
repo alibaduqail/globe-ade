@@ -7,11 +7,14 @@ use crate::{
     ui::{self, Shade},
 };
 use globe_core::{
-    git::{Area, Change, Changes, Lines},
+    git::{Area, Change, Changes, Lines, Started},
     readable,
 };
 use gpui::{prelude::*, *};
-use std::{collections::BTreeMap, path::Path, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 const ROW: f32 = 20.;
 
@@ -34,8 +37,10 @@ pub(super) struct GoingIn {
     /// Without those that are only in an earlier commit.
     pub count: usize,
     warnings: Vec<String>,
-    /// The files that Git runs as programs.
-    runs: Option<String>,
+    /// What there is to say about files that Git runs as programs.
+    runs: Vec<String>,
+    /// The project's own hooks, which start with this.
+    hooks: Option<String>,
     /// Commits of others that come along.
     newer: usize,
 }
@@ -73,26 +78,88 @@ pub(crate) enum Starts {
 }
 
 /// What to say before that happens.
-pub(crate) fn starts<'a>(
-    files: impl IntoIterator<Item = &'a PathBuf>,
-    place: Starts,
-) -> Option<String> {
-    let files: Vec<_> = files.into_iter().collect();
-    let (it, is) = match files.len() {
+pub(crate) fn starts(runs: &Started, place: Starts) -> Vec<String> {
+    let hooks = match place {
+        Starts::Copy => None,
+        Starts::There | Starts::Here => a_hook(&runs.files, place),
+    };
+    let called = runs.called.iter();
+    let called = called.filter(|file| hooks.is_none() || !runs.files.contains(*file));
+    let called = called_by_a_hook(called, place);
+    hooks.into_iter().chain(called).collect()
+}
+
+fn it(files: usize) -> &'static str {
+    if files == 1 { "it" } else { "them" }
+}
+
+fn a_hook(files: &BTreeSet<PathBuf>, place: Starts) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let (named, it) = (names(files.iter()), it(files.len()));
+    if let Starts::Here = place {
+        return Some(format!(
+            "Git runs files like {named} by itself in this project, also with this commit, and what is in {it} isn’t committed yet. Read {it} first."
+        ));
+    }
+    // These are among the first things that Git starts with the new files.
+    let now = [
+        "post-merge",
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ];
+    let now = files.iter().any(|file| {
+        let name = file.file_stem().unwrap_or_default();
+        now.iter().any(|hook| name == *hook)
+    });
+    let is = if files.len() == 1 {
+        "it is"
+    } else {
+        "they are"
+    };
+    let when = match now {
+        true => format!("At least one of them runs as soon as you add {it}"),
+        false => format!("Once {is} in your project, that happens on your computer"),
+    };
+    Some(format!(
+        "Git runs files like {named} by itself in this project, and this thread wrote {it}. {when}, so read {it} first."
+    ))
+}
+
+fn called_by_a_hook<'a>(files: impl Iterator<Item = &'a PathBuf>, place: Starts) -> Option<String> {
+    let files: Vec<_> = files.collect();
+    let (says, it) = match files.len() {
         0 => return None,
-        1 => ("it", "it is"),
-        _ => ("them", "they are"),
+        1 => ("says", "it"),
+        _ => ("say", "them"),
     };
     let named = names(files.into_iter());
     Some(match place {
-        Starts::There => format!(
-            "Git runs files like {named} by itself in this project, and this thread wrote {it}. Once {is} in your project, that happens on your computer, so read {it} first."
-        ),
         Starts::Here => format!(
-            "Git runs files like {named} by itself in this project, also with this commit, and what is in {it} isn’t committed yet. Read {it} first."
+            "The hooks of this project do what {named} {says}, also with this commit, and what is in {it} isn’t committed yet. Read {it} first."
         ),
-        Starts::Copy => format!(
-            "The hooks of this project do what {named} says, and this thread wrote {it}. That happens on your computer, so read {it} first."
+        Starts::There | Starts::Copy => format!(
+            "The hooks of this project do what {named} {says}, and this thread wrote {it}. That happens on your computer, so read {it} first."
+        ),
+    })
+}
+
+/// The project's own hooks work on what the thread did, such as its tests.
+fn own_hooks(runs: &Started) -> Option<String> {
+    let hooks: Vec<_> = runs.hooks.iter().map(String::as_str).collect();
+    // Adding doesn't push.
+    let hooks: Vec<_> = hooks
+        .into_iter()
+        .filter(|hook| *hook != "pre-push")
+        .collect();
+    let (last, others) = hooks.split_last()?;
+    Some(match others {
+        [] => format!("Adding this can start your project’s {last} hook."),
+        _ => format!(
+            "Adding this can start your project’s hooks: {} and {last}.",
+            others.join(", ")
         ),
     })
 }
@@ -136,11 +203,16 @@ impl GoingIn {
             // The name that the project knows.
             let from = changes.iter().rev().find_map(|change| change.from.clone());
             let from = from.filter(|_| !new);
+            let lines = changes.iter().map(|change| change.lines);
+            let edited =
+                changes.len() > 1 || lines.flatten().any(|lines| lines.added + lines.removed > 0);
             rows.push(Listed {
                 path: path.to_owned(),
                 what: match () {
                     () if gone => "Deleted",
                     () if new => "New",
+                    // A new name must not hide new contents.
+                    () if from.is_some() && edited => "Moved and edited",
                     () if from.is_some() => "Moved",
                     () => "Edited",
                 },
@@ -191,13 +263,14 @@ impl GoingIn {
             count,
             warnings,
             runs: starts(&work.runs, Starts::There),
+            hooks: own_hooks(&work.runs),
             newer: work.newer,
         }
     }
 
     /// Whether a key pressed out of habit must not be enough.
     pub fn warns(&self) -> bool {
-        !self.warnings.is_empty() || self.runs.is_some()
+        !self.warnings.is_empty() || !self.runs.is_empty()
     }
 
     /// The words under the list, each with its colour.
@@ -206,8 +279,10 @@ impl GoingIn {
         let mut notes: Vec<_> = warnings
             .map(|text| ("bring-secrets", text, ui::WARNING))
             .collect();
-        let runs = self.runs.clone();
+        let runs = self.runs.iter().cloned();
         notes.extend(runs.map(|text| ("bring-runs", text, ui::WARNING)));
+        let hooks = self.hooks.clone();
+        notes.extend(hooks.map(|text| ("bring-hooks", text, ui::MUTED)));
         let newer = match self.newer {
             0 => return notes,
             1 => {
@@ -380,6 +455,33 @@ mod tests {
         assert_eq!(secrets_in_commits(&work), None);
     }
 
+    /// The hook is the user's, and what it starts isn't.
+    #[test]
+    fn a_hook_of_the_project_is_said_and_what_it_starts_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread = thread(temp.path());
+        fs::write(thread.root.join("page"), "more\n").unwrap();
+        let said = || {
+            let work = git::changes(&thread).unwrap();
+            let going_in = GoingIn::of(&work);
+            let notes = going_in.notes().into_iter().map(|note| note.1);
+            (going_in.warns(), notes.collect::<Vec<_>>())
+        };
+        assert_eq!(said(), (false, vec![]));
+        let hooks = thread.project.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        for hook in ["pre-commit", "post-merge", "pre-push"] {
+            globe_testing::script(&hooks.join(hook), "#!/bin/sh\nnpm test\n");
+        }
+        let hooks = "Adding this can start your project’s hooks: post-merge and pre-commit.";
+        assert_eq!(said(), (false, vec![hooks.into()]));
+        fs::write(thread.root.join("package.json"), "{}\n").unwrap();
+        let (warns, notes) = said();
+        assert!(warns);
+        assert!(notes[0].contains("do what package.json says"), "{notes:?}");
+        assert_eq!(notes[1], hooks);
+    }
+
     /// The project knows none of the names in between.
     #[test]
     fn a_file_that_moved_twice_is_listed_under_its_last_name() {
@@ -398,7 +500,7 @@ mod tests {
         assert_eq!(
             rows(&work),
             [
-                ("third".into(), "Moved", None),
+                ("third".into(), "Moved and edited", None),
                 ("final".into(), "New", None),
                 ("second".into(), "New", Some((1, 0))),
             ]

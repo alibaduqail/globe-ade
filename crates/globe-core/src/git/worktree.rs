@@ -292,9 +292,15 @@ fn make(
                     "The name {branch_name} clashes with a branch you have. Choose another name."
                 )
             } else if why.contains("Permission denied") || why.contains("Read-only file system") {
+                // Git names what it couldn't write. The copies are in Globe's own folder.
+                let copies = why.contains(&*parent.to_string_lossy());
+                let (what, folder) = match copies {
+                    true => ("make a copy in", parent),
+                    false => ("add a branch to", checkout.common.as_path()),
+                };
                 format!(
-                    "Globe can’t add a branch to {}. Allow changes to that folder, then try again.",
-                    checkout.common.display()
+                    "Globe can’t {what} {}. Allow changes to that folder, then try again.",
+                    folder.display()
                 )
             } else {
                 why

@@ -209,7 +209,7 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
-        } else if step.is_none() && self.record.goes_on_ms.is_some() && !self.replying() {
+        } else if step.is_none() && self.waits_for_a_limit() && !self.replying() {
             // It goes out with the others. Sent now, it would only meet the same limit.
             None
         } else if !self.record.session.turn_open()
@@ -280,6 +280,7 @@ impl Thread {
             let old = &mut self.record.queue.messages[place].prompt;
             prompt.id = old.id.take();
             prompt.again = old.again;
+            prompt.repeats = old.repeats;
             prompt.leaving = old.leaving;
             *old = prompt;
         }
@@ -341,7 +342,26 @@ impl Thread {
     /// Whether the last prompt got no whole answer and waits in the queue again, maybe
     /// in other words.
     pub fn tries_again(&self) -> bool {
-        self.record.queue.messages.iter().any(|m| m.prompt.again)
+        let last = self.last_turn();
+        // Somebody can have sent another one since, and met the same limit.
+        let repeats = |turn: Option<u32>| last.is_none() || turn.is_none() || turn == last;
+        let mut waiting = self.record.queue.messages.iter();
+        waiting.any(|m| m.prompt.again && repeats(m.prompt.repeats))
+    }
+
+    /// Nothing while the transcript is only on disk.
+    fn last_turn(&self) -> Option<u32> {
+        let turns = self.record.session.turns().len();
+        let last = turns.checked_sub(1).filter(|_| self.record.opened())?;
+        u32::try_from(last).ok()
+    }
+
+    /// The limit that the user told this thread to wait for hasn't started again yet, also
+    /// if they changed their mind about going on by itself.
+    fn waits_for_a_limit(&self) -> bool {
+        let ahead = |at: u64| at > millis(SystemTime::now());
+        let still = self.record.goes_on_ms.is_some() || self.limited_until.is_some_and(ahead);
+        still && !self.record.queue.is_empty()
     }
 
     /// The last prompt, if its reply failed, was stopped or was cut off.
@@ -381,19 +401,40 @@ impl Thread {
         if let Some(last) = last {
             let mut last = Submission::new(self, catalog, last);
             last.again = true;
+            last.repeats = self.last_turn();
             let last = self.record.queue.number(last);
-            self.record.queue.messages.push_front(last);
+            // An older one that never got its answer comes first.
+            let messages = &mut self.record.queue.messages;
+            let older = messages.iter().rposition(|m| m.prompt.again);
+            messages.insert(older.map_or(0, |older| older + 1), last);
         }
         if self.record.queue.is_empty() {
             return Err(Refusal::NothingQueued);
         }
         self.record.queue.paused = true;
         self.taken_time = None;
+        self.limited_until = Some(at_ms);
         self.record.goes_on_ms = Some(at_ms);
         self.effects.push(Effect::Wait(at_ms));
         self.save();
         self.changed();
         Ok(())
+    }
+
+    /// The user said no. A time that a change took away doesn't come back either.
+    pub(super) fn stay_for_good(&mut self) {
+        self.taken_time = None;
+        self.stay();
+    }
+
+    /// Whether it goes on by itself, or would once a change is undone.
+    pub fn may_go_on(&self) -> bool {
+        self.record.goes_on_ms.is_some() || self.taken_time.is_some()
+    }
+
+    /// The time that a change of the selection took away.
+    pub fn taken_time(&self) -> Option<u64> {
+        self.taken_time.filter(|_| self.record.goes_on_ms.is_none())
     }
 
     /// The queue waits for the user again.
@@ -406,7 +447,7 @@ impl Thread {
 
     /// While something else is selected than what was, the queued prompts wouldn't go out,
     /// so the time is gone until the selection is as it was.
-    pub(super) fn stay_if_changed(&mut self, catalog: &Catalog) {
+    pub(crate) fn stay_if_changed(&mut self, catalog: &Catalog) {
         let matches = self.all_match(catalog);
         if self.record.goes_on_ms.is_some() && !matches {
             self.taken_time = self.record.goes_on_ms;
@@ -562,9 +603,9 @@ impl Thread {
     }
 
     /// The window that was rewriting a message is gone. Its old words must not go
-    /// out by themselves.
+    /// out by themselves, unless the user agreed to a time for that.
     pub(super) fn release_queued(&mut self) {
-        if self.record.queue.held.take().is_some() {
+        if self.record.queue.held.take().is_some() && self.record.goes_on_ms.is_none() {
             self.pause_queue();
         }
     }
@@ -588,6 +629,7 @@ impl Thread {
         let old = &mut self.record.queue.messages[place].prompt;
         prompt.id = old.id.take();
         prompt.again = old.again;
+        prompt.repeats = old.repeats;
         *old = prompt;
         self.save();
         Ok(())

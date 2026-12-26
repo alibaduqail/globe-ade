@@ -63,7 +63,13 @@ impl Chat {
 
     /// The way on from a worktree that somebody deleted.
     pub(in crate::chat) fn recreate_button(&self, cx: &mut Context<Self>) -> Div {
-        let kept = self.thread.read(|thread| thread.last_kept().is_some());
+        let kept = self.thread.read(|thread| {
+            let then = match thread.kept_last_reply() {
+                true => "after the last reply",
+                false => "before your last message, without what that reply changed",
+            };
+            thread.last_kept().map(|_| then)
+        });
         div()
             .flex()
             .items_center()
@@ -76,12 +82,14 @@ impl Chat {
                         cx.notify();
                     })),
             )
-            .children(kept.then(|| {
+            .children(kept.map(|then| {
                 div()
                     .min_w_0()
                     .text_size(ui::pt(13.))
                     .text_color(ui::MUTED)
-                    .child("Globe kept the files as they were before your last message. It puts them back, unless the branch has moved on since.")
+                    .child(format!(
+                        "Globe kept the files as they were {then}. It puts them back, unless the branch has moved on since."
+                    ))
             }))
     }
 

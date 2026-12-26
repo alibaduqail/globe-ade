@@ -89,6 +89,7 @@ impl Owner {
                     | Effect::Limits(..) => {}
                     Effect::Check(..)
                     | Effect::Create(_)
+                    | Effect::Keep(..)
                     | Effect::Wait(_)
                     | Effect::Look(_)
                     | Effect::Count(_)

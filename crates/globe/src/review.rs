@@ -360,7 +360,8 @@ impl Job {
             Self::Merge(changes) => (
                 "Merge",
                 format!(
-                    "{}Merge {} at {} into {} in the original checkout?",
+                    "{}{}Merge {} at {} into {} in the original checkout?",
+                    secrets(changes),
                     marked(changes, Area::Committed),
                     changes.branch.as_deref()?,
                     &changes.head[..8],
@@ -372,7 +373,8 @@ impl Job {
                 (
                     "Push",
                     format!(
-                        "{}Push {branch} at {} to origin/{branch}?",
+                        "{}{}Push {branch} at {} to origin/{branch}?",
+                        secrets(changes),
                         marked(changes, Area::Committed),
                         &changes.head[..8]
                     ),
@@ -381,6 +383,12 @@ impl Job {
             _ => return None,
         })
     }
+}
+
+/// What to say about passwords before the commits leave the thread's copy.
+fn secrets(changes: &Changes) -> String {
+    let said = crate::chat::secrets_in_commits(changes);
+    said.map(|said| format!("{said} ")).unwrap_or_default()
 }
 
 impl Review {

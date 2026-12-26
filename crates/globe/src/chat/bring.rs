@@ -1,14 +1,14 @@
 //! What a chat says about the folders around it: what a new thread's copy will
 //! lack, and what a thread did that the project doesn't have yet, with one way to
 //! bring that in. Git answers in the background, never while drawing.
-use super::Chat;
+use super::{Chat, going_in::GoingIn};
 use crate::{
     open,
     press::Serial,
     ui::{self, button},
 };
 use globe_core::{
-    git::{self, Area, Changes, Standing, Stop},
+    git::{self, Area, Change, Changes, Standing, Stop},
     instructions,
 };
 use globe_engine::thread::Thread;
@@ -44,18 +44,25 @@ enum Step {
 
 struct Question {
     work: Arc<Changes>,
+    going_in: GoingIn,
     message: Entity<InputState>,
     /// Why it can't be done now.
     refused: Option<String>,
 }
 
 /// The files that the project doesn't have as they are here.
+pub(super) fn missing(work: &Changes) -> impl Iterator<Item = &Change> {
+    let files = work.files.iter();
+    files.filter(|file| file.area != Area::Committed || !work.merged)
+}
+
 fn files(work: &Changes) -> BTreeSet<&PathBuf> {
-    let missing = work
-        .files
-        .iter()
-        .filter(|file| file.area != Area::Committed || !work.merged);
-    missing.map(|file| &file.path).collect()
+    missing(work).map(|file| &file.path).collect()
+}
+
+/// Whether the project and the thread changed the same lines, as Git's merge says.
+fn conflicts(why: &str) -> bool {
+    why.contains(" and this thread conflict in ")
 }
 
 fn count(files: usize) -> String {
@@ -65,7 +72,7 @@ fn count(files: usize) -> String {
     }
 }
 
-fn names<'a>(files: impl ExactSizeIterator<Item = &'a PathBuf>) -> String {
+pub(super) fn names<'a>(files: impl ExactSizeIterator<Item = &'a PathBuf>) -> String {
     let more = files.len().saturating_sub(3);
     let mut names: Vec<_> = files.take(3).map(|f| f.display().to_string()).collect();
     if more > 0 {
@@ -230,36 +237,46 @@ impl Chat {
                     (work, refused)
                 })
                 .await;
-            let _ =
-                this.update_in(cx, |chat, window, cx| {
-                    if chat.thread.busy() {
-                        return;
-                    }
-                    let title = chat.thread.read(|t| t.record().heading().into_owned());
-                    let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
-                    cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
-                        match event {
-                            InputEvent::PressEnter { .. } => chat.bring(w, cx),
-                            InputEvent::Change => cx.notify(),
-                            _ => {}
+            let _ = this.update_in(cx, |chat, window, cx| {
+                if chat.thread.busy() {
+                    return;
+                }
+                let title = chat.thread.read(|t| t.record().heading().into_owned());
+                let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
+                cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
+                    match event {
+                        // A key pressed out of habit must not put a password into Git.
+                        InputEvent::PressEnter { .. } if !chat.asks_about_secrets() => {
+                            chat.bring(w, cx)
                         }
-                    })
-                    .detach();
-                    if refused.is_none() {
-                        message.update(cx, |input, cx| input.select_all(window, cx));
-                        message.focus_handle(cx).focus(window, cx);
+                        InputEvent::Change => cx.notify(),
+                        _ => {}
                     }
-                    chat.folders.work = Some(work.clone());
-                    chat.set_step(
-                        Step::Asking(Question {
-                            work,
-                            message,
-                            refused,
-                        }),
-                        cx,
-                    );
-                });
+                })
+                .detach();
+                if refused.is_none() {
+                    message.update(cx, |input, cx| input.select_all(window, cx));
+                    message.focus_handle(cx).focus(window, cx);
+                }
+                chat.folders.work = Some(work.clone());
+                chat.set_step(
+                    Step::Asking(Question {
+                        going_in: GoingIn::of(&work),
+                        work,
+                        message,
+                        refused,
+                    }),
+                    cx,
+                );
+            });
         }));
+    }
+
+    fn asks_about_secrets(&self) -> bool {
+        let Step::Asking(question) = &self.folders.step else {
+            return false;
+        };
+        question.going_in.has_secrets()
     }
 
     fn bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -293,13 +310,27 @@ impl Chat {
         .detach();
     }
 
+    /// Writes the request, and leaves it to the user to send it.
+    fn ask_to_resolve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base = self.thread.read(|thread| {
+            let tree = thread.record().worktree();
+            tree.and_then(|tree| tree.base.clone()).unwrap_or_default()
+        });
+        self.set_step(Step::Idle, cx);
+        self.quote(
+            &format!("Merge {base} into this branch and resolve the conflicts. Keep what both sides were meant to do, and tell me what you chose."),
+            window,
+            cx,
+        );
+    }
+
     fn drop_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_step(Step::Idle, cx);
         self.focus(window, cx);
     }
 
     /// The next step for a thread that changed files in its copy.
-    pub(super) fn bring_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn bring_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.thread.busy() {
             return None;
         }
@@ -351,7 +382,7 @@ impl Chat {
                         .on_click(cx.listener(|this, _, w, cx| this.ask_to_bring(w, cx))),
                 )
             }
-            Step::Asking(question) => self.question(question, bar, serial, cx),
+            Step::Asking(question) => self.question(question, bar, serial, window, cx),
             Step::Working(stop) => {
                 let stop = stop.clone();
                 let label = if stop.stopped() {
@@ -388,13 +419,26 @@ impl Chat {
             Step::Failed(why) => bar
                 .items_start()
                 .child(
-                    says(why.clone())
+                    says(match conflicts(why) {
+                        // The merge comes last, so the commit before it was made.
+                        true => format!("{why} Your changes are saved in this thread, and your project is as it was."),
+                        false => why.clone(),
+                    })
                         .id("bring-failed")
                         .debug_selector(|| "bring-failed".into())
                         .max_h(ui::pt(90.))
                         .overflow_y_scroll()
                         .text_color(ui::DANGER),
                 )
+                .when(conflicts(why), |bar| {
+                    bar.child(
+                        button("bring-resolve", "Ask the agent to resolve it")
+                            .small()
+                            .main()
+                            .acts_on(serial)
+                            .on_click(cx.listener(|this, _, w, cx| this.ask_to_resolve(w, cx))),
+                    )
+                })
                 .child(review())
                 .child(close("Close")),
         })
@@ -405,14 +449,16 @@ impl Chat {
         question: &Question,
         bar: Div,
         serial: Serial,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let Question {
-            work,
+            going_in,
             message,
             refused,
+            ..
         } = question;
-        let changed = files(work);
+        let changed = going_in.count;
         let (project, base) = self.thread.read(|thread| {
             let record = thread.record();
             let base = record.worktree().and_then(|tree| tree.base.clone());
@@ -422,9 +468,24 @@ impl Chat {
             Some(why) => div().text_color(ui::WARNING).child(why.clone()),
             None => div().text_color(ui::MUTED).child(format!(
                 "{} will be saved in Git and added to {project}, on branch {base}. Git keeps the version you have now.",
-                names(changed.iter().copied())
+                if changed == 1 { "It" } else { "They" }
             )),
         };
+        // A small window has room for the buttons first.
+        let most = (window.viewport_size().height * 0.18).min(px(170.));
+        let list = refused.is_none().then(|| going_in.view(most, window));
+        let notes = going_in.notes().into_iter().filter(|_| refused.is_none());
+        let notes = notes.map(|(id, text, colour)| note(id, text, colour));
+        let about = div()
+            .id("bring-about")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .min_h_0()
+            .max_h(window.viewport_size().height * 0.25)
+            .overflow_y_scroll()
+            .child(text.debug_selector(|| "bring-text".into()))
+            .children(notes);
         let empty = message.read(cx).value().trim().is_empty();
         let cancel = if refused.is_some() { "Close" } else { "Cancel" };
         let buttons = div()
@@ -438,8 +499,8 @@ impl Chat {
             )
             .when(refused.is_none(), |row| {
                 row.child(
-                    button("bring-confirm", format!("Add {}", count(changed.len())))
-                        .main()
+                    button("bring-confirm", format!("Add {}", count(changed)))
+                        .when(!going_in.has_secrets(), |button| button.main())
                         .when(empty, |button| {
                             button.off("Say in a few words what changed")
                         })
@@ -455,10 +516,11 @@ impl Chat {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(match refused {
                         Some(_) => "These changes can’t be added yet".to_owned(),
-                        None => format!("Add {} to your project?", count(changed.len())),
+                        None => format!("Add {} to your project?", count(changed)),
                     }),
             )
-            .child(text.debug_selector(|| "bring-text".into()))
+            .child(about)
+            .children(list)
             .when(refused.is_none(), |bar| {
                 bar.child(
                     div()
@@ -480,5 +542,44 @@ impl Chat {
                     cx.stop_propagation();
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::index::names_a_secret;
+    use std::path::Path;
+
+    #[test]
+    fn names_that_hold_secrets_are_known() {
+        for name in [
+            ".env",
+            "a/.env.local",
+            ".ENV",
+            ".env-prod",
+            "zz.env",
+            "id_rsa",
+            "certs/site.pem",
+            "credentials.json",
+            "client_secret_1.apps.json",
+            ".npmrc",
+            ".netrc",
+            "AuthKey.p8",
+        ] {
+            assert!(names_a_secret(Path::new(name)), "{name}");
+        }
+        for name in [
+            ".env.example",
+            "example.env",
+            "src/secrets.rs",
+            "secrets.go",
+            "id_rsa.pub",
+            "secret.png",
+            "environment.md",
+            "keys.ts",
+            "a.txt",
+        ] {
+            assert!(!names_a_secret(Path::new(name)), "{name}");
+        }
     }
 }

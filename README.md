@@ -231,7 +231,7 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 
 ### Add everything at once
 
-Click **Add to project…** above the composer. Globe commits the changes and merges them into your folder. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
+Click **Add to project…** above the composer. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
 
 ### Review it line by line
 

@@ -13,7 +13,7 @@ Existing conversations created in the original folder still use it. Plain folder
 
 ## Add to project
 
-When a reply has changed files, a bar above the composer counts them. **Review** opens Changes. **Add to project…** asks once, with an editable message, then commits and merges into the original folder. Edit a file in the original folder first, or switch its branch: it refuses, names the reason and changes nothing. Selectors are `bring-bar`, `bring-review`, `bring-ask`, `bring-text`, `bring-confirm`, `bring-cancel`, `bring-stop`, `bring-failed`, `bring-show` and `bring-close`. Run `cargo test --locked -p globe --lib a_threads_changes` and `cargo test --locked -p globe-core git::project`.
+When a reply has changed files, a bar above the composer counts them. **Review** opens Changes. **Add to project…** asks once, with an editable message, then commits and merges into the original folder. Edit a file in the original folder first, or switch its branch: it refuses, names the reason and changes nothing. Selectors are `bring-bar`, `bring-review`, `bring-ask`, `bring-text`, `bring-confirm`, `bring-cancel`, `bring-stop`, `bring-failed`, `bring-show` and `bring-close`. The question lists every file (`bring-files`), warns about one that usually holds passwords (`bring-secrets`) and says if commits of others come along (`bring-newer`). After a conflict, `bring-resolve` writes the request to the agent into the composer. Run `cargo test --locked -p globe --lib a_threads_changes` and `cargo test --locked -p globe-core git::project`.
 
 ## Review changes
 

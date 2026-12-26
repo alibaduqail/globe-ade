@@ -820,8 +820,23 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     );
 
     git(&root, &["restore", "module"]);
+    // A test run left a key behind, which nobody would see among other files.
+    let copy = chat.read_with(w, |chat, _| chat.working_directory());
+    let key = copy.join(".env.local");
+    fs::write(&key, "TOKEN=1").unwrap();
     click(w, "bring-ask");
     w.run_until_parked();
+    assert!(w.debug_bounds("bring-files").is_some());
+    assert!(w.debug_bounds("bring-secrets").is_some());
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-confirm").is_some(), "Enter adds none");
+    click(w, "bring-cancel");
+    fs::remove_file(&key).unwrap();
+
+    click(w, "bring-ask");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-secrets").is_none());
     // The question asks what changed, and the thread's name is a first answer.
     w.simulate_keystrokes("secondary-a");
     w.simulate_input("Say more");
@@ -835,6 +850,42 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     click(w, "bring-close");
     w.run_until_parked();
     assert!(w.debug_bounds("bring-bar").is_none(), "nothing is left");
+}
+
+#[gpui::test]
+fn a_conflict_offers_to_ask_the_agent(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    git(&root, &["restore", "module"]);
+    git(&root, &["config", "user.name", "Mira"]);
+    git(&root, &["config", "user.email", "mira@example.invalid"]);
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+    chat.update(w, |chat, _| {
+        chat.thread.use_program(agent(temp.path()));
+    });
+    w.simulate_input("a new line");
+    click(w, "send");
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
+    // Another thread was faster.
+    fs::write(root.join("module"), "from another thread").unwrap();
+    git(&root, &["commit", "-qam", "Faster"]);
+    let before = git(&root, &["rev-parse", "HEAD"]);
+    click(w, "bring-ask");
+    w.run_until_parked();
+    click(w, "bring-confirm");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_some());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
+    click(w, "bring-resolve");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_none());
+    let draft = chat.read_with(w, |chat, cx| chat.typed(cx));
+    assert!(draft.starts_with("Merge main into this branch"), "{draft}");
 }
 
 #[gpui::test]

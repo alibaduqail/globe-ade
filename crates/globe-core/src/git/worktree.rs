@@ -276,6 +276,9 @@ pub fn create(
 
 /// Makes the folder of a thread again after somebody deleted it, on the branch
 /// it had last. What was never committed is lost, and so says [`Unusable::Gone`].
+///
+/// Without that branch, it starts from the base as it is now. People delete a
+/// branch once it is merged, and the commit the thread began at lacks its work.
 pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
     let Target {
         project,
@@ -285,16 +288,22 @@ pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
     if root.symlink_metadata().is_ok() {
         return Err("This thread’s folder is back. Send your message again.".into());
     }
-    let commit = commit_id(&tree.start)?;
+    let start = commit_id(&tree.start)?;
     let branch = last_branch(target);
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
     // Git still lists the deleted folder, and refuses to add it twice.
     unregister(project, root);
-    let made = if tip(project, &branch)?.is_some() {
-        add(project, root, &[], &branch, stop)
+    let (made, start) = if tip(project, &branch)?.is_some() {
+        let made = add(project, root, &[], &branch, stop);
+        (made, start.to_owned())
     } else {
-        add(project, root, &["--no-track", "-b", &branch], commit, stop)
+        let start = base_now(project, tree)?.unwrap_or(start.to_owned());
+        // Git makes the branch first, and one left behind would be taken for the
+        // thread's own the next time.
+        let made = add(project, root, &["--no-track", "-b", &branch], &start, stop)
+            .inspect_err(|_| delete_branch(project, &branch, &start));
+        (made, start)
     };
     made.map_err(|why| {
         let elsewhere = ["already used by worktree at ", "already checked out at "]
@@ -311,8 +320,20 @@ pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
     validate(target)?;
     Ok(Worktree {
         branch,
+        start,
         ..tree.clone()
     })
+}
+
+/// The newest commit of a thread's base, if it has all that the thread began with.
+fn base_now(project: &Path, tree: &Worktree) -> Result<Option<String>, String> {
+    let Some(base) = &tree.base else {
+        return Ok(None);
+    };
+    let Some(newest) = tip(project, base)? else {
+        return Ok(None);
+    };
+    Ok(ancestor(project, &tree.start, &newest)?.then_some(newest))
 }
 
 /// The branch that Git last saw in the folder of a thread. The agent or the user
@@ -626,8 +647,13 @@ fn gone(target: &Target) -> Result<String, String> {
             "This thread’s folder was deleted or moved. Its branch {branch} is still in the project, without edits that were never committed. If you moved the folder, put it back first, because Git forgets it once Globe makes a new one. It was at {place}."
         )
     } else {
+        let newest = base_now(&target.project, &target.tree).ok().flatten();
+        let from = match newest.and(target.tree.base.as_ref()) {
+            Some(base) => format!("{base} as it is now"),
+            None => "the commit the thread started at".to_owned(),
+        };
         format!(
-            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. Globe can make both again, from the commit the thread started at. If you moved the folder, put it back first. It was at {place}."
+            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. Globe can make both again, from {from}. Commits that were only on that branch aren’t in it. If you moved the folder, put it back first. It was at {place}."
         )
     })
 }

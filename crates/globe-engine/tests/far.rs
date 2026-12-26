@@ -1376,6 +1376,7 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
         Action::UseSelection,
         Action::StartOn(Permissions::Manual),
         Action::ChangePermissionsAtTheComputer(Permissions::Plan),
+        Action::ChangePermissionsAtTheComputer(Permissions::Edits),
     ];
     let mut kinds: Vec<usize> = all.iter().map(kind).collect();
     kinds.dedup();
@@ -1383,7 +1384,7 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
     all
 }
 
-const KINDS: usize = 42;
+const KINDS: usize = 43;
 
 fn kind(action: &Action) -> usize {
     match action {
@@ -1410,6 +1411,7 @@ fn kind(action: &Action) -> usize {
         Action::SetEffort(_) => 20,
         Action::StartFresh(_) => 21,
         Action::ChangePermissionsAtTheComputer(Permissions::Plan) => 41,
+        Action::ChangePermissionsAtTheComputer(Permissions::Edits) => 42,
         Action::ChangePermissionsAtTheComputer(_) => 22,
         Action::OpenFolder => 23,
         Action::CreateWorktree { .. } => 24,
@@ -1489,7 +1491,7 @@ fn no_action_of(features: &[&str]) {
                 let organizes = matches!(kind(&action), 1 | 9..=10 | 16..=18 | 21);
                 let offered = !features.is_empty() && thread.id() == known.id();
                 let kind = kind(&action);
-                let elsewhere = matches!(kind, 23 | 24 | 29 | 31..=41)
+                let elsewhere = matches!(kind, 23 | 24 | 29 | 31..=42)
                     || kind == 22 && thread.id() == known.id()
                     || organizes && !offered;
                 assert_eq!(allowed, !elsewhere, "{action:?}");

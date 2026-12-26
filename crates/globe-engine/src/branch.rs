@@ -127,6 +127,12 @@ impl Thread {
             last.get_mut().session = None;
         }
         record.draft = prompt.to_owned();
+        // An agent reads what was pasted without a question only beside its own thread.
+        let own = self.archive()?.pictures_folder(&record);
+        if let Some((from, to)) = self.pasted_folder().zip(pasted(&own)) {
+            let [from, to] = [from, to].map(|folder| folder.display().to_string());
+            record.draft = record.draft.replace(&from, &to);
+        }
         record.draft_pictures = asked.pictures.clone();
         record.touch();
         let kept = old.sources.get(&turn).and_then(|from| from.kept.clone());
@@ -239,7 +245,13 @@ pub(crate) fn clear_unfinished(data: &Path) {
     }
 }
 
-/// Writes the thread down, with the pictures that it shows.
+/// Where the long texts of a thread are, beside its pictures.
+fn pasted(pictures: &Path) -> Option<PathBuf> {
+    Some(pictures.parent()?.join("pasted"))
+}
+
+/// Writes the thread down, with the pictures that it shows and the texts that its draft
+/// names.
 fn save(record: &Record, pictures: &Path, archive: &Archive, stop: &Stop) -> Result<(), String> {
     let folder = archive.pictures_folder(record);
     let turns = record.session.turns().iter();
@@ -252,6 +264,16 @@ fn save(record: &Record, pictures: &Path, archive: &Archive, stop: &Stop) -> Res
             fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             // One that is missing shows as missing, as in the other thread.
             let _ = fs::copy(from, to);
+        }
+    }
+    let texts = pasted(pictures).zip(pasted(&folder));
+    if let Some((from, to)) = texts {
+        for text in fs::read_dir(from).into_iter().flatten().flatten() {
+            let to = to.join(text.file_name());
+            if record.draft.contains(&*to.to_string_lossy()) && !to.exists() {
+                fs::create_dir_all(to.parent().unwrap_or(&folder)).map_err(|e| e.to_string())?;
+                let _ = fs::copy(text.path(), to);
+            }
         }
     }
     if stop.stopped() {

@@ -12,6 +12,7 @@ use globe_core::session::{
     ToolCall, ToolCallId, ToolInput,
 };
 use serde_json::{Value, json};
+use std::path::Path;
 
 #[test]
 fn a_block_that_streamed_differently_keeps_its_completed_content() {
@@ -582,12 +583,13 @@ fn the_users_own_commands_are_listed_and_most_of_claudes_are_not() {
 
 #[test]
 fn only_the_highest_choice_starts_programs_of_the_user() {
+    let pasted = Path::new("/a b/pasted");
     for (own, safe, hooks, servers) in [
         (Own::Nothing, true, false, false),
         (Own::Skills, false, false, false),
         (Own::All, false, true, true),
     ] {
-        let args = claude::args(own, Permissions::Manual);
+        let args = claude::args(own, Permissions::Manual, None);
         // Nothing of a project's, whatever the choice.
         assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
         let has = |flag: &str| args.iter().any(|arg| arg == flag);
@@ -599,10 +601,11 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
         for permissions in [
             Permissions::Plan,
             Permissions::Manual,
+            Permissions::Edits,
             Permissions::Auto,
             Permissions::Bypass,
         ] {
-            let args = claude::args(own, permissions);
+            let args = claude::args(own, permissions, Some(pasted));
             let settings = args.windows(2).filter(|a| a[0] == "--settings");
             let settings: Vec<serde_json::Value> = settings
                 .map(|a| serde_json::from_str(&a[1]).unwrap())
@@ -613,11 +616,13 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
                 .iter()
                 .any(|s| s["useAutoModeDuringPlan"] == json!(false));
             assert_eq!(asks, permissions != Permissions::Auto, "{own:?}");
-            // Nor may an agent write what later sessions read.
+            // Nor may an agent write what later sessions read. It reads what the user
+            // pasted.
             let rules = &settings[0]["permissions"];
+            assert_eq!(rules["allow"], json!(["Read(//a b/pasted/**)"]));
             let answer = match (own, permissions) {
                 (Own::Nothing, _) => "deny",
-                (_, Permissions::Plan | Permissions::Manual) => "ask",
+                (_, Permissions::Plan | Permissions::Manual | Permissions::Edits) => "ask",
                 _ => "",
             };
             for how in ["deny", "ask"] {
@@ -625,6 +630,15 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
                 assert_eq!(rule.ends_with("/projects/*/memory/**)"), how == answer);
             }
         }
+    }
+}
+
+/// Such a name could let an agent read more than that folder.
+#[test]
+fn a_folder_whose_name_is_a_pattern_gets_no_rule() {
+    for folder in ["/a*/pasted", "/a)/pasted", "/{a,b}/pasted", "pasted"] {
+        let args = claude::args(Own::All, Permissions::Bypass, Some(Path::new(folder)));
+        assert!(!args.iter().any(|arg| arg.contains("allow")), "{folder}");
     }
 }
 

@@ -48,9 +48,9 @@ impl Thread {
     }
 
     fn put_permissions(&mut self, permissions: Permissions) {
-        self.plan_lost = false;
+        self.lost_to_codex = None;
         let codex = self.choice().provider == Provider::Codex;
-        if codex && permissions == Permissions::Plan {
+        if codex && permissions.only_claude() {
             return;
         }
         if self.record.permissions != permissions {
@@ -93,7 +93,7 @@ impl Thread {
 
     /// Codex has no such thing, and must not look as if it did. A thread that nobody has
     /// begun has it again once it goes back to Claude Code.
-    pub(super) fn plan_only_with_claude(&mut self) {
+    pub(super) fn drop_what_codex_lacks(&mut self) {
         let record = &mut self.record;
         let codex = record
             .model
@@ -101,30 +101,46 @@ impl Thread {
             .unwrap_or(&self.default_model)
             .provider
             == Provider::Codex;
-        if codex && record.permissions == Permissions::Plan {
+        let chosen = record.permissions;
+        if codex && chosen.only_claude() {
             record.permissions = Permissions::Manual;
-            self.plan_lost = true;
+            self.lost_to_codex = Some(chosen);
             // Then this is no choice of the user's.
-            if record.started_on == Permissions::Plan {
+            if record.started_on == chosen {
                 record.started_on = Permissions::Manual;
             }
             self.dirty = true;
-        } else if !codex && std::mem::take(&mut self.plan_lost) && record.unsent() {
+        } else if !codex
+            && let Some(lost) = self.lost_to_codex.take()
+            && record.unsent()
+        {
             if record.started_on == record.permissions {
-                record.started_on = Permissions::Plan;
+                record.started_on = lost;
             }
-            record.permissions = Permissions::Plan;
+            record.permissions = lost;
             self.dirty = true;
         }
+    }
+
+    /// The thread stays on what it shows now, whatever model comes next.
+    pub(crate) fn forget_lost_permissions(&mut self) {
+        self.lost_to_codex = None;
     }
 
     /// The space starts its threads on something else now. One that nobody has begun
     /// follows, unless the user chose something else for it.
     pub fn start_on(&mut self, permissions: Permissions) {
         if self.vacant() {
-            self.record.started_on = permissions;
-            self.plan_lost = false;
-            self.put_permissions(permissions);
+            let codex = self.choice().provider == Provider::Codex;
+            let lacks = codex && permissions.only_claude();
+            let able = if lacks {
+                Permissions::Manual
+            } else {
+                permissions
+            };
+            self.record.started_on = able;
+            self.put_permissions(able);
+            self.lost_to_codex = lacks.then_some(permissions);
         }
     }
 

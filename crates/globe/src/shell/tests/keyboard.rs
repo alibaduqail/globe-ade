@@ -1,6 +1,7 @@
 //! Moving between threads, tools and projects without the pointer.
 use super::{Shell, add_project, click, drag, finish_slide, pick, setup};
 use crate::history::{Listing, Record};
+use globe_engine::thread::Action;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 
 /// A title, and what else is true of its saved thread.
@@ -479,4 +480,47 @@ fn no_tooltip_lies_over_the_menu_of_a_thread(cx: &mut TestAppContext) {
     w.simulate_mouse_down(row, gpui::MouseButton::Right, gpui::Modifiers::default());
     assert!(w.debug_bounds("thread-menu").is_some());
     assert!(!rest(w));
+}
+
+/// Whoever lets several agents work brings in one after the other.
+#[gpui::test]
+fn finished_work_is_to_review_until_the_project_has_it(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    list(
+        &shell,
+        w,
+        &[("Footer", |_| {}), ("Prices", |_| {}), ("Logo", |_| {})],
+    );
+    let lacks = |title: &str, files: usize, w: &mut VisualTestContext| {
+        let thread = shell.read_with(w, |s, cx| {
+            let mut threads = s.spaces[0].threads.iter().map(|chat| chat.read(cx));
+            let chat = threads.find(|chat| chat.summary().title == title);
+            s.engine.thread(chat.unwrap().id()).unwrap()
+        });
+        thread.desk(Action::NoteOutside(files)).unwrap();
+        w.run_until_parked();
+    };
+    assert!(w.debug_bounds("review-threads").is_none());
+    lacks("Footer", 2, w);
+    lacks("Logo", 1, w);
+    let top = |id, w: &mut VisualTestContext| w.debug_bounds(id).unwrap().top();
+    assert!(top("review-threads", w) < top("other-threads", w));
+
+    // Nothing asks and nothing is news, so the key goes through these.
+    let next = |w: &mut VisualTestContext| {
+        w.simulate_keystrokes("secondary-shift-a");
+        w.run_until_parked();
+        selected(&shell, w)
+    };
+    let first = next(w);
+    let second = next(w);
+    let mut both = [first.clone(), second];
+    both.sort();
+    assert_eq!(both, ["Footer", "Logo"]);
+    assert_eq!(next(w), first);
+
+    lacks("Footer", 0, w);
+    assert_eq!(next(w), "Logo");
+    lacks("Logo", 0, w);
+    assert!(w.debug_bounds("review-threads").is_none());
 }

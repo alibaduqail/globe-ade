@@ -211,7 +211,7 @@ impl Chat {
         let asks = |thread: &Thread| {
             matches!(
                 thread.record().permissions,
-                Permissions::Manual | Permissions::Plan
+                Permissions::Manual | Permissions::Plan | Permissions::Edits
             )
         };
         let why = if other {
@@ -364,7 +364,7 @@ impl Chat {
                             .bordered(false)
                             .aria_label("Queued message")
                             .on_paste(move |item, _, cx| {
-                                chat.update(cx, |chat, cx| chat.refuse_picture(item, cx))
+                                chat.update(cx, |chat, cx| chat.refuse_paste(item, cx))
                                     .unwrap_or_default()
                             })
                             .w_full()

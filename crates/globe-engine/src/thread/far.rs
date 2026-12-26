@@ -153,9 +153,7 @@ impl Action {
             | Self::HoldQueued(_)
             | Self::RemoveQueued(_)
             | Self::StartFresh(_) => !(there && organize),
-            Self::ChangePermissionsAtTheComputer(permissions) => {
-                there || *permissions == Permissions::Plan
-            }
+            Self::ChangePermissionsAtTheComputer(permissions) => there || permissions.only_claude(),
             Self::NoteOutside(_)
             | Self::CountOutside
             | Self::GoOnAt { .. }
@@ -251,7 +249,7 @@ impl Thread {
                 self.picked_far(|far| far.effort_picked = true, wishes);
             }
             Action::ChangePermissionsAtTheComputer(permissions) => {
-                if self.exists_elsewhere() || permissions == Permissions::Plan {
+                if self.exists_elsewhere() || permissions.only_claude() {
                     return Err(Refusal::Elsewhere);
                 }
                 if self.busy() {
@@ -502,6 +500,9 @@ impl Thread {
                         Permissions::Manual => protocol::Permissions::Manual,
                         Permissions::Plan => {
                             return Err("Plan first is only available at the computer.".into());
+                        }
+                        Permissions::Edits => {
+                            return Err("Allow edits is only available at the computer.".into());
                         }
                         Permissions::Auto => protocol::Permissions::Auto,
                         Permissions::Bypass => protocol::Permissions::Bypass,

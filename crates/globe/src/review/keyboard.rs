@@ -20,6 +20,9 @@ impl Review {
             self.set_phase(Phase::Ready, cx);
             return true;
         }
+        if self.end_comment(window, cx) {
+            return true;
+        }
         let filtered = !self.filter.read(cx).value().is_empty();
         if filtered {
             self.filter
@@ -34,12 +37,16 @@ impl Review {
         false
     }
 
+    fn types(&self, window: &Window, cx: &App) -> bool {
+        self.message.focus_handle(cx).is_focused(window)
+            || self.filter.focus_handle(cx).is_focused(window)
+            || self.comments.writes(window, cx)
+    }
+
     /// Gives the keyboard back to the list from a button, which can be gone when
     /// its job is done. Someone who types goes on typing.
     pub(super) fn rest(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let types = self.message.focus_handle(cx).is_focused(window)
-            || self.filter.focus_handle(cx).is_focused(window);
-        if !types && self.page.contains_focused(window, cx) {
+        if !self.types(window, cx) && self.page.contains_focused(window, cx) {
             self.focus.focus(window, cx);
         }
     }
@@ -52,11 +59,13 @@ impl Review {
     ) {
         let (key, held) = (&event.keystroke, event.is_held);
         if key.key == "enter" && key.modifiers.secondary(cx) && !held {
-            self.commit(window, cx);
+            match self.comments.writes(window, cx) {
+                true => self.send_comments(cx),
+                false => self.commit(window, cx),
+            }
             return cx.stop_propagation();
         }
-        let types = self.message.focus_handle(cx).is_focused(window)
-            || self.filter.focus_handle(cx).is_focused(window);
+        let types = self.types(window, cx);
         let shift = key.modifiers.shift;
         if types || key.modifiers.modified() && key.modifiers != Modifiers::shift() {
             return;
@@ -100,8 +109,11 @@ impl Review {
     }
 
     /// Scrolls the text by a little less than its height, so that no line goes
-    /// by unseen.
-    fn turn_page(&self, down: bool, cx: &mut Context<Self>) {
+    /// by unseen. From the end of a file it goes on with the next one.
+    fn turn_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        if down && self.lines.is_scrolled_to_end() == Some(true) {
+            return self.step(true, cx);
+        }
         let page = self.lines.viewport_bounds().size.height;
         let step = (page - px(40.)).max(page / 2.);
         self.lines.scroll_by(if down { step } else { -step });

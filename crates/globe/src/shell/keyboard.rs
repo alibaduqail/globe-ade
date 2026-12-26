@@ -2,7 +2,7 @@
 //! pane and the way back to the prompt.
 use super::{
     CloseWindow, LastThread, NextThread, NextWaiting, Page, PaneLeft, PaneRight, PreviousThread,
-    Shell,
+    Shell, Space,
 };
 use crate::chat::Chat;
 use gpui::{prelude::*, *};
@@ -43,28 +43,38 @@ impl Shell {
         self.go_to(listed[next], window, cx);
     }
 
-    /// Opens the next thread that needs the user: first those below the open one,
-    /// then those of the other spaces, and last those above it. Once none is left,
-    /// it goes on with news from any space, what failed first.
+    /// Opens the next thread that needs the user. Once none is left, it goes on with news
+    /// from any space, what failed first, and then with work that no project has yet.
     pub(super) fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = self.next_of(Space::waiting, cx);
+        let next = waiting.or_else(|| self.next_news(cx));
+        if let Some(next) = next.or_else(|| self.next_to_review(cx)) {
+            self.open_thread(&next, window, cx);
+        }
+    }
+
+    /// The next thread with work that its project lacks. The open one comes last.
+    pub(super) fn next_to_review(&self, cx: &App) -> Option<Entity<Chat>> {
+        self.next_of(Space::to_review, cx)
+    }
+
+    /// The first of these threads below the open one, then of the other spaces, and last
+    /// above it.
+    fn next_of(&self, of: fn(&Space, &App) -> Vec<usize>, cx: &App) -> Option<Entity<Chat>> {
         let count = self.spaces.len();
-        let mut waiting = Vec::new();
+        let mut threads = Vec::new();
         for index in (0..count).map(|step| (self.active + step) % count) {
             let space = &self.spaces[index];
-            let threads = space.waiting(cx).into_iter();
-            waiting.extend(threads.map(|i| space.threads[i].clone()));
+            threads.extend(of(space, cx).into_iter().map(|i| space.threads[i].clone()));
         }
         let space = &self.spaces[self.active];
         let open = &space.threads[space.selected];
         if space.page == Page::Chat
-            && let Some(at) = waiting.iter().position(|thread| thread == open)
+            && let Some(at) = threads.iter().position(|thread| thread == open)
         {
-            waiting.rotate_left(at + 1);
+            threads.rotate_left(at + 1);
         }
-        let next = waiting.first().cloned().or_else(|| self.next_news(cx));
-        if let Some(next) = next {
-            self.open_thread(&next, window, cx);
-        }
+        threads.first().cloned()
     }
 
     fn next_news(&self, cx: &App) -> Option<Entity<Chat>> {

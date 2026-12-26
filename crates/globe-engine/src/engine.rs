@@ -45,7 +45,7 @@ use globe_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    io::Write,
+    io::{ErrorKind, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -656,6 +656,16 @@ impl Engine {
         tries.collect()
     }
 
+    /// How many other threads have finished work that their project lacks.
+    pub fn others_to_review(&self, id: &str) -> usize {
+        let others = self.slots().into_iter().filter(|slot| slot.id != id);
+        let waits = |slot| {
+            self.handle(slot)
+                .read(|thread| thread.summary().to_review())
+        };
+        others.filter(|slot| waits(slot.clone())).count()
+    }
+
     /// Counts again what the threads of a project have that it lacks, if their base
     /// branch moved since the last time. A merge or a revert outside of Globe tells
     /// nobody. Slow, so not on the owner's thread.
@@ -958,6 +968,29 @@ impl ThreadHandle {
             Ok(())
         };
         save().map_err(|error: std::io::Error| error.to_string())
+    }
+
+    /// Saves a long text that the user pasted as a file that the agent can read, and
+    /// returns its place. A window does this itself, because nothing else is ever
+    /// written there. Slow, so never call it on the UI thread. An error is for the user.
+    pub fn save_pasted(&self, text: &str) -> Result<PathBuf, String> {
+        let folder = self.read(Thread::pasted_folder);
+        let folder = folder.ok_or("Globe can’t save files here.")?;
+        let save = || {
+            let mut new = saved_file::prepare(&folder, |file| file.write_all(text.as_bytes()))?;
+            for number in 1.. {
+                let path = folder.join(format!("pasted-{number}.txt"));
+                match new.persist_noclobber(&path) {
+                    Ok(_) => return Ok(path),
+                    Err(taken) if taken.error.kind() == ErrorKind::AlreadyExists => {
+                        new = taken.file;
+                    }
+                    Err(other) => return Err(other.error),
+                }
+            }
+            Err(ErrorKind::AlreadyExists.into())
+        };
+        save().map_err(|error| error.to_string())
     }
 
     /// [`ThreadHandle::desk`], unless the desktop has notices left to hear. Use

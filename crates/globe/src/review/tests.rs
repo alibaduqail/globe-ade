@@ -3,7 +3,7 @@ use globe_core::{
     git::{self, Changes, Stop, Target, Workspace},
     process::{Leftovers, Limit, capture},
 };
-use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use gpui_component::Root;
 use std::{
     fs,
@@ -743,4 +743,138 @@ fn enter_alone_does_not_agree_to_a_file_that_git_runs(cx: &mut TestAppContext) {
     assert_eq!(head(), before);
     click(cx, "git-confirm");
     assert_ne!(head(), before);
+}
+
+/// Points at a line, so that its button is there, and opens the field below it.
+fn comment(cx: &mut VisualTestContext, line: &'static str, button: &'static str, words: &str) {
+    let bounds = cx.debug_bounds(line);
+    let bounds = bounds.unwrap_or_else(|| panic!("missing {line} for {words}"));
+    let place = bounds.origin + point(px(60.), px(10.));
+    cx.simulate_mouse_move(place, None, Modifiers::default());
+    cx.run_until_parked();
+    click(cx, button);
+    cx.simulate_input(words);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn comments_on_several_lines_go_into_one_message(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    let text = |lines: &[&str]| fs::write(checkout.root.join("file"), lines.join("\n") + "\n");
+    text(&["one", "two", "three"]).expect("edit");
+    fs::write(checkout.root.join("other"), "else\n").expect("new file");
+    click(cx, "git-refresh");
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = said.clone();
+    let review = page(cx);
+    cx.update(|_, cx| {
+        cx.subscribe(&review, move |_, quote: &super::Quote, _| {
+            heard.borrow_mut().push(quote.0.clone());
+        })
+        .detach();
+    });
+
+    assert!(cx.debug_bounds("git-comments").is_none());
+    // The line that is gone is the first one, and then come the new ones.
+    comment(cx, "git-line-1", "git-comment-on-1", "A better name");
+    assert!(
+        cx.debug_bounds("git-comments").is_some(),
+        "it counts while it is written"
+    );
+    press(cx, "enter");
+    assert!(cx.debug_bounds("git-comment-field").is_none());
+    assert!(cx.debug_bounds("git-comment-1").is_some());
+    // Keys are for the list again, and in a field they are words.
+    comment(cx, "git-line-3", "git-comment-on-3", "jk s");
+    // Escape comes through the chat around this page.
+    let page = page(cx);
+    cx.update(|window, cx| page.update(cx, |page, cx| assert!(page.escape(window, cx))));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("git-comment-2").is_some(),
+        "Escape loses nothing"
+    );
+
+    // One without words is none.
+    comment(cx, "git-line-0", "git-comment-on-0", " ");
+    press(cx, "enter");
+    assert!(cx.debug_bounds("git-comment-3").is_none());
+
+    // The agent adds a line above, and changes another one. The first comment goes along
+    // with its line. What was said about the other stays, above the text.
+    text(&["zero", "one", "two", "four"]).expect("edit");
+    click(cx, "git-refresh");
+    let gone = cx.debug_bounds("git-comment-2").expect("kept");
+    assert!(gone.bottom() <= cx.debug_bounds("git-line-0").expect("text").top());
+    let here = cx.debug_bounds("git-comment-1").expect("kept");
+    assert!(here.top() >= cx.debug_bounds("git-line-2").expect("its line").top());
+    assert!(here.bottom() <= cx.debug_bounds("git-line-3").expect("the next").top());
+
+    // Both can be changed, and the keys are for the field, wherever it is.
+    for (button, words) in [
+        ("git-comment-edit-1", ", please"),
+        ("git-comment-edit-2", " cs"),
+    ] {
+        click(cx, button);
+        assert!(cx.debug_bounds("git-comment-field").is_some());
+        cx.simulate_input(words);
+        press(cx, "enter");
+    }
+    assert_eq!(
+        git(&checkout.root, &["diff", "--cached"]),
+        "",
+        "nothing was staged"
+    );
+    press(cx, "j");
+    cx.run_until_parked();
+    comment(cx, "git-line-0", "git-comment-on-0", "Not this");
+    press(cx, "enter");
+    click(cx, "git-comment-remove-3");
+    assert!(cx.debug_bounds("git-comment-3").is_none());
+
+    click(cx, "git-comments-add");
+    let expected = "file:2\n> one\nA better name, please\n\n\
+        file:3 (this line has changed since)\n> three\njk s cs";
+    assert_eq!(*said.borrow(), [expected]);
+    assert!(cx.debug_bounds("git-comments").is_none());
+}
+
+/// The agent takes the whole change back, for example.
+#[gpui::test]
+fn a_comment_on_a_file_that_left_the_list_is_still_there(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    fs::write(checkout.root.join("file"), "new\n").expect("edit");
+    click(cx, "git-refresh");
+    comment(cx, "git-line-1", "git-comment-on-1", "Do we need this?");
+    fs::write(checkout.root.join("file"), "old\n").expect("take back");
+    // The field is open while the list is read again, and the words stay in it.
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-empty").is_some());
+    assert!(cx.debug_bounds("git-comment-field").is_some());
+    click(cx, "git-comment-done");
+    click(cx, "git-comment-remove-1");
+    assert!(cx.debug_bounds("git-comments").is_none());
+}
+
+/// Whoever stages what they have read sees the next edit alone.
+#[gpui::test]
+fn changes_opens_at_what_is_new_since_the_last_look(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    fs::write(checkout.root.join("a"), "one\n").expect("new file");
+    fs::write(checkout.root.join("file"), "new\n").expect("edit");
+    click(cx, "git-refresh");
+    click(cx, "git-stage-all");
+    assert_eq!(selected(cx), "Staged a");
+    let again = |cx: &mut VisualTestContext| {
+        let page = page(cx);
+        let place = Source::Here(Workspace::Worktree(checkout.clone()));
+        cx.update(|window, cx| page.update(cx, |page, cx| page.reopen(place, window, cx)));
+        cx.run_until_parked();
+        selected(cx)
+    };
+    assert_eq!(again(cx), "Staged a", "nothing is new");
+    fs::write(checkout.root.join("file"), "newer\n").expect("edit");
+    assert_eq!(again(cx), "Not staged file");
 }

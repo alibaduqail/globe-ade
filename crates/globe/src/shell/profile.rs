@@ -245,10 +245,13 @@ impl Editor {
         div()
             .flex()
             .flex_wrap()
-            .gap(px(6.))
+            // Four of them share a row with the model.
+            .gap(px(4.))
             .children(choices.map(|choice| {
                 let name = permissions::name(choice);
                 button(SharedString::from(format!("profile-{choice:?}")), name)
+                    .small()
+                    .h(px(30.))
                     .selected(chosen == choice)
                     .tip(permissions::detail(choice, provider))
                     .acts_on(name)

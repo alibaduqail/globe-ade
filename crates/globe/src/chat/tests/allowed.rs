@@ -308,3 +308,31 @@ fn only_claude_code_offers_to_plan_first(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("permissions-auto").is_some());
     assert!(w.debug_bounds("permissions-plan").is_none());
 }
+
+/// Enter comes before the file is written, and the answer names it all the same.
+#[gpui::test]
+fn an_answer_waits_for_the_long_text_that_was_pasted_into_it(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let program = program(folder.path());
+    let worker = Worker::start(folder.path().into());
+    let (chat, cx) = open(cx, Record::new(folder.path().into()), &worker);
+    chat.update(cx, |chat, _| chat.thread.use_program(program));
+    ask(&chat, cx, "plain");
+    cx.simulate_input("Look at this: ");
+    let log = gpui::ClipboardItem::new_string("a line\n".repeat(2_000));
+    cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.paste(&log, window, cx));
+            chat.submit(window, cx);
+            assert!(chat.thread.request_id().is_some(), "not without the file");
+        })
+    });
+    answered(&chat, cx);
+    let Decision::Deny { message } = last_answer(folder.path()) else {
+        panic!("not an answer in words")
+    };
+    assert!(message.contains("Look at this: "), "{message}");
+    assert!(message.contains("pasted-1.txt"), "{message}");
+}

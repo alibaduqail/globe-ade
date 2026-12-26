@@ -36,7 +36,7 @@ impl Profile {
 pub fn starts_on(chosen: Permissions, provider: Provider) -> Permissions {
     match chosen {
         Permissions::Bypass => Permissions::Manual,
-        Permissions::Plan if provider == Provider::Codex => Permissions::Manual,
+        chosen if chosen.only_claude() && provider == Provider::Codex => Permissions::Manual,
         chosen => chosen,
     }
 }

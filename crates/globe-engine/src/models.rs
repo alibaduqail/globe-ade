@@ -380,7 +380,7 @@ pub fn load(
     match provider {
         Provider::Claude => ask(
             provider,
-            &claude::args(own, Permissions::Manual)
+            &claude::args(own, Permissions::Manual, None)
                 .iter()
                 .map(String::as_str)
                 .chain(["--no-session-persistence"])

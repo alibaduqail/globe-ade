@@ -17,7 +17,7 @@ use checkout::Purpose;
 use globe_core::{
     git::{Again, Checked, Kept, Stop, Workspace},
     readable,
-    runtime::{ACCOUNTS, Runtime, Settings, Update},
+    runtime::{ACCOUNTS, Permissions, Runtime, Settings, Update},
     session::{
         BlockId, Command, Decision, Event, Grant, Outcome, Picture, Session, Status, Turn,
         TurnState,
@@ -210,6 +210,11 @@ impl Summary<'_> {
         !self.settled
     }
 
+    /// Nothing holds it up any more, and the project lacks some of its work.
+    pub fn to_review(&self) -> bool {
+        self.outside > 0 && self.open() && !self.at_work && !self.needs_attention
+    }
+
     pub fn into_owned(self) -> Summary<'static> {
         Summary {
             title: self.title.into_owned().into(),
@@ -384,8 +389,8 @@ pub struct Thread {
     kept: Option<Result<Kept, String>>,
     /// The commit of the base branch that [`Record::outside`] was counted against.
     counted_at: Option<String>,
-    /// It was on **Plan first** until a Codex model was chosen.
-    plan_lost: bool,
+    /// It was on this until a Codex model was chosen, which can't do it.
+    lost_to_codex: Option<Permissions>,
     /// See [`Summary::asked_ms`].
     asked_ms: Option<u64>,
     /// The time at which the queue was to go on, after a change of the selection or
@@ -434,11 +439,11 @@ impl Thread {
             far: None,
             kept: None,
             counted_at: None,
-            plan_lost: false,
+            lost_to_codex: None,
             asked_ms: None,
             taken_time: None,
         };
-        thread.plan_only_with_claude();
+        thread.drop_what_codex_lacks();
         // Nothing may start because Globe does, so a time that has passed is over.
         match thread.record.goes_on_ms {
             Some(at) if at > millis(SystemTime::now()) => thread.effects.push(Effect::Wait(at)),
@@ -917,6 +922,11 @@ impl Thread {
     pub fn pictures_folder(&self) -> Option<PathBuf> {
         let archive = self.archive.as_ref()?;
         Some(archive.pictures_folder(&self.record))
+    }
+
+    /// Where what the user pasted is, if it was too long for the composer.
+    pub fn pasted_folder(&self) -> Option<PathBuf> {
+        Some(self.pictures_folder()?.with_file_name("pasted"))
     }
 
     /// Deletes the file of a picture that the user took out again, unless a

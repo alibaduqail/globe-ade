@@ -7,7 +7,7 @@ use super::{
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Home, Settled, Summary,
-        again::{BranchOff, OpenParent, SettleOthers},
+        again::{BranchOff, OpenParent, ReviewNext, SettleOthers},
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
@@ -34,16 +34,19 @@ enum Section {
     Waiting,
     Drafts,
     Running,
+    /// They have finished, and the project lacks some of their work.
+    Review,
     Pinned,
     Threads,
     Settled,
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Waiting,
         Self::Drafts,
         Self::Running,
+        Self::Review,
         Self::Pinned,
         Self::Threads,
         Self::Settled,
@@ -60,6 +63,8 @@ impl Section {
             Self::Pinned
         } else if chat.drafted {
             Self::Drafts
+        } else if chat.to_review() {
+            Self::Review
         } else {
             Self::Threads
         }
@@ -70,6 +75,7 @@ impl Section {
             Self::Drafts => ("Drafts", "draft-threads"),
             Self::Waiting => ("Needs you", "waiting-threads"),
             Self::Running => ("Running", "running-threads"),
+            Self::Review => ("To review", "review-threads"),
             Self::Pinned => ("Pinned", "pinned-threads"),
             Self::Threads => ("Threads", "other-threads"),
             Self::Settled => ("Settled", "settled"),
@@ -260,6 +266,12 @@ impl Space {
         news.collect()
     }
 
+    /// Threads whose work the project lacks, from top to bottom.
+    pub(super) fn to_review(&self, cx: &App) -> Vec<usize> {
+        let lacks = |i: &usize| self.threads[*i].read(cx).with_summary(|c| c.to_review());
+        self.listed(cx).into_iter().filter(lacks).collect()
+    }
+
     fn grouped(&self, chat: &Chat) -> bool {
         self.project.groups.members(chat.id()).is_some()
     }
@@ -388,6 +400,12 @@ impl Shell {
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &OpenParent, window, cx| {
             shell.open_parent(chat, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &ReviewNext, w, cx| {
+            if let Some(next) = shell.next_to_review(cx) {
+                shell.open_thread(&next, w, cx);
+            }
         })
         .detach();
         cx.subscribe(&chat, |shell, _, SettleOthers(ids), cx| {

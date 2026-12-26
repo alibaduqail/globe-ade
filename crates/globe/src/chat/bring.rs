@@ -1,10 +1,14 @@
 //! What a chat says about the folders around it: what a new thread's copy will
 //! lack, and what a thread did that the project doesn't have yet, with one way to
 //! bring that in. Git answers in the background, never while drawing.
-use super::{Chat, again::SettleOthers, going_in::GoingIn};
+use super::{
+    Chat,
+    again::{ReviewNext, SettleOthers},
+    going_in::GoingIn,
+};
 use crate::{
     open,
-    press::Serial,
+    press::{Fixed, Serial},
     ui::{self, button},
 };
 use globe_core::{
@@ -37,6 +41,8 @@ pub(super) struct Folders {
     /// Works out the question. Apart from the above, which news can start again.
     asking: Option<Task<()>>,
     was_busy: bool,
+    /// How many turns there were at the last step.
+    turns: usize,
     step: Step,
     /// Counts the steps, so that a click can't land on the button of the next one.
     revision: usize,
@@ -236,7 +242,11 @@ impl Chat {
     pub(super) fn follow_reply(&mut self, cx: &mut Context<Self>) {
         let busy = self.thread.busy();
         if busy != std::mem::replace(&mut self.folders.was_busy, busy) && !busy {
-            if !self.bringing() {
+            // A look at the folder, as before Changes or a terminal opens, is no reply.
+            // The way back from what was just added stays.
+            let replied = self.turns_now() != self.folders.turns;
+            let asks = matches!(self.folders.step, Step::Asking(_));
+            if !self.bringing() && (replied || asks) {
                 self.set_step(Step::Idle, cx);
                 self.folders.said = None;
             }
@@ -257,7 +267,12 @@ impl Chat {
         matches!(self.folders.step, Step::Working(_) | Step::Undoing)
     }
 
+    fn turns_now(&self) -> usize {
+        self.thread.read(|t| t.record().session.turns().len())
+    }
+
     fn set_step(&mut self, step: Step, cx: &mut Context<Self>) {
+        self.folders.turns = self.turns_now();
         self.folders.step = step;
         self.folders.revision += 1;
         self.hold();
@@ -619,7 +634,11 @@ impl Chat {
                 .on_click(cx.listener(|this, _, w, cx| this.drop_question(w, cx)))
         };
         let review = || {
-            button("bring-review", "Review")
+            let label = match self.comments_left() {
+                Some(left) => format!("Review · {left}"),
+                None => "Review".into(),
+            };
+            button("bring-review", label)
                 .small()
                 .acts_on(serial)
                 .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx)))
@@ -719,8 +738,22 @@ impl Chat {
                             cx.emit(SettleOthers(ids.clone()));
                         }))
                 });
+                let left = self.thread.engine().others_to_review(self.thread.id());
+                let next = (left > 0).then(|| {
+                    button("bring-next", "Review next")
+                        .small()
+                        .main()
+                        .tip("Goes to the next thread whose work isn’t in your project yet")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ReviewNext)))
+                });
+                let more = match left {
+                    0 => String::new(),
+                    1 => " 1 more thread has work to review.".into(),
+                    n => format!(" {n} more threads have work to review."),
+                };
                 bar.child(
-                    says(format!("Added {} to your project.", count(*files)))
+                    says(format!("Added {} to your project.{more}", count(*files)))
                         .text_color(ui::GOOD),
                 )
                 .children(show(page.clone()))
@@ -734,6 +767,7 @@ impl Chat {
                             chat.hand_over(|_| open::Task::Show(project.clone()), cx);
                         })),
                 )
+                .children(next)
                 .child(close("Close"))
             }
             Step::Failed(why, added) => bar
@@ -799,6 +833,11 @@ impl Chat {
         let list = refused.is_none().then(|| going_in.view(most, window, cx));
         let notes = going_in.notes().into_iter().filter(|_| refused.is_none());
         let notes = notes.map(|(id, text, colour)| note(id, text, colour));
+        let left = self.comments_left().filter(|_| refused.is_none());
+        let left = left.map(|left| {
+            let text = format!("The agent hasn’t got your {left} in Changes yet.");
+            note("bring-comments", text, ui::WARNING)
+        });
         let about = div()
             .id("bring-about")
             .flex()
@@ -808,6 +847,7 @@ impl Chat {
             .max_h(window.viewport_size().height * 0.25)
             .overflow_y_scroll()
             .child(text.debug_selector(|| "bring-text".into()))
+            .children(left)
             .children(notes);
         let title = match refused {
             Some(_) => "These changes can’t be added yet".to_owned(),

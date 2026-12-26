@@ -82,8 +82,9 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Bypass permissions** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
 
-- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
+- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit until its process ends. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
+- **Allow edits** is like Manual, but Claude Code changes files in its folder without asking. It can delete some there too. It still asks before most commands, and before it writes anywhere else. In a thread with a copy, your project stays as it is until you add the work. Codex doesn't need this, because Manual lets it edit already.
 - **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
 - **Bypass permissions** never asks, except when the agent makes a plan by itself. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
 
@@ -155,7 +156,7 @@ Press **⇧⌘F** and type a few words of it. Globe looks through what you and y
 
 ### Find the thread that needs you
 
-Threads that need you come first in the sidebar, the one that has waited longest at the top, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. It also says how many messages are **queued** behind the reply, or **paused** until you press **Resume**. **⇧⌘A** opens the next one that needs you, in any project, and then goes through those that failed or finished since you looked. **⌘B** goes back to the thread you were in.
+Threads that need you come first in the sidebar, the one that has waited longest at the top, then your drafts, the ones that are running, and under **To review** those that have finished work your project doesn't have yet. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. It also says how many messages are **queued** behind the reply, or **paused** until you press **Resume**. **⇧⌘A** opens the next one that needs you, in any project, and then goes through those that failed or finished since you looked. **⌘B** goes back to the thread you were in.
 
 While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A switch below it says whether Globe keeps the computer from going to sleep by itself while an agent works or a thread waits to continue. That is on, and works only with a plug in, and for a thread that continues within 12 hours. Closing the lid always sends a Mac to sleep. On Linux it can also refuse a suspend that you ask for until the agent is done. A copy started with `cargo run` shows no notifications on a Mac.
 
@@ -164,6 +165,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 ### Write and send
 
 - **Add a file:** type **@** and part of a name, or paste or drop files.
+- **Paste a long log:** more than 1,000 lines or 64 KB go to a file in Globe's folder, and the message names it. The agent reads and searches it there without asking. It stays on your computer with the thread.
 - **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
@@ -219,7 +221,7 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 ### See threads side by side
 
-Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
+Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files or its terminal, click **Split** in the tool.
 
 ### Settle a thread
 
@@ -255,7 +257,7 @@ A thread whose work isn't in your project says so in the sidebar, such as **2 fi
 
 ### Review it line by line
 
-Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line and choose **Quote in chat** to ask the agent about it. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
+Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line, choose **Comment** and write what the agent should know or change. The comment stays below its line while you read on, and **Add all 3 to the message** puts them into the chat, each with the file, the number and the line. **⌘↩** in a comment does that at once. A comment follows its line when the agent adds something above it. If the line itself changed, the comment is above the text of its file. Stage what you have read: what the agent changes later then stands alone under **Not staged**, and the page opens there. Comments that you didn't add are in the draft when you open Globe again. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
 
 A thread that works right in your project folder, as an imported chat does, has **Changes** too. There it lists everything that isn't committed, your own edits included, and leaves merging and pushing to you.
 

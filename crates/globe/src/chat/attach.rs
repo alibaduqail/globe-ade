@@ -11,6 +11,14 @@ use globe_engine::thread::{Action, Message, Thread};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
+/// More than this goes to a file. The composer lays out all its lines each time, and a
+/// log of 16,000 lines froze the window for minutes. The agent can search in a file, too.
+const LONG: (usize, usize) = (1_000, 64 << 10);
+
+fn too_long(text: &str) -> bool {
+    text.len() > LONG.1 || text.lines().count() > LONG.0
+}
+
 /// The pictures in the composer.
 #[derive(Default)]
 pub(super) struct Pictures {
@@ -19,6 +27,10 @@ pub(super) struct Pictures {
     adding: usize,
     /// What the user pressed meanwhile. It happens once all of them are here.
     then: Option<fn(Message) -> Action>,
+    /// How many long texts are on their way into a file.
+    texts: usize,
+    /// The user pressed Enter to answer a request with one of them.
+    submits: bool,
     /// Why one isn't here.
     note: Option<String>,
 }
@@ -111,6 +123,10 @@ impl Chat {
                 return true;
             }
         }
+        if let Some(text) = item.text().filter(|text| too_long(text)) {
+            self.add_long(text, window, cx);
+            return true;
+        }
         let Some(picture) = copied(item) else {
             return false;
         };
@@ -118,16 +134,61 @@ impl Chat {
         true
     }
 
-    /// The field of a waiting message takes words alone, and says so.
-    pub(super) fn refuse_picture(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let refused = copied(item).is_some();
-        if refused {
-            let why =
-                "A waiting message can’t take another picture. Remove it, then write it again.";
-            self.pictures.note = Some(why.into());
-            cx.notify();
-        }
-        refused
+    /// The field of a waiting message takes words alone, and not too many. It says so.
+    pub(super) fn refuse_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let why = if copied(item).is_some() {
+            "A waiting message can’t take another picture. Remove it, then write it again."
+        } else if item.text().is_some_and(|text| too_long(&text)) {
+            "That is too long for a waiting message. Remove it, then write it again."
+        } else {
+            return false;
+        };
+        self.pictures.note = Some(why.into());
+        cx.notify();
+        true
+    }
+
+    /// Saves a long text beside the thread, and names the file in the message.
+    fn add_long(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pictures.note = None;
+        self.pictures.adding += 1;
+        self.pictures.texts += 1;
+        cx.notify();
+        let thread = self.thread.clone();
+        let saved = cx.background_spawn(async move {
+            let lines = text.lines().count();
+            thread.save_pasted(&text).map(|path| (path, lines))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update_in(cx, |chat, window, cx| {
+                chat.pictures.adding -= 1;
+                chat.pictures.texts -= 1;
+                match saved {
+                    Ok((path, lines)) => {
+                        chat.append_draft(&files::mention(&path), window, cx);
+                        chat.pictures.note = Some(match lines {
+                            1 => "What you pasted is a file now, because it is so long.".into(),
+                            _ => format!(
+                                "What you pasted is a file now, because it has {} lines.",
+                                files::count(lines)
+                            ),
+                        });
+                    }
+                    Err(why) => {
+                        chat.pictures.note =
+                            Some(format!("What you pasted is too long to add here. {why}"));
+                        chat.pictures.then = None;
+                        chat.pictures.submits = false;
+                    }
+                }
+                chat.all_here(window, cx);
+                if chat.pictures.texts == 0 && std::mem::take(&mut chat.pictures.submits) {
+                    chat.submit(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Asks for files, for people who can't drag one.
@@ -207,6 +268,11 @@ impl Chat {
                 }
             }
         }
+        self.all_here(window, cx);
+    }
+
+    /// Sends what the user wanted to send, once nothing is on its way into it.
+    fn all_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_draft(cx);
         if self.pictures.adding == 0
             && let Some(send) = self.pictures.then.take()
@@ -215,6 +281,12 @@ impl Chat {
             let _ = self.send_draft(window, cx, send);
         }
         cx.notify();
+    }
+
+    /// The same for an answer, which waits only for texts.
+    pub(super) fn waits_for_text(&mut self) -> bool {
+        self.pictures.submits = self.pictures.texts > 0;
+        self.pictures.submits
     }
 
     /// A prompt sent right after a paste goes out with the picture, as soon as

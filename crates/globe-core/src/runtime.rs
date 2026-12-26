@@ -99,10 +99,20 @@ pub enum Permissions {
     /// The user answers each request.
     #[default]
     Manual,
+    /// As on `Manual`, but the agent changes files in its folder without a question.
+    /// Only Claude Code has this. Codex does it on `Manual`.
+    Edits,
     /// The provider's own reviewer answers in place of the user.
     Auto,
     /// Nothing is asked, and Codex runs without its sandbox.
     Bypass,
+}
+
+impl Permissions {
+    /// Codex has no such choice, and a thread must not look as if it did.
+    pub fn only_claude(self) -> bool {
+        matches!(self, Self::Plan | Self::Edits)
+    }
 }
 
 /// What Claude Code gets of what the user has set up for it. It never gets what a
@@ -131,6 +141,10 @@ pub struct Settings {
     pub instructions: bool,
     /// For Claude Code only.
     pub own: Own,
+    /// Where Globe keeps what the user pasted for this thread as a file. Claude Code
+    /// reads it without a question, and Codex reads everything anyway.
+    #[serde(default)]
+    pub pasted: Option<PathBuf>,
 }
 
 struct CodexLaunch {
@@ -444,11 +458,13 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     let mode = match settings.permissions {
         Permissions::Plan => "plan",
         Permissions::Manual => "manual",
+        Permissions::Edits => "acceptEdits",
         Permissions::Auto => "auto",
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
-    process.args(claude::args(settings.own, settings.permissions));
+    let pasted = settings.pasted.as_deref();
+    process.args(claude::args(settings.own, settings.permissions, pasted));
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",

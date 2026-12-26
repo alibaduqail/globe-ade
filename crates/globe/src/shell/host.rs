@@ -850,13 +850,17 @@ pub(super) mod tests {
         until(cx, |_| served.engine.has_window());
         assert_eq!(waiting(&served.engine).0, ["Next"]);
 
-        // The window closes, and the work goes on with them.
+        // The window closes, and the work goes on with them. So does what was said about
+        // the changes, and not added to the message.
         rewrite(cx, " thing");
+        cx.update(|_, cx| chat.update(cx, |chat, _| chat.say_about_changes("a:1\nWhy?")));
         assert!(!stays(&shell, cx));
         close(&shell, cx);
         assert_eq!(served.left(), Left::Lost);
         assert_eq!(served.left(), Left::Bye);
         assert_eq!(waiting(&served.engine).0, ["Next thing"]);
+        let draft = served.engine.thread(&id).unwrap().record().draft;
+        assert!(draft.ends_with("a:1\nWhy?"), "{draft}");
     }
 
     /// The window reads them before it has a link, which refuses every change.

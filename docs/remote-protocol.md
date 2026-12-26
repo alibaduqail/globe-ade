@@ -191,7 +191,7 @@ Start on `manual`. Ask the user to confirm once more before `bypass`. The space'
 | `auto` | Auto | The provider's own reviewer answers |
 | `bypass` | Bypass permissions | Nothing is asked, even outside the project folder |
 
-The computer has one more choice, **Plan first**, which shows as `manual` here. The agent then sends its plan as a request, and to allow it lets the work begin. A prompt with `manual` goes to such a thread and leaves its choice alone.
+The computer has two more choices, which show as `manual` here. On **Plan first** the agent sends its plan as a request, and to allow it lets the work begin. On **Allow edits** it doesn't ask before it changes files in its folder. A prompt with `manual` goes to such a thread and leaves its choice alone.
 
 ### send_prompt
 
@@ -486,7 +486,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
-| `allowed_for_session` | Present, and `true`, only while the running agent holds something the person at the computer allowed for the session |
+| `allowed_for_session` | Present, and `true`, only while the running agent holds something the person at the computer allowed for the session, or the thread is on **Allow edits** |
 | `unread` | Nobody has looked at the last reply |
 | `lost_session` | The turn whose session the agent can't resume, if there is one. See [`start_fresh`](#organize) |
 

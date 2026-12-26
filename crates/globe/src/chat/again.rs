@@ -25,6 +25,10 @@ impl EventEmitter<OpenParent> for Chat {}
 pub(crate) struct SettleOthers(pub Vec<String>);
 impl EventEmitter<SettleOthers> for Chat {}
 
+/// This work is in the project, and the user wants to go on with that of another thread.
+pub(crate) struct ReviewNext;
+impl EventEmitter<ReviewNext> for Chat {}
+
 impl Chat {
     /// Adds what can be done with the prompt of a turn.
     pub(super) fn prompt_menu(

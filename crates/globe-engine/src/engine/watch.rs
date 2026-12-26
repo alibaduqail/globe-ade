@@ -97,6 +97,8 @@ impl Status {
         let record = thread.record();
         let summary = thread.summary();
         let waiting = summary.needs_attention;
+        // A client has no word for this mode, and reads that it answers each request.
+        let edits = record.permissions == Permissions::Edits;
         Self {
             state: summary.state,
             error: thread.error().map(str::to_owned),
@@ -119,7 +121,7 @@ impl Status {
             effort: thread.level(catalog),
             permissions: record.permissions,
             running_permissions: thread.still_running_on(),
-            allowed_for_session: !thread.allowed().is_empty(),
+            allowed_for_session: !thread.allowed().is_empty() || edits,
             unread: summary.unread,
             lost: record
                 .sources

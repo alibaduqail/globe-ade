@@ -198,6 +198,7 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - With `--permission-mode plan`, the agent writes its plan to a file in the `plans` folder of the settings, without a request, and calls `ExitPlanMode`. That call has no input of its own. The CLI adds `plan`, the file's text, and `planFilePath`.
 - The request for it has no `permission_suggestions`. To allow it is to agree. The CLI then says `permissionMode: "default"` in a `system` `status` line and goes on in the same turn.
 - An `updatedPermissions` with `setMode` and `acceptEdits` makes it go on in that mode instead. That was tried and isn't recorded.
+- `--permission-mode acceptEdits` from the start writes files in the folder without a request. `mv`, `git init` and a file beside the folder still sent one, and so did a file in the memory folder with an `ask` rule for it. That was tried with version 2.1.358 and Haiku, and isn't recorded.
 - A denial's `message` is what the agent reads as the user's remark. It stays in plan mode.
 - An agent that wrote no plan sends the request with an empty input. To allow it still ends the planning. That was tried with version 2.1.358 and isn't recorded.
 - While it plans, commands go to the CLI's own reviewer, and nobody is asked. That is so on every mode in which the agent begins to plan. `"useAutoModeDuringPlan": false` in the settings makes it ask. Its suggestions then have `setMode` `acceptEdits`, which would end the planning.

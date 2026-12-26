@@ -26,8 +26,8 @@ use globe_engine::{
 };
 use globe_host::connect::{Device, Message, Status};
 use gpui::{
-    App, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
-    size,
+    App, ClipboardItem, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use road::Road;
 use serde_json::{Value, json};
@@ -441,6 +441,19 @@ fn a_refused_prompt_stays_and_says_why(cx: &mut TestAppContext) {
     assert_eq!(draft(&shell, cx), "One more");
     let why = read(&shell, cx, |chat, _| chat.problem());
     assert_eq!(why.as_deref(), Some("The thread is moving. Try again."));
+}
+
+/// The agent there couldn't read a file that is on this computer.
+#[gpui::test]
+fn a_long_paste_stays_text(cx: &mut TestAppContext) {
+    let desk = Desk::new([("laptop", There::new(&replay(TEXT, &[])))]);
+    let (shell, cx) = desk.at(cx);
+    until(cx, |cx| line(&shell, cx).is_none());
+    let log = "a line\n".repeat(1_500);
+    cx.write_to_clipboard(ClipboardItem::new_string(log.clone()));
+    cx.simulate_keystrokes("secondary-v");
+    cx.run_until_parked();
+    assert_eq!(draft(&shell, cx), log);
 }
 
 #[gpui::test]

@@ -86,7 +86,7 @@ impl Shell {
         };
         add("New thread", &keys(&NewThread), Destination::New);
         let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
-        if self.needing(cx) > 0 || news {
+        if self.needing(cx) > 0 || news || self.next_to_review(cx).is_some() {
             let title = "Next thread that needs you";
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }
@@ -206,7 +206,7 @@ impl Shell {
             let modes = if current.allows(&ThreadAction::ChangePermissionsAtTheComputer(
                 globe_core::runtime::Permissions::Plan,
             )) {
-                "Action · Plan first, Manual, Auto or Bypass"
+                "Action · Plan first, Manual, Allow edits, Auto or Bypass"
             } else {
                 "Action · Manual, Auto or Bypass"
             };

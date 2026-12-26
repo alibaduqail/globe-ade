@@ -96,10 +96,12 @@ pub fn account(provider: Provider) -> Account {
         Provider::Codex => command.args(["login", "status"]),
     };
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    read_account(provider, &mut command)
+}
+
+fn read_account(provider: Provider, command: &mut Command) -> Account {
     let limit = Limit::Prefix(64 * 1024);
-    let said = capture(&mut command, STATUS_TIMEOUT, limit, Leftovers::Stop, |_| {
-        false
-    });
+    let said = capture(command, STATUS_TIMEOUT, limit, Leftovers::Stop, |_| false);
     let Ok(said) = said else {
         return Account::Unknown;
     };
@@ -158,7 +160,28 @@ fn codex_account(stderr: &[u8], stdout: &[u8]) -> Account {
 
 #[cfg(test)]
 mod tests {
-    use super::{Account, claude_account, codex_account};
+    use super::{Account, Provider, claude_account, codex_account, command, read_account};
+    use std::{
+        io::{Read, pipe},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn status_survives_a_child_holding_the_output_pipe_open() {
+        let (mut witness, writer) = pipe().expect("a pipe");
+        let mut cli = command("/bin/sh".into());
+        cli.args(["-c", "sleep 60 & echo 'Logged in using ChatGPT' >&2"])
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        let start = Instant::now();
+        let result = read_account(Provider::Codex, &mut cli);
+        drop(cli);
+        // The sleeper inherits both pipes. Its stdout closes when the group is gone.
+        witness.read_to_end(&mut Vec::new()).expect("a closed pipe");
+        assert_eq!(result, Account::SignedIn(None));
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
 
     #[test]
     fn claude_reports_a_subscription_only_for_a_claude_account() {

@@ -264,7 +264,7 @@ Send it when the user has seen the thread. The computer then counts it as read t
 
 These seven work only on a host that lists `organize`.
 
-`resume_queue` lets a paused queue go on. `entry` is the `entry` of the first prompt in `status.queue`. If another prompt is first by now, the reply is `not_found` and nothing starts. A queue that is not paused stays as it is, and the reply is `done`.
+`resume_queue` lets a paused queue go on. `entry` is the `entry` of the first prompt in `status.queue`. If another prompt is first by now, the reply is `not_found` and nothing starts. A queue that is not paused stays as it is, and the reply is `done`. A queue that has a scheduled time stays as it is and replies `failed`.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000030","op":"resume_queue","thread":"thread-1","entry":"entry-1"}
@@ -482,7 +482,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | --- | --- |
 | `state` | The thread's state, as in the list, with `step` while preparing |
 | `error` | Text to show, if something went wrong |
-| `queue` | Waiting `prompts`, each with `text` and an optional count of its `pictures`, and `paused`. The queue waits for the user to resume it on the computer or with `resume_queue`.  or for a time the user gave it on the computer. |
+| `queue` | Waiting `prompts`, each with `text` and an optional count of its `pictures`, and `paused`. A paused queue waits for the user to resume it. A queue that has a scheduled time is shown as queued. |
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |

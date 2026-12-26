@@ -17,7 +17,7 @@ use globe_engine::{
     engine::{Auth, Engine, Look, Notice, Reach, ThreadHandle, Why},
     history::Record,
     models::Model,
-    thread::{Action, Done, Refusal, Reply, State, denial},
+    thread::{Action, Done, Refusal, Reply, State},
 };
 use road::{Cut, End, Road, Window, hello, key, listed, puppet, until, within};
 use serde_json::{Value, json};
@@ -251,7 +251,8 @@ fn a_permission_is_allowed_or_denied_from_here() {
     assert_eq!(thread.desk(deny), Ok(Done::Yes));
     until(&thread, "finished", |t| finished(t, 1));
     let notices = thread.take_news().notices;
-    let told = denial("Use another name.");
+    let told = "The user declined this request and said:
+Use another name.";
     assert!(
         notices
             .iter()

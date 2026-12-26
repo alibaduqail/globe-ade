@@ -79,6 +79,13 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
     cx.run_until_parked();
 }
 
+/// Stops the storage once it has all that this chat asked to save. Over a link
+/// the engine may not have heard of the last click yet.
+fn finish(worker: &mut Worker, chat: &Entity<Chat>, cx: &mut VisualTestContext) {
+    chat.read_with(cx, |chat, _| chat.thread.drain_saves());
+    worker.finish();
+}
+
 /// The agent has the prompt, or it came to nothing.
 fn begun(chat: &Chat) -> bool {
     let open = |thread: &Thread| thread.record().session.turn_open();

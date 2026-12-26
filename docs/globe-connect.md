@@ -86,7 +86,7 @@ An entry with a higher `v` comes from a newer Globe. The device keeps what it ha
 
 The hash of the first entry names the whole list. A device saves it when it joins and never accepts another.
 
-The list only grows. A device that holds entry `n` refuses a list that is shorter, or that has another entry at a place it already knows. A shorter one is old news from the relay: keep the longer one and carry on. A different entry at a known place, rightly signed by a device that was on the list, means that somebody made two lists: stop using Globe Connect, say so, and offer to join again. Without such a signature it is junk from the relay and is only refused. A different first entry is another list, and is refused too.
+The list only grows. A device that holds entry `n` refuses a list that is shorter, or that has another entry at a place it already knows. A shorter one is old news from the relay: keep the longer one and carry on. A different entry at a known place, rightly signed by a device that was on the list, means that somebody made two lists: stop using Globe Connect, say so, and offer to leave and join again. The device remembers this even after a restart or after switching Globe Connect off and on. It opens and serves nothing over Globe Connect until it leaves and joins anew. Without such a signature it is junk from the relay and is only refused. A different first entry is another list, and is refused too.
 
 A device never signs two different entries for the same place. Otherwise the relay could give one of them to half of the devices and the other one to the rest, and all of them would stop. So:
 
@@ -166,11 +166,11 @@ These rules keep the relay from trying many codes until two agree:
 
 - A answers once each time the person opens a request. A later `join` for a request that is open changes nothing on A's screen and gets no answer by itself.
 - N uses a round once. After a `reveal` it sends a new `join` with the next `round`, a new nonce and a new commit, so that another device can answer too. N shows the newest code and the name of the device it belongs to. Once the person has confirmed a code, N takes no more answers. The last `join` has `round` 20, and its code can still be confirmed.
-- An account passes on at most 20 requests to join in an hour. The next one gets the error `too_many`. The rounds of one request count as one.
+- An account passes on at most 20 requests to join in an hour, with at most 5 from one ticket. The next one gets the error `too_many`. The rounds of one request count as one. Each ticket has one joining connection. A newer connection replaces the older one.
 
 ### When no old device is left
 
-`{"type":"start_again","id":1}` with a ticket deletes the list. The device then becomes the first one. The other devices keep the old list, so they refuse the new one until each of them joins again. This lets someone with your account cut your devices off. It does not let them in.
+`{"type":"start_again","id":1}` with a ticket deletes the list and clears the counts of requests to join. The device then becomes the first one. The other devices keep the old list, so they refuse the new one until each of them joins again. This lets someone with your account cut your devices off. It does not let them in.
 
 ## The relay
 
@@ -247,13 +247,13 @@ When an entry removes a device, the relay closes all its connections. The comput
 | --- | --- |
 | Devices connected, for each account | 32, one connection for each device. A newer one replaces the older |
 | Devices that join at once | 3 |
-| Requests to join, for each account and hour | 20 |
+| Requests to join, for each account and hour | 20, at most 5 from one ticket |
 | Streams to one device | 8 |
 | Taken in, for each account and day | 2 GiB and 1,000,000 messages, of streams and of devices |
 | Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute, and 120 for each IPv6 /48 |
 | Connections, for each IPv4 address or IPv6 /64 | 120 a minute, and 480 for each IPv6 /48 |
 
-Past the day's limit no stream opens, and a message closes its connection. Removing a device and deleting the account still work.
+Past the day's limit no stream opens. Messages close their connection except when an append or account deletion succeeds.
 
 ### What it keeps
 
@@ -299,15 +299,15 @@ A computer ends every channel of a device as soon as its list says that the devi
 
 Any phone or computer can remove any device. It signs one `remove` entry for everybody who has to go, and appends it. Then it opens its channels again, so that every computer it reaches hears of it even if the relay keeps quiet. A computer that is off hears of it from the first device or relay that reaches it.
 
-If the device that goes had approved others, Globe names them and offers to remove them too. Those that the person keeps stay.
+Globe follows the chain of approvals from the device that goes. It names the devices still on the list and offers to remove them too. The person can choose to remove only the selected device.
 
 Whoever a removed device brings in after the person was asked goes with it. The question was made from a list with a certain number of entries. From there on, in order, each `add` that was signed by a device that goes adds one more that goes. Those of them that are still listed are in the one entry. The device works this out each time it signs. So a device can't stay by bringing in another one at the last moment.
 
-A computer cuts the device off by itself at once, before the relay has the entry, and remembers to send it. A phone has nobody to cut off. If the relay doesn't take its entry, the phone says so, and the device stays on its list and keeps its access until the entry is there or a computer removes it.
+A computer cuts the device off by itself at once, before the relay has the entry, and remembers to send it. A phone has nobody to cut off. It saves the pending removal and shows it as Removing until the devices are gone. If another entry takes its place, the phone checks the list again and signs a new removal if needed.
 
 ## Being taken off
 
-The relay's `not_listed` and `gone` are only its word. A device then stops using Globe Connect, says so, and keeps its keys and its list. A computer tries again every 5 minutes, and a phone when the person asks. Both offer to join again. Only a signed entry that removes the device makes it delete its keys. So does the person who leaves with it. A computer then also deletes what an earlier run left in the folder: a damaged file, or half of one. It does the same when it joins anew.
+The relay's `not_listed` and `gone` are only its word. A device then stops using Globe Connect, says so, and keeps its keys and its list. A computer tries again every 5 minutes, and a phone when the person asks. Both offer to join again. Only a signed entry that removes the device makes it delete its keys. So does the person who leaves with it. If a saved approval goes through as a phone or computer leaves, it removes the newcomer in the same entry as itself. It also includes any removals still in progress. A server removes only itself. A computer then also deletes what an earlier run left in the folder: a damaged file, or half of one. It does the same when it joins anew.
 
 ## On the computer's screen
 
@@ -317,7 +317,7 @@ The relay's `not_listed` and `gone` are only its word. A device then stops using
 - The browser opens once for each press of the button, and only for the sign-in page of this build's relay, or for one on this computer.
 - An answer to a code counts only for the code that was drawn when the person pressed.
 - The card takes neither the screen nor the keyboard. Only opening the sheet makes a code.
-- `Device::added_by` gives the approver’s name for display. The removal question uses `Device::added_by_id` to offer only devices the selected device approved directly, excluding this computer and removals already in progress.
+- `Device::added_by` gives the approver’s name for display. The removal question uses `Device::added_by_id` to follow the chain of approvals, excluding this computer and removals already in progress. It remembers the size of the list when the question opens.
 
 ### Looking at every state
 

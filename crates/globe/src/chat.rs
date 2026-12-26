@@ -500,6 +500,10 @@ impl Chat {
         if !self.hold()
             && let Some(request) = self.replying_to(cx)
         {
+            // An answer takes no pictures, but it can name a file that is still written.
+            if self.waits_for_text() {
+                return;
+            }
             return self.answer(&request, requests::Verdict::Deny, window, cx);
         }
         if self.waits_for_pictures(Action::Submit) {

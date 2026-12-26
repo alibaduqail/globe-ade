@@ -141,6 +141,10 @@ pub struct Settings {
     pub instructions: bool,
     /// For Claude Code only.
     pub own: Own,
+    /// Where Globe keeps what the user pasted for this thread as a file. Claude Code
+    /// reads it without a question, and Codex reads everything anyway.
+    #[serde(default)]
+    pub pasted: Option<PathBuf>,
 }
 
 struct CodexLaunch {
@@ -459,7 +463,8 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
-    process.args(claude::args(settings.own, settings.permissions));
+    let pasted = settings.pasted.as_deref();
+    process.args(claude::args(settings.own, settings.permissions, pasted));
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",

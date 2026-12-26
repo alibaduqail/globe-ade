@@ -38,7 +38,10 @@ use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 /// The CLI also lets an agent write its long-term memory without a question. Every
 /// later session reads that, also one in the terminal, so a text in a project could
 /// plant something there. See [`memory_rule`].
-pub fn args(own: Own, permissions: Permissions) -> Vec<String> {
+///
+/// It asks before it reads a file outside of its folder. What the user pasted into the
+/// prompt can be such a file, and those in `pasted` need no question.
+pub fn args(own: Own, permissions: Permissions, pasted: Option<&Path>) -> Vec<String> {
     let mut args = vec!["--print", "--setting-sources", "user"];
     // Hooks and MCP servers both start programs, for every thread.
     match own {
@@ -53,12 +56,21 @@ pub fn args(own: Own, permissions: Permissions) -> Vec<String> {
     if permissions != Permissions::Auto {
         settings.insert("useAutoModeDuringPlan".into(), false.into());
     }
+    let mut rules = serde_json::Map::new();
     if let Some(answer) = memory_rule(own, permissions) {
         let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
         // A rule takes two slashes for the start of the disk.
         let folder = folder.map_or("~/.claude".into(), |folder| format!("/{folder}"));
         let rule = format!("Edit({folder}/projects/*/memory/**)");
-        settings.insert("permissions".into(), json!({ answer: [rule] }));
+        rules.insert(answer.into(), json!([rule]));
+    }
+    // In a rule, these signs would stand for other folders too.
+    let plain = |folder: &&str| folder.starts_with('/') && !folder.contains(is_pattern);
+    if let Some(folder) = pasted.and_then(Path::to_str).filter(plain) {
+        rules.insert("allow".into(), json!([format!("Read(/{folder}/**)")]));
+    }
+    if !rules.is_empty() {
+        settings.insert("permissions".into(), rules.into());
     }
     let settings = Value::Object(settings).to_string();
     // The CLI takes only the last of several.
@@ -71,6 +83,13 @@ pub fn args(own: Own, permissions: Permissions) -> Vec<String> {
         "--verbose",
     ]);
     args.into_iter().map(str::to_owned).collect()
+}
+
+fn is_pattern(sign: char) -> bool {
+    matches!(
+        sign,
+        '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')' | '!' | '\\'
+    )
 }
 
 /// What happens when an agent wants to write its memory. Without the user's own

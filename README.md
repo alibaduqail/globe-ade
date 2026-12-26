@@ -165,6 +165,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 ### Write and send
 
 - **Add a file:** type **@** and part of a name, or paste or drop files.
+- **Paste a long log:** more than 1,000 lines or 64 KB go to a file in Globe's folder, and the message names it. The agent reads and searches it there without asking. It stays on your computer with the thread.
 - **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.

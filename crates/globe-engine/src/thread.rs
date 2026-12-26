@@ -889,6 +889,11 @@ impl Thread {
         Some(archive.pictures_folder(&self.record))
     }
 
+    /// Where what the user pasted is, if it was too long for the composer.
+    pub fn pasted_folder(&self) -> Option<PathBuf> {
+        Some(self.pictures_folder()?.with_file_name("pasted"))
+    }
+
     /// Deletes the file of a picture that the user took out again, unless a
     /// message still shows it.
     pub fn discard(&mut self, picture: &Picture) {

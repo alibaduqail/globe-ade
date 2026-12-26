@@ -1,5 +1,5 @@
 //! Pictures in the composer, on their way to the agent and in the transcript.
-use super::{Chat, Record, Worker, begun, click, composer::program, open, wait};
+use super::{Chat, Record, Worker, begun, click, composer::program, open, wait, wait_for};
 use crate::pictures::MOST;
 use globe_core::{claude, session::Picture};
 use globe_engine::thread::{Action, Thread};
@@ -202,4 +202,52 @@ fn a_failed_prompt_takes_its_picture_along(cx: &mut TestAppContext) {
     assert!(error.unwrap().contains("Remove the picture"));
     let _ = chat.update(w, |c, _| c.thread.desk(Action::ClearError));
     chat.update(w, |c, _| c.shutdown());
+}
+
+/// A build log, for example. All its lines in the composer would freeze the window.
+#[gpui::test]
+fn a_long_paste_becomes_a_file_that_goes_with_the_prompt(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
+    let lines = |count: usize| "warning: unused\n".repeat(count);
+    let text = |count| ClipboardItem::new_string(lines(count));
+    w.simulate_input("Why? ");
+    // Enter comes before the file is there.
+    w.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.paste(&text(1_000), window, cx), "this fits");
+            assert!(chat.paste(&text(1_001), window, cx));
+            chat.submit(window, cx);
+            assert!(!chat.thread.busy());
+        })
+    });
+    wait_for(w, "the prompt", |_| !sent(tmp.path()).is_empty());
+    let folder = chat.read_with(w, |chat, _| chat.thread.read(Thread::pasted_folder));
+    let folder = folder.unwrap();
+    let file = folder.join("pasted-1.txt");
+    assert_eq!(fs::read_to_string(&file).unwrap(), lines(1_001));
+    let (said, _) = sent(tmp.path()).remove(0);
+    assert_eq!(said, format!("Why? {}", crate::files::mention(&file)));
+
+    // The next one gets a name of its own, and one long line counts too.
+    w.update(|window, cx| {
+        let long = ClipboardItem::new_string("x".repeat(70_000));
+        chat.update(cx, |chat, cx| assert!(chat.paste(&long, window, cx)));
+    });
+    wait(&chat, w, |c| c.pictures.note().is_some());
+    assert!(folder.join("pasted-2.txt").exists());
+    w.run_until_parked();
+    assert!(w.debug_bounds("pictures-bar").is_some());
+
+    // A waiting message has no room for it.
+    w.update(|_, cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.refuse_paste(&text(1_001), cx));
+            assert!(!chat.refuse_paste(&text(10), cx));
+        })
+    });
 }

@@ -81,6 +81,7 @@ impl Thread {
         go_on(&mut self.record.permissions);
         // The user allowed edits for the plan on screen, and not for these.
         if with_edits && self.record.queue.holds(Permissions::Plan) {
+            self.record.goes_on_ms = None;
             self.record.queue.paused = true;
         }
         self.record.queue.go_on(go_on);

@@ -172,9 +172,7 @@ impl Chat {
             }
             let turn = unfinished(thread)?;
             let last = prompt(turn)?;
-            // It can wait in the queue again. See `Thread::go_on_at`.
-            let waits = thread.queue().prompts().any(|(_, queued)| *queued == last);
-            (!waits).then_some((last, !silent(turn)))
+            (!thread.tries_again()).then_some((last, !silent(turn)))
         })?;
         let draft = self.draft_message(cx);
         let shown = |picture| draft.pictures.contains(picture);
@@ -212,7 +210,7 @@ impl Chat {
                         .acts_on(turn)
                         .on_click(cx.listener(|this, &turn, w, cx| this.try_again(turn, w, cx))),
                 )
-                .children(self.later_button(cx))
+                .children(self.later_button(true, cx))
                 .child(
                     button("edit-again", "Edit message")
                         .small()

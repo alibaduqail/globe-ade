@@ -24,7 +24,7 @@
 - **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
 - **Usage** says what its chart leaves out, and a limit that is used up says when it starts again.
 - **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently. What you say about a plan stays in the thread.
-- **Continue when a limit starts again.** When a limit of your plan stops a thread, press **Continue at 2:06 AM**, or whenever yours starts again, and go to bed. Globe sends the message then, also with the window closed.
+- **Continue when a limit starts again.** When a limit of your plan stops a thread, press **Continue at 2:06 AM**, or whenever yours starts again. Globe sends the message then, also with the window closed, as long as the computer is awake.
 - **Your own skills and commands.** Turn them on in **Settings → Accounts**, then type **/** to pick one. Your agents, plugins, your own `CLAUDE.md` and Claude Code’s memory come along. A second switch adds your hooks and the MCP servers you added for all projects. What a project brings stays off, as before.
 - **Shorten a conversation** of Claude Code with **/compact**. The thread also says when Claude Code did so by itself.
 - **Find in all threads.** Press **⇧⌘F** and type a few words of what you or an agent wrote. Enter opens the thread at that place. The command bar offers the same when nothing else has your words.

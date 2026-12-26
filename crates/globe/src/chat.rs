@@ -7,7 +7,7 @@ use crate::{
     model_picker::ModelPicker,
     models::{Catalog, Model},
     text_size::TextSize,
-    usage::Plans,
+    usage::{Plans, Zone},
 };
 use globe_core::session::RequestId;
 use globe_engine::{
@@ -284,6 +284,7 @@ impl Chat {
         })
         .detach();
         cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Zone>(|_, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();

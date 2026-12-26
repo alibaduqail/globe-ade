@@ -377,6 +377,9 @@ impl Shell {
         });
         cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
             .detach();
+        // The rows name times.
+        cx.observe_global::<crate::usage::Zone>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
             let own = cx.global::<Catalog>().own();
@@ -527,6 +530,12 @@ impl Shell {
         self.saver.finish();
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
+        // Closing the window leaves everything to the host. Quitting ends it.
+        if !(self.host.apart() && self.host.keep) {
+            for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+                chat.update(cx, |chat, _| chat.stay());
+            }
+        }
         // A copy that is closed while it is linked closes the host's thread too,
         // so the link goes first.
         if self.host.apart() {
@@ -832,6 +841,9 @@ impl Shell {
         self.slide = None;
         self.profile = None;
         let space = self.spaces.remove(index);
+        for chat in &space.threads {
+            chat.update(cx, |chat, _| chat.stay());
+        }
         space.shutdown(cx);
         if self.active > index {
             self.active -= 1;

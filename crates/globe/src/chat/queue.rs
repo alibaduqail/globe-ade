@@ -177,7 +177,7 @@ impl Chat {
         // Beside the reply that failed, the button has a place already.
         let go_on = match self.offers_again(cx) {
             Some(_) => None,
-            None => self.later_button(cx),
+            None => self.later_button(false, cx),
         };
         let catalog = cx.global::<Catalog>();
         let other = |thread: &Thread| !thread.queue().sending() && !thread.next_matches(catalog);
@@ -220,7 +220,9 @@ impl Chat {
                         .name("Don’t continue by itself")
                         .tip("Keep these here until you resume")
                         .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.go_on_at(None, w, cx))),
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.change_time(Action::Stay, w, cx)),
+                        ),
                 )
             });
         let rows = queue

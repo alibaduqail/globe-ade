@@ -152,10 +152,14 @@ pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App)
     parts.join(" · ")
 }
 
-/// When a thread that is idle goes on by itself.
+/// Whether a thread only waits until it goes on by itself. What came after the user
+/// said so, such as another reply, is worth more words.
+fn waits(chat: &Summary) -> bool {
+    chat.goes_on_ms.is_some() && !chat.at_work && !chat.unread && chat.state != State::Error
+}
+
 fn later(chat: &Summary, cx: &App) -> Option<String> {
-    let at = chat.goes_on_ms.filter(|_| !chat.at_work)?;
-    Some(format!("Continues {}", crate::usage::when(at, cx)?))
+    crate::usage::continues(chat.goes_on_ms.filter(|_| waits(chat))?, cx)
 }
 
 /// One word for a thread, the same one that a space and the command bar use.
@@ -194,7 +198,7 @@ impl Mark {
     /// A thread whose last reply the user has seen has nothing to report.
     pub fn of(chat: &Summary) -> Option<Self> {
         // Why it stopped asks nothing of the user any more.
-        if chat.goes_on_ms.is_some() && !chat.at_work {
+        if waits(chat) {
             return Some(Self::Later);
         }
         Some(match chat.state {

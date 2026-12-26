@@ -921,6 +921,7 @@ impl ThreadHandle {
             // A clock that only counts stands still while the computer sleeps.
             thread::sleep(WAIT_LOOK.min(Duration::from_millis(left)));
             let inner = self.lock();
+            // Taken back, or another wait has its own time.
             if inner.closed || inner.thread.goes_on_ms() != Some(at_ms) {
                 return;
             }

@@ -29,9 +29,15 @@ impl Chat {
         usage::free_at(limits, runs, usage::now())
     }
 
-    /// The way on for a thread that a limit stopped.
-    pub(super) fn later_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let can = |thread: &Thread| thread.goes_on_ms().is_none() && thread.can_go_on_later();
+    /// The way on for a thread that a limit stopped. With `again`, the last prompt goes
+    /// first, as **Try again** beside it would send it. Without, only the queue goes on,
+    /// as **Resume** would.
+    pub(super) fn later_button(&self, again: bool, cx: &mut Context<Self>) -> Option<Button> {
+        let can = |thread: &Thread| {
+            let queue = thread.queue();
+            let waits = queue.paused() && !queue.is_empty();
+            !thread.busy() && thread.goes_on_ms().is_none() && (again || waits)
+        };
         if !self.thread.read(can) {
             return None;
         }
@@ -41,30 +47,37 @@ impl Chat {
         Some(
             button("go-on-later", format!("Continue {when}"))
                 .small()
-                .tip("Send this by itself once the limit starts again, also with the window closed")
+                .tip("Sends this by itself once the limit starts again, if this computer is awake. Globe’s window can be closed")
                 .acts_on(at)
-                .on_click(cx.listener(|this, &Serial(at), w, cx| {
-                    this.go_on_at(Some(at as u64), w, cx);
+                .on_click(cx.listener(move |this, &Serial(at), w, cx| {
+                    let at_ms = at as u64;
+                    this.change_time(Action::GoOnAt { at_ms, again }, w, cx);
                 })),
         )
     }
 
     /// When the thread goes on by itself, as words.
     pub(super) fn goes_on(&self, cx: &App) -> Option<String> {
-        let at = self.thread.read(Thread::goes_on_ms)?;
-        Some(format!("Continues {}", usage::when(at, cx)?))
+        usage::continues(self.thread.read(Thread::goes_on_ms)?, cx)
     }
 
-    pub(super) fn go_on_at(
+    pub(super) fn change_time(
         &mut self,
-        at_ms: Option<u64>,
+        action: Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hold();
         self.expect_same_models(cx);
-        let _ = self.thread.desk(Action::GoOnAt(at_ms));
+        let _ = self.thread.desk(action);
         self.hear(window, cx);
         cx.notify();
+    }
+
+    /// The user stops everything, and that includes what was to go on by itself.
+    pub(crate) fn stay(&mut self) {
+        if self.thread.read(|thread| thread.goes_on_ms().is_some()) {
+            let _ = self.thread.desk(Action::Stay);
+        }
     }
 }

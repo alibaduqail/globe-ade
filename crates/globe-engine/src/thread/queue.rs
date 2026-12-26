@@ -286,61 +286,96 @@ impl Thread {
         self.record.goes_on_ms
     }
 
-    /// Whether there is something that could go on by itself: a prompt whose reply
-    /// failed, or a queue that stopped.
-    pub fn can_go_on_later(&self) -> bool {
-        let stopped = self.record.queue.paused && !self.record.queue.is_empty();
-        !self.busy() && !self.retiring && (stopped || self.failed_prompt().is_some())
+    /// Whether the last prompt got no whole answer and waits in the queue again, maybe
+    /// in other words.
+    pub fn tries_again(&self) -> bool {
+        self.record.queue.messages.iter().any(|m| m.prompt.again)
     }
 
-    /// The prompt that got no whole answer, unless it waits in the queue again.
-    fn failed_prompt(&self) -> Option<Message> {
+    /// The last prompt, if its reply failed, was stopped or was cut off.
+    fn unanswered(&self) -> Option<Message> {
         let turn = self.record.session.turns().last()?;
-        let TurnState::Finished(Outcome::Failed { .. }) = turn.state else {
-            return None;
+        let whole = match turn.state {
+            TurnState::Finished(ref outcome) => *outcome == Outcome::Completed,
+            _ => true,
         };
-        let failed = Message {
+        (!whole).then_some(())?;
+        Some(Message {
             text: turn.prompt.clone()?,
             pictures: turn.pictures.clone(),
-        };
-        let first = self.record.queue.messages.front();
-        (!first.is_some_and(|first| first.prompt.is(&failed))).then_some(failed)
+        })
     }
 
-    /// Has the queue go on by itself at this time, in milliseconds since 1970, or no
-    /// longer. A prompt whose reply failed goes first, to what is selected now. The
-    /// queue is paused until then, so everything in it can still be changed.
-    pub fn go_on_at(&mut self, catalog: &Catalog, at: Option<u64>) -> Result<(), Refusal> {
-        if let Some(at) = at {
-            if !self.can_go_on_later() {
-                return Err(Refusal::Busy);
-            }
-            if let Some(failed) = self.failed_prompt() {
-                let again = Submission::new(self, catalog, failed);
-                let again = self.record.queue.number(again);
-                self.record.queue.messages.push_front(again);
-            }
-            self.record.queue.paused = true;
-            self.effects.push(Effect::Wait(at));
+    /// Has the queue go on by itself at this time, in milliseconds since 1970. With
+    /// `again`, the last prompt goes first if it got no whole answer, to what is
+    /// selected now. The queue is paused until then, so everything in it can still be
+    /// changed. Whatever pauses it later withdraws the time.
+    pub fn go_on_at(&mut self, catalog: &Catalog, at_ms: u64, again: bool) -> Result<(), Refusal> {
+        if self.busy() || self.retiring {
+            return Err(Refusal::Busy);
         }
-        self.record.goes_on_ms = at;
+        let last = self.unanswered().filter(|_| again && !self.tries_again());
+        if let Some(last) = last {
+            let mut last = Submission::new(self, catalog, last);
+            last.again = true;
+            let last = self.record.queue.number(last);
+            self.record.queue.messages.push_front(last);
+        }
+        if self.record.queue.is_empty() {
+            return Err(Refusal::NothingQueued);
+        }
+        self.record.queue.paused = true;
+        self.record.goes_on_ms = Some(at_ms);
+        self.effects.push(Effect::Wait(at_ms));
         self.save();
         self.changed();
         Ok(())
     }
 
+    /// The queue waits for the user again.
+    pub fn stay(&mut self) {
+        if self.record.goes_on_ms.take().is_some() {
+            self.save();
+            self.changed();
+        }
+    }
+
+    /// Something else was selected since, so the next prompt wouldn't go out.
+    pub(super) fn stay_if_changed(&mut self, catalog: &Catalog) {
+        if self.record.goes_on_ms.is_some() && !self.next_matches(catalog) {
+            self.stay();
+        }
+    }
+
     /// The time that [`Thread::go_on_at`] named may have come. One that was changed
     /// since has a wait of its own.
     pub(crate) fn time_is_up(&mut self, catalog: &Catalog, now_ms: u64) {
+        // The next Globe reads the time from disk.
         if self.retiring || self.record.goes_on_ms.is_none_or(|at| at > now_ms) {
             return;
         }
-        self.record.goes_on_ms = None;
-        // If something else was selected since, the queue says so and stays.
-        if self.resume_queue(catalog).is_err() {
-            self.save();
+        // A window holds prompts back while it shows something that could change where
+        // they go. This one is for what was selected at the click, and nobody may be
+        // there to close that.
+        let held = std::mem::take(&mut self.held);
+        let resumed = self.resume_queue(catalog);
+        self.held = held;
+        if resumed.is_err() {
+            self.missed(match self.next_matches(catalog) {
+                true => "Globe couldn’t send this when it was to continue. Press Resume to try again.",
+                false => "This didn’t continue, because the model, effort, permissions or your own setup changed since.",
+            });
         }
         self.changed();
+    }
+
+    /// A time passed, and nothing went out. The user counts on it, so it is news.
+    pub(super) fn missed(&mut self, why: &str) {
+        self.record.goes_on_ms = None;
+        self.record.queue.paused = true;
+        self.record.unread = true;
+        self.error = Some(why.into());
+        self.save();
     }
 
     /// Sends the next prompt, unless that has to wait for the running reply.
@@ -378,6 +413,7 @@ impl Thread {
             None
         };
         if let Some(refusal) = refusal {
+            self.record.goes_on_ms = None;
             self.record.queue.paused = true;
             return Err(refusal);
         }
@@ -394,6 +430,12 @@ impl Thread {
     }
 
     pub(super) fn pause_queue(&mut self) {
+        self.record.goes_on_ms = None;
+        self.halt_queue();
+    }
+
+    /// [`Thread::pause_queue`] because Globe ends. The next one keeps the time.
+    pub(super) fn halt_queue(&mut self) {
         let queue = &mut self.record.queue;
         queue.paused = true;
         // The agent's writer says when it has a prompt, so this one didn't go.
@@ -465,6 +507,7 @@ impl Thread {
         let mut prompt = Submission::new(self, catalog, message);
         let old = &mut self.record.queue.messages[place].prompt;
         prompt.id = old.id.take();
+        prompt.again = old.again;
         *old = prompt;
         self.save();
         Ok(())

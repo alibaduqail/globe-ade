@@ -1321,8 +1321,11 @@ fn every_action_does_the_same_to_a_copy() {
         settle(&copy, &owner);
         step(Action::MarkRead, now);
         // Far enough that nothing goes on here.
-        step(Action::GoOnAt(Some(u64::MAX)), now);
-        step(Action::GoOnAt(None), now);
+        let at_ms = u64::MAX;
+        for again in [false, true] {
+            step(Action::GoOnAt { at_ms, again }, now);
+            step(Action::Stay, now);
+        }
         host.release("go");
         step(Action::ResumeQueue, &|t| !t.busy() && t.queue().is_empty());
         step(Action::MarkRead, now);

@@ -396,12 +396,11 @@ impl Thread {
         };
         thread.plan_only_with_claude();
         // Nothing may start because Globe does, so a time that has passed is over.
-        if let Some(at) = thread.record.goes_on_ms {
-            if at > millis(SystemTime::now()) {
-                thread.effects.push(Effect::Wait(at));
-            } else {
-                thread.record.goes_on_ms = None;
-            }
+        match thread.record.goes_on_ms {
+            Some(at) if at > millis(SystemTime::now()) => thread.effects.push(Effect::Wait(at)),
+            Some(_) => thread
+                .missed("This was to continue while Globe wasn’t running. Press Resume to go on."),
+            None => {}
         }
         thread
     }
@@ -1325,7 +1324,7 @@ impl Thread {
             }
         }
         // The writer has ended, so a prompt it didn't report never went.
-        self.pause_queue();
+        self.halt_queue();
         if self.dirty
             && let Some(archive) = &self.archive
         {

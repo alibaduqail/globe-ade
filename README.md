@@ -166,7 +166,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 - **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
-- **Continue when a limit starts again:** when a limit of your plan stopped a thread, press **Continue at** with the time. The message waits in the queue and goes out by itself a minute after the limit starts again, also with the window closed. **Continue now** and **Don’t** are beside it. Globe doesn’t send it if you quit and open Globe only after that time, or if you picked another model, effort or permissions since.
+- **Continue when a limit starts again:** when a limit of your plan stopped a thread, press **Continue at** with the time. The message waits in the queue and goes out by itself a minute after the limit starts again. The window can be closed, but the computer has to be awake. **Continue now** and **Don’t** are beside it. Quitting Globe, **Stop** and another model, effort or permissions take the time back. If it passes while Globe can’t send, such as during an update, nothing goes out, and the thread says so.
 - **Use an earlier message:** press Up in an empty composer.
 
 Globe saves what you have typed and not sent.

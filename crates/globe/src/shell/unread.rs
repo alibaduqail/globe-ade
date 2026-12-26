@@ -113,10 +113,12 @@ pub(super) fn note(
         .flex_col()
         .items_start()
         .gap(px(6.))
-        .mb(px(9.))
+        .mt(px(8.))
         .p(px(10.))
         .rounded(px(9.))
-        .bg(ui::SIDE_SELECTED)
+        // Not the ground of a selected row, because it isn't one.
+        .border_1()
+        .border_color(rgba(0xffffff2e))
         .text_size(px(12.))
         .text_color(ui::STRONG)
         .child(
@@ -197,7 +199,7 @@ impl Shell {
 
     /// What the sidebar of a space has to say about errors, about files it
     /// couldn’t read, and about a crash.
-    pub(super) fn unread_notes(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn unread_notes(&self, index: usize, cx: &Context<Self>) -> Vec<Div> {
         let space = &self.spaces[index];
         let root = &space.project.root;
         let mut notes = self.error_notes(cx);
@@ -243,17 +245,7 @@ impl Shell {
             let message = format!("Couldn’t load the threads of this space. {why}");
             notes.push(note("unlisted-threads", message, Some(close), [again]));
         }
-        // In a short window the notes scroll, so that threads stay in sight.
-        (!notes.is_empty()).then(|| {
-            div()
-                .id("unread")
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .max_h(relative(0.45))
-                .overflow_y_scroll()
-                .children(notes)
-        })
+        notes
     }
 
     fn crash_note(&self, cx: &Context<Self>) -> Option<Div> {

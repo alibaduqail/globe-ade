@@ -6,9 +6,8 @@ use crate::{
 };
 use globe_core::git::Workspace;
 use gpui::{prelude::*, *};
-use gpui_component::{
-    input::{IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState},
-    switch::Switch,
+use gpui_component::input::{
+    IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf};
@@ -695,23 +694,28 @@ impl Render for RunPanel {
                         }),
                 )
             })
-            .child(
-                div().debug_selector(|| "run-setup-worktrees".into()).child(
-                    Switch::new("run-setup-worktrees")
-                        .color(ui::ACCENT)
-                        .label("Run Setup by itself in each new copy")
-                        .checked(draft.setup_worktrees)
-                        .on_change(cx.listener(|this, on: &bool, _, cx| {
-                            if *on {
-                                this.keep_commands(cx);
-                            }
-                            this.settings.update(cx, |settings, cx| {
-                                settings.setup_worktrees = *on;
-                                cx.notify();
-                            });
-                        })),
-                ),
-            )
+            .child({
+                let on = draft.setup_worktrees;
+                let name = "Run Setup by itself in each new copy";
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(div().flex_1().min_w_0().child(name))
+                    .child(
+                        ui::switch("run-setup-worktrees", name, on)
+                            .acts_on(if on { "turn off" } else { "turn on" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !on {
+                                    this.keep_commands(cx);
+                                }
+                                this.settings.update(cx, |settings, cx| {
+                                    settings.setup_worktrees = !on;
+                                    cx.notify();
+                                });
+                            })),
+                    )
+            })
             .children(unsaved.map(|unsaved| {
                 div()
                     .debug_selector(|| "run-setup-unsaved".into())

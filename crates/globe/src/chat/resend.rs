@@ -196,7 +196,9 @@ impl Chat {
     pub(super) fn again_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let kept = self.offers_again(cx)?;
         // Trying again undoes nothing: it goes on in the same folder and session.
+        let later = self.later_button(true, cx);
         let says = match kept {
+            _ if later.is_some() => "Sent now, it would meet the same limit.",
             true => "What the agent already did stays as it is.",
             false => "Send the same message again, or change it first.",
         };
@@ -218,6 +220,7 @@ impl Chat {
                         .flex_1()
                         .child(says),
                 )
+                .children(later.map(ui::Button::main))
                 .child(
                     button("try-again", "Try again")
                         .small()
@@ -225,7 +228,6 @@ impl Chat {
                         .acts_on(turn)
                         .on_click(cx.listener(|this, &turn, w, cx| this.try_again(turn, w, cx))),
                 )
-                .children(self.later_button(true, cx))
                 .child(
                     button("edit-again", "Edit message")
                         .small()

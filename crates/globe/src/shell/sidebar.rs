@@ -219,11 +219,20 @@ impl Shell {
             return Empty.into_any_element();
         };
         let finder = self.finder.as_ref().filter(|_| index == self.active);
-        let column = div()
-            .size_full()
+        let column = div().size_full().flex().flex_col().child(self.space_header(
+            index,
+            finder.is_some(),
+            cx,
+        ));
+        // Below the list, so that what is clicked most stays where it is.
+        // In a short window they scroll, so that threads stay in sight.
+        let notes = div()
+            .id("notes")
             .flex()
             .flex_col()
-            .child(self.space_header(index, finder.is_some(), cx))
+            .flex_shrink_0()
+            .max_h(relative(0.45))
+            .overflow_y_scroll()
             .children(self.unread_notes(index, cx))
             .children(self.host_note(cx))
             .children(self.limit_note(cx));
@@ -231,6 +240,7 @@ impl Shell {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))
                 .child(self.thread_scroll(index, cx))
+                .child(notes)
                 .into_any_element();
         };
         column
@@ -241,6 +251,7 @@ impl Shell {
                 }
             }))
             .child(self.finder_view(finder, cx))
+            .child(notes)
             .into_any_element()
     }
 

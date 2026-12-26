@@ -314,9 +314,9 @@ impl Shell {
                 "Globe’s engine keeps stopping.".into(),
                 Some(("try-host", "Try again")),
             ),
-            Says::Kept(1) => ("1 agent kept working while Globe was closed.".into(), None),
+            Says::Kept(1) => ("1 agent went on while Globe was closed.".into(), None),
             Says::Kept(count) => (
-                format!("{count} agents kept working while Globe was closed."),
+                format!("{count} agents went on while Globe was closed."),
                 None,
             ),
         };

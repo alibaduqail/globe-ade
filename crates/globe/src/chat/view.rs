@@ -3,7 +3,8 @@ use crate::{
     history::Source,
     live::{Live, Update},
     press::Fixed,
-    ui::{self, button},
+    text_size,
+    ui::{self, Tip, button},
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
@@ -15,19 +16,13 @@ const CHAT: &str = "chat";
 impl Chat {
     fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let heading = div()
-            // In the middle if it fits, and otherwise its start shows first.
-            .my_auto()
+            // Right above the composer if it fits, and otherwise its start shows first.
+            .mt_auto()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .gap(px(10.))
-            .child(
-                div()
-                    .text_color(ui::MUTED)
-                    .text_size(ui::pt(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(self.thread.choice().provider.name()),
-            )
+            .pb(px(8.))
             .child(
                 div()
                     .text_size(ui::pt(28.))
@@ -35,27 +30,31 @@ impl Chat {
                     .child("What are we working on?"),
             );
         let scratch = self.in_scratch(cx);
-        let text = heading.children(self.folder_notes(scratch)).map(|column| {
-            if scratch {
-                return column.child(self.open_project_button(cx));
-            }
-            column.child(
-                div()
-                    .truncate()
-                    .text_ellipsis_start()
-                    .text_size(ui::pt(12.))
-                    .text_color(ui::MUTED)
-                    .child(ui::path(&self.working_directory())),
-            )
-        });
+        let folder = SharedString::from(ui::path(&self.working_directory()));
+        let notes = self.folder_notes(scratch).into_iter();
+        let text = heading.children(notes.map(|note| note.tooltip(Tip::view(folder.clone()))));
         div()
             .id("welcome-text")
-            .flex_1()
+            .flex_grow(1.)
+            .flex_shrink(1.)
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .child(text)
+            .child(text.when(scratch, |column| column.child(self.open_project_button(cx))))
+    }
+
+    /// The room under the composer of an empty thread, which puts it and the heading in
+    /// the middle. It doesn't follow what is typed, so the text stays where it is while the
+    /// composer grows upwards.
+    fn below(window: &Window, cx: &App) -> Div {
+        let shown = window.viewport_size().height - ui::HEADER;
+        let group = ui::pt(250.).to_pixels(window.rem_size()) * text_size::scale(cx);
+        div()
+            .debug_selector(|| "below-composer".into())
+            .h(((shown - group) * 0.45).max(px(0.)))
+            // Everything else needs its place first.
+            .flex_shrink(1000.)
     }
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -106,6 +105,13 @@ impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.forget_card();
         self.draft(window, cx);
+        let page = self.page(window, cx);
+        page.relative().child(self.measure(cx))
+    }
+}
+
+impl Chat {
+    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         match &self.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
             Page::Setup(form) => return self.setup_view(form, cx),
@@ -134,7 +140,7 @@ impl Render for Chat {
                 .flex_col()
                 .child(self.tool_bar(cx))
                 .child(tool);
-            if !self.tools.docked {
+            if !self.beside() {
                 return pane;
             }
             let chat = self.conversation(window, cx, false);
@@ -195,11 +201,13 @@ impl Chat {
             .flex_col()
             .when(empty, |body| body.flex_1().min_h_0())
             .w_full()
-            .max_w(ui::pt(900.))
+            // The edges of the composer are those of a reply.
+            .max_w(ui::pt(crate::live::COLUMN + 60.))
             .px(inset)
             .pb(inset)
             .gap(px(10.));
         let outgoing = self.outgoing_view();
+        let sending = outgoing.is_some();
         if empty {
             // Where the transcript is about to show it.
             body = body.child(match outgoing {
@@ -280,16 +288,24 @@ impl Chat {
             .child(self.composer(window, cx));
         let (place, marks) = (self.checkout_line(cx), self.usage_marks(cx));
         if place.is_some() || marks.is_some() {
-            let place = place.unwrap_or_else(div).flex_1().min_w_0();
+            // As wide as a branch needs to be told apart, or a line of its own.
+            let place = place.unwrap_or_else(div);
+            let place = place.min_w_0().flex_grow(1.).flex_shrink(1.);
+            let place = place.flex_basis(ui::pt(260.));
             body = body.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(12.))
+                    .gap_x(px(12.))
+                    .gap_y(px(4.))
                     .child(place)
                     .children(marks),
             );
+        }
+        if empty && !sending {
+            body = body.child(Self::below(window, cx));
         }
         div()
             .size_full()

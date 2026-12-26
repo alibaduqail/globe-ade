@@ -1,5 +1,5 @@
 use super::{
-    Body, Closed, Job, LINE, Part, Phase, Review, Row, Snapshot,
+    Adding, Body, Closed, Job, LINE, Part, Phase, Review, Row, Snapshot,
     comments::Spot,
     copy, count, name,
     patch::{self, Line},
@@ -119,6 +119,13 @@ impl Review {
         )
     }
 
+    fn can_add(&self) -> bool {
+        let snapshot = self.snapshot.as_ref();
+        self.adds
+            && copy(&self.place).is_some()
+            && snapshot.is_some_and(|s| s.changes.unmerged().next().is_some())
+    }
+
     fn header(&self, cx: &Context<Self>) -> Div {
         let branch = match &self.snapshot {
             Some(snapshot) => {
@@ -189,6 +196,14 @@ impl Review {
                     cx,
                 ),
             })
+            .children(self.can_add().then(|| {
+                self.act(
+                    button("git-add", "Add to project…").small().main(),
+                    self.waiting(),
+                    cx,
+                    |_, _, cx| cx.emit(Adding),
+                )
+            }))
     }
 
     fn heading(&self, part: Part, cx: &Context<Self>) -> Div {
@@ -784,7 +799,6 @@ impl Review {
                             .h(ui::pt(LINE))
                             .bg(ui::RAISED)
                             .font_family(".SystemUIFont")
-                            .tip("Tell the agent something about this line")
                             .acts_on(spot)
                             .on_click(cx.listener(|this, spot: &Spot, w, cx| {
                                 this.comment_on(spot, w, cx);

@@ -46,7 +46,7 @@ impl Chat {
                         // The line is 18 high, and a pointer needs 24.
                         .my(px(-4.))
                         .px(px(4.))
-                        .text_color(ui::ACCENT)
+                        .text_color(ui::LINK)
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
                 )

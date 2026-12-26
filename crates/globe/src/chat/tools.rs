@@ -117,7 +117,7 @@ impl Chat {
                         window,
                         |chat, _, event: &crate::github::Address, w, cx| {
                             chat.append_draft(&event.0, w, cx);
-                            if chat.tools.docked {
+                            if chat.beside() {
                                 chat.focus_draft(w, cx);
                             } else {
                                 chat.hide_tool(w, cx);
@@ -142,7 +142,7 @@ impl Chat {
                         window,
                         |chat, _, event: &crate::explorer::Attach, w, cx| {
                             chat.append_draft(&crate::files::mention(&event.0), w, cx);
-                            if chat.tools.docked {
+                            if chat.beside() {
                                 chat.focus_draft(w, cx);
                             } else {
                                 chat.hide_tool(w, cx);
@@ -258,6 +258,43 @@ impl Chat {
             };
             draft.insert(format!("{separator}{text} "), window, cx);
         });
+    }
+
+    /// Whether a tool leaves the conversation in view.
+    pub(super) fn beside(&self) -> bool {
+        self.tools.docked && !self.narrow
+    }
+
+    /// Sees how wide the pane is, for the next frame.
+    pub(super) fn measure(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (chat, was) = (cx.entity().downgrade(), self.narrow);
+        canvas(
+            move |bounds, window, cx| {
+                let narrow = bounds.size.width < crate::split::BOTH;
+                if narrow != was {
+                    window.defer(cx, move |window, cx| {
+                        let _ = chat.update(cx, |chat, cx| chat.set_narrow(narrow, window, cx));
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    fn set_narrow(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.narrow = narrow;
+        if !self.tools.docked || self.tools.active.is_none() {
+            return;
+        }
+        // The tool covers the composer now, and nobody can see what is typed there.
+        let shown = self.shown.as_ref();
+        let hidden = shown.is_some_and(|shown| shown.draft.focus_handle(cx).is_focused(window));
+        if narrow && hidden {
+            self.focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,7 +431,7 @@ impl Chat {
                     .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx))),
             );
         }
-        if self.tools.active.is_some() {
+        if self.tools.active.is_some() && !self.narrow {
             let title = if self.tools.docked { "Expand" } else { "Split" };
             bar = bar.child(div().flex_1()).child(
                 button("tool-split", title)

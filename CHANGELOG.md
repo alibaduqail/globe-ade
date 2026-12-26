@@ -48,6 +48,8 @@
 - **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
 - **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
 - **Settle is the only way to put a thread away.** Archive is gone, and your archived threads are now under **Settled**. You can settle a draft too, and it keeps its text.
+- **Add to project… is in Changes too,** so whoever has read them doesn’t have to go back for the button.
+- **A calmer look.** A new thread has its composer in the middle of the page. Each space shows its colours at the bottom of the sidebar, notes no longer push **New thread** down, and a thread that continues later has a clock. A terminal beside a chat no longer loses its right edge in a narrow window, and with large text nothing is printed over the branch.
 - **A title bar on Linux** that covers nothing, also where the desktop draws none.
 
 Good to know:

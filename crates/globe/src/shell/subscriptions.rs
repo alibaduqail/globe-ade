@@ -439,12 +439,6 @@ impl Subscriptions {
                 .flex()
                 .gap(px(14.))
                 .child(
-                    ui::switch(id, name, on)
-                        .mt(px(2.))
-                        .acts_on(if on { "turn off" } else { "turn on" })
-                        .on_click(move |_, _, cx| models::use_own(next, cx)),
-                )
-                .child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -458,6 +452,12 @@ impl Subscriptions {
                                 .child(name),
                         )
                         .child(text),
+                )
+                .child(
+                    ui::switch(id, name, on)
+                        .mt(px(2.))
+                        .acts_on(if on { "turn off" } else { "turn on" })
+                        .on_click(move |_, _, cx| models::use_own(next, cx)),
                 )
         };
         let skills = own != Own::Nothing;

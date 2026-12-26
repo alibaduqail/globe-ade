@@ -6,7 +6,7 @@ use crate::{
 };
 use globe_core::git::{
     Target,
-    github::{self, Pull, Snapshot},
+    github::{self, ORIGIN, Pull, Snapshot},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
@@ -564,17 +564,23 @@ impl Render for GitHub {
         if let Some(error) = &self.error {
             panel = panel
                 .child(
-                    button("github-account", "GitHub account")
-                        .acts_on(Fixed)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx)
-                        }),
-                )
-                .child(
                     div()
                         .debug_selector(|| "pr-error".into())
-                        .text_color(ui::DANGER)
+                        .text_color(match error == ORIGIN {
+                            // Nothing went wrong.
+                            true => ui::MUTED,
+                            false => ui::DANGER,
+                        })
                         .child(error.clone()),
+                )
+                .child(
+                    div().flex().child(
+                        button("github-account", "GitHub account")
+                            .acts_on(Fixed)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx)
+                            }),
+                    ),
                 );
         }
         if let Some(notice) = &self.notice {

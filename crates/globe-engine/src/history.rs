@@ -488,7 +488,9 @@ impl Record {
     }
 
     pub fn drafted(&self) -> bool {
-        self.unsent() && self.has_draft()
+        // A slash or an at sign alone is the start of a choice in a menu, and no name.
+        let says = self.draft.chars().any(char::is_alphanumeric);
+        self.unsent() && self.has_draft() && (says || !self.draft_pictures.is_empty())
     }
 
     /// Something in the composer waits to be sent.
@@ -513,7 +515,7 @@ impl Record {
     /// permissions it started with. Choosing a model does not count.
     pub fn bare(&self) -> bool {
         self.unsent()
-            && !self.drafted()
+            && !self.has_draft()
             && self.queue.is_empty()
             && self.untitled()
             && self.origin.is_none()
@@ -664,7 +666,19 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::summary;
+    use super::{Record, summary};
+
+    #[test]
+    fn a_sign_that_opens_a_menu_is_no_name() {
+        let mut record = Record::new("/project".into());
+        let title = record.heading().into_owned();
+        for (draft, named) in [("/", false), (" @", false), ("/c", true), ("é", true)] {
+            record.draft = draft.into();
+            assert_eq!(record.drafted(), named, "{draft}");
+            assert_eq!(record.heading() != title, named, "{draft}");
+            assert!(!record.bare(), "{draft} is text that somebody typed");
+        }
+    }
 
     #[test]
     fn a_name_starts_where_the_prompt_says_something_and_ends_with_a_word() {

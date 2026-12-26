@@ -355,7 +355,11 @@ impl Mark {
                 include_bytes!("../../../../assets/status/done.svg"),
                 color(State::Done),
             ),
-            Self::Stopped | Self::Paused | Self::Later => (
+            Self::Later => (
+                include_bytes!("../../../../assets/status/later.svg"),
+                color(State::Stopped),
+            ),
+            Self::Stopped | Self::Paused => (
                 include_bytes!("../../../../assets/status/stopped.svg"),
                 color(State::Stopped),
             ),

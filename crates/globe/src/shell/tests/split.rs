@@ -81,6 +81,19 @@ fn files_can_share_the_card_with_the_composer(cx: &mut TestAppContext) {
     assert!(composer.right() <= explorer.left());
     assert!(explorer.right() <= cx.debug_bounds("card").unwrap().right());
 
+    // Without room for both, the tool is alone, and nothing is typed behind it.
+    cx.simulate_click(composer.center(), Modifiers::default());
+    cx.simulate_resize(size(px(1100.), px(760.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer").is_none());
+    assert!(cx.debug_bounds("tool-split").is_none());
+    let explorer = cx.debug_bounds("explorer").unwrap();
+    assert!(explorer.right() <= cx.debug_bounds("card").unwrap().right());
+    cx.simulate_input("unseen");
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer").is_some());
+
     click(cx, "tool-back");
     assert!(cx.debug_bounds("explorer").is_none());
     assert!(cx.debug_bounds("composer").is_some());

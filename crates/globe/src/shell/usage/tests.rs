@@ -396,8 +396,10 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
         "no limit stopped it"
     );
     click(cx, "new-thread");
+    let button = cx.debug_bounds("new-thread").unwrap();
     let second = stop(cx, "Usage limit reached");
     assert!(cx.debug_bounds("limit-note").is_some());
+    assert_eq!(cx.debug_bounds("new-thread").unwrap(), button);
     // The limit is over, and nothing else happened. Then it is reached again.
     cx.update(|_, cx| listed(Provider::Claude, Limits::default(), cx));
     cx.run_until_parked();

@@ -377,14 +377,17 @@ pub fn load(
         Own::Nothing => Own::Nothing,
         Own::Skills | Own::All => Own::Skills,
     };
+    let mut settings = serde_json::Map::new();
+    claude::set(&mut settings, own, Permissions::Manual, None);
+    let settings = serde_json::Value::Object(settings).to_string();
     match provider {
         Provider::Claude => ask(
             provider,
-            &claude::args(own, Permissions::Manual, None)
-                .iter()
-                .map(String::as_str)
-                .chain(["--no-session-persistence"])
-                .collect::<Vec<_>>(),
+            &[
+                &claude::args(own, false)[..],
+                &["--no-session-persistence", "--settings", &settings],
+            ]
+            .concat(),
             publish,
             move |stdin, stdout, publish| {
                 let _ = survey(stdin, stdout, &known, publish);
@@ -413,6 +416,7 @@ fn ask(
     let mut child = accounts::command(program)
         .args(args)
         .process_group(0)
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

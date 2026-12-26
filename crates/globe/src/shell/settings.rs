@@ -22,12 +22,13 @@ pub(super) enum Panel {
     Usage,
     GitHub,
     Phone,
+    Username,
     Shortcuts,
     Notifications,
 }
 
 impl Panel {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Spaces,
         Self::Import,
@@ -35,6 +36,7 @@ impl Panel {
         Self::Usage,
         Self::GitHub,
         Self::Phone,
+        Self::Username,
         Self::Notifications,
         Self::Shortcuts,
     ];
@@ -56,6 +58,7 @@ impl Panel {
             Self::Usage => "Usage",
             Self::GitHub => "GitHub",
             Self::Phone => "Phone access",
+            Self::Username => "Your name",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Notifications => "Notifications",
         }
@@ -71,6 +74,7 @@ impl Panel {
             Self::Usage => ("usage-settings", glyph::USAGE),
             Self::GitHub => ("github-settings", glyph::BRANCH),
             Self::Phone => ("phone", glyph::PHONE),
+            Self::Username => ("username", glyph::AT),
             Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
             Self::Notifications => ("notifications", glyph::BELL),
         }
@@ -87,8 +91,17 @@ impl Shell {
         {
             return;
         }
+        if self.panel.is_none()
+            && let Some(channel) = self.open_channel()
+        {
+            return channel.update(cx, |channel, cx| channel.focus(window, cx));
+        }
+        if self.panel.is_none() && self.covered {
+            return window.focus(&self.side_focus, cx);
+        }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
+            && self.talk.is_none()
             // An import covers the page, and its result is closed with a key.
             && self.importing.is_none()
             && space.page == Page::Chat
@@ -170,6 +183,7 @@ impl Shell {
         self.scan = None;
         self.picker = None;
         self.profile = None;
+        self.name_field = None;
         self.panel = None;
         self.focus_page(window, cx);
         cx.notify();
@@ -196,8 +210,15 @@ impl Shell {
             self.connect.update(cx, |connect, cx| connect.close(cx));
         }
         self.panel = Some(panel);
+        self.name_field = None;
+        self.ready_name_field(window, cx);
         self.page_scroll = ScrollHandle::new();
         self.focus_page(window, cx);
+        if panel == Panel::Username
+            && let Some(field) = &self.name_field
+        {
+            field.focus_handle(cx).focus(window, cx);
+        }
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
         } else if panel == Panel::GitHub {
@@ -269,28 +290,36 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Settings"),
             )
-            .children(Panel::ALL.into_iter().map(|item| {
-                let (id, icon) = item.mark();
-                button(id, item.visible_title(connect))
-                    .quiet()
-                    .selected(item == panel)
-                    .bg(if item == panel {
-                        ui::SIDE_SELECTED
-                    } else {
-                        ui::NONE
-                    })
-                    .h(px(34.))
-                    .rounded(px(8.))
-                    .px(px(11.))
-                    .justify_start()
-                    .gap(px(10.))
-                    .text_size(px(14.))
-                    .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
-                    .child(icon.draw(px(16.), rgba(0xffffffe6)))
-                    .child(item.visible_title(connect))
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
-            }))
+            .children(
+                Panel::ALL
+                    .into_iter()
+                    // Agents write to the user on a board, and only a host has those.
+                    .filter(|item| *item != Panel::Username || self.host.apart())
+                    .map(|item| {
+                        let (id, icon) = item.mark();
+                        button(id, item.visible_title(connect))
+                            .quiet()
+                            .selected(item == panel)
+                            .bg(if item == panel {
+                                ui::SIDE_SELECTED
+                            } else {
+                                ui::NONE
+                            })
+                            .h(px(34.))
+                            .rounded(px(8.))
+                            .px(px(11.))
+                            .justify_start()
+                            .gap(px(10.))
+                            .text_size(px(14.))
+                            .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
+                            .child(icon.draw(px(16.), rgba(0xffffffe6)))
+                            .child(item.visible_title(connect))
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.select_panel(item, w, cx);
+                            }))
+                    }),
+            )
             .child(div().flex_1())
             .children(self.undo_bar(cx).map(|bar| bar.mb(px(8.))))
             .child(
@@ -402,10 +431,13 @@ impl Shell {
                 div().w_full().child(self.usage.clone())
             }
             Panel::Phone if self.connect.read(cx).is_set_up() => {
-                div().w_full().child(self.connect.clone())
+                let page = div().w_full().flex().flex_col().gap(px(18.));
+                page.children(self.name_question(cx))
+                    .child(self.connect.clone())
             }
             Panel::GitHub => div().w_full().child(self.github_account.clone()),
             Panel::Phone => div().w_full().child(self.phone.clone()),
+            Panel::Username => self.username_view(cx),
             Panel::Shortcuts => shortcuts_view(cx),
             Panel::Notifications => self.notify_panel(cx),
         };

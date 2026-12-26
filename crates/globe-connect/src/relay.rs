@@ -4,6 +4,7 @@
 
 use crate::{
     Keys,
+    alert::Phone,
     bytes::{encode, hash, random},
     list::{Device, Entry},
 };
@@ -104,6 +105,12 @@ impl Relay {
         authorization(keys, account, &self.host, path, at)
     }
 
+    /// The address to give a cloud assistant.
+    pub fn mcp_address(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}/mcp", self.host)
+    }
+
     /// The page where a person signs this ticket in.
     pub fn sign_in_page(&self, ticket: &Ticket, name: &str) -> String {
         let scheme = if self.tls { "https" } else { "http" };
@@ -184,6 +191,67 @@ pub enum Message {
     DeleteAccount {
         id: u64,
     },
+    AssistantAdd {
+        id: u64,
+        assistant: String,
+        maker: String,
+    },
+    AssistantCode {
+        id: u64,
+        assistant: String,
+    },
+    AssistantRemove {
+        id: u64,
+        assistant: String,
+    },
+    AssistantWake {
+        id: u64,
+        assistant: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    AssistantSay {
+        id: u64,
+        assistant: String,
+        seq: u64,
+        task: String,
+        what: crate::assistant::What,
+    },
+    AssistantHeard {
+        id: u64,
+        assistant: String,
+        n: u64,
+    },
+    /// `needed` is false for a mere update.
+    Alert {
+        id: u64,
+        needed: bool,
+        to: Vec<Sealed>,
+    },
+}
+
+impl Message {
+    /// These messages are queued away from the connection's other requests.
+    pub fn number_assistant(&mut self, number: u64) {
+        match self {
+            Self::AssistantAdd { id, .. }
+            | Self::AssistantCode { id, .. }
+            | Self::AssistantRemove { id, .. }
+            | Self::AssistantWake { id, .. }
+            | Self::AssistantSay { id, .. }
+            | Self::AssistantHeard { id, .. } => *id = number,
+            _ => {}
+        }
+    }
+}
+
+/// An alert that only this phone can read.
+#[derive(Debug, Serialize)]
+pub struct Sealed {
+    pub id: String,
+    pub sealed: String,
 }
 
 /// What the relay says. Nothing in it is checked yet.
@@ -234,8 +302,25 @@ pub enum Said {
         stream: String,
         from: String,
     },
+    /// The phones that want alerts. It comes after the list.
+    Alerts {
+        phones: Vec<Phone>,
+    },
+    Assistants {
+        assistants: Vec<crate::assistant::Status>,
+    },
+    AssistantSaid {
+        assistant: String,
+        n: u64,
+        task: String,
+        what: Value,
+    },
     Done {
         id: u64,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        until: Option<u64>,
     },
     Error {
         #[serde(default)]

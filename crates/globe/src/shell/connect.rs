@@ -14,7 +14,10 @@ use crate::{
 pub(super) use asking::Asking;
 use globe_connect::relay::{Relay, Ticket};
 use globe_engine::engine::Engine;
-use globe_host::connect::{Ask, Device, Message, State, Status};
+use globe_host::{
+    Asked,
+    connect::{Ask, Device, State, Status},
+};
 use gpui::{prelude::*, *};
 use text::Step;
 
@@ -201,7 +204,7 @@ impl GlobeConnect {
     }
 
     fn ask(&self, ask: Ask) {
-        if let Ok(ask) = serde_json::to_value(Message { connect: ask }) {
+        if let Ok(ask) = serde_json::to_value(Asked::Connect(ask)) {
             self.engine.ask_host(ask);
         }
     }

@@ -47,6 +47,8 @@ Engine::far(Computer { auth: Auth::Channel, dial: Box::new(dial), .. });
 
 A new thread exists only here until its first prompt goes out. The reply names the thread there, and the same `ThreadHandle` becomes its copy. While that reply is awaited, a thread that appears in the same space is held back, so that one thread never shows twice.
 
+The [message board](../SYSTEM_DESIGN.md) of a space stays on its computer. **Main Chat** lists the spaces of this computer only, and a thread there has no **Threads** panel. A request that waits there still shows under **Needs you**.
+
 ## What becomes of each action
 
 `ThreadHandle::desk` answers at once from the copy. `ThreadHandle::allows` asks the same table, so that the window hides what would be refused.
@@ -116,7 +118,7 @@ A space of another computer is a `Space` like the others, in the same list, the 
 - **Changes.** **Changes** in the title bar and **Review changes** in the command list open the same screen as for a thread here (`review.rs`), but only to read. It has the files, a diff, Back and Refresh, also while the agent works. A row can be chosen before the last answer is here, and only the answer to the last question counts. The screen says when the list or a diff was cut, when a file is binary, when a change or the thread is gone, and when the computer is busy, too old or out of reach. What was read stays. Once the computer is back, what is missing is asked for again. Characters that hide or turn text are written out, such as `\u{202e}`.
 - **A long paste stays text.** On this computer it becomes a file, but the agent there couldn't read one from here. A prompt over 200 KiB is refused, and the text stays.
 - **No comments on lines.** **Comment** in **Changes** is only offered for a thread of this computer.
-- **Permissions.** A window on another computer can choose **Manual**, **Auto** or **Bypass** for the first prompt and allow a request once. **Plan first** and **Allow edits** are only offered on the computer itself. It shows a running reply's permissions and whether the agent has a session allowance. Only a window on the computer that runs the agent can change permissions after the first prompt, grant a session allowance or choose whether a project supplies instructions.
+- **Permissions.** A window on another computer can choose **Manual**, **Auto** or **Full access** for the first prompt and allow a request once. **Plan first** and **Allow edits** are only offered on the computer itself. It shows a running reply's permissions and whether the agent has a session allowance. Only a window on the computer that runs the agent can change permissions after the first prompt, grant a session allowance or choose whether a project supplies instructions.
 - **A lost session** has **Start fresh** above the composer, as here. The computer says only that a session is lost, so nothing else about sessions is offered.
 - **A queue** has its buttons. After **Edit** the text comes when the computer has let go of the prompt. It lands below what is typed, and never answers an open request.
 

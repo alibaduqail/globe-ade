@@ -3,7 +3,6 @@
 // account number is read, and no token is kept.
 
 import { DurableObject } from 'cloudflare:workers';
-import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { decode, encode } from '../../mobile/src/connect/bytes.ts';
@@ -11,6 +10,9 @@ import { isName } from '../../mobile/src/connect/list.ts';
 import type { Session } from './account.ts';
 import type { Env } from './env.ts';
 import { escape, page } from './pages.ts';
+import { mac, random, same, serves } from './secrets.ts';
+import { signToken } from './token.ts';
+import { shortText } from './web.ts';
 
 /** A sign-in that succeeded, until the ticket ends. One for each `c`. */
 export class SignIn extends DurableObject<Env> {
@@ -80,23 +82,15 @@ const github = (env: Env) => env.GITHUB_URL ?? 'https://github.com';
 const apple = (env: Env) => env.APPLE_URL ?? 'https://appleid.apple.com';
 
 /** The secret that Apple wants: a token that this relay signs for itself. */
-async function appleSecret(env: Env): Promise<string> {
-  const base64 = env.APPLE_PRIVATE_KEY!.replace(/-----[A-Z ]+-----|\s/g, '');
-  const bytes = Uint8Array.from(atob(base64), (letter) => letter.charCodeAt(0));
-  const curve = { name: 'ECDSA', namedCurve: 'P-256' };
-  const key = await crypto.subtle.importKey('pkcs8', bytes, curve, false, ['sign']);
+function appleSecret(env: Env): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const part = (value: object) => encode(utf8ToBytes(JSON.stringify(value)));
-  const signed = `${part({ alg: 'ES256', kid: env.APPLE_KEY_ID })}.${part({
+  return signToken(env.APPLE_PRIVATE_KEY!, env.APPLE_KEY_ID!, {
     iss: env.APPLE_TEAM_ID,
     iat: now,
     exp: now + 300,
     aud: apple(env),
     sub: env.APPLE_CLIENT_ID,
-  })}`;
-  const algorithm = { name: 'ECDSA', hash: 'SHA-256' };
-  const signature = await crypto.subtle.sign(algorithm, key, utf8ToBytes(signed));
-  return `${signed}.${encode(new Uint8Array(signature))}`;
+  });
 }
 
 /**
@@ -188,20 +182,12 @@ const PROVIDERS: Record<string, Provider> = {
   },
 };
 
-const mac = (env: Env, text: string) =>
-  encode(hmac(sha256, utf8ToBytes(env.ACCOUNT_KEY), utf8ToBytes(text)));
-
 const cookieFor = (value: string, seconds: number) =>
   `${COOKIE}=${value}; Max-Age=${seconds}; Path=/; Secure; HttpOnly; SameSite=Lax`;
 
 function seal(env: Env, started: Started): string {
   const body = encode(utf8ToBytes(JSON.stringify(started)));
   return `${body}.${mac(env, `globe-connect cookie v1\n${body}`)}`;
-}
-
-function same(a: string, b: string): boolean {
-  const [left, right] = [utf8ToBytes(a), utf8ToBytes(b)];
-  return left.length === right.length && crypto.subtle.timingSafeEqual(left, right);
 }
 
 /** What `seal` sealed, from this browser's cookie, if it is whole and in time. */
@@ -215,9 +201,7 @@ function unseal(env: Env, request: Request): Started | null {
   return started.until > Date.now() ? started : null;
 }
 
-const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
-
-const stop = (status: number, title: string, text: string, cookie?: string) =>
+export const stop = (status: number, title: string, text: string, cookie?: string) =>
   page(status, title, `<p>${escape(text)}</p>`, [], cookie);
 
 const incomplete = () =>
@@ -241,19 +225,6 @@ export async function signInPages(request: Request, env: Env, url: URL): Promise
     return finish(request, env, url, id, provider, back);
   }
   return stop(404, 'There is nothing here', 'Start again in Globe.');
-}
-
-/**
- * The body, or `null` if it is longer than `most`. It is counted as it arrives,
- * because a sender need not say how long it is.
- */
-async function shortText(request: Request, most: number): Promise<string | null> {
-  let text = '';
-  for await (const piece of request.body?.pipeThrough(new TextDecoderStream()) ?? []) {
-    text += piece;
-    if (text.length > most) return null;
-  }
-  return text;
 }
 
 /** The first page: which device asks, and the ways to sign in. */
@@ -350,6 +321,10 @@ async function finish(
     return stop(502, 'You are not signed in', text, spent);
   }
   const account = mac(env, `${id}:${subject}`);
+  if (!serves(env, account)) {
+    const text = `${who ?? `This ${provider.label} account`} may not use this relay. Ask the person who runs it.`;
+    return stop(403, 'You are not signed in', text, spent);
+  }
   // Apple gives no name without a scope. A few letters of the account let a
   // person see whether two devices are in the same one.
   who ??= `${provider.label} account ${account.slice(0, 4)}`;

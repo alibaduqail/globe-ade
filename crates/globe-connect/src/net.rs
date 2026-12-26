@@ -358,6 +358,12 @@ impl Control {
         }
     }
 
+    /// Queues what only a phone says.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn send_as_phone(&mut self, message: &serde_json::Value) {
+        self.queue(message.to_string());
+    }
+
     fn queue(&mut self, text: String) {
         let _ = Pin::new(&mut self.socket).start_send(tungstenite::Message::text(text));
     }

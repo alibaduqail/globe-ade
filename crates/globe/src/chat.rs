@@ -32,7 +32,7 @@ mod attach;
 mod background;
 mod bring;
 mod checkout;
-mod composer;
+pub(crate) mod composer;
 mod elsewhere;
 mod going_in;
 pub(crate) mod instructions;
@@ -49,6 +49,7 @@ mod requests;
 mod resend;
 pub(crate) mod scratch;
 mod selection;
+pub(crate) mod threads;
 use checkout::Page;
 mod tools;
 mod top_bar;
@@ -176,7 +177,7 @@ pub(crate) struct Chat {
     keys: answer_keys::AnswerKeys,
     /// The keys go to another pane of the split view.
     behind: bool,
-    /// The user has said yes to Bypass permissions in this thread.
+    /// The user has said yes to Full access in this thread.
     bypass_agreed: bool,
     /// A new thread is being made from this one.
     branching: bool,
@@ -337,6 +338,8 @@ impl Chat {
         .detach();
         cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
         cx.observe_global::<Zone>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<threads::ThreadsPanel>(|_, cx| cx.notify())
+            .detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
@@ -425,6 +428,11 @@ impl Chat {
 
     pub fn id(&self) -> &str {
         self.thread.id()
+    }
+
+    /// Whether it was started for an agent on the space's board. That never changes.
+    pub fn on_board(&self) -> bool {
+        self.thread.read(|thread| thread.record().seat.is_some())
     }
 
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {

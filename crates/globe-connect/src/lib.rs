@@ -16,6 +16,8 @@
     )
 )]
 
+pub mod alert;
+pub mod assistant;
 mod bytes;
 mod channel;
 pub mod join;

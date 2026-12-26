@@ -4,7 +4,7 @@
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { memo, useEffect, useLayoutEffect, useState } from 'react';
+import { memo, useLayoutEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -53,7 +53,6 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const [find, setFind] = useState<string | null>(null);
   const [folded, setFolded] = useState(FOLDED);
   const now = useMinute();
-  useEffect(() => client.openList(), []);
 
   // Another computer may still have threads to show.
   const refused = computers.length < 2 && connection.phase === 'refused';

@@ -395,11 +395,9 @@ impl Shell {
         tally
     }
 
-    /// How many threads need the user, in every space.
+    /// How many threads and posts need the user, in every space.
     pub(super) fn needing(&self, cx: &App) -> usize {
-        let threads = self.spaces.iter().flat_map(|space| &space.threads);
-        let waits = |chat: &&Entity<Chat>| chat.read(cx).with_summary(|c| c.needs_attention);
-        threads.filter(waits).count()
+        self.spaces.iter().map(|space| space.needs(cx)).sum()
     }
 
     /// With the sidebar hidden, this is all that shows a thread waits.
@@ -421,9 +419,16 @@ impl Shell {
 }
 
 impl Space {
+    /// How many things in this space wait for the user, also on its board.
+    pub(super) fn needs(&self, cx: &App) -> usize {
+        let waits = |chat: &&Entity<Chat>| chat.read(cx).with_summary(|c| c.needs_attention);
+        self.glance.needs + self.threads.iter().filter(waits).count()
+    }
+
     /// What is going on in the space, and what ended that nobody has seen.
     pub(super) fn tally(&self, cx: &App) -> Tally {
         let mut tally = Tally::default();
+        tally.0[Mark::Waiting as usize] = self.glance.needs;
         for thread in &self.threads {
             let mark = thread.read(cx).with_summary(|chat| {
                 // Held messages wait for the user as long as they are there.

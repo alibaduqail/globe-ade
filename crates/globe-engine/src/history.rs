@@ -260,6 +260,12 @@ pub struct Record {
     pub project: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
+    /// Who it is on the space's board: `main`, or the seat that has its task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
+    /// The version of the project memory that its chat was last given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
     pub title: String,
     /// Only earlier versions set this. See [`Record::settle_archived`]. They
     /// can't read a thread without it, so it is still written.
@@ -345,6 +351,8 @@ impl Record {
             id: Uuid::new_v4().to_string(),
             project,
             worktree: None,
+            seat: None,
+            memory: None,
             title: UNTITLED.into(),
             archived: false,
             pinned: false,
@@ -601,6 +609,8 @@ impl Record {
             id,
             project,
             worktree,
+            seat,
+            memory,
             title,
             archived,
             pinned,
@@ -632,6 +642,8 @@ impl Record {
             && *id == other.id
             && *project == other.project
             && *worktree == other.worktree
+            && *seat == other.seat
+            && *memory == other.memory
             && *title == other.title
             && *archived == other.archived
             && *pinned == other.pinned

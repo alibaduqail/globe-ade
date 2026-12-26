@@ -24,7 +24,7 @@ use crate::{
 use cloud::Cloud;
 use globe_connect::list::Kind;
 use globe_engine::{engine::Space, history::Record, models::Model};
-use globe_host::connect::{Ask, Connect, Message, Setup, State, Status};
+use globe_host::connect::{Ask, Connect, Setup, State, Status};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, KeyDownEvent,
     Keystroke, PlatformInput, Window, px, size,
@@ -55,6 +55,7 @@ fn host_process() {
         idle: Duration::from_millis(500),
         tailscale: "/no-tailscale".into(),
         shown: None,
+        bridge: None,
     });
 }
 
@@ -99,6 +100,8 @@ impl There {
             name: name.into(),
             relay: Some(cloud.relay()),
             connections: Default::default(),
+            boards: None,
+            alerts: None,
         };
         let status = Arc::<Mutex<Status>>::default();
         let told = status.clone();
@@ -156,7 +159,7 @@ impl Desk {
 
     /// Asks the host as the window does. The browser stays closed.
     fn ask(&mut self, ask: Ask) {
-        let ask = serde_json::to_value(Message { connect: ask }).unwrap();
+        let ask = serde_json::to_value(globe_host::Asked::Connect(ask)).unwrap();
         self.act(|shell, _, _| shell.engine.ask_host(ask));
     }
 
@@ -291,7 +294,9 @@ fn over_the_relay() {
         last_thread: None,
         groups: Default::default(),
         used_ms: 0,
+        seen: 0,
         instructions: None,
+        drafts: Default::default(),
     };
     let settings = Settings {
         projects: vec![project],

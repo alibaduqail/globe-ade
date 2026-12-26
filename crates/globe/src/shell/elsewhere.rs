@@ -359,7 +359,9 @@ impl Shell {
             last_thread: kept.last_thread,
             groups: kept.groups,
             used_ms: kept.used_ms,
+            seen: 0,
             instructions: None,
+            drafts: Default::default(),
         };
         self.insert(project, Some(computer.clone()), window, cx);
         self.spaces.len() - 1
@@ -539,6 +541,7 @@ fn profile(space: &engine::Space) -> Profile {
         model: space.model.clone(),
         permissions: Default::default(),
         environment: Default::default(),
+        team: None,
     }
 }
 

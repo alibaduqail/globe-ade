@@ -6,6 +6,7 @@ import type { ThreadView } from '../src/client.ts';
 import type { OutboxItem } from '../src/outbox.ts';
 import type { Permissions, Thread, ThreadState, Turn } from '../src/protocol.ts';
 import {
+  PERMISSIONS,
   ago,
   canTryNow,
   comingLabel,
@@ -361,20 +362,20 @@ test('a thread never hides or renames what a reply runs on', () => {
   );
   assert.deepEqual(notes('manual'), []);
   assert.deepEqual(notes('auto'), [['Auto', false]]);
-  assert.deepEqual(notes('bypass'), [['Bypass permissions', true]]);
+  assert.deepEqual(notes('bypass'), [['Full access', true]]);
   assert.deepEqual(notes('manual', 'bypass'), [
-    ['This reply: Bypass permissions', true],
+    ['This reply: Full access', true],
     ['Next: Manual', false],
   ]);
   assert.deepEqual(notes('bypass', 'manual'), [
     ['This reply: Manual', false],
-    ['Next: Bypass permissions', true],
+    ['Next: Full access', true],
   ]);
   for (const next of modes) {
     for (const running of modes) {
       // The reply's own mode is the first thing said, unless it goes unsaid as Manual.
       const first = notes(next, running)[0];
-      if (running !== 'manual') assert.match(String(first?.[0]), new RegExp(running, 'i'));
+      if (running !== 'manual') assert.match(String(first?.[0]), new RegExp(PERMISSIONS[running].label));
       assert.equal(notes(next, running).some(([, bypass]) => bypass), [next, running].includes('bypass'));
     }
   }

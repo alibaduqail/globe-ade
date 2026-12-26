@@ -66,7 +66,7 @@ import {
 import type { Answer, Item, Organize, Settings, Turn } from '../protocol.ts';
 import { createRows, replyText, type Row } from '../rows.ts';
 import { isRunning, stateLabel } from '../threads.ts';
-import { Button, ConnectionStrip, IconButton, Notice } from '../ui/common.tsx';
+import { Button, ConnectionStrip, IconButton, JumpButton, Notice } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
 import { headerActions } from '../ui/header.tsx';
 import { Icon, type IconName } from '../ui/Icon.tsx';
@@ -229,7 +229,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const reason = request ? denyText(draft, replyTo.current, request.id) : undefined;
 
   const running = runningTurn(turns);
-  const acts = state.acts.filter((act) => act.message.thread === id);
+  const acts = state.acts.filter(({ message }) => 'thread' in message && message.thread === id);
   const lost = acts.find((act) => act.lost);
   const answering = acts.flatMap(({ message }) =>
     message.op === 'answer' && message.request === request?.id ? [message.answer.kind] : [],
@@ -540,14 +540,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           </View>
         )}
         {atEnd || !rows.length ? null : (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Jump to the end"
-            onPress={follow}
-            style={styles.jump}
-          >
-            <Icon name="chevron-down" size={20} color={colors.text} />
-          </Pressable>
+          <JumpButton label="Jump to the end" press={follow} />
         )}
       </View>
 
@@ -908,19 +901,6 @@ const styles = StyleSheet.create({
   earlier: { minHeight: 44 },
   middle: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   center: { textAlign: 'center' },
-  jump: {
-    position: 'absolute',
-    alignSelf: 'center',
-    bottom: 10,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.floating,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#ffffff2e',
-  },
   row: { paddingHorizontal: 18 },
   prompt: {
     alignSelf: 'flex-end',

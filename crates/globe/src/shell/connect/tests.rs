@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use globe_connect::list::Kind;
-use globe_host::connect::{Ask, Device, Fix, Message, Request, State, Status};
+use globe_host::connect::{Ask, Device, Fix, Request, State, Status};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use std::sync::{Arc, Mutex};
 
@@ -24,8 +24,8 @@ impl Desk {
         let asked = Arc::<Mutex<Vec<Ask>>>::default();
         let heard = asked.clone();
         served.engine.on_window_ask(move |ask| {
-            if let Ok(ask) = serde_json::from_value::<Message<Ask>>(ask) {
-                heard.lock().unwrap().push(ask.connect);
+            if let Ok(globe_host::Asked::Connect(ask)) = serde_json::from_value(ask) {
+                heard.lock().unwrap().push(ask);
             }
         });
         Self { served, asked }
@@ -41,7 +41,7 @@ impl Desk {
 
     /// Has the host say `status`, and waits until the window has heard it.
     fn say(&self, shell: &Entity<Shell>, cx: &mut VisualTestContext, status: &Status) {
-        let message = Message { connect: status };
+        let message = globe_host::Said::Connect(status.clone());
         let message = serde_json::to_value(message).unwrap();
         self.served.engine.tell_window_of_host(message);
         until(cx, |cx| {
@@ -78,7 +78,7 @@ fn show_page(cx: &mut VisualTestContext) {
     click(cx, "phone");
 }
 
-pub(super) fn state(state: State) -> Status {
+pub(in crate::shell) fn state(state: State) -> Status {
     Status {
         state,
         who: Some("octocat".into()),
@@ -137,7 +137,7 @@ pub(super) fn asking(request: Request) -> Status {
     }
 }
 
-pub(super) fn compare(round: u64, code: &str) -> Status {
+pub(in crate::shell) fn compare(round: u64, code: &str) -> Status {
     state(State::Compare {
         round,
         code: code.into(),

@@ -1,6 +1,6 @@
 # Space profiles and model selection
 
-Click the space name and choose **Edit space…**, or click the selected icon at the bottom of the sidebar, or press ⇧⌘E. Give the project a name, symbol and model for new threads. Leave the name blank to use the folder name. **Settings → Spaces** also lets you reorder projects. Theme colors remain under **Appearance**. Account sign-ins apply across spaces.
+Click the space name and choose **Edit space…**, or click the selected icon at the bottom of the sidebar, or press ⇧⌘E. Give the project a name, symbol and model for new threads. Leave the name blank to use the folder name. **Settings → Spaces** also lets you reorder projects. Theme colors remain under **Appearance**. Account sign-ins apply across spaces. The team and the project memory below them are in [board.md](board.md).
 
 Swipe sideways over the sidebar, use **Control+Tab** and **Control+Shift+Tab**, or press **Command+1** through **Command+9**. Check that the sidebar moves while the content frame stays in place. **Pin** keeps a thread at the top of its own space. The active space and each project's last selected saved thread should return after reopening.
 
@@ -26,7 +26,7 @@ Swipe sideways over the sidebar, use **Control+Tab** and **Control+Shift+Tab**, 
 
 1. In **Edit space…**, choose **Plan first** under **They start on** and save. The button beside the model says so in the empty thread, in the next new thread and after a restart. Threads that have begun keep theirs, and so does an empty thread for which you chose something else.
 2. Choose a Codex model there. **Plan first** goes away and **Manual** is chosen, because Codex can't plan first. Back on Claude Code, it is **Plan first** again.
-3. **Bypass permissions** isn't offered. Make the window 720×500 and check that the choice fits beside the model.
+3. **Full access** isn't offered. Make the window 720×500 and check that the choice fits beside the model.
 
 ## Verification
 

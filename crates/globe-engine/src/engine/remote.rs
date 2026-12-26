@@ -206,7 +206,7 @@ impl Engine {
 
     /// Whether the desktop still reads saved threads of this project, or of any.
     /// Until it has, an id on their record would go unnoticed.
-    fn loading(&self, project: Option<&Path>) -> bool {
+    pub fn loading(&self, project: Option<&Path>) -> bool {
         let lists = lock(&self.0.lists);
         let unread = |root: &Path| self.0.archive.is_some() && !lists.loaded.contains(root);
         match project {
@@ -246,13 +246,15 @@ impl Engine {
     }
 
     /// Starts a thread in a space with its first prompt. In a Git project it
-    /// gets its own worktree, as one started on the desktop does.
+    /// gets its own worktree, as one started on the desktop does. `seat` is who it
+    /// is on the space's board, with a title.
     pub fn start_thread(
         &self,
         change: &str,
         space: &str,
         text: &str,
         settings: Settings,
+        seat: Option<(&str, &str)>,
     ) -> Pending {
         let _prompts = lock(&self.0.remote_prompts);
         let spaces = lock(&self.0.lists).spaces.clone();
@@ -275,6 +277,10 @@ impl Engine {
             record.model = Some(settings.model);
             record.effort = settings.effort;
             record.permissions = settings.permissions;
+            if let Some((seat, title)) = seat {
+                record.seat = Some(seat.into());
+                record.title = title.into();
+            }
             // Should it fail to start, it still lists where a new thread does.
             record.touch();
             if !self.can_launch(&record) {
@@ -289,7 +295,6 @@ impl Engine {
             };
             let handle = self.handle(slot);
             let sent = handle.client(|inner, catalog| {
-                inner.thread.set_instructions(space.instructions);
                 let id = Some((change.to_owned(), Delivered::Thread));
                 inner.thread.submit_as(catalog, text.into(), id)
             });
@@ -325,7 +330,8 @@ impl Engine {
     }
 
     /// Sends a prompt with `settings`, unless the thread no longer shows what
-    /// the client had `seen`. During a reply it joins the queue.
+    /// the client had `seen`. During a reply it joins the queue, or is refused as
+    /// [`Rejection::Busy`] if it can't `wait` there.
     pub fn send_prompt(
         &self,
         change: &str,
@@ -333,6 +339,7 @@ impl Engine {
         text: &str,
         settings: Settings,
         seen: &Settings,
+        wait: bool,
     ) -> Pending {
         let _prompts = lock(&self.0.remote_prompts);
         self.on_thread(change, thread, |handle| {
@@ -340,6 +347,9 @@ impl Engine {
             handle
                 .client(|inner, catalog| {
                     checked?;
+                    if !wait && inner.thread.busy() {
+                        return Err(Rejection::Busy);
+                    }
                     prompt(inner, catalog, change, text, &settings, seen)
                 })
                 .transpose()

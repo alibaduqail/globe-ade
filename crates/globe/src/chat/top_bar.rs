@@ -238,6 +238,7 @@ impl Chat {
                     })),
             )
         })
+        .children(Self::threads_button(cx))
         .when(tools, |bar| {
             bar.child(self.tool_icon(
                 "files",

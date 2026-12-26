@@ -3,10 +3,10 @@
 //! this thread ever waits for this phone.
 
 use crate::{
-    End, Pairing, Shared, Way, convert,
+    End, Pairing, Shared, Way, boards, convert,
     http::{self, Answer},
 };
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use async_io::{Async, Timer};
 use async_tungstenite::{
     WebSocketStream,
@@ -33,10 +33,11 @@ use globe_protocol::{
     },
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     net::{Shutdown, TcpStream},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -131,6 +132,8 @@ enum Event {
     Read(Body),
     Listed(usize, Option<ListChange>),
     Pushed(usize, Option<Push>),
+    /// From the message boards.
+    Told(Option<HostMessage>),
     /// What was held may go now.
     Due,
     /// The time to sign in, or to say something, has passed.
@@ -218,7 +221,7 @@ struct Waiting {
 }
 
 pub(crate) struct Connection<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     number: u64,
     socket: Socket,
     ended: Pin<Box<Receiver<End>>>,
@@ -231,6 +234,12 @@ pub(crate) struct Connection<'a> {
     /// The lists and diffs that the phone waits for. Only the first one is
     /// being made: the others start once they are polled.
     reading: VecDeque<(MessageId, Boxed<Body>)>,
+    /// The watches of the message boards.
+    boards: HashSet<MessageId>,
+    /// How many answers about the boards have not come yet.
+    asked: usize,
+    /// What comes from the boards, in order: answers, and what is new.
+    told: (Sender<HostMessage>, Pin<Box<Receiver<HostMessage>>>),
 }
 
 /// Stops sending, then reads what is left for a moment. Closing with unread
@@ -295,6 +304,22 @@ fn refusal(id: MessageId, code: ErrorCode) -> Vec<HostMessage> {
     vec![HostMessage::refusal(id, code)]
 }
 
+/// Whether the message boards answer this.
+fn about_boards(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::WatchBoards
+            | Op::WatchPosts { .. }
+            | Op::LoadEarlierPosts { .. }
+            | Op::Post { .. }
+            | Op::React { .. }
+            | Op::PinPost { .. }
+            | Op::RemovePost { .. }
+            | Op::Choose { .. }
+            | Op::SetUsername { .. }
+    )
+}
+
 fn done(id: MessageId) -> Vec<HostMessage> {
     vec![HostMessage::reply(id, Response::Done)]
 }
@@ -302,7 +327,7 @@ fn done(id: MessageId) -> Vec<HostMessage> {
 impl<'a> Connection<'a> {
     /// `deadline` is when the phone has to have signed in.
     pub fn new(
-        shared: &'a Shared,
+        shared: &'a Arc<Shared>,
         number: u64,
         socket: Socket,
         ended: Receiver<End>,
@@ -319,6 +344,12 @@ impl<'a> Connection<'a> {
             threads: Vec::new(),
             waiting: Vec::new(),
             reading: VecDeque::new(),
+            boards: HashSet::new(),
+            asked: 0,
+            told: {
+                let (tell, told) = async_channel::bounded(boards::HELD);
+                (tell, Box::pin(told))
+            },
         }
     }
 
@@ -372,6 +403,12 @@ impl<'a> Connection<'a> {
                         self.push(HostMessage::Reply { id, body }).await?;
                     }
                 }
+                Event::Told(message) => {
+                    let message = message.ok_or(Close::Now)?;
+                    if self.expects(&message) {
+                        self.push(message).await?;
+                    }
+                }
                 // A watch that ends has fallen behind, or the engine stops.
                 // The phone reconnects and catches up.
                 Event::Listed(index, change) => {
@@ -409,6 +446,7 @@ impl<'a> Connection<'a> {
             threads,
             waiting,
             reading,
+            told,
             ..
         } = self;
         let now = clock.now();
@@ -431,6 +469,9 @@ impl<'a> Connection<'a> {
             }
             if let Poll::Ready(frame) = socket.poll_frame(context) {
                 return Poll::Ready(Event::Frame(frame));
+            }
+            if let Poll::Ready(message) = told.1.as_mut().poll_next(context) {
+                return Poll::Ready(Event::Told(message));
             }
             for (index, watch) in lists.iter_mut().enumerate() {
                 if let Poll::Ready(change) = watch.pushes.as_mut().poll_next(context) {
@@ -639,11 +680,25 @@ impl<'a> Connection<'a> {
                 let diff = |handle: &ThreadHandle| handle.read_change(change);
                 self.read(id, &thread, diff, Response::ChangeDiff)
             }
-            _ if self.waiting.len() >= PENDING_CHANGES => refusal(id, ErrorCode::Busy),
+            _ if self.waiting.len() + self.asked >= PENDING_CHANGES => refusal(id, ErrorCode::Busy),
             Op::Outcome { of } => match engine.outcome(of.as_str()) {
                 Some(result) => self.wait(id, true, result),
                 None => refusal(id, ErrorCode::OutcomeUnknown),
             },
+            op if about_boards(&op) => {
+                let Some(boards) = &shared.boards else {
+                    return Ok(refusal(id, ErrorCode::UnknownOperation));
+                };
+                if matches!(op, Op::WatchBoards | Op::WatchPosts { .. }) {
+                    if !self.room_for(&id) {
+                        return Ok(refusal(id, ErrorCode::Busy));
+                    }
+                    self.boards.insert(id.clone());
+                }
+                self.asked += 1;
+                boards(self.ask(device, id, op));
+                Vec::new()
+            }
             change => self.change(id, change),
         })
     }
@@ -670,7 +725,7 @@ impl<'a> Connection<'a> {
                 let Some(settings) = convert::engine_settings(&settings) else {
                     return refusal(id, ErrorCode::InvalidMessage);
                 };
-                engine.start_thread(change, space.as_str(), &text, settings)
+                engine.start_thread(change, space.as_str(), &text, settings, None)
             }
             Op::SendPrompt {
                 thread,
@@ -684,7 +739,7 @@ impl<'a> Connection<'a> {
                 ) else {
                     return refusal(id, ErrorCode::InvalidMessage);
                 };
-                engine.send_prompt(change, thread.as_str(), &text, settings, &seen)
+                engine.send_prompt(change, thread.as_str(), &text, settings, &seen, true)
             }
             Op::Answer {
                 thread,
@@ -745,7 +800,43 @@ impl<'a> Connection<'a> {
         self.wait(id, false, result)
     }
 
+    fn ask(&self, device: &str, id: MessageId, op: Op) -> boards::Ask {
+        boards::Ask {
+            shared: self.shared.clone(),
+            device: device.into(),
+            id,
+            op,
+            to: self.told.0.clone(),
+        }
+    }
+
+    /// Whether the phone still wants this from the boards. It may have ended the
+    /// watch while the message was on its way.
+    fn expects(&mut self, message: &HostMessage) -> bool {
+        match message {
+            HostMessage::Reply { id, body } => {
+                self.asked = self.asked.saturating_sub(1);
+                if matches!(body, Body::Error(_)) {
+                    self.boards.remove(id);
+                }
+                true
+            }
+            HostMessage::Boards { watch, .. }
+            | HostMessage::PutBoard { watch, .. }
+            | HostMessage::RemoveBoard { watch, .. }
+            | HostMessage::Posts { watch, .. }
+            | HostMessage::PutPost { watch, .. } => self.boards.contains(watch),
+            _ => false,
+        }
+    }
+
     fn unwatch(&mut self, id: &MessageId) {
+        if self.boards.remove(id)
+            && let (Some(boards), Some(device)) = (&self.shared.boards, &self.device)
+        {
+            let watch = id.clone();
+            boards(self.ask(device, id.clone(), Op::Unwatch { watch }));
+        }
         self.lists.retain(|watch| watch.id != *id);
         self.threads.retain(|watch| watch.id != *id);
     }
@@ -753,7 +844,7 @@ impl<'a> Connection<'a> {
     /// Makes way for a watch under this id. `false` when there are too many.
     fn room_for(&mut self, id: &MessageId) -> bool {
         self.unwatch(id);
-        self.lists.len() + self.threads.len() < WATCHES
+        self.lists.len() + self.threads.len() + self.boards.len() < WATCHES
     }
 
     fn watch_threads(&mut self, id: MessageId) -> Vec<HostMessage> {

@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use globe_core::claude::{self, Image};
 use globe_core::git::{Checked, Workspace};
 use globe_core::process::{birth, end_leftover};
 use globe_core::runtime::{
-    Order, PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
+    Kit, Order, PANIC, Permissions, Runtime, Settings, Tools, Update, start_claude, start_codex,
 };
 use globe_core::session::{
     Command, Diagnostics, Event, Outcome, Picture, Process, Session, Status,
@@ -39,8 +40,17 @@ fn start(program: PathBuf, cwd: Checked, session: &Session) -> (Runtime, Receive
         session,
         resume.map(Into::into),
         Settings::default(),
+        Default::default(),
         Box::new(|_| ()),
     )
+}
+
+/// A folder in `parent` that only this user can enter, as a kit needs.
+fn private(parent: &Path) -> PathBuf {
+    let folder = parent.join("kit");
+    let made = fs::DirBuilder::new().mode(0o700).create(&folder);
+    made.expect("private folder");
+    folder
 }
 
 fn checked(project: &Path) -> Checked {
@@ -158,6 +168,7 @@ fn claude_receives_the_selected_settings() {
                 permissions,
                 ..Settings::default()
             },
+            Default::default(),
             Box::new(|_| ()),
         );
         assert_eq!(event(&updates), Event::ProcessStarted);
@@ -167,6 +178,21 @@ fn claude_receives_the_selected_settings() {
         assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
         assert!(args.windows(2).any(|a| a == ["--effort", "xhigh"]));
         assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
+        let rules = args.windows(2).find(|a| a[0] == "--settings").map(|a| {
+            let rules: serde_json::Value = serde_json::from_str(a[1]).expect("settings");
+            rules["permissions"]["ask"].clone()
+        });
+        let rules = rules.filter(|rules| !rules.is_null());
+        let ask = serde_json::json!([
+            "Bash(git push)",
+            "Bash(git push *)",
+            "Bash(git -C * push)",
+            "Bash(git -C * push *)",
+            "Bash(git -c * push)",
+            "Bash(git -c * push *)",
+            "Bash(gh pr merge *)",
+        ]);
+        assert_eq!(rules, (permissions != Permissions::Bypass).then_some(ask));
     }
 }
 
@@ -188,6 +214,7 @@ fn instructed(dir: &Path, instructions: bool, reply: &str) -> (Runtime, Receiver
         &Session::new(),
         None,
         settings,
+        Kit::default(),
         started,
     );
     assert_eq!(event(&updates), Event::ProcessStarted);
@@ -236,6 +263,198 @@ fn an_agent_that_declines_the_instructions_ends_and_says_so() {
         error.contains("did not take this project’s instructions"),
         "{error}"
     );
+}
+
+#[test]
+fn claude_receives_private_board_configuration() {
+    let dir = tempdir().expect("project");
+    let program = executable(
+        dir.path(),
+        r#"
+printf '%s\n' "$@" > args
+printf '%s' "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > memory
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = '--mcp-config' ]; then
+        printf '%s' "$2" > config-path
+        cp "$2" config-copy
+        ls -l "$2" > config-mode
+    fi
+    if [ "$1" = '--settings' ]; then
+        cp "$2" settings-copy
+        ls -l "$2" > settings-mode
+    fi
+    shift
+done
+IFS= read -r line
+printf '%s' "$line" > first
+"#,
+    );
+    let own = serde_json::json!({
+        "env": {"MY_KEY": "own-secret", "CLAUDE_EFFORT": "max"},
+        "permissions": {"deny": ["Read(./.env)"], "ask": ["Bash(rm *)"]},
+        "hooks": {"Stop": []},
+        "outputStyle": "Loud",
+    });
+    let own_settings = dir.path().join("settings.json");
+    fs::write(&own_settings, own.to_string()).expect("the user's settings");
+    fs::write(dir.path().join("CLAUDE.md"), "Use tabs").expect("instructions");
+    let kit = Kit {
+        instructions: "private instructions".into(),
+        tools: Some(Tools {
+            program: "/bin/globe".into(),
+            args: vec!["board".into()],
+            env: vec![("GLOBE_BOARD_KEY".into(), "secret-value".into())],
+        }),
+        delegates: true,
+        folder: private(dir.path()),
+        own_settings,
+    };
+    assert!(!format!("{kit:?}").contains("secret-value"));
+    assert!(!format!("{kit:?}").contains("private instructions"));
+    let (_runtime, updates) = start_claude(
+        program,
+        checked(dir.path()),
+        &Session::new(),
+        None,
+        Settings {
+            instructions: true,
+            ..Settings::default()
+        },
+        kit,
+        Box::new(|_| ()),
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+    let args = fs::read_to_string(dir.path().join("args")).expect("arguments");
+    assert!(!args.contains("secret-value"));
+    assert!(!args.contains("private instructions"));
+    // The project's come along in the same line, because only one counts.
+    let first = fs::read(dir.path().join("first")).expect("first line");
+    let first: serde_json::Value = serde_json::from_slice(&first).expect("a line");
+    let told = first["request"]["appendSystemPrompt"].as_str();
+    let told = told.expect("instructions");
+    assert!(told.starts_with("private instructions\n\n"), "{told}");
+    assert!(told.contains("Use tabs"), "{told}");
+    assert!(args.contains("--allowedTools=mcp__globe"));
+    // The user's own settings count, but for what isn't theirs alone to decide.
+    assert!(!args.contains("own-secret"));
+    let copy = fs::read(dir.path().join("settings-copy")).expect("settings copy");
+    let settings: serde_json::Value = serde_json::from_slice(&copy).expect("settings JSON");
+    assert_eq!(settings["env"], serde_json::json!({"MY_KEY": "own-secret"}));
+    assert_eq!(settings["permissions"]["deny"][0], "Read(./.env)");
+    let asks = settings["permissions"]["ask"].as_array().expect("rules");
+    assert_eq!(asks[0], "Bash(rm *)");
+    assert!(asks.contains(&"Bash(git push *)".into()));
+    assert!(settings.get("hooks").is_none() && settings.get("outputStyle").is_none());
+    let mode = fs::read_to_string(dir.path().join("settings-mode")).expect("mode");
+    assert!(mode.starts_with("-rw-------"), "{mode}");
+    assert!(args.contains("--disallowedTools=Task,SendMessage,ListAgents"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("memory")).expect("memory flag"),
+        "1"
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("config-copy")).expect("config copy"))
+            .expect("config JSON");
+    assert_eq!(
+        config["mcpServers"]["globe"]["env"]["GLOBE_BOARD_KEY"],
+        "secret-value"
+    );
+    let mode = fs::read_to_string(dir.path().join("config-mode")).expect("mode");
+    assert!(mode.starts_with("-rw-------"), "{mode}");
+    let path = fs::read_to_string(dir.path().join("config-path")).expect("config path");
+    assert!(!Path::new(&path).exists());
+}
+
+#[test]
+fn the_files_of_a_kit_go_however_the_cli_ends() {
+    let left = |folder: &Path| fs::read_dir(folder).expect("kit folder").count();
+    for ending in ["exit 0", "kill -KILL $$", "stop", "close", "missing"] {
+        let dir = tempdir().expect("project");
+        let folder = private(dir.path());
+        let last = match ending {
+            "stop" | "close" => "exec /bin/sleep 30",
+            ending => ending,
+        };
+        let program = executable(dir.path(), &format!("read -r prompt\n{last}"));
+        let program = match ending {
+            "missing" => dir.path().join("missing"),
+            _ => program,
+        };
+        let kit = Kit {
+            instructions: "private instructions".into(),
+            tools: Some(Tools {
+                program: "/bin/globe".into(),
+                args: Vec::new(),
+                env: Vec::new(),
+            }),
+            delegates: false,
+            folder: folder.clone(),
+            own_settings: PathBuf::new(),
+        };
+        let (runtime, updates) = start_claude(
+            program,
+            checked(dir.path()),
+            &Session::new(),
+            None,
+            Settings::default(),
+            kit,
+            Box::new(|_| ()),
+        );
+        if ending != "missing" {
+            assert_eq!(event(&updates), Event::ProcessStarted);
+            assert_eq!(left(&folder), 2, "{ending}");
+            runtime.send(Command::Prompt("go".into())).expect("send");
+        }
+        if ending == "stop" {
+            runtime.send(Command::Interrupt).expect("stop");
+        }
+        if ending == "close" {
+            drop(runtime);
+        } else {
+            while !matches!(next(&updates), Update::Event(Event::ProcessExited { .. })) {}
+        }
+        assert_eq!(left(&folder), 0, "{ending}");
+    }
+}
+
+#[test]
+fn a_note_goes_to_claude_once_ahead_of_the_next_prompt() {
+    let dir = tempdir().expect("project");
+    let program = executable(
+        dir.path(),
+        "for i in 1 2; do IFS= read -r msg; printf '%s\\n' \"$msg\" >> received; done",
+    );
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    runtime.note("old memory".into());
+    runtime.note("new memory".into());
+    session.apply(event(&updates));
+    for text in ["first", "second"] {
+        let prompt = Command::Prompt(text.into());
+        runtime.send(prompt.clone()).expect("send");
+        let sent = event(&updates);
+        assert_eq!(sent, Event::Sent(prompt));
+        session.apply(sent);
+    }
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+    let received = fs::read_to_string(dir.path().join("received")).expect("CLI input");
+    let content: Vec<_> = received
+        .lines()
+        .map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
+            line["message"]["content"].clone()
+        })
+        .collect();
+    assert_eq!(
+        content,
+        [
+            serde_json::json!([{"type":"text","text":"new memory"},{"type":"text","text":"first"}]),
+            serde_json::json!("second"),
+        ]
+    );
+    let shown = format!("{session:?}");
+    assert!(shown.contains("first") && !shown.contains("memory"));
 }
 
 #[test]
@@ -730,7 +949,16 @@ fn a_worker_that_panics_ends_the_cli_and_says_so() {
     let claude: Start = |program, cwd| start(program, cwd, &Session::new());
     let codex: Start = |program, cwd| {
         let (new, plain) = (Session::new(), Settings::default());
-        start_codex(program, cwd, &new, None, None, plain, Box::new(|_| ()))
+        start_codex(
+            program,
+            cwd,
+            &new,
+            None,
+            None,
+            plain,
+            Kit::default(),
+            Box::new(|_| ()),
+        )
     };
     for start in [claude, codex] {
         let dir = tempdir().expect("project");
@@ -796,6 +1024,7 @@ fn told(scenario: &str) -> Vec<Update> {
         &Session::new(),
         None,
         Settings::default(),
+        Kit::default(),
         Box::new(|_| ()),
     );
     std::iter::from_fn(|| updates.recv_blocking().ok()).collect()

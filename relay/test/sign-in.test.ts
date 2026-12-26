@@ -324,6 +324,44 @@ describe('signing in', { concurrency: true }, () => {
   });
 });
 
+test('only the accounts on the list of a relay get in', async () => {
+  const [mine, other] = [person(), person()];
+  const invited = await startRelay({ ALLOWED: `github:${other.id + 1000}, github:${mine.id}` });
+  try {
+    const held = await signIn(invited, mine);
+    const socket = await accepted(join(invited, held));
+    await socket.next('hello');
+    await socket.close();
+
+    // The same number at Apple is somebody else.
+    for (const [who, provider] of [[other, 'github'], [mine, 'apple']] as const) {
+      const c = ticket();
+      const { location, cookie } = await press(invited, ticketChallenge(c), provider);
+      const done = await come(invited.providers.approve(location, who), cookie);
+      assert.equal(done.status, 403, provider);
+      assert.ok((await done.text()).includes('may not use this relay'));
+      assert.equal((await refused(join(invited, c))).status, 401);
+    }
+
+    // A device from before the list, whose account the relay still has.
+    const device = new Device(invited, 'computer');
+    device.account = createHmac('sha256', ACCOUNT_KEY).update(`github:${other.id}`).digest('base64url');
+    const path = '/v1/device?serves=1';
+    const refusal = await refused(connect(invited, path, device.authorization(path)));
+    assert.deepEqual([refusal.status, refusal.code], [403, 'not_invited']);
+  } finally {
+    await invited.stop();
+  }
+
+  const nobody = await startRelay({ ALLOWED: '' });
+  try {
+    const { location, cookie } = await press(nobody, ticketChallenge(ticket()));
+    assert.equal((await come(nobody.providers.approve(location, mine), cookie)).status, 403);
+  } finally {
+    await nobody.stop();
+  }
+});
+
 test('a provider that is not set up is not offered', async () => {
   const without = await startRelay({ APPLE_CLIENT_ID: '' });
   try {

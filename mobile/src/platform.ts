@@ -5,7 +5,7 @@ import * as Crypto from 'expo-crypto';
 import * as Network from 'expo-network';
 import * as SecureStore from 'expo-secure-store';
 import { deleteDatabaseSync, openDatabaseSync } from 'expo-sqlite';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { createClient, type Client } from './client.ts';
 import type { RelayDeps } from './connect/relay.ts';
 import type { OpenSocket } from './connection.ts';
@@ -14,8 +14,8 @@ import type { Store } from './storage.ts';
 
 /**
  * The relay of Globe Connect, as `https://` and a host. While it is empty,
- * Globe Connect is not offered. A development build takes the one in
- * `EXPO_PUBLIC_GLOBE_RELAY`, such as `http://localhost:8787`.
+ * Globe Connect is not offered. Set `EXPO_PUBLIC_GLOBE_RELAY` at build time
+ * to use another relay. Development builds also accept local HTTP.
  */
 const RELAY_ADDRESS = '';
 
@@ -27,7 +27,7 @@ const HeaderSocket = WebSocket as unknown as new (
 ) => WebSocket;
 
 const relay: RelayDeps = {
-  address: (__DEV__ && process.env.EXPO_PUBLIC_GLOBE_RELAY) || RELAY_ADDRESS,
+  address: process.env.EXPO_PUBLIC_GLOBE_RELAY || RELAY_ADDRESS,
   open(url, headers, events) {
     const socket = new HeaderSocket(url, null, { headers });
     socket.binaryType = 'arraybuffer';
@@ -74,6 +74,12 @@ const data = sealedStore({
   discard: (name) => deleteDatabaseSync(name),
 });
 
+/** Loaded only on an iPhone: an Android build has no alerts and no code for them. */
+export const notifications =
+  Platform.OS === 'ios'
+    ? (require('./notifications.ts') as typeof import('./notifications.ts'))
+    : null;
+
 /** The one client of the app, connected and following the phone. */
 export function createPhoneClient(): Client {
   const client = createClient({
@@ -91,6 +97,7 @@ export function createPhoneClient(): Client {
     secrets,
     data,
     relay,
+    alerts: notifications?.alertsPhone,
   });
   AppState.addEventListener('change', (state) => {
     // `inactive` is a passing cover, such as Control Center on iPhone.

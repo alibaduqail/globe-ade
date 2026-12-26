@@ -15,10 +15,13 @@ import {
   hasUnsent,
   joinText,
 } from '../present-connect.ts';
+import { usernameLine } from '../present-boards.ts';
+import { offers } from '../present-organize.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { Row, Section } from '../ui/Page.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
+import { AlertsSection } from './Alerts.tsx';
 import { RequestSection } from './Approve.tsx';
 import type { HomeTabs, Routes } from './routes.ts';
 
@@ -28,7 +31,7 @@ type Props = CompositeScreenProps<
 >;
 
 export function SettingsScreen({ navigation }: Props) {
-  const { computers, connect } = useClient();
+  const { computers, connect, username } = useClient();
   // One paired computer and nothing else has the page to itself.
   const alone = computers.length === 1 && computers[0]!.via === 'pairing';
   return (
@@ -48,6 +51,19 @@ export function SettingsScreen({ navigation }: Props) {
       </View>
       <View style={styles.apart}>
         <ConnectSection connect={connect} open={(page) => navigation.navigate(page)} />
+        <AlertsSection connect={connect} join={() => navigation.navigate('Join')} />
+        {username || computers.some((one) => offers(one, 'board')) ? (
+          <Section>
+            <Row
+              first
+              more
+              icon="at"
+              label="What agents call you"
+              detail={usernameLine(computers, username?.name ?? '')}
+              press={() => navigation.navigate('Username')}
+            />
+          </Section>
+        ) : null}
         <Section>
           <Row
             first

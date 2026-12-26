@@ -1,14 +1,15 @@
 //! What Globe tells the user while they are in another app: a number on the
 //! Dock icon, one bounce of it, and a notification of the system.
 //!
-//! A notification shows on a locked screen, so it holds a thread's title, its
-//! project and one fixed word. What was asked or said stays out.
-use super::Shell;
+//! A notification shows on a locked screen, so it holds a thread's title or an
+//! agent's name, the project and one fixed word. What was asked or said stays out.
+use super::{Shell, board::Glance};
 use crate::{
     chat::{Chat, Summary},
     ui::{self, Button},
 };
 use globe_engine::thread::Alert;
+use globe_host::Asked;
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
 
@@ -16,7 +17,7 @@ pub(super) struct Notify {
     pub on: bool,
     /// Whether the host keeps the computer awake while agents work.
     pub stay_awake: bool,
-    /// The threads that a notification still shows.
+    /// The threads and the boards, by space, that a notification still shows.
     shown: HashSet<String>,
     /// The number on the Dock icon.
     pub badge: usize,
@@ -122,13 +123,54 @@ impl Shell {
         if !self.speaks_for(space, cx) {
             return;
         }
+        let project = space.project.name();
+        let title = after.title.to_string();
+        self.show_notification(id.to_owned(), title, news, &project, window, cx);
+    }
+
+    /// Tells the user that an agent asked or mentioned them on a board, unless
+    /// Globe is in front.
+    pub(super) fn tell_of_board(
+        &mut self,
+        space: usize,
+        was: &Glance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let space = &self.spaces[space];
+        let board = space.board.read(cx);
+        let id = board.space().to_owned();
+        if space.glance.needs == 0 && self.notify.shown.remove(&id) {
+            cx.dismiss_system_notification(&id).detach();
+        }
+        // What waited before this window opened is no news. A board without a main
+        // agent has just come.
+        let new = was.main.is_some() && space.glance.needs > was.needs;
+        if !new || !self.notify.on || self.notify.closing || window.is_window_active() {
+            return;
+        }
+        if let Some(who) = board.asks() {
+            let project = space.project.name();
+            self.show_notification(id, who, Alert::Waiting, &project, window, cx);
+        }
+    }
+
+    fn show_notification(
+        &mut self,
+        tag: String,
+        title: String,
+        news: Alert,
+        project: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let notification = SystemNotification {
-            tag: id.to_owned().into(),
-            title: after.title.to_string().into(),
-            body: format!("{} · {}", news.label(), space.project.name()).into(),
+            tag: tag.clone().into(),
+            title: title.into(),
+            body: format!("{} · {project}", news.label()).into(),
             actions: Vec::new(),
         };
-        self.notify.shown.insert(id.to_owned());
+        self.notify.shown.insert(tag);
         self.listen(window, cx);
         cx.show_system_notification(notification);
         if news == Alert::Waiting {
@@ -136,7 +178,7 @@ impl Shell {
         }
     }
 
-    /// A click on a notification opens its thread. Asking the system for clicks
+    /// A click on a notification opens its thread or its board. Asking the system for clicks
     /// loads its notification service, so that waits for the first one.
     fn listen(&mut self, window: &Window, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.notify.listening, true) {
@@ -182,14 +224,19 @@ impl Shell {
         let told = threads.find(|chat| chat.read(cx).id() == id);
         if let Some(thread) = told.cloned() {
             self.notify.wanted = None;
-            self.open_thread(&thread, window, cx);
+            return self.open_thread(&thread, window, cx);
+        }
+        let mut boards = self.spaces.iter().map(|space| &space.board);
+        if boards.any(|board| board.read(cx).is(id)) {
+            self.notify.wanted = None;
+            self.open_needs(window, cx);
         }
     }
 
     /// Tells the host what the user chose, for when this window is gone.
     pub(super) fn share_notify(&self) {
-        let notify = globe_host::Ask::Notify(self.notify.on);
-        let awake = globe_host::Ask::StayAwake(self.notify.stay_awake);
+        let notify = Asked::Notify(self.notify.on);
+        let awake = Asked::StayAwake(self.notify.stay_awake);
         for ask in [notify, awake] {
             if let Ok(ask) = serde_json::to_value(ask) {
                 self.engine.ask_host(ask);
@@ -227,7 +274,7 @@ impl Shell {
             )
         } else {
             (
-                "Click one to open its thread.",
+                "Click one to open what it is about.",
                 "If you see no notifications, check that your desktop allows them.",
             )
         };

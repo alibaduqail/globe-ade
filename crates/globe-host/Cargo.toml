@@ -27,7 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 # Hears that the system wants this process to end.
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
-uuid = { version = "1", features = ["v5"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 
 # Who is at the other end of the socket. rustix has no call for it on macOS.
 [target.'cfg(not(target_os = "linux"))'.dependencies]

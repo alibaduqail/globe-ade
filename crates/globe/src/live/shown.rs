@@ -11,7 +11,7 @@ use globe_core::readable::visible;
 use gpui::SharedString;
 use std::{ops::Range, path::Path};
 
-pub(super) struct Shown {
+pub(crate) struct Shown {
     pub text: SharedString,
     edits: Vec<Edit>,
     /// The address of each link, and whether its words give another one.
@@ -28,7 +28,7 @@ struct Edit {
 
 /// Which side of something added at a place is meant.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Side {
+pub(crate) enum Side {
     Before,
     After,
 }

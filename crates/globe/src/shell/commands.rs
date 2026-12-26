@@ -1,6 +1,7 @@
 use super::{
-    EditSpace, ImportProjects, NewThread, NextWaiting, OpenSettings, Page, SettleThread, Shell,
-    ShowShortcuts, ToggleSidebar, ToggleTerminal,
+    EditSpace, ImportProjects, NewThread, NextWaiting, OpenMainChat, OpenSettings, Page,
+    SettleThread, Shell, ShowShortcuts, ToggleSidebar, ToggleTerminal, ToggleThreads,
+    board::{Place, Spot},
     reading::FindEverywhere,
     settings::Panel,
     shortcuts,
@@ -20,6 +21,8 @@ enum Destination {
     Space(PathBuf),
     Thread(Entity<Chat>),
     New,
+    Talk(Spot),
+    Threads,
     Waiting,
     Recall,
     /// A project from nothing.
@@ -85,6 +88,18 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
+        if self.host.apart() {
+            let main = Destination::Talk(Spot::At(Place::Main));
+            add("Main Chat", &keys(&OpenMainChat), main);
+            if self.has_board(self.active) {
+                add("Threads", &keys(&ToggleThreads), Destination::Threads);
+            }
+            add(
+                "Needs you",
+                "Action · Every space",
+                Destination::Talk(Spot::Needs),
+            );
+        }
         let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
         if self.needing(cx) > 0 || news || self.next_to_review(cx).is_some() {
             let title = "Next thread that needs you";
@@ -243,7 +258,7 @@ impl Shell {
             );
             for (i, thread) in space.threads.iter().enumerate() {
                 let chat = thread.read(cx).summary();
-                if chat.vacant {
+                if chat.vacant || space.hides(thread.read(cx), cx) {
                     continue;
                 }
                 let kind = if chat.settled {
@@ -328,6 +343,8 @@ impl Shell {
                 self.slide = None;
                 self.welcome_step(super::welcome::Step::New, w, cx);
             }
+            Some(Destination::Talk(spot)) => self.show_talk(*spot, w, cx),
+            Some(Destination::Threads) => self.toggle_side(w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),

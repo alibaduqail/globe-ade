@@ -2,6 +2,8 @@ import type { NavigatorScreenParams } from '@react-navigation/native';
 import type { ChangedFile, Settings } from '../protocol.ts';
 
 export type HomeTabs = {
+  /** The message boards. `space` is the one whose board shows. */
+  MainChat: { space?: string } | undefined;
   /** `space` narrows the list. A new thread then starts there too. */
   Threads: { space?: string } | undefined;
   Settings: undefined;
@@ -21,6 +23,10 @@ export type Routes = {
   /** Globe Connect: the devices, and leaving. */
   Account: undefined;
   Home: NavigatorScreenParams<HomeTabs> | undefined;
+  /** `#main-chat` of a space, or one task of it. `post` is the one to show first. */
+  Channel: { space: string; task?: number; post?: number };
+  /** What agents call the user. */
+  Username: undefined;
   Thread: { id: string } & Chosen;
   NewThread: ({ space?: string } & Chosen) | undefined;
   /** A sheet for a thread's title. */

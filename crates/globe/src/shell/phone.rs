@@ -7,6 +7,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_engine::engine::Engine;
+use globe_host::Asked;
 use globe_host::phone::{Ask, Link, PORT, Pairing, Phone, Problem, Setup, Status};
 use gpui::{prelude::*, *};
 use std::{
@@ -256,7 +257,7 @@ impl PhoneAccess {
             Control::Nowhere => {}
             Control::Here(phone) => phone.ask(ask),
             Control::Host(engine) => {
-                if let Ok(ask) = serde_json::to_value(globe_host::Ask::Phone(ask)) {
+                if let Ok(ask) = serde_json::to_value(Asked::Phone(ask)) {
                     engine.ask_host(ask);
                 }
             }

@@ -5,6 +5,13 @@
 import type { ConnectionState, SocketEvents } from '../connection.ts';
 import type { LinkDeps, Refusal } from '../link.ts';
 import { readJson, type Store } from '../storage.ts';
+import {
+  alertKeys,
+  newAlerts,
+  type AlertsPhone,
+  type AlertsState,
+  type Level,
+} from './alerts.ts';
 import { decode, encode } from './bytes.ts';
 import { createJoining, type Joined, type JoiningSaved, type JoiningState } from './joining.ts';
 import { LIMITS, isName, makeKeys, type Device, type Keys } from './list.ts';
@@ -38,6 +45,8 @@ export type ConnectState =
       entries: number;
       /** Devices that ask to join. */
       requests: RequestRow[];
+      /** `null` on a phone that can't have any. */
+      alerts: AlertsState | null;
     }
   /** Nothing goes over Globe Connect until the person tries again, joins again or leaves. */
   | { phase: 'cut_off'; who: string; reason: CutOff; notice: Refusal }
@@ -65,6 +74,8 @@ const CUT_OFF: Record<CutOff, Refusal> = {
 };
 const REMOVED = refusal('removed', 'This phone was removed from your devices.');
 const NOT_SAVED = refusal('could_not_save', "The phone couldn't save its keys. Try again.");
+const LEVEL_NOT_SAVED = refusal('could_not_save', "The phone couldn't save this. Try again.");
+const NOT_ALLOWED = refusal('not_allowed', 'iOS doesn’t let Globe show alerts.');
 
 /** The keys are bytes, which JSON has no form for. */
 const write = (saved: Saved) =>
@@ -95,7 +106,7 @@ function deviceName(name: string): string {
   return clean.join('').trim() || 'Phone';
 }
 
-export type AccountDeps = LinkDeps & { secrets: Store; dev?: boolean; relay?: RelayDeps };
+export type AccountDeps = LinkDeps & { secrets: Store; dev?: boolean; relay?: RelayDeps; alerts?: AlertsPhone };
 
 export function createAccount(
   deps: AccountDeps,
@@ -114,11 +125,66 @@ export function createAccount(
   let membership: ReturnType<typeof createMembership> | null = null;
   let foreground = true;
   let online = true;
+  /** The person hasn't forbidden alerts in the settings of iOS. */
+  let allowed = true;
+  /** What the extension can read. Not known before the first time. */
+  let kept: string | null | undefined;
 
   /** Throws if it can't be written. */
   function store(next: Saved) {
     deps.secrets.set(CONNECT_KEY, write(next));
     saved = next;
+    keepAlertKeys();
+  }
+
+  /**
+   * The extension opens what comes from a computer on the list as it is now.
+   * `not_listed` and `gone` are only the relay's word, so then it goes on.
+   */
+  function keepAlertKeys() {
+    const joined = saved?.step === 'joining' ? saved.before?.joined : saved;
+    const wanted = joined?.alerts && joined.alerts.level !== 'off' && !joined.forked;
+    const next = wanted ? alertKeys(joined.alerts!, joined.keys.id, joined.list.state) : null;
+    if (!deps.alerts || next === kept) return;
+    try {
+      deps.alerts.keep(next);
+      kept = next;
+    } catch {
+      // The next change or start tries again. Until then the general text shows.
+    }
+  }
+
+  /** Looks whether alerts are still allowed, and whether Apple moved this phone. */
+  async function checkAlerts() {
+    const mine = membership;
+    if (!deps.alerts || !mine?.saved.alerts || mine.saved.alerts.level === 'off') return;
+    const before = allowed;
+    allowed = await deps.alerts.allowed(false).catch(() => false);
+    if (allowed !== before) on.changed();
+    const address = await deps.alerts.address().catch(() => null);
+    const { alerts } = mine.saved;
+    if (!address || mine !== membership || !alerts || alerts.level === 'off') return;
+    const { token, sandbox } = alerts.address ?? {};
+    if (token === address.token && sandbox === address.sandbox) return;
+    try {
+      mine.setAlerts({ ...alerts, address });
+    } catch {
+      // The next look finds it again.
+    }
+    on.changed();
+  }
+
+  function alertsState(): AlertsState | null {
+    if (!deps.alerts || !membership) return null;
+    const { level, address } = membership.saved.alerts ?? { level: 'off' };
+    if (level === 'off') return { level, code: null };
+    const { alertsCode } = membership;
+    if (!allowed) return { level, code: 'not_allowed' };
+    if (alertsCode === 'not_offered') return { level, code: 'not_offered' };
+    if (!address) return { level, code: 'no_address' };
+    // Without a connection it goes the next time, as the screen already says.
+    const failed = alertsCode && !['done', 'lost', 'offline'].includes(alertsCode);
+    return { level, code: failed ? 'failed' : null };
   }
 
   function end() {
@@ -134,6 +200,7 @@ export function createAccount(
     end();
     saved = null;
     notice = why;
+    keepAlertKeys();
     try {
       deps.secrets.delete(CONNECT_KEY);
     } catch {
@@ -176,9 +243,11 @@ export function createAccount(
       joined({ account, who, entries, list: state }: Joined) {
         const { keys, name } = from;
         const list = { entries, state };
+        const level = before?.joined.alerts?.level;
+        const alerts = level && level !== 'off' ? newAlerts(level, relay!.random) : undefined;
         end();
         try {
-          store({ step: 'joined', account, who, keys, name, list, forked: false });
+          store({ step: 'joined', account, who, keys, name, list, forked: false, alerts });
         } catch {
           return giveUp(NOT_SAVED);
         }
@@ -212,6 +281,7 @@ export function createAccount(
     });
     follow(membership);
     membership.start();
+    void checkAlerts();
   }
 
   function state(): ConnectState {
@@ -228,7 +298,8 @@ export function createAccount(
     const { devices, requests } = membership ?? { devices: [], requests: [] };
     const connection = membership?.connection() ?? { phase: 'stopped' };
     const entries = (saved as JoinedSaved).list.entries.length;
-    return { phase: 'joined', who, connection, devices, entries, requests };
+    const alerts = alertsState();
+    return { phase: 'joined', who, connection, devices, entries, requests, alerts };
   }
 
   return {
@@ -249,6 +320,7 @@ export function createAccount(
       return membership.openComputer(id, events);
     },
     start() {
+      keepAlertKeys();
       if (saved?.step === 'joined') {
         const { list, keys } = saved;
         // The app was killed after it saved its own removal.
@@ -260,6 +332,8 @@ export function createAccount(
       foreground = next;
       joining?.setForeground(next);
       membership?.setForeground(next);
+      // The person may come back from the settings of iOS.
+      if (next) void checkAlerts();
     },
     setOnline(next: boolean) {
       online = next;
@@ -327,6 +401,25 @@ export function createAccount(
         const refused = membership && !stopped ? await membership.leave() : CUT_OFF.not_listed;
         forget(null);
         return { confirmed: refused === null };
+      },
+      /** Which alerts come. Asks iOS for permission if there wasn't any. */
+      async setAlerts(level: Level): Promise<Refusal | null> {
+        if (level !== 'off') {
+          allowed = (await deps.alerts?.allowed(true).catch(() => false)) ?? false;
+          on.changed();
+          if (!allowed) return NOT_ALLOWED;
+        }
+        if (!membership || !relay) return CUT_OFF.not_listed;
+        const { alerts } = membership.saved;
+        if (!alerts && level === 'off') return null;
+        try {
+          membership.setAlerts({ ...(alerts ?? newAlerts(level, relay.random)), level });
+        } catch {
+          return LEVEL_NOT_SAVED;
+        }
+        on.changed();
+        void checkAlerts();
+        return null;
       },
       /** Deletes the account at the relay, for every device. */
       async deleteAccount(): Promise<Refusal | null> {

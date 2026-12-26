@@ -61,6 +61,8 @@ fn main() -> ExitCode {
             Ok(data) => return run(data),
             Err(why) => Err(why),
         },
+        // An agent starts this one to reach the host.
+        ["board", _] => return globe_host::pipe::main(&folder()),
         ["up"] => data_folder().and_then(|data| up(&data)),
         ["down"] => data_folder().and_then(|data| down(&data)),
         ["status"] => data_folder().and_then(|data| status::show(&data)),

@@ -55,6 +55,8 @@ export function fakeRelay() {
     full: false,
     /** What it does with an entry of this phone in place of taking it. */
     instead: null as ((entry: Entry) => 'conflict' | 'silence') | null,
+    /** What each device said about alerts, in order. `null` is a relay without them. */
+    alerts: [] as Json[] | null,
     now: () => 0,
     deps(random = 'phone'): RelayDeps {
       return {
@@ -279,6 +281,12 @@ export function fakeRelay() {
     const message = JSON.parse(data) as Json;
     const joiner = [...ends].find((one) => one.join === message.join && one.asked);
     if (message.type === 'append') return append(end, message);
+    if (message.type === 'alerts') {
+      const { id, ...said } = message;
+      if (!relay.alerts) return tell(end, { type: 'error', id, code: 'not_offered', message: '' });
+      relay.alerts.push({ by: end.id, ...said });
+      return tell(end, { type: 'done', id });
+    }
     if (message.type === 'join' && relay.full) {
       tell(end, { type: 'error', code: 'too_many', message: '' });
       close(end);

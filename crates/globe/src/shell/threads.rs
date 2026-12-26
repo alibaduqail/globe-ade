@@ -11,6 +11,7 @@ use crate::{
         again::{BranchOff, OpenParent, Published, ReviewNext, SettleOthers},
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
+        threads::{FoundRepository, ToggleThreads},
         usage::OpenUsage,
     },
     glyph,
@@ -163,12 +164,21 @@ fn fold(
 }
 
 impl Space {
+    /// Whether the board leads to this chat, so that lists leave it out. They
+    /// show the one of an earlier main agent, which nothing else leads to.
+    pub(super) fn hides(&self, chat: &Chat, cx: &App) -> bool {
+        chat.on_board() && !self.board.read(cx).replaced(chat.id())
+    }
+
     /// The sidebar rows by section. Groups share one row, and an empty new
     /// thread has none.
     fn sections(&self, cx: &App) -> [(Section, Vec<Row>); Section::ALL.len()] {
         let mut sections = Section::ALL.map(|section| (section, Vec::new()));
         for (i, thread) in self.threads.iter().enumerate() {
             let chat = thread.read(cx);
+            if self.hides(chat, cx) {
+                continue;
+            }
             let (place, row) = match self.project.groups.members(chat.id()) {
                 Some(group) if group.first().is_none_or(|first| first != chat.id()) => continue,
                 // A group goes where its most urgent thread belongs.
@@ -239,19 +249,22 @@ impl Space {
         }
     }
 
-    /// The threads that need the user, from top to bottom.
+    /// The threads that need the user, from top to bottom. Last are those of
+    /// agents, which only the board leads to.
     pub(super) fn waiting(&self, cx: &App) -> Vec<usize> {
         let [(_, rows), ..] = self.sections(cx);
         let rows = rows.into_iter().flat_map(|row| match row {
             Row::Thread(i) => vec![i],
             Row::Group(items) => items,
         });
+        let agents = 0..self.threads.len();
+        let agents = agents.filter(|&i| self.hides(self.threads[i].read(cx), cx));
         let waits = |i: &usize| {
             self.threads[*i]
                 .read(cx)
                 .with_summary(|c| c.needs_attention)
         };
-        rows.filter(waits).collect()
+        rows.chain(agents).filter(waits).collect()
     }
 
     /// Threads with news that nobody has seen: what failed first, then what finished.
@@ -284,7 +297,11 @@ impl Space {
             .into_iter()
             .partition::<Vec<_>, _>(|thread| {
                 let chat = thread.read(cx);
-                *thread == selected || !chat.summary().vacant || self.grouped(chat)
+                *thread == selected
+                    || !chat.summary().vacant
+                    || self.grouped(chat)
+                    // Globe is about to prompt it.
+                    || chat.on_board()
             });
         for thread in dropped {
             // The file can still hold a draft that was cleared a moment ago.
@@ -419,6 +436,17 @@ impl Shell {
         .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenUsage, window, cx| {
             shell.open_panel(super::Panel::Usage, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &ToggleThreads, window, cx| {
+            shell.toggle_side(window, cx);
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, chat, _: &FoundRepository, cx| {
+            let mut own = shell.spaces[..shell.own_spaces()].iter();
+            if let Some(space) = own.find(|space| space.threads.contains(&chat)) {
+                space.board.update(cx, |board, _| board.link());
+            }
         })
         .detach();
         cx.subscribe(&chat, |shell, chat, Instruct(answer), cx| {
@@ -614,7 +642,11 @@ impl Shell {
         let newest = records
             .iter()
             .position(|r| shows(r) && !r.settled && Some(r.id.as_str()) == last)
-            .or_else(|| records.iter().position(|r| shows(r) && !r.settled));
+            // The chats of the space's agents open only when the user asks.
+            .or_else(|| {
+                let own = |r: &Record| shows(r) && !r.settled && r.seat.is_none();
+                records.iter().position(own)
+            });
         let project = &self.spaces[i].project;
         let chats = records
             .into_iter()
@@ -715,7 +747,8 @@ impl Shell {
     /// when the list is clear.
     fn leave_settled(&mut self, chat: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if space.page != Page::Chat || space.threads[space.selected] != *chat {
+        if self.talk.is_some() || space.page != Page::Chat || space.threads[space.selected] != *chat
+        {
             return;
         }
         let sections = space.sections(cx);
@@ -731,7 +764,8 @@ impl Shell {
     }
 
     pub(super) fn settle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces[self.active].page == Page::Chat && !self.just_took(cx) {
+        let shown = self.talk.is_none() && self.spaces[self.active].page == Page::Chat;
+        if shown && !self.just_took(cx) {
             self.focused_chat(window, cx)
                 .update(cx, |chat, cx| chat.toggle_settled(cx));
         }
@@ -769,7 +803,8 @@ impl Shell {
     pub(super) fn mark_read(&self, window: &Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
         let looking = window.is_window_active() && self.welcome.is_none();
-        if looking && self.panel.is_none() && space.page == Page::Chat {
+        let shown = self.panel.is_none() && self.talk.is_none() && !self.covered;
+        if looking && shown && space.page == Page::Chat {
             for i in space.panes(cx) {
                 space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
             }

@@ -18,7 +18,7 @@ use globe_engine::{
     thread::{Action, State},
 };
 use globe_host::{
-    Say,
+    Asked, Said,
     phone::{Ask, Link, Pairing, Status},
 };
 use serde_json::Value;
@@ -57,6 +57,7 @@ fn host_process() -> ExitCode {
         idle: Duration::from_millis(idle),
         program: env::var_os(AGENT).map(PathBuf::from),
         tailscale: env::var_os(TAILSCALE).map_or_else(|| "/no-tailscale".into(), PathBuf::from),
+        bridge: None,
     })
 }
 
@@ -657,7 +658,7 @@ fn a_replaced_host_waits_for_no_answer_and_keeps_what_was_queued() {
     next.leave(Left::End { now: true });
 }
 
-fn ask(window: &Engine, ask: globe_host::Ask) {
+fn ask(window: &Engine, ask: Asked) {
     window.ask_host(serde_json::to_value(ask).unwrap());
 }
 
@@ -694,7 +695,7 @@ fn with_no_window_the_host_says_that_a_thread_needs_the_user() {
     let data = fixture.data.clone();
     let host = fixture.host();
     let first = window(&data);
-    ask(&first, globe_host::Ask::Notify(true));
+    ask(&first, Asked::Notify(true));
     about_to_ask(&first, &data);
     first.leave(Left::Bye);
     asks(&data);
@@ -712,7 +713,7 @@ fn the_host_is_quiet_beside_a_window_and_when_the_user_wants_nothing() {
         let data = fixture.data.clone();
         fixture.host();
         let first = window(&data);
-        ask(&first, globe_host::Ask::Notify(wanted));
+        ask(&first, Asked::Notify(wanted));
         let mut thread = about_to_ask(&first, &data);
         if !open {
             first.leave(Left::Bye);
@@ -739,7 +740,7 @@ fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) 
     until_for("status of phone access", Duration::from_secs(50), || {
         while let Ok(heard) = feed.try_recv() {
             if let Feed::Host(value) = heard
-                && let Say::Phone(status) = serde_json::from_value(value).unwrap()
+                && let Said::Phone(status) = serde_json::from_value(value).unwrap()
                 && wanted(&status)
             {
                 found = Some(status);
@@ -797,7 +798,7 @@ fn a_window_hears_that_phone_access_is_off() {
     for _ in 0..2 {
         let window = window(&fixture.data);
         let feed = window.feed();
-        ask(&window, globe_host::Ask::Phone(Ask::Report));
+        ask(&window, Asked::Phone(Ask::Report));
         assert_eq!(told(&feed, |_| true), Status::default());
         window.shutdown();
     }
@@ -817,7 +818,7 @@ fn phone_on(fixture: &mut Fixture) -> (usize, Phone, u16, String) {
     let host = fixture.host();
     let first = window(&data);
     let feed = first.feed();
-    let ask = |what: Ask| ask(&first, globe_host::Ask::Phone(what));
+    let ask = |what: Ask| ask(&first, Asked::Phone(what));
     ask(Ask::Switch(true));
     let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
     let port = ready.port.unwrap();

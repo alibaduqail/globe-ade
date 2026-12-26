@@ -221,6 +221,16 @@ impl Host {
         self.at.is_some()
     }
 
+    /// Lets a test act as a host that this window is linked to.
+    #[cfg(test)]
+    pub fn pretend(&mut self) {
+        self.at = Some(At {
+            data: "/nowhere".into(),
+            build: String::new(),
+            program: None,
+        });
+    }
+
     /// The way to another computer, and the folder for what isn't sent there.
     pub fn other(&self, device: &str) -> Option<Way> {
         #[cfg(test)]
@@ -309,6 +319,10 @@ impl Shell {
         self.phone.read(cx).report_again();
         self.connect.read(cx).report_again();
         self.share_notify();
+        self.say_name(None);
+        for space in &self.spaces[..self.own_spaces()] {
+            space.board.update(cx, |board, _| board.link());
+        }
         // Those read before there was a link couldn't be settled yet, and the
         // one on screen couldn't look at its project.
         self.settle_every_idle(cx);
@@ -461,7 +475,9 @@ pub(super) mod tests {
                 last_thread: None,
                 groups: Default::default(),
                 used_ms: 0,
+                seen: 0,
                 instructions: None,
+                drafts: Default::default(),
             };
             Settings {
                 projects: vec![project],
@@ -614,7 +630,7 @@ pub(super) mod tests {
         let served = Served::new();
         let (shell, cx) = served.open(cx);
         let status = globe_host::connect::Status::default();
-        let report = globe_host::connect::Message { connect: status };
+        let report = globe_host::Said::Connect(status);
         served
             .engine
             .tell_window_of_host(serde_json::to_value(report).unwrap());

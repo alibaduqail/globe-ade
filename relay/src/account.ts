@@ -14,7 +14,9 @@ import {
   type ListState,
 } from '../../mobile/src/connect/list.ts';
 import { readDeviceAuthorization } from '../../mobile/src/connect/relay-auth.ts';
+import { offersAlerts, push, readSealed, readWanted, type Wanted } from './alerts.ts';
 import { refusal, type Env } from './env.ts';
+import { SeatError, Seats } from './seats.ts';
 
 /** Set by the Worker alone, on a request that it makes itself. */
 export const JOIN_HEADER = 'x-globe-session';
@@ -32,13 +34,24 @@ const MOST_ASKING_PER_TICKET = 5;
 const MOST_STREAMS = 8;
 const STREAM_BYTES = 65_535;
 const MESSAGE_CHARS = 8192;
+/**
+ * What only a computer sends: an alert, sealed for each of 32 phones, and a text
+ * of 16 KB for an assistant, which JSON can spell six times as long.
+ */
+const COMPUTER_CHARS = 128 * 1024;
+const HOUR_ALERTS = 200;
+const DAY_ALERTS = 500;
 // What one connection has used is written down this often, not for each message.
 const NOTE_MESSAGES = 500;
 const NOTE_BYTES = 8 * 1024 * 1024;
+/** When to try again to end an assistant that could not be reached. */
+const END_AGAIN_MS = 10_000;
 
 type Spent = { day: number; bytes: number; messages: number };
+/** The alerts that Apple was asked to take, one for each phone. */
+type Alerted = { hour: number; inHour: number; day: number; inDay: number };
 type Role =
-  | { role: 'device'; id: string; kind: Kind; serves: boolean; since: number }
+  | { role: 'device'; account: string; id: string; kind: Kind; serves: boolean; since: number }
   | {
       role: 'join';
       join: number;
@@ -87,9 +100,11 @@ export class Account extends DurableObject<Env> {
   #used: Spent | null = null;
   /** The `c` of tickets that were refused, for a request that was on its way. */
   #refused = new Set<string>();
+  readonly #seats: Seats;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.#seats = new Seats(ctx.storage.kv, env, (device) => this.#live(`id:${device}`)[0]?.[0]);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
@@ -109,7 +124,7 @@ export class Account extends DurableObject<Env> {
     const [, , route, target = ''] = url.pathname.split('/');
     if (route === 'open') return this.#open(request, device, target);
     if (route === 'accept') return this.#acceptStream(request, device, target);
-    return this.#connect(request, device, url.searchParams.get('serves') === '1');
+    return this.#connect(request, signed.account, device, url.searchParams.get('serves') === '1');
   }
 
   // The list.
@@ -142,9 +157,11 @@ export class Account extends DurableObject<Env> {
 
     const had = before?.devices ?? [];
     for (const { id: gone } of had.filter((old) => !state.devices.some((d) => d.id === old.id))) {
+      this.#want(gone, null);
       for (const tag of [`id:${gone}`, `of:${gone}`, `to:${gone}`]) {
         for (const [other] of this.#live(tag)) this.#close(other, 4401, 'removed');
       }
+      this.#endSeats((seat) => seat.device === gone);
     }
     for (const { id: added } of state.devices.filter((d) => !had.some((old) => old.id === d.id))) {
       for (const [joiner, at] of this.#joining()) {
@@ -164,11 +181,111 @@ export class Account extends DurableObject<Env> {
       if (at.role === 'device' || at.role === 'join') say(socket, { type: 'gone' });
       this.#retire(socket, 4401, 'gone');
     }
+    for (const { id } of this.#state()?.devices ?? []) this.ctx.storage.kv.delete(`alerts:${id}`);
     const length = this.#state()?.hashes.length ?? 0;
     for (let n = 0; n < length; n++) this.ctx.storage.kv.delete(`entry:${n}`);
     this.ctx.storage.kv.delete('state');
     this.ctx.storage.kv.delete('asks');
+    this.#seats.drop(() => true);
+    await this.#seats.end();
     await this.#schedule();
+  }
+
+  // Cloud assistants.
+
+  /** An assistant has something new for the computer that added it. */
+  async assistantNews(device: string) {
+    await this.#seats.tell(device);
+  }
+
+  /** Ends the assistants of a device. If one can't be reached, the alarm goes on. */
+  #endSeats(gone: Parameters<Seats['drop']>[0]) {
+    this.#seats.drop(gone);
+    this.ctx.waitUntil(this.#seats.end().then((all) => (all ? undefined : this.#schedule())));
+  }
+
+  async #assistant(socket: WebSocket, at: Of<'device'>, message: Message): Promise<boolean> {
+    const { id } = message;
+    if (at.kind === 'phone') {
+      return this.#fail(socket, id, 'not_allowed', 'Only a computer has cloud assistants.');
+    }
+    try {
+      say(socket, { type: 'done', id, ...(await this.#seats.take(at.account, at.id, message)) });
+      return true;
+    } catch (error) {
+      if (error instanceof SeatError) return this.#fail(socket, id, error.code, error.message);
+      return this.#fail(socket, id, 'failed', 'The relay could not do that. Try again.');
+    } finally {
+      if (this.#seats.ending().length > 0) await this.#schedule();
+    }
+  }
+
+  // Alerts.
+
+  #wanted(id: string): Wanted | undefined {
+    return this.ctx.storage.kv.get<Wanted>(`alerts:${id}`);
+  }
+
+  /** Keeps what a phone wants, or forgets it, and tells the computers. */
+  #want(id: string, wanted: Wanted | null) {
+    const was = this.#wanted(id);
+    if (wanted) this.ctx.storage.kv.put(`alerts:${id}`, wanted);
+    else this.ctx.storage.kv.delete(`alerts:${id}`);
+    const shown = (one?: Wanted | null) => one && [one.level, one.key, one.sig].join();
+    if (shown(was) === shown(wanted)) return;
+    for (const [socket, at] of this.#devices()) if (at.kind !== 'phone') this.#tellWanted(socket);
+  }
+
+  /** Says which phones want alerts. Their address at Apple stays here. */
+  #tellWanted(socket: WebSocket) {
+    const phones = (this.#state()?.devices ?? []).flatMap(({ id }) => {
+      const wanted = this.#wanted(id);
+      return wanted ? [{ id, key: wanted.key, sig: wanted.sig, level: wanted.level }] : [];
+    });
+    say(socket, { type: 'alerts', phones });
+  }
+
+  /** Counts alerts. `false` if they are more than the hour or the day allows. */
+  #mayAlert(count: number): boolean {
+    const [hour, day] = [Math.floor(Date.now() / HOUR_MS), today()];
+    const had = this.ctx.storage.kv.get<Alerted>('alerted');
+    const inHour = (had?.hour === hour ? had.inHour : 0) + count;
+    const inDay = (had?.day === day ? had.inDay : 0) + count;
+    if (inHour > HOUR_ALERTS || inDay > DAY_ALERTS) return false;
+    if (count > 0) this.ctx.storage.kv.put<Alerted>('alerted', { hour, inHour, day, inDay });
+    return true;
+  }
+
+  /** Passes an alert to every phone in it that still wants it. */
+  async #alert(socket: WebSocket, id: unknown, message: Message): Promise<boolean> {
+    const { needed } = message;
+    const to = readSealed(message.to);
+    if (typeof needed !== 'boolean' || !to) return this.#fail(socket, id, 'invalid', 'Not an alert.');
+    if (!offersAlerts(this.env)) {
+      return this.#fail(socket, id, 'not_offered', 'This relay sends no alerts.');
+    }
+    const going = to.flatMap(({ id, sealed }) => {
+      const wanted = this.#wanted(id);
+      return wanted && (needed || wanted.level === 'all') ? [{ id, wanted, sealed }] : [];
+    });
+    if (!this.#mayAlert(going.length)) {
+      return this.#fail(socket, id, 'limit', 'This account has sent too many alerts.');
+    }
+    const results = await Promise.all(
+      going.map(async (one) => ({
+        ...one,
+        came: await push(this.env, one.wanted, needed, one.sealed),
+      })),
+    );
+    for (const { id, wanted, came } of results) {
+      // The phone may have given another address meanwhile.
+      if (came === 'dead' && this.#wanted(id)?.token === wanted.token) this.#want(id, null);
+    }
+    if (results.some(({ came }) => came === 'failed')) {
+      return this.#fail(socket, id, 'failed', 'Apple did not take the alert.');
+    }
+    say(socket, { type: 'done', id });
+    return true;
   }
 
   // Connections.
@@ -276,17 +393,21 @@ export class Account extends DurableObject<Env> {
     return response;
   }
 
-  #connect(request: Request, device: Device, serves: boolean): Response {
+  #connect(request: Request, account: string, device: Device, serves: boolean): Response {
     if (request.headers.get('upgrade') !== 'websocket') return upgradeNeeded();
     const before = this.#online().join();
     // A newer connection replaces the older.
     for (const [old] of this.#live(`id:${device.id}`)) this.#retire(old, 4409, 'replaced');
     const { id, kind } = device;
     const { socket, response } = this.#accept(
-      { role: 'device', id, kind, serves, since: Date.now() },
+      { role: 'device', account, id, kind, serves, since: Date.now() },
       ['device', `id:${id}`],
     );
     say(socket, { type: 'list', entries: this.#entries(), online: this.#online() });
+    if (kind !== 'phone') {
+      this.#tellWanted(socket);
+      this.ctx.waitUntil(this.#seats.tell(id).catch(() => {}));
+    }
     if (kind !== 'server') {
       for (const [, at] of this.#joining()) if (at.asked) say(socket, this.#asking(at));
     }
@@ -341,7 +462,8 @@ export class Account extends DurableObject<Env> {
     if (at.out) return;
     if (at.role === 'opener' || at.role === 'accepter') return this.#forward(socket, at, data);
     if (typeof data !== 'string') return this.#close(socket, 1003, 'text only');
-    if (data.length > MESSAGE_CHARS) return this.#close(socket, 1009, 'too long');
+    const most = at.role === 'device' && at.kind !== 'phone' ? COMPUTER_CHARS : MESSAGE_CHARS;
+    if (data.length > most) return this.#close(socket, 1009, 'too long');
     let message: Message | null = null;
     try {
       message = JSON.parse(data);
@@ -353,7 +475,7 @@ export class Account extends DurableObject<Env> {
     }
     const within = this.#charge(socket, data.length);
     // A saved approval must be able to go through before a removal.
-    const spared = message.type === 'append' || message.type === 'delete_account';
+    const spared = ['append', 'delete_account', 'assistant_remove'].includes(String(message.type));
     if (!within && !spared) return this.#close(socket, 4429, 'too_many');
     const done =
       at.role === 'device'
@@ -366,6 +488,20 @@ export class Account extends DurableObject<Env> {
   async #fromDevice(socket: WebSocket, at: Of<'device'>, message: Message): Promise<boolean> {
     const { type, id } = message;
     if (type === 'append') return this.#append(socket, id, message.entry);
+    if (type === 'alert' && at.kind !== 'phone') return this.#alert(socket, id, message);
+    if (typeof type === 'string' && type.startsWith('assistant_')) {
+      return this.#assistant(socket, at, message);
+    }
+    if (type === 'alerts' && at.kind === 'phone') {
+      const wanted = readWanted(message);
+      if (!wanted) return this.#fail(socket, id, 'invalid', 'Not a wish for alerts.');
+      if (wanted !== 'off' && !offersAlerts(this.env)) {
+        return this.#fail(socket, id, 'not_offered', 'This relay sends no alerts.');
+      }
+      this.#want(at.id, wanted === 'off' ? null : wanted);
+      say(socket, { type: 'done', id });
+      return true;
+    }
     if (type !== 'answer' && type !== 'refuse' && type !== 'delete_account') {
       return this.#fail(socket, id, 'invalid', 'No such message.');
     }
@@ -552,8 +688,8 @@ export class Account extends DurableObject<Env> {
     this.ctx.storage.kv.put('day', noted);
   }
 
-  // The one alarm: streams that nobody accepted, and the last of a deleted
-  // account, which is the count of the day.
+  // The one alarm: streams that nobody accepted, assistants that could not be
+  // ended, and the last of a deleted account, which is the count of the day.
 
   async #schedule() {
     const times = this.#live('stream').flatMap(([, at]) =>
@@ -562,6 +698,7 @@ export class Account extends DurableObject<Env> {
     const listed = this.#state() !== null;
     const noted = this.ctx.storage.kv.get<Spent>('day');
     if (!listed && noted) times.push((noted.day + 1) * DAY_MS);
+    if (this.#seats.ending().length > 0) times.push(Date.now() + END_AGAIN_MS);
     if (times.length > 0) await this.ctx.storage.setAlarm(Math.min(...times));
     else if (!listed && this.#live().length === 0) await this.ctx.storage.deleteAll();
   }
@@ -574,6 +711,7 @@ export class Account extends DurableObject<Env> {
     }
     const noted = this.ctx.storage.kv.get<Spent>('day');
     if (!this.#state() && noted && noted.day < today()) this.ctx.storage.kv.delete('day');
+    await this.#seats.end();
     await this.#schedule();
   }
 }

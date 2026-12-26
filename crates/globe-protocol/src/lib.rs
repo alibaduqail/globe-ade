@@ -4,6 +4,7 @@
 //! The host reads what a phone sends only with [`ClientMessage::parse`], which
 //! refuses what it must before any of it is used.
 
+mod board;
 mod changes;
 mod client;
 mod error;
@@ -11,6 +12,10 @@ mod host;
 pub mod limits;
 mod thread;
 
+pub use board::{
+    Author, AuthorKind, Board, BoardQuestion, MainAgent, MainState, Mention, Post, PostDetails,
+    PostKind, PostName, QuotedPost, Task, TaskState,
+};
 pub use changes::{Area, ChangeDiff, ChangeKind, ChangeList, ChangedFile};
 pub use client::{Answer, ClientMessage, Op, Rejected};
 pub use error::{Error, ErrorCode, Side};
@@ -39,7 +44,11 @@ pub const VERSIONS: Versions = Versions { min: 1, max: 1 };
 pub const ORGANIZE: &str = "organize";
 /// Another such part: it shows what an agent changed.
 pub const CHANGES: &str = "changes";
-/// Every part that this host has.
+/// Another such part: it has message boards. Only a host that keeps some names it.
+pub const BOARD: &str = "board";
+/// A board supports replies, reactions, pins and post removal.
+pub const BOARD_ACTIONS: &str = "board_actions";
+/// Every part that a host always has.
 pub const FEATURES: [&str; 2] = [ORGANIZE, CHANGES];
 
 impl Versions {

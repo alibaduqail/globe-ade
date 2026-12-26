@@ -156,6 +156,7 @@ fn host(port: u16) -> Result<(), Box<dyn Error>> {
         name: "Practice computer".into(),
         port,
         connections: Connections::default(),
+        boards: None,
     };
     let listener = Listener::start(engine, options)?;
     let changes = listener.changes();

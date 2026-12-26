@@ -7,9 +7,9 @@
 //! punctuation key: a keyboard reports the character that Shift makes of it.
 use super::{
     AllowRequest, CloseWindow, DenyRequest, EditSpace, ImportProjects, LastThread, NewThread,
-    NextSpace, NextThread, NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight,
-    PreviousSpace, PreviousThread, Quit, SettleThread, ShowShortcuts, StopReply, TakeBack,
-    ToggleSidebar, ToggleTerminal,
+    NextSpace, NextThread, NextWaiting, OpenCommands, OpenMainChat, OpenSettings, PaneLeft,
+    PaneRight, PreviousSpace, PreviousThread, Quit, SettleThread, ShowShortcuts, StopReply,
+    TakeBack, ToggleSidebar, ToggleTerminal, ToggleThreads,
     reading::{
         EarlierPrompt, Find, FindEverywhere, FindNext, FindPrevious, LaterPrompt, PageBack, PageOn,
         ToEnd, ToStart,
@@ -113,6 +113,18 @@ fn table(linux: bool) -> Vec<Shortcut> {
             "Go to the pane on the left",
             &["secondary-alt-left"],
             Box::new(PaneLeft),
+        ),
+        entry(
+            spaces,
+            "Main Chat",
+            &["secondary-shift-m"],
+            Box::new(OpenMainChat),
+        ),
+        entry(
+            spaces,
+            "Show or hide the space’s threads",
+            &["secondary-shift-t"],
+            Box::new(ToggleThreads),
         ),
         entry(spaces, "Next space", &["ctrl-tab"], Box::new(NextSpace)),
         entry(

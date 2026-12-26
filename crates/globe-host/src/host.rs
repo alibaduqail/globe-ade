@@ -2,15 +2,17 @@
 //! windows, and know when to stop.
 
 use crate::{
-    Ask, Say,
+    Asked, Said,
     awake::{self, Awake},
+    board::Boards,
     connect::{self, Connect},
     crash, far,
     log::Log,
     notify,
     phone::{self, Phone, Setup, computer_name},
     server::Server,
-    socket::{OWNER_ONLY, same_user, socket_path},
+    socket::{OWNER_ONLY, private, same_user, socket_path},
+    tools,
 };
 use globe_connect::{list::Kind, relay::Relay};
 use globe_core::login_shell;
@@ -67,6 +69,10 @@ pub struct Options {
     /// Takes a line for each notification, which a test never really shows.
     #[cfg(feature = "test-support")]
     pub shown: Option<PathBuf>,
+    /// Runs in place of this program as the bridge between an agent and its
+    /// board.
+    #[cfg(feature = "test-support")]
+    pub bridge: Option<PathBuf>,
 }
 
 /// `globe host <data>`: a host of this build over that data folder.
@@ -94,6 +100,8 @@ fn start(data: PathBuf, kind: Kind) -> ExitCode {
         tailscale: "/no-tailscale".into(),
         #[cfg(feature = "test-support")]
         shown: None,
+        #[cfg(feature = "test-support")]
+        bridge: None,
     })
 }
 
@@ -147,6 +155,10 @@ fn serve(options: Options) -> io::Result<()> {
     fs::set_permissions(&data, fs::Permissions::from_mode(OWNER_ONLY))?;
     let _lock = lock(&data)?;
     crash::log_to(&data);
+    // Now, before an update can replace the program's file.
+    let program = std::env::current_exe()?;
+    #[cfg(feature = "test-support")]
+    let program = options.bridge.unwrap_or(program);
     let log = Log(data.join("host.log"));
     log.line(&format!("start, process {}", std::process::id()));
     // From here on one of these stops the agents and saves, and doesn't just end
@@ -166,11 +178,18 @@ fn serve(options: Options) -> io::Result<()> {
     if worker.crashed {
         log.line("the last host didn't stop in good order, and its agents were ended");
     }
+    // What the last host's agents read, now that they have ended.
+    fs::create_dir_all(data.join("host"))?;
+    let kits = data.join("host").join("kits");
+    private(&kits)?;
+    tools::clear(&kits)?;
     let engine = Engine::new(Some(worker));
     #[cfg(feature = "test-support")]
     if let Some(program) = options.program {
         engine.use_program(program);
     }
+
+    let boards = Boards::start(engine.clone(), &data, program, kits, log.clone())?;
 
     // Before anybody can come in and find threads missing.
     let server = (options.kind == Kind::Server).then(|| {
@@ -182,7 +201,10 @@ fn serve(options: Options) -> io::Result<()> {
         )
     });
 
-    let setup = Setup::new(data.clone());
+    let setup = Setup {
+        boards: Some(boards.service()),
+        ..Setup::new(data.clone())
+    };
     #[cfg(feature = "test-support")]
     let setup = Setup {
         program: Some(options.tailscale),
@@ -192,7 +214,7 @@ fn serve(options: Options) -> io::Result<()> {
     let connections = setup.connections.clone();
     let window = engine.clone();
     let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
-        say(&window, &Say::Phone(status.clone()));
+        say(&window, &Said::Phone(status.clone()));
     }));
     let window = engine.clone();
     let setup = connect::Setup {
@@ -201,19 +223,23 @@ fn serve(options: Options) -> io::Result<()> {
         name: computer_name(),
         relay: Relay::of_this_build().map(Arc::new),
         connections,
+        boards: Some(boards.service()),
+        alerts: Some(boards.alerts.clone()),
     };
     let tells = server.clone();
-    let connect = Connect::start(engine.clone(), setup, move |status| {
-        if let Some(server) = &tells {
-            server.tell(status);
-        }
-        if let Ok(status) = serde_json::to_value(connect::Message { connect: status }) {
-            window.tell_window_of_host(status);
-        }
-    });
+    let connect = Connect::with_cloud(
+        engine.clone(),
+        setup,
+        Some(boards.cloud.clone()),
+        move |status| {
+            if let Some(server) = &tells {
+                server.tell(status);
+            }
+            say(&window, &Said::Connect(status.clone()));
+        },
+    );
     let connect = Arc::new(connect);
-    let asked = phone.clone();
-    let connect_asked = connect.clone();
+    let asked = (phone.clone(), connect.clone(), boards.clone());
     // Off until the first window says what the user chose.
     let notify = Arc::new(AtomicBool::new(false));
     let wanted = notify.clone();
@@ -221,31 +247,27 @@ fn serve(options: Options) -> io::Result<()> {
     let stays = awake.clone();
     let showing = Arc::new(AtomicBool::new(false));
     let shows = showing.clone();
-    engine.on_window_ask(move |ask| {
-        if let Ok(ask) = serde_json::from_value::<connect::Message<_>>(ask.clone()) {
-            connect_asked.ask(ask.connect);
-            return;
-        }
-        match serde_json::from_value(ask) {
-            Ok(Ask::Phone(ask)) => asked.ask(ask),
-            Ok(Ask::Notify(on)) => {
-                wanted.store(on, Ordering::Relaxed);
-                // The user is back. The system can take a while, and the window's next
-                // action comes in on this thread.
-                if showing.swap(false, Ordering::Relaxed) {
-                    thread::spawn(notify::clear);
-                }
+    engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
+        Ok(Asked::Phone(ask)) => asked.0.ask(ask),
+        Ok(Asked::Connect(ask)) => asked.1.ask(ask),
+        Ok(Asked::Board(say)) => asked.2.say(*say),
+        Ok(Asked::Notify(on)) => {
+            wanted.store(on, Ordering::Relaxed);
+            // The user is back. The system can take a while, and the window's next
+            // action comes in on this thread.
+            if showing.swap(false, Ordering::Relaxed) {
+                thread::spawn(notify::clear);
             }
-            Ok(Ask::StayAwake(on)) => stays.store(on, Ordering::Relaxed),
-            Err(_) => {}
         }
+        Ok(Asked::StayAwake(on)) => stays.store(on, Ordering::Relaxed),
+        Err(_) => {}
     });
     let clicked = engine.clone();
     let show = move |news| {
         let engine = clicked.clone();
         shows.store(true, Ordering::Relaxed);
         notify::show(news, move |thread| match engine.has_window() {
-            true => say(&engine, &Say::Open(thread)),
+            true => say(&engine, &Said::Open(thread)),
             false => drop(crate::open(&thread)),
         });
     };
@@ -277,7 +299,8 @@ fn serve(options: Options) -> io::Result<()> {
             server.look();
         }
     };
-    let why = wait(&engine, &phone, stays, look, &gone, options.idle, &awake);
+    let on = (&*phone, &*boards);
+    let why = wait(&engine, on, stays, look, &gone, options.idle, &awake);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
@@ -286,12 +309,13 @@ fn serve(options: Options) -> io::Result<()> {
     // Phones first, so that none asks a stopping engine for anything.
     phone.shutdown();
     connect.shutdown();
+    boards.shutdown();
     engine.shutdown();
     log.line("stopped");
     Ok(())
 }
 
-fn say(window: &Engine, what: &Say) {
+fn say(window: &Engine, what: &Said) {
     if let Ok(what) = serde_json::to_value(what) {
         window.tell_window_of_host(what);
     }
@@ -377,7 +401,7 @@ fn accept(
 /// Returns when the host is done, with the reason.
 fn wait(
     engine: &Engine,
-    phone: &Phone,
+    (phone, boards): (&Phone, &Boards),
     stays: impl Fn() -> bool,
     look: impl Fn(),
     gone: &mpsc::Receiver<Leaving>,
@@ -391,7 +415,9 @@ fn wait(
         let how = gone.recv_timeout(LOOK);
         look();
         let later = engine.goes_on_ms();
-        let working = engine.working() > 0 || later.is_some() || engine.holds_unwritten();
+        // In this order: a board goes on until it has noted how a turn ended.
+        let working =
+            engine.working() > 0 || boards.busy() || later.is_some() || engine.holds_unwritten();
         // A thread that waits for an answer can wait until the user is back.
         let busy = engine.progressing() || later.is_some_and(awake::is_soon);
         awake.follow(stay_awake.load(Ordering::Relaxed) && busy);
@@ -404,6 +430,7 @@ fn wait(
             Ok(Leaving::Window(Left::End { now: true })) => return "asked to",
             Ok(Leaving::Window(Left::End { now: false })) => {
                 draining = true;
+                boards.drain();
                 engine.drain();
             }
             // The window closed. With nothing to carry on, so does the host.

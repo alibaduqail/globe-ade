@@ -29,6 +29,14 @@ impl Provider {
         }
     }
 
+    /// What its agents go by.
+    pub fn brand(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
     /// Its CLI, and its name in the remote protocol.
     pub(crate) fn word(self) -> &'static str {
         match self {

@@ -15,7 +15,7 @@ Open Settings from the sidebar, the macOS app menu or ⌘,. Use Done or Esc to r
 
 ## Selectors
 
-- Navigation uses `settings`, `settings-panel`, `appearance`, `spaces`, `import-projects`, `subscriptions`, `phone`, `notifications`, `shortcuts` and `done`.
+- Navigation uses `settings`, `settings-panel`, `appearance`, `spaces`, `import-projects`, `subscriptions`, `phone`, `username`, `notifications`, `shortcuts` and `done`. `username` is there only with a host.
 - Appearance uses `Top-0` through `Top-7`, `Bottom-0` through `Bottom-7`, `dither` and `reset-theme`. Test a rim click, vertical drag beyond the dial, Esc cancellation, double-click reset and keyboard adjustments. `cargo test theme::` covers migration of Smooth, Fine and Bold to 0%, 50% and 100%.
 - Spaces uses `add-space`, `activate-0` and subsequent indices for inactive spaces, and `remove` for the active one when multiple spaces exist. Removing asks first while an agent works there.
 - Usage uses `usage-settings`, `usage-panel`, `refresh-usage`, `usage-range-0` and up (the five hours of a limit first, if the provider has said when it starts again) and `usage-day-0` and up, the oldest day or hour first. A row of **By thread** (`usage-thread-0` and up, also with Tab and Enter) opens the thread. Threads with the same title name their project, and those that aren't in the sidebar share one row. The five hours of Claude Code leave out Codex, and the other way around. The counts follow while agents work, a few seconds behind. The line under a composer has `context` and `plan-limit`, which open the page.

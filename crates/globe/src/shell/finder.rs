@@ -26,6 +26,8 @@ impl Shell {
         if self.finder.is_some() {
             return self.close_finder(window, cx);
         }
+        // It opens in the sidebar of the space.
+        self.talk = None;
         let mut order: Vec<_> = (0..self.spaces.len()).collect();
         order.sort_by_cached_key(|&i| {
             let space = &self.spaces[i];

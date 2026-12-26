@@ -483,6 +483,7 @@ fn a_request_opened_with_no_window_is_there_to_answer() {
         "Create hello.txt",
         settings.clone(),
         &settings,
+        true,
     );
     sent.recv_blocking().unwrap().unwrap();
     until(&owner, |t| t.request_id().is_some());
@@ -684,7 +685,7 @@ fn a_transcript_comes_when_the_window_wants_it_or_the_thread_goes_on() {
     };
     let sent = host
         .engine
-        .send_prompt("p", &id, "Second", settings.clone(), &settings);
+        .send_prompt("p", &id, "Second", settings.clone(), &settings, true);
     sent.recv_blocking().unwrap().unwrap();
     until(&copy, |t| text(t).contains("Second"));
     assert_eq!(copy.read(|t| t.record().session.turns().len()), 2);
@@ -1180,7 +1181,7 @@ fn a_prompt_that_waited_is_there_after_a_restart_and_goes_once() {
     };
     let send = |engine: &Engine| {
         engine
-            .send_prompt("next", &id, "Second", settings.clone(), &settings)
+            .send_prompt("next", &id, "Second", settings.clone(), &settings, true)
             .recv_blocking()
             .unwrap()
     };
@@ -1339,6 +1340,7 @@ fn every_action_does_the_same_to_a_copy() {
         let text = "Fifth".into();
         step(Action::RewriteQueued { number: 2, text }, now);
         step(Action::HoldQueued(None), now);
+        // The turn says so only once the agent was told.
         step(Action::Stop, &|t| {
             t.record().session.status() == SessionStatus::Interrupting
         });

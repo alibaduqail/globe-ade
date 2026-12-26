@@ -58,6 +58,7 @@ fn scenes() -> Vec<(&'static str, Status)> {
     };
     vec![
         ("00-not-set-up", Status::default()),
+        ("25-asks-name", family.clone()),
         (
             "01-signed-out",
             Status {
@@ -232,6 +233,9 @@ fn pictures() {
                 connect.put(Some(question), cx);
             });
         });
+        if name == "25-asks-name" {
+            draw(&mut |shell, window, cx| shell.hear_name(None, None, window, cx));
+        }
         let picture = cx.capture_screenshot(window).unwrap();
         picture.save(out.join(format!("{name}.png"))).unwrap();
         cx.update_window(window, |_, window, _| window.remove_window())

@@ -30,8 +30,8 @@ const read = (name: string) => JSON.parse(readFileSync(new URL(name, FOLDER), 'u
 
 test('the fixture files are what the script writes', () => {
   const written = fixtures();
-  // The tests in Rust write the one for the channel.
-  const here = readdirSync(FOLDER).filter((name) => name !== 'channel.json');
+  // The tests in Rust write the ones for the channel and the alerts, and the relay's tests read the one for assistants.
+  const here = readdirSync(FOLDER).filter((name) => !['alerts.json', 'assistants.json', 'channel.json'].includes(name));
   assert.deepEqual(here.sort(), Object.keys(written).sort());
   for (const [name, text] of Object.entries(written)) {
     assert.equal(readFileSync(new URL(name, FOLDER), 'utf8'), text, name);

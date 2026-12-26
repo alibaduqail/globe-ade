@@ -54,6 +54,8 @@ impl Owner {
             name: "Test phone".into(),
             relay: Some(cloud.relay()),
             connections: Connections::default(),
+            boards: None,
+            alerts: None,
         };
         let (tell, told) = mpsc::channel();
         let connect = Connect::start(engine.engine.clone(), setup, move |status| {

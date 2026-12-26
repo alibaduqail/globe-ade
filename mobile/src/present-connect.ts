@@ -2,14 +2,18 @@
 // `present.ts`, nothing here has a side effect. Every name that comes out went
 // through `visible`.
 
+import type { AlertPlace } from './alert-place.ts';
+import { placeKey } from './boards.ts';
 import {
   computerOf,
+  scopeId,
   type ClientState,
   type ComputerState,
   type ConnectState,
   type DeviceRow,
   type RequestRow,
 } from './client.ts';
+import type { AlertsState } from './connect/alerts.ts';
 import { newThreadRows, timeLabel, visible, type PromptRow } from './present.ts';
 import type { Space } from './protocol.ts';
 
@@ -174,13 +178,19 @@ export function hasUnsent(
   draft: (thread: string) => string,
 ): boolean {
   const about = (id: string) => keys.includes(computerOf(id));
+  const places = state.boards.flatMap(({ space, tasks }) => [
+    placeKey(space),
+    ...tasks.map((task) => placeKey(space, task.id)),
+  ]);
   return (
-    state.threads.some((thread) => about(thread.id) && draft(thread.id).trim() !== '') ||
+    [...state.threads.map((thread) => thread.id), ...places].some(
+      (id) => about(id) && draft(id).trim() !== '',
+    ) ||
     state.outbox.some(
       ({ message, state }) =>
         state !== 'started' &&
         state !== 'queued' &&
-        about(message.op === 'start_thread' ? message.space : message.thread),
+        about('thread' in message ? message.thread : message.space),
     )
   );
 }
@@ -248,6 +258,32 @@ export function accountTrouble(connect: ConnectState): string | null {
     stopped: 'Not connected.',
     refused: connection.phase === 'refused' ? connection.refusal.message : '',
   }[connection.phase];
+}
+
+export const LEVELS = [
+  { level: 'off', label: 'Off' },
+  { level: 'needed', label: 'Only when an agent needs me' },
+  { level: 'all', label: 'Every update' },
+] as const;
+
+/** Why no alert comes although the person wants them, or `null`. */
+export function alertsTrouble({ code }: AlertsState): string | null {
+  if (!code) return null;
+  return {
+    not_allowed: 'iOS doesn’t let Globe show alerts.',
+    not_offered: 'This Globe Connect has no alerts.',
+    no_address: 'Waiting for Apple. This phone has to be online.',
+    failed: 'Globe Connect didn’t take this. The phone tells it again when it connects the next time.',
+  }[code];
+}
+
+/** Where a tap on an alert leads, if its computer is on this phone's list. */
+export function alertRoute({ computers }: ClientState, place: AlertPlace) {
+  const key = `c.${place.by}`;
+  if (!computers.some((one) => one.key === key)) return null;
+  if ('thread' in place) return { page: 'Thread' as const, id: scopeId(key, place.thread) };
+  const { task, entry } = place;
+  return { page: 'Channel' as const, space: scopeId(key, place.space), task, post: entry };
 }
 
 const KINDS = { phone: 'Phone', computer: 'Computer', server: 'Server' } as const;

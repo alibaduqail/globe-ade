@@ -3,6 +3,7 @@
 
 import { createLink, type LinkDeps, type Refusal } from '../link.ts';
 import { REFUSALS, openChannel, type Pipe, type PipeEvents, type SignedList } from './channel.ts';
+import { alertsMessage, type AlertsSaved } from './alerts.ts';
 import { createApprover, showCode } from './join.ts';
 import {
   checkEntry,
@@ -32,6 +33,8 @@ export type JoinedSaved = {
   removing?: Removal[];
   /** Somebody signed two lists. Nothing is trusted until this phone joins again. */
   forked: boolean;
+  /** Which alerts this phone wants. Without it, none, and the relay knows. */
+  alerts?: AlertsSaved;
 };
 
 /**
@@ -189,6 +192,10 @@ export function createMembership(
   let approved: RequestRow[] = [];
   /** The device whose approval waits for its answer now. */
   let approving: string | null = null;
+  /** What the relay was told on this connection or an earlier one. */
+  let told: AlertsSaved | null = null;
+  /** Its answer to that, `done` or a code. */
+  let alertsCode: string | null = null;
   let ids = 0;
   const replies = new Map<number, (code: string) => void>();
   /** One merge at a time, each on top of the one before. */
@@ -377,6 +384,7 @@ export function createMembership(
       link.ready();
       // What was on its way when the connection was lost.
       void fromRelay(message.entries).then(() => append());
+      void tellAlerts();
     } else if (type === 'entry') {
       const before = saved.list;
       void fromRelay([message.entry]).then(() => {
@@ -475,6 +483,26 @@ export function createMembership(
       : refused;
   }
 
+  /**
+   * Tells the relay what it doesn't know yet, and once after each start,
+   * because it may have forgotten an address that Apple refused.
+   */
+  async function tellAlerts() {
+    const { alerts } = saved;
+    if (!alerts || alerts === told || link.state().phase !== 'connected') return;
+    const message = alertsMessage(alerts, saved.list.state.hashes[0]!, keys);
+    if (!message) return;
+    told = alerts;
+    const code = await request(message);
+    if (over || told !== alerts) return;
+    alertsCode = code;
+    // A relay without alerts has none to stop.
+    const settled = code === 'done' || code === 'not_offered';
+    if (!settled) told = null;
+    else if (alerts.level === 'off' && saved.alerts === alerts) keep({ ...saved, alerts: undefined });
+    on.changed();
+  }
+
   const isListed = (id: string) => saved.list.state.devices.some((device) => device.id === id);
 
   function isOnline({ id, kind }: Device): boolean | null {
@@ -520,6 +548,17 @@ export function createMembership(
     },
     /** Whether to try a computer. Until the relay has said it, it may be there. */
     reachable: (id: string) => online?.includes(id) ?? true,
+    /** Throws if it can't be saved, and then nothing has changed. */
+    setAlerts(alerts: AlertsSaved) {
+      const next = { ...saved, alerts };
+      on.save(next);
+      saved = next;
+      alertsCode = null;
+      void tellAlerts();
+    },
+    get alertsCode() {
+      return alertsCode;
+    },
     connection: link.state,
     start: link.connect,
     stop,

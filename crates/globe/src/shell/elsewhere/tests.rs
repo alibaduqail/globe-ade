@@ -24,7 +24,7 @@ use globe_engine::{
     history::Record,
     models::Model,
 };
-use globe_host::connect::{Device, Message, Status};
+use globe_host::connect::{Device, Status};
 use gpui::{
     App, ClipboardItem, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px, size,
@@ -97,7 +97,7 @@ impl Desk {
     }
 
     fn say(&self, shell: &Entity<Shell>, cx: &mut VisualTestContext, status: &Status) {
-        let message = serde_json::to_value(Message { connect: status }).unwrap();
+        let message = serde_json::to_value(globe_host::Said::Connect(status.clone())).unwrap();
         self.served.engine.tell_window_of_host(message);
         until(cx, |cx| {
             cx.read(|cx| shell.read(cx).connect.read(cx).status() == status)
@@ -322,6 +322,39 @@ fn this_window_tells_for_a_server_which_has_no_screen(cx: &mut TestAppContext) {
 #[gpui::test]
 fn another_computer_tells_for_itself(cx: &mut TestAppContext) {
     assert_eq!(told_by(Kind::Computer, cx), 0);
+}
+
+/// The board of a computer is on that computer, and the protocol brings none.
+#[gpui::test]
+fn main_chat_has_the_spaces_of_this_computer_only(cx: &mut TestAppContext) {
+    let desk = Desk::new([("laptop", There::new(&replay(ALLOW, &[])))]);
+    let (shell, cx) = desk.at(cx);
+    until(cx, |cx| line(&shell, cx).is_none());
+    send(cx, "Make a file");
+    until(cx, |cx| shows(cx, "request"));
+    let at = |cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| (shell.active, shell.talk.is_some()))
+    };
+    assert!(!shows(cx, "main-agent") && !shows(cx, "threads"));
+    cx.simulate_keystrokes("secondary-shift-t");
+    assert!(!shows(cx, "threads-panel"));
+
+    // It opens over a space of this computer, and lists no other.
+    click(cx, "talk");
+    assert_eq!(at(cx), (0, true));
+    assert!(shows(cx, "space-box-0") && !shows(cx, "space-box-1"));
+
+    // What waits for the user there is listed all the same, and opens there.
+    click(cx, "needs");
+    click(cx, "need-thread");
+    assert_eq!(at(cx), (1, false));
+    assert!(shows(cx, "request"));
+    // The other space is still in the switcher, and closes Main Chat.
+    click(cx, "talk");
+    click(cx, "space-1");
+    assert_eq!(at(cx), (1, false));
+    click(cx, "space-0");
+    assert!(shows(cx, "main-agent") && shows(cx, "threads"));
 }
 
 #[gpui::test]

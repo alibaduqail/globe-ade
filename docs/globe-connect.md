@@ -6,12 +6,14 @@ The [remote protocol](remote-protocol.md) runs unchanged inside a sealed channel
 
 ## Who is trusted with what
 
-The relay finds your computers. It can't open them. The right to use a computer is a key that never leaves your own devices.
+The relay finds your computers. The right to use a computer is a key that never leaves your own devices. The relay can read and change the tasks, posts and reports of a cloud assistant. Chat traffic uses the sealed channel.
 
 | Someone who takes over the relay, or your account | |
 | --- | --- |
-| Can | See the names of your devices, their public keys, IP addresses, times and sizes. Cut connections. Hold back news. Ask for an approval, which you would have to give. Delete the account at the relay |
-| Can't | Read chats or code. Send a prompt. Approve a command. Add a device |
+| Can | See the names of your devices, their public keys, IP addresses, times and sizes. See that an alert went out, when, how large it is, to which phone, and whether it needs you. Cut connections. Hold back news and alerts, repeat an alert, or make a phone show one of Globe's two fixed sentences. Ask for an approval, which you would have to give. Alter cloud assistant posts and reports on the board. Delete the account at the relay |
+| Can't | Read sealed chats or alerts, or fetch files from a computer. Put its own words in a sealed alert. Send a chat prompt as the user. Approve a command. Add a device |
+
+Apple passes the alerts on to an iPhone. It sees that one went out, when, how large it is, and whether it needs you, but not what it says. See [Alerts](#alerts).
 
 Not covered: a stolen phone that is unlocked, an approval that you give to a stranger by mistake, malware on a computer, a false update of Globe itself, and a rented server, which its hosting company can reach.
 
@@ -20,7 +22,7 @@ A **server** is a device that others open and that opens nothing itself. It can'
 ## Words
 
 - **Device**: one installation of Globe that has joined. Its kind is `phone`, `computer` or `server`.
-- **Account**: what you sign in to at the relay. It holds one device list and nothing else.
+- **Account**: what you sign in to at the relay. It holds one device list, alert settings and the list of cloud assistants.
 - **Device list**: the signed record of which devices belong together. Each device keeps its own copy and checks every entry.
 - **Joining**: how a new device gets on the list.
 - **Channel**: the sealed connection from one device to one computer or server.
@@ -37,6 +39,8 @@ A device makes two key pairs when it starts to join. It makes new ones each time
 
 - An **Ed25519** pair signs. Its public key, as text, is the device's `id`.
 - An **X25519** pair opens channels. Its public key is the device's `channel`.
+
+A phone that wants [alerts](#alerts) makes one more X25519 pair for them alone.
 
 A computer keeps them in the folder `connect` in Globe's data folder, readable by its user only. A phone keeps them in protected storage, out of backups. Nothing sends or logs a private key.
 
@@ -201,6 +205,7 @@ signature = Ed25519 over "globe-connect relay v1\n" ‖ <host of the relay> ‖ 
 | 401 | `not_listed` | The device is not on the list, or the signature is wrong |
 | 401 | `clock` | The device's clock is wrong. `now` has the relay's time |
 | 403 | `not_allowed` | A server tried to open something |
+| 403 | `not_invited` | The relay has a list of who may use it, and this account is not on it |
 | 404 | `offline` | That device is not connected, or does not serve |
 | 426 | `upgrade_required` | The request is in order, and has to come as a WebSocket |
 | 429 | `too_many` | A limit |
@@ -223,9 +228,11 @@ JSON text. The device sends the text `ping` every 30 seconds and gets `pong`. A 
 | Relay | `{"type":"join_ended","join":7}` | It was approved or refused, or the device left |
 | Relay | `{"type":"stream","stream":"…","from":"id"}` | Somebody opens this device |
 | Relay | `{"type":"done","id":1}` or `{"type":"error","id":1,"code":"…","message":"…"}` | Reply to the message with that `id` |
+| Relay | `{"type":"alerts","phones":[…]}` | To computers and servers. See [Alerts](#alerts) |
 | Relay | `{"type":"gone"}` | The account was deleted or started again. The relay closes after it |
 | Device | `{"type":"append","id":1,"entry":{…}}` | Add an entry. `conflict` if somebody else was first: take the new entries, check again and sign anew. See [Keeping it true](#keeping-it-true) |
 | Device | `answer`, `refuse` | See [Joining](#joining) |
+| Device | `alerts`, `alert` | See [Alerts](#alerts) |
 | Device | `{"type":"delete_account","id":1}` | Deletes everything that the relay has. Not from a server |
 
 A joining device gets `hello`, `answer`, `refused`, `entries` (the whole list, once it is on it), `done` and `error`. It may send `join`, `reveal`, `append` (only the first entry of an empty list) and `start_again`.
@@ -250,14 +257,65 @@ When an entry removes a device, the relay closes all its connections. The comput
 | Requests to join, for each account and hour | 20, at most 5 from one ticket |
 | Streams to one device | 8 |
 | Taken in, for each account and day | 2 GiB and 1,000,000 messages, of streams and of devices |
+| Alerts, for each account | 200 an hour and 500 a day. One for each phone that gets it |
+| One sealed alert | 3600 characters |
 | Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute, and 120 for each IPv6 /48 |
 | Connections, for each IPv4 address or IPv6 /64 | 120 a minute, and 480 for each IPv6 /48 |
+| Cloud assistants | 10 per account |
+| Cloud assistant storage | 50 open tasks and 2 MiB per assistant, including unheard posts and reports |
+| One cloud assistant text | 16 KiB and a device message of at most 128 KiB characters for `assistant_say` |
+| Cloud assistant calls | 120 a minute per assistant, 600 a minute per IPv4 address or IPv6 /64, and 2400 per IPv6 /48 |
+| Consent code attempts | 5 a minute per IPv4 address or IPv6 /64, and 20 per IPv6 /48 |
+| Waking cloud assistants | 30 outbound attempts an hour per assistant, including challenges and retries. Up to 5 event subscriptions |
 
 Past the day's limit no stream opens. Messages close their connection except when an append or account deletion succeeds.
 
 ### What it keeps
 
-The device list: names, public keys and times. A count of what the day has used, and the times of the last hour's requests to join, each with a mark of the sign-in it came from. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The two counts go at midnight UTC.
+The device list: names, public keys and times. For each phone that wants alerts, the address that Apple gave it, its level and its key for alerts, until it switches them off or is removed. A count of what the day has used, one of the alerts, and the times of the last hour's requests to join, each with a mark of the sign-in it came from. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no sealed channel content, no log of IP addresses. Deleting the account deletes the list. The counts go at midnight UTC.
+
+## Cloud assistants
+
+Only computers and servers can send these messages. Every assistant belongs to the device that added it. A directory and separate storage for each assistant hold its settings, tasks, recent posts, unheard replies, token digests and callback secrets. Removing a device, starting the list again or deleting the account also ends its assistants' access.
+
+Each request includes an `id` and gets `done` or `error` with that same `id`. An assistant id is 16 bytes encoded as base64url. The relay gives its object a separate random name.
+
+| From | Message | Fields and effect |
+| --- | --- | --- |
+| Device | `assistant_add` | `assistant`, `maker` (`chatgpt` or `grok`). Repeating the same pair is safe |
+| Device | `assistant_code` | `assistant`. Reply includes a new `code` and its expiry `until` in milliseconds since the Unix epoch |
+| Device | `assistant_key` | `assistant`. Reply includes a new fixed `key`. Replaces the old key |
+| Device | `assistant_wake` | `assistant`, `url` and `key`. Leave both URL and key out to turn off the webhook |
+| Device | `assistant_remove` | `assistant`. Removes the assistant and ends its tokens |
+| Device | `assistant_say` | `assistant`, positive integer `seq`, `task`, `what`. Task IDs contain 1 to 64 ASCII letters, digits, underscores or hyphens |
+| Relay | `assistants` | `assistants` array after `list` and `alerts`, then when status changes. Each record has `assistant`, `linked`, `looked` (milliseconds rounded down to a minute or null), `wakes` and `seq` |
+| Relay | `assistant_said` | `assistant`, `n`, `at` (milliseconds), `task`, `what`. It is replayed after reconnect until heard |
+| Device | `assistant_heard` | `assistant`, `n`. Deletes unheard replies through `n` |
+
+Each `what` has a `type`. The computer can send these types with `assistant_say`.
+
+- `assigned` carries `project`, `title` and `text`.
+- `posted` carries `by`, `from` (`user`, `main`, `globe` or `task`), and `text`. The role comes from `from`.
+- `state` carries `state` (`sent_back`, `done` or `dropped`). Include `text` for `sent_back`. Closing a task deletes its text and posts. Unheard replies stay until acknowledged.
+- `removed` carries either the original post's `seq` or its `n`.
+
+For `assistant_said`, `posted` carries `text`, and `report` carries `state` (`ready` or `blocked`) and `text`.
+
+Send one `assistant_say` at a time for each assistant and wait for the reply. A `seq` no greater than the last accepted one returns `done` without changes. A `limit` leaves the sequence available to retry. After `not_found` for a closed task, continue with the next sequence. Reply numbers `n` start at 1 and have no gaps. Removing and adding an assistant starts both counters again.
+
+### MCP and consent
+
+The relay serves stateless Streamable HTTP at `/mcp` for protocol versions 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. It returns JSON and supports `server/discover` for the last version. The bearer credential identifies the assistant. Its tools are `board_read` (optionally with a task ID), `board_post` and `task_report`. A task read returns the task and up to 20 posts. A closed task and an unknown task give the same refusal.
+
+OAuth metadata is at `/.well-known/oauth-protected-resource` (also with `/mcp` appended) and `/.well-known/oauth-authorization-server`. Registration is stateless. Registered redirect URIs use HTTPS or loopback. Authorization uses PKCE S256 and the MCP `resource` address. The consent page shows the redirect host and asks for the code Globe made. ChatGPT codes require a callback on its maker domain or loopback. Grok Bot's callback host is unconfirmed, so its code works with any registered redirect.
+
+Consent codes expire in ten minutes. Access tokens expire in an hour. A refresh token remains usable until a replacement is used. Reuse after that ends the grant. Replaying a redeemed authorization code with matching client and proof also ends its grant. Credentials and codes are stored as digests. The relay stores callback secrets so it can sign or authenticate wake requests.
+
+### Waking
+
+`events/list`, `events/subscribe` and `events/unsubscribe` expose one event, `task_waiting`. A delivery carries `data.tasks` with task IDs and no post text. The relay verifies the callback with a challenge and signs deliveries with Standard Webhooks. An event subscription lasts up to seven days and ends with its credential. A routine webhook sends the same event with the configured bearer key.
+
+Both kinds require HTTPS and a public hostname, reject literal IP addresses, ignore redirects and time out after ten seconds. Workers cannot pin DNS, so the hostname check cannot verify the resolved address. New work within ten seconds is grouped. Failed deliveries are retried with increasing intervals and the same event ID unless newer work replaces the delivery. A 410 ends delivery to that callback.
 
 ## The channel
 
@@ -294,6 +352,90 @@ If the entries at the lower of the two `n` differ, the side that sees it closes,
 Then the [remote protocol](remote-protocol.md) starts with the computer's `hello`. The channel has already proved who the opener is, so there is no `pair` or `sign_in`, and both are refused with `invalid_message`, as is `unpair`. Pings, limits and retries are those of the remote protocol.
 
 A computer ends every channel of a device as soon as its list says that the device is gone. What a device asked before that is finished. Nothing starts after it.
+
+## Alerts
+
+An agent on a [message board](remote-protocol.md#the-message-board) can need the user while their phone is asleep. The computer then sends an alert through the relay and Apple. Neither can read it.
+
+### The phone asks for them
+
+The phone makes an X25519 pair for alerts and never uses its `channel` key for them: the part of the app that opens alerts runs while the phone is locked. It tells the relay over `/v1/device`, and again on a connection after something changed:
+
+```json
+{"type":"alerts","id":1,"level":"needed","token":"<hex>","sandbox":false,"key":"…","sig":"…"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `level` | `all`, or `needed` for only those where an agent needs the user |
+| `token` | The address that Apple gave this phone, in hex |
+| `sandbox` | `true` when the app uses a development provisioning profile, including a Release build signed for development |
+| `key` | The public key for alerts |
+| `sig` | The phone's Ed25519 key over `"globe-connect alerts v1\n" ‖ hash of the first entry ‖ "\n" ‖ key`, all as text |
+
+To switch them off it sends `{"type":"alerts","id":1,"level":"off"}` and nothing else, and the relay deletes what it had. The reply is `done`, or an error: `not_offered` if this relay can't reach Apple, or `invalid`. Only a phone may send this.
+
+The relay keeps it beside the device and drops it with the device. After `list` and on each change, it tells the computers and servers which phones want alerts, without the token:
+
+```json
+{"type":"alerts","phones":[{"id":"…","key":"…","sig":"…","level":"needed"}]}
+```
+
+### The computer sends one
+
+A computer seals only for a phone that is on its own checked list and whose `sig` is right. So the relay can't have an alert sealed for a key of its own. It leaves out the phones whose `level` doesn't want this alert.
+
+```json
+{"type":"alert","id":2,"needed":true,"to":[{"id":"…","sealed":"…"}]}
+```
+
+`sealed` is HPKE (RFC 9180) in base mode with X25519, HKDF-SHA256 and ChaCha20-Poly1305. `info` is `globe alert v1`, and there is no additional data. It is the base64url text of the encapsulated key, which is 32 bytes, ‖ the ciphertext. Inside is JSON:
+
+```json
+{"body":"{\"by\":\"…\",…}","sig":"…"}
+```
+
+`sig` is the computer's Ed25519 key over `"globe alert v1\n" ‖ body`. `body` is JSON text:
+
+| Field | Meaning |
+| --- | --- |
+| `by`, `to` | The `id` of the computer and of the phone |
+| `at` | Milliseconds since 1970 by the computer's clock |
+| `space` | The space of the board |
+| `entry` | The post that it is about. Absent if a thread waits for a permission or an answer |
+| `task` | The task that the post is in. Absent for `#main-chat` |
+| `thread` | The thread that waits, in place of `entry` |
+| `title`, `text` | What to show, at most 120 and 300 bytes. Plain text from an agent |
+
+The reply is `done` once Apple has taken the alert for every phone that still wants it, also if none does. `limit` means that the account has sent too many, `not_offered` that this relay can't reach Apple, and `failed` that Apple didn't take it. The computer tries again after `failed` or a lost connection, waiting longer each time. So an alert can come twice. A phone shows the second one in place of the first, by `by`, `space` and `entry` or `thread`.
+
+An alert that needs the user waits for a connection for as long as its question or mention is open. An update that is older than 10 minutes is dropped. The board notes an alert once the relay took it, and hands it out again after a restart if it didn't.
+
+### Apple
+
+The relay asks Apple with `POST /3/device/<token>`. `apns-push-type` is `alert`, `apns-priority` is `10` and `apns-expiration` is a day ahead:
+
+```json
+{"aps":{"alert":{"title":"Globe","body":"An agent needs you"},"sound":"default","mutable-content":1},"s":"<sealed>"}
+```
+
+An update that needs nobody says `An agent has an update` and has no sound. The relay checks each phone's `level` too. It forgets a token that Apple calls dead.
+
+### The phone shows it
+
+The app opens `s` before iOS shows the alert, and shows `title` and `text` in place of the fixed sentence. It does so only if all of this is true:
+
+- The seal opens with its key for alerts.
+- `by` is a computer or a server on the phone's own checked list, and `sig` is right.
+- `to` is the phone's own `id`.
+
+If not, it shows one of the two fixed sentences, `An agent needs you` or `An agent has an update`, and never other words from `aps.alert`. So the relay can't put words of its own on the screen.
+
+`fixtures/globe-connect/alerts.json` has one sealed alert with made-up keys, to open in a test.
+
+### The username
+
+Agents reach the user with `@` and a name. The computer keeps it with its boards, and there is one for the whole computer. The computer's page and the phone app ask "What should agents call you?" once the person is signed in, and offer the GitHub name if it is allowed. The person can skip it. The answer goes to the computer with [`set_username`](remote-protocol.md#the-message-board) through the channel, and never to the relay.
 
 ## Removing a device
 

@@ -3,9 +3,11 @@ use crate::{
     placement::Placement, saved_file, text_size::TextSize, theme::Theme,
 };
 use globe_core::runtime::{Own, Permissions};
+use globe_engine::board::Team;
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -23,6 +25,10 @@ pub struct Profile {
     #[serde(skip_serializing_if = "is_manual")]
     pub permissions: Permissions,
     pub environment: crate::environment::Environment,
+    /// Who works on the space's board. Without one, the main agent uses the
+    /// space's model and there are no seats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<Team>,
 }
 
 impl Profile {
@@ -58,10 +64,17 @@ pub struct Project {
     /// When the space was last in use, in milliseconds since 1970.
     #[serde(default)]
     pub used_ms: u64,
+    /// The user has seen every mention on the board up to this entry.
+    #[serde(default)]
+    pub seen: u64,
     /// Whether agents here get the project's own `CLAUDE.md` or `AGENTS.md`. None
     /// until the user has said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<bool>,
+    /// Unsent text for the message board, by the number of the task whose thread
+    /// it is in. 0 is Main Chat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drafts: BTreeMap<u64, String>,
 }
 
 impl Project {
@@ -71,6 +84,14 @@ impl Project {
         record.permissions = self.profile.starts_on();
         record.started_on = record.permissions;
         record
+    }
+
+    pub fn team(&self) -> Team {
+        self.profile.team.clone().unwrap_or_else(|| {
+            let mut team = Team::default();
+            team.main.model = self.profile.model.clone();
+            team
+        })
     }
 
     pub fn name(&self) -> String {
@@ -119,6 +140,10 @@ pub struct Settings {
     pub sidebar_width: Pixels,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// What agents write after `@` to reach the user, as an earlier Globe kept
+    /// it. The host has it now, and this goes once it took it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
     /// Where the window was. None until it has been open once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Placement>,
@@ -158,6 +183,7 @@ impl Default for Settings {
             icon: Icon::default(),
             sidebar_width: default_sidebar_width(),
             sidebar_collapsed: false,
+            username: String::new(),
             window: None,
             removed: Vec::new(),
             notify: yes(),
@@ -264,7 +290,7 @@ impl Settings {
             // Without a list of projects there is nothing to keep apart.
             name == "projects" || read.is_ok()
         });
-        let rest = saved.len() == fields;
+        let mut rest = saved.len() == fields;
         let mut settings: Self = serde_json::from_value(saved.into())?;
         let active = settings.active;
         let mut left_out = LeftOut::default();
@@ -273,13 +299,26 @@ impl Settings {
             let folder = folder
                 .map(PathBuf::from)
                 .filter(|folder| folder.is_absolute());
-            match serde_json::from_value::<Project>(project) {
+            // A team that this build can’t read must not cost the project.
+            let teamless = || {
+                let mut project = project.clone();
+                project
+                    .get_mut("profile")?
+                    .as_object_mut()?
+                    .remove("team")?;
+                serde_json::from_value::<Project>(project).ok()
+            };
+            let read = serde_json::from_value::<Project>(project.clone()).or_else(|error| {
+                let read = teamless().ok_or_else(|| error.to_string())?;
+                eprintln!("Couldn’t load the team of project {}: {error}", index + 1);
+                rest = false;
+                Ok::<_, String>(read)
+            });
+            match read {
                 Ok(project) if project.root.is_absolute() => settings.projects.push(project),
                 unread => {
-                    let why = unread.err().map_or_else(
-                        || "its folder is not an absolute path".to_owned(),
-                        |error| error.to_string(),
-                    );
+                    let relative = || "its folder is not an absolute path".to_owned();
+                    let why = unread.err().unwrap_or_else(relative);
                     eprintln!("Couldn’t load project {}: {why}", index + 1);
                     left_out.count += 1;
                     left_out.folders.extend(folder);
@@ -655,6 +694,32 @@ mod tests {
     }
 
     #[test]
+    fn a_team_this_build_cannot_read_leaves_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let theme = serde_json::to_value(Theme::for_space(0)).unwrap();
+        let saved = serde_json::json!({
+            "projects": [
+                {"root": "/a", "theme": theme, "profile": {"name": "Api", "team": {"seats": 4}}},
+                {"root": "/b", "theme": theme, "profile": {"team": {"seats": [{"name": "builder"}]}}},
+            ],
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+        let opened = Settings::open(&file);
+        let [first, second] = &opened.settings.projects[..] else {
+            panic!("both projects are there");
+        };
+        assert_eq!((first.name(), &first.profile.team), ("Api".into(), &None));
+        assert_eq!(second.team().seats[0].name, "builder");
+        assert_eq!(second.team().at_once, 3);
+        // The team that was left out is still in the copy.
+        let damage = opened.damage.unwrap();
+        assert_eq!(damage.left_out, Some(0));
+        let copy = std::fs::read_to_string(damage.copy.unwrap()).unwrap();
+        assert_eq!(copy, saved.to_string());
+    }
+
+    #[test]
     fn a_project_without_an_absolute_folder_is_counted_as_left_out() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("spaces.json");
@@ -692,13 +757,16 @@ mod tests {
                     last_thread: None,
                     groups: Default::default(),
                     used_ms: i as u64,
+                    seen: 7,
                     instructions: None,
+                    drafts: [(0, "Half a thought".into())].into(),
                 })
                 .collect(),
             active: 1,
             icon: Icon::ALL[1],
             sidebar_width: px(366.),
             sidebar_collapsed: true,
+            username: "sam".into(),
             notify: false,
             stay_awake: false,
             ..Default::default()
@@ -711,13 +779,16 @@ mod tests {
         assert_eq!(read.icon, saved.icon);
         assert_eq!(read.sidebar_width, saved.sidebar_width);
         assert!(read.sidebar_collapsed);
+        assert_eq!(read.username, "sam");
         assert!(!read.notify && !read.stay_awake);
 
         let mut legacy = serde_json::to_value(&saved).unwrap();
         for project in legacy["projects"].as_array_mut().unwrap() {
             project.as_object_mut().unwrap().remove("profile");
             project.as_object_mut().unwrap().remove("used_ms");
+            project.as_object_mut().unwrap().remove("seen");
         }
+        legacy.as_object_mut().unwrap().remove("username");
         legacy.as_object_mut().unwrap().remove("icon");
         legacy.as_object_mut().unwrap().remove("sidebar_width");
         legacy.as_object_mut().unwrap().remove("sidebar_collapsed");
@@ -725,8 +796,12 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("stay_awake");
         std::fs::write(&file, legacy.to_string()).unwrap();
         let mut read = Settings::load(&file).unwrap();
-        assert_eq!(read.projects[1].used_ms, 0);
+        assert_eq!((read.projects[1].used_ms, read.projects[1].seen), (0, 0));
+        assert_eq!(read.username, "");
         read.projects[1].used_ms = 1;
+        for project in &mut read.projects {
+            project.seen = 7;
+        }
         assert_eq!(read.projects, saved.projects);
         assert_eq!(read.projects[1].name(), "1");
         assert_eq!(read.active, 1);

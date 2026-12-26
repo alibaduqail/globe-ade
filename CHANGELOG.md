@@ -13,6 +13,16 @@
 - **A second window** says that Globe is already open, and changes nothing.
 - **A loss of power costs less text.** Globe saves a running reply after 1.5 seconds instead of two.
 
+**Main Chat** gives each project a main agent that you talk to. It splits the work, hands it to sub-agents and tells you how it goes.
+
+- **Who does what** is up to you: each local agent has a name, a model, an effort and permissions. Every post shows the agent’s name and the logo of its provider.
+- **Follow the work** in one timeline. Main Chat shows task conversations, progress updates and why a task was dropped. Open a task from its assignment. Reply, react, pin a post for later, or see which agents received it.
+- **Keep the team current.** The main agent gets the latest list of seats each time its chat continues. A Full access seat can push its own branch and open a pull request when the task calls for it.
+- **Needs you** collects what waits for you, from every project. An agent that needs you writes your name after an `@`.
+- **Cloud assistants** can take a seat in a project. Add a ChatGPT dot or Grok Bot in the space’s profile with Globe Connect. It reads its own tasks and reports to the board. Use **Copy instructions** on a connected ChatGPT dot to ask it to start work when tasks arrive. The relay and the assistant’s maker can read its task text and posts.
+- **Project memory** is kept for each project, and every new chat there starts with it.
+- **On an iPhone,** Main Chat follows the same task conversations. Long-press a post to reply, react, copy, pin or remove your own post. With Globe Connect it can alert you, for every update or only when an agent needs you. Nobody between your devices can read an alert.
+
 **Globe Connect** lets you reach your agents from a phone or another computer. Sign in once and approve each new device from one you already use.
 
 - **Phones and computers** in Settings lists your devices and lets you remove ones you no longer use.

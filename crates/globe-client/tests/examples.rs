@@ -169,6 +169,10 @@ fn every_example_is_played() {
         let path = file.unwrap().path();
         if path.extension().is_some_and(|kind| kind == "jsonl") {
             let name = path.file_stem().unwrap().to_str().unwrap();
+            // Only phones show the boards of another computer.
+            if name.starts_with("board") {
+                continue;
+            }
             let played = source.contains(&format!("play(\"{name}\")"));
             assert!(played, "{name} is not played");
         }

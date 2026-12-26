@@ -1009,6 +1009,10 @@ fn every_example_is_replayed() {
     for file in fs::read_dir(folder).unwrap() {
         let path = file.unwrap().path();
         let name = path.file_stem().unwrap().to_str().unwrap();
+        // Those are played in `boards.rs`.
+        if name.starts_with("board") {
+            continue;
+        }
         assert!(source.contains(&format!("\"{name}\"")), "{name}");
     }
 }

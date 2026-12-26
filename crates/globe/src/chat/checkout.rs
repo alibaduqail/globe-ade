@@ -26,6 +26,7 @@ impl Chat {
     /// Looks again when the user comes back, for a repository created meanwhile.
     pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
         if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
+            cx.emit(super::threads::FoundRepository);
             cx.notify();
         }
         // They may have merged something, or taken it out.

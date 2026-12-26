@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { AccessibilityInfo, AppState, Keyboard, Platform } from 'react-native';
 import type { ClientState } from '../client.ts';
 import { createPhoneClient } from '../platform.ts';
+import { needs } from '../present-boards.ts';
 import { isConnected } from '../present-connect.ts';
 import type { ModelGroup } from '../protocol.ts';
 
@@ -25,6 +26,13 @@ function subscribe(changed: () => void) {
 }
 
 export const useClient = (): ClientState => useSyncExternalStore(subscribe, client.getState);
+
+/** How much waits for the user on the boards. Redraws only when that changes. */
+export const useNeedCount = (): number => useSyncExternalStore(subscribe, needCount);
+function needCount(): number {
+  const { boards, seen } = client.getState();
+  return boards.reduce((sum, board) => sum + needs(board, seen).length, 0);
+}
 
 const NO_MODELS: ModelGroup[] = [];
 const models = new Map<string, ModelGroup[]>();

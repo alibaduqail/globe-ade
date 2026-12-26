@@ -22,7 +22,7 @@ use globe_engine::{
     history::{History, Record},
     models::Model,
 };
-use globe_remote::{Connections, Listener, Options};
+use globe_remote::{Connections, Listener, Options, boards::Service};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -77,6 +77,7 @@ pub struct Keys {
 pub struct Computer {
     pub engine: Engine,
     pub connections: Connections,
+    pub boards: Option<Service>,
     listener: Option<Listener>,
     dir: tempfile::TempDir,
 }
@@ -91,10 +92,11 @@ impl Computer {
         let engine = Self::engine(dir.path());
         engine.loaded(&Self::project_of(dir.path()));
         let connections = Connections::default();
-        let listener = Self::listen(&engine, dir.path(), &connections);
+        let listener = Self::listen(&engine, dir.path(), &connections, &None);
         Self {
             engine,
             connections,
+            boards: None,
             listener: Some(listener),
             dir,
         }
@@ -114,12 +116,18 @@ impl Computer {
         engine
     }
 
-    fn listen(engine: &Engine, dir: &Path, connections: &Connections) -> Listener {
+    fn listen(
+        engine: &Engine,
+        dir: &Path,
+        connections: &Connections,
+        boards: &Option<Service>,
+    ) -> Listener {
         let options = Options {
             folder: dir.join("remote"),
             name: "Test computer".into(),
             port: 0,
             connections: connections.clone(),
+            boards: boards.clone(),
         };
         Listener::start(engine.clone(), options).unwrap()
     }
@@ -183,6 +191,7 @@ impl Computer {
             &self.engine,
             self.dir.path(),
             &self.connections,
+            &self.boards,
         ));
     }
 
@@ -200,6 +209,7 @@ impl Computer {
             &self.engine,
             self.dir.path(),
             &self.connections,
+            &self.boards,
         ));
     }
 

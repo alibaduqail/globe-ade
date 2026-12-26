@@ -4,7 +4,7 @@ use crate::{
     accounts::{Account, Provider},
     chat::Chat,
     models::Catalog,
-    shell::{Startup, welcome::Step},
+    shell::{Space, Startup, welcome::Step},
     spaces::{Project, Settings},
     theme::Theme,
 };
@@ -33,7 +33,9 @@ fn open<'a>(
             last_thread: None,
             groups: Default::default(),
             used_ms: 0,
+            seen: 0,
             instructions: None,
+            drafts: Default::default(),
         }],
         ..Default::default()
     }
@@ -465,4 +467,66 @@ fn the_users_own_setup_is_off_until_chosen_and_stays_as_chosen(cx: &mut TestAppC
     click(cx, "own-skills");
     cx.run_until_parked();
     assert_eq!(own(cx), Own::Nothing);
+}
+
+#[gpui::test]
+fn main_chat_asks_about_the_instructions_too(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    let other = data.path().join("Boreas");
+    std::fs::create_dir(&other).unwrap();
+    for folder in ["Atlas", "Boreas"] {
+        std::fs::write(data.path().join(folder).join("CLAUDE.md"), "Use tabs").unwrap();
+    }
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.host.pretend();
+            s.open_folders(vec![other], window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let shown = |cx: &mut VisualTestContext| cx.debug_bounds("instructions-bar").is_some();
+    let answers = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let answer = |space: &Space| space.project.instructions;
+            s.spaces.iter().map(answer).collect::<Vec<_>>()
+        })
+    };
+    let go = |cx: &mut VisualTestContext, space| {
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.turn_to(space, window, cx)));
+        cx.run_until_parked();
+    };
+    click(cx, "talk");
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
+    assert!(shown(cx));
+
+    // Each space has its own question, also when Main Chat stays open.
+    go(cx, 0);
+    assert!(shown(cx));
+    click(cx, "instructions-no");
+    cx.run_until_parked();
+    assert!(!shown(cx));
+    assert_eq!(answers(cx), [Some(false), None]);
+    go(cx, 1);
+    assert!(shown(cx));
+    go(cx, 0);
+    assert!(!shown(cx), "it asks once");
+
+    // An answer given in a thread counts here.
+    shell.update(cx, |s, cx| s.set_instructions(1, Some(true), cx));
+    go(cx, 1);
+    assert!(!shown(cx));
+
+    // A space that takes the place of a removed one asks as well.
+    shell.update(cx, |s, _| s.spaces[0].project.instructions = None);
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let space = s.spaces[1].id();
+            s.remove(space, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(shown(cx));
 }

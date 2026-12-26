@@ -12,16 +12,18 @@ import { Compare, NameField, PHONE_NAME, Page } from '../ui/Page.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
 import type { Routes } from './routes.ts';
+import { AskUsername } from './Username.tsx';
 
 type Joining = Extract<ConnectState, { phase: 'joining' }>;
 
 export function JoinScreen({ navigation }: NativeStackScreenProps<Routes, 'Join'>) {
-  const { connect } = useClient();
-  const joined = connect.phase === 'joined';
+  const { connect, username } = useClient();
+  const joined = connect.phase === 'joined' && username !== null;
   useEffect(() => {
     if (joined && navigation.isFocused() && navigation.canGoBack()) navigation.goBack();
   }, [joined, navigation]);
   const [name, setName] = useState(PHONE_NAME);
+  if (connect.phase === 'joined' && !joined) return <AskUsername who={connect.who} />;
   if (connect.phase === 'joining') return <JoiningPage state={connect} />;
   // For the moment until this page is gone.
   if (joined) return <Page title="This phone is in">{null}</Page>;
@@ -63,9 +65,13 @@ function SignIn({
 }
 
 export function JoiningPage({ state }: { state: Joining }) {
+  const { username } = useClient();
   const { title, text } = joinText(state);
   const trouble = joinTrouble(state);
   const connected = state.connection.phase === 'connected';
+
+  // A good moment, because next the person waits for another device.
+  if ('who' in state && username === null) return <AskUsername who={state.who} />;
 
   function stop() {
     // Before a code was shown, no device can have approved this phone.

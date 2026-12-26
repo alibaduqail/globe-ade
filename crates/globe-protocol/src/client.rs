@@ -120,6 +120,57 @@ pub enum Op {
         thread: ThreadId,
         change: ChangeId,
     },
+    // Message boards. Post marks require `board_actions`.
+    WatchBoards,
+    /// The posts of one task, or of `#main-chat` without one.
+    WatchPosts {
+        space: SpaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+    },
+    LoadEarlierPosts {
+        space: SpaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+        /// The oldest post the app holds.
+        before: u64,
+    },
+    /// The user writes on a board.
+    Post {
+        space: SpaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<u64>,
+    },
+    React {
+        space: SpaceId,
+        post: u64,
+        emoji: String,
+        on: bool,
+    },
+    PinPost {
+        space: SpaceId,
+        post: u64,
+        on: bool,
+    },
+    RemovePost {
+        space: SpaceId,
+        post: u64,
+    },
+    /// The user answers a question of a board.
+    Choose {
+        space: SpaceId,
+        question: u64,
+        /// A place in its options.
+        choice: usize,
+    },
+    /// What agents call the user, on every board of this host.
+    SetUsername {
+        /// Empty to go without one.
+        username: String,
+    },
     /// Asks what became of an earlier change, after a lost connection.
     Outcome {
         of: MessageId,
@@ -128,7 +179,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 24] = [
+const OPS: [&str; 33] = [
     "pair",
     "sign_in",
     "unpair",
@@ -151,6 +202,15 @@ const OPS: [&str; 24] = [
     "start_fresh",
     "list_changes",
     "read_change",
+    "watch_boards",
+    "watch_posts",
+    "load_earlier_posts",
+    "post",
+    "react",
+    "pin_post",
+    "remove_post",
+    "choose",
+    "set_username",
     "outcome",
     "ping",
 ];
@@ -230,6 +290,11 @@ impl Op {
             Self::Pair { name, .. } => require(line(name, limits::DEVICE_NAME_CHARS)),
             Self::Rename { title, .. } => require(line(title, limits::TITLE_CHARS)),
             Self::StartThread { text, .. } | Self::SendPrompt { text, .. } => prompt(text),
+            Self::Post { text, .. } if text.len() > limits::POST_BYTES => Err(ErrorCode::TooLarge),
+            Self::Post { text, .. } => prompt(text),
+            Self::SetUsername { username } => {
+                require(username.is_empty() || line(username, limits::USERNAME_CHARS))
+            }
             Self::WatchThread {
                 after: Some(cursor),
                 ..

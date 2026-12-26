@@ -35,7 +35,7 @@ Nobody has run these steps against the real services yet.
 1. Make an account at <https://dash.cloudflare.com/sign-up> and confirm your email address. Use the same account in the dashboard and in the terminal.
 2. For a free address, open **Workers & Pages** in the dashboard. Set **Your subdomain** to a name if it has none. That is the account's name within `workers.dev`. The Worker itself is named `globe-relay` in `wrangler.jsonc`.
 3. Follow **Run it here** through `pnpm check`. Stay in the `relay` folder for the rest of the commands. Run `pnpm wrangler login` on the computer with your browser. Approve the request, then return to Terminal. Use `pnpm wrangler whoami` to check the account. If you have several accounts, select the intended account when prompted or set `export CLOUDFLARE_ACCOUNT_ID=ACCOUNT_ID` first. Replace `ACCOUNT_ID` with the ID shown by `whoami`.
-4. Run `pnpm wrangler deploy`. It creates the Worker and its two SQLite Durable Object classes. If asked to register a `workers.dev` subdomain, choose **Yes** and enter the account subdomain you want. With the free address, it prints a URL like `https://globe-relay.yourname.workers.dev`.
+4. Run `pnpm wrangler deploy`. It creates the Worker and its four SQLite Durable Object classes. If asked to register a `workers.dev` subdomain, choose **Yes** and enter the account subdomain you want. With the free address, it prints a URL like `https://globe-relay.yourname.workers.dev`.
 
 #### Use your own domain, if you have one
 
@@ -110,7 +110,49 @@ Replace the example file name with the one you downloaded. If the file is elsewh
 
 Apple allows a client secret to last at most six months. The relay makes a new one valid for five minutes each time it exchanges a sign-in code. You do not have to renew those secrets by hand. Keep your membership active. If you replace a key, use the new key ID and file in the Worker before you revoke the old key.
 
-### 5. Check it
+### 5. Choose who may sign in
+
+Without this step, everyone can. `ALLOWED` names the accounts that may use the relay, with commas between them. Everybody else gets a page that says so, and nothing is stored for them.
+
+A GitHub account goes in by its number, because its name can change hands. This prints the number of the user `octocat`:
+
+```sh
+curl -s https://api.github.com/users/octocat | grep -m1 '"id"'
+pnpm wrangler secret put ALLOWED
+```
+
+Paste `github:583231` for one person, or `github:583231, github:9919` for two. The next `secret put` replaces the whole list. An empty list lets nobody in, and `pnpm wrangler secret delete ALLOWED` lets everyone in again.
+
+A person you leave out later can't reach the relay from any device any more. Their device list stays, and works again if you put them back. A cloud assistant that they added keeps its link but no longer reaches them.
+
+An Apple account goes in as `apple:` and the number that Apple gives this relay for the person. The relay never shows that number, so with a list, use GitHub.
+
+### 6. Alerts on iPhones
+
+With this step the relay can have Apple show an alert on your iPhone when an agent needs you. Without it everything else works, and the phone app says that this relay sends no alerts. Neither the relay nor Apple can read an alert. You need the Apple Developer Program membership and the App ID of the phone app.
+
+Go to <https://developer.apple.com/account> as the Account Holder or an Admin.
+
+1. Under **Identifiers**, open the **App ID** of the phone app. Tick **Push Notifications** and save. You need no certificate, so leave **Configure** alone. Copy the **Bundle ID**, such as `com.example.globe`.
+2. Under **Keys**, click **+** and enter a key name, such as `Globe alerts`. Tick **Apple Push Notifications service (APNs)**. If **Configure** appears beside it, open it and choose **Sandbox & Production** and **Team Scoped**, then **Save**. Choose **Continue**, then **Register**.
+3. Click **Download** for the `.p8` file. You can download it once. Note the **Key ID**.
+4. Find your **Team ID** in **Membership details**.
+5. Give all four to the Worker. `APNS_TOPIC` is the Bundle ID:
+
+```sh
+pnpm wrangler secret put APNS_KEY_ID
+pnpm wrangler secret put APNS_TEAM_ID
+pnpm wrangler secret put APNS_TOPIC
+pnpm wrangler secret put APNS_KEY < "$HOME/Downloads/AuthKey_XXXXXXXXXX.p8"
+```
+
+Replace the example file name with the one you downloaded. Keep the file in a secure backup outside the repository. Whoever has it can send alerts to the users of your app, but none that Globe shows as an agent's words.
+
+To check it, turn alerts on in the phone app, lock the phone and have an agent mention you. The relay picks Apple's test service for an app that you built with Xcode, and the real one for an app from TestFlight or the App Store. If nothing comes, compare the four values first.
+
+To replace the key, make a new one, put its `APNS_KEY_ID` and `APNS_KEY` in the Worker, and then revoke the old one.
+
+### 7. Check it
 
 ```sh
 curl -i '<relay>/v1/device?serves=0'
@@ -125,7 +167,7 @@ echo "<relay>/sign-in?c=$c&name=Test"
 
 It ends on "Go back to Globe". Close the page. This test checks browser sign-in. It creates no device list and does not check joining or connections between devices. Its temporary sign-in expires 15 minutes after you click the provider's button.
 
-### 6. Build Globe with its address
+### 8. Build Globe with its address
 
 Write `<relay>` into the source in two places, then build the apps again:
 
@@ -149,7 +191,7 @@ These are Cloudflare's numbers as of December 2026. Check [Workers pricing](http
 - **Waiting devices** can stay connected while their account's object sleeps. Opening connections, actual activity, and alarms can still use the allowances.
 - **Busy streams**: Cloudflare bills 20 incoming WebSocket messages as one Durable Object request. Outgoing messages are free. One continuously billed object uses about 460 GB-seconds in an hour. That makes about 28 such object-hours total per day if duration is the first free limit you hit.
 
-**Anyone with a GitHub or Apple account can sign in to your relay.** There is no list of allowed people. Each account can pass on 2 GiB and 1,000,000 messages a day. Many accounts can still use up the free plan's day or add to a paid bill.
+**Anyone with a GitHub or Apple account can sign in to your relay**, unless you [say who may](#5-choose-who-may-sign-in). Each account can pass on 2 GiB and 1,000,000 messages a day. Many accounts can still use up the free plan's day or add to a paid bill.
 
 **One person without an account can use up the free plan's day too.** Every request counts, also one that the relay turns away. 100,000 requests are little more than one a second. After that Cloudflare answers for the relay with error 1027 until midnight UTC. A device that is not connected by then can't reach the others, and can't remove one.
 
@@ -170,7 +212,9 @@ In the dashboard, open **Workers & Pages**, select **globe-relay**, and open **M
 ## What it stores
 
 - For each account: the device list (device names, kinds, public keys and times) and a count of what the day has used.
+- For each phone that wants alerts: the address that Apple gave it, its public key for alerts and which alerts it wants, until it turns them off or is removed. A count of the alerts of the last day.
 - For each sign-in, for 15 minutes: the account, and the GitHub user name, or for Apple a few characters of the account name.
+- For each cloud assistant: tasks and recent posts, unheard replies, credential digests, and callback secrets used to authenticate deliveries. See [Cloud assistants](../docs/globe-connect.md#cloud-assistants).
 - Never: an email address, anything that passes through a stream, a token from GitHub or Apple, or a list of IP addresses.
 
 Deleting the account in Globe deletes the list at once. The day's allowance resets at midnight UTC.

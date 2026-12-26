@@ -21,7 +21,8 @@ use crate::session::{
 };
 use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 
-/// How every Claude Code of ours starts, also one that only lists models.
+/// How every Claude Code of ours starts, also one that only lists models. `tools` says
+/// whether it gets tools of Globe's. What [`set`] says goes with it.
 ///
 /// In a folder that somebody else wrote, its `.claude/settings.json` can name a
 /// command that prints the API key and a server for the requests. With `--print`
@@ -39,42 +40,17 @@ use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 /// later session reads that, also one in the terminal, so a text in a project could
 /// plant something there. See [`memory_rule`].
 ///
-/// It asks before it reads a file outside of its folder. What the user pasted into the
-/// prompt can be such a file, and those in `pasted` need no question.
-pub fn args(own: Own, permissions: Permissions, pasted: Option<&Path>) -> Vec<String> {
-    let mut args = vec!["--print", "--setting-sources", "user"];
+/// Safe mode would switch Globe's tools off too. With those, an agent that gets nothing
+/// of the user's reads no settings file at all, and Globe passes [`own_settings`].
+pub fn args(own: Own, tools: bool) -> Vec<&'static str> {
+    let mut args = vec!["--print", "--setting-sources"];
     // Hooks and MCP servers both start programs, for every thread.
-    match own {
-        Own::Nothing => args.extend(["--safe-mode", "--strict-mcp-config"]),
-        Own::Skills => args.push("--strict-mcp-config"),
-        Own::All => {}
-    }
-    let mut settings = serde_json::Map::new();
-    if own == Own::Skills {
-        settings.insert("disableAllHooks".into(), true.into());
-    }
-    if permissions != Permissions::Auto {
-        settings.insert("useAutoModeDuringPlan".into(), false.into());
-    }
-    let mut rules = serde_json::Map::new();
-    if let Some(answer) = memory_rule(own, permissions) {
-        let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
-        // A rule takes two slashes for the start of the disk.
-        let folder = folder.map_or("~/.claude".into(), |folder| format!("/{folder}"));
-        let rule = format!("Edit({folder}/projects/*/memory/**)");
-        rules.insert(answer.into(), json!([rule]));
-    }
-    // In a rule, these signs would stand for other folders too.
-    let plain = |folder: &&str| folder.starts_with('/') && !folder.contains(is_pattern);
-    if let Some(folder) = pasted.and_then(Path::to_str).filter(plain) {
-        rules.insert("allow".into(), json!([format!("Read(/{folder}/**)")]));
-    }
-    if !rules.is_empty() {
-        settings.insert("permissions".into(), rules.into());
-    }
-    let settings = Value::Object(settings).to_string();
-    // The CLI takes only the last of several.
-    args.extend(["--settings", &settings]);
+    args.extend(match (own, tools) {
+        (Own::Nothing, true) => &["", "--strict-mcp-config"][..],
+        (Own::Nothing, false) => &["user", "--safe-mode", "--strict-mcp-config"],
+        (Own::Skills, _) => &["user", "--strict-mcp-config"],
+        (Own::All, _) => &["user"],
+    });
     args.extend([
         "--input-format",
         "stream-json",
@@ -82,7 +58,50 @@ pub fn args(own: Own, permissions: Permissions, pasted: Option<&Path>) -> Vec<St
         "stream-json",
         "--verbose",
     ]);
-    args.into_iter().map(str::to_owned).collect()
+    args
+}
+
+/// The settings of such an agent, on top of those in `settings`. The CLI takes only the
+/// last `--settings` of several, so all of them go in one.
+///
+/// It asks before it reads a file outside of its folder. What the user pasted into the
+/// prompt can be such a file, and those in `pasted` need no question.
+pub fn set(
+    settings: &mut serde_json::Map<String, Value>,
+    own: Own,
+    permissions: Permissions,
+    pasted: Option<&Path>,
+) {
+    if own == Own::Skills {
+        settings.insert("disableAllHooks".into(), true.into());
+    }
+    if permissions != Permissions::Auto {
+        settings.insert("useAutoModeDuringPlan".into(), false.into());
+    }
+    if let Some(answer) = memory_rule(own, permissions) {
+        let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        // A rule takes two slashes for the start of the disk.
+        let folder = folder.map_or("~/.claude".into(), |folder| format!("/{folder}"));
+        let rule = format!("Edit({folder}/projects/*/memory/**)");
+        add_rule(settings, answer, rule);
+    }
+    // In a rule, these signs would stand for other folders too.
+    let plain = |folder: &&str| folder.starts_with('/') && !folder.contains(is_pattern);
+    if let Some(folder) = pasted.and_then(Path::to_str).filter(plain) {
+        add_rule(settings, "allow", format!("Read(/{folder}/**)"));
+    }
+}
+
+/// Adds to what is allowed, asked about or denied, after what is there.
+pub(crate) fn add_rule(settings: &mut serde_json::Map<String, Value>, how: &str, rule: String) {
+    let rules = settings.entry("permissions").or_insert_with(|| json!({}));
+    if !rules.is_object() {
+        *rules = json!({});
+    }
+    match &mut rules[how] {
+        Value::Array(list) => list.push(rule.into()),
+        other => *other = json!([rule]),
+    }
 }
 
 fn is_pattern(sign: char) -> bool {
@@ -101,6 +120,29 @@ fn memory_rule(own: Own, permissions: Permissions) -> Option<&'static str> {
         (_, Permissions::Plan | Permissions::Manual | Permissions::Edits) => Some("ask"),
         (_, Permissions::Auto | Permissions::Bypass) => None,
     }
+}
+
+/// What the user's own settings in `file` say, without what safe mode keeps out.
+/// `foreign` names variables that would tie the agent to another CLI.
+pub(crate) fn own_settings(file: &Path, foreign: &[&str]) -> serde_json::Map<String, Value> {
+    let read = std::fs::read(file).ok();
+    let read = read.and_then(|text| serde_json::from_slice(&text).ok());
+    let mut own: serde_json::Map<_, _> = read.unwrap_or_default();
+    for custom in [
+        "agent",
+        "enabledPlugins",
+        "extraKnownMarketplaces",
+        "hooks",
+        "outputStyle",
+        "pluginConfigs",
+        "statusLine",
+    ] {
+        own.remove(custom);
+    }
+    if let Some(Value::Object(env)) = own.get_mut("env") {
+        env.retain(|name, _| !foreign.contains(&name.as_str()));
+    }
+    own
 }
 
 /// One stdout line, parsed. A line of a type this module does not know still
@@ -848,24 +890,30 @@ fn ask(
 
 /// Encodes `command` as the line the host writes to stdin, without the
 /// newline. `interrupt_id` names an interrupt, and is unused for other
-/// commands. Give each interrupt that is still open a different one.
-/// `pictures` are what a prompt shows.
-pub fn encode(command: &Command, pictures: Vec<Image>, interrupt_id: &str) -> String {
+/// commands. Give each interrupt that is still open a different one. The agent
+/// reads `note` ahead of a prompt. `pictures` are what the prompt shows.
+pub fn encode(
+    command: &Command,
+    note: Option<&str>,
+    pictures: Vec<Image>,
+    interrupt_id: &str,
+) -> String {
     let line = match command {
-        Command::Prompt(text) => HostWire::User {
+        Command::Prompt(said) => HostWire::User {
             message: Prompt {
                 role: Role::User,
-                content: match pictures.is_empty() {
-                    true => PromptContent::Text(text.clone()),
+                content: match note.is_none() && pictures.is_empty() {
+                    true => PromptContent::Text(said.clone()),
                     // The model does better with the pictures first.
                     false => {
+                        let text = |text: &str| HostBlock::Text { text: text.into() };
                         let shown = pictures
                             .into_iter()
                             .map(|source| HostBlock::Image { source });
                         // The API refuses a block of text with nothing in it.
-                        let said = (!text.trim().is_empty())
-                            .then(|| HostBlock::Text { text: text.clone() });
-                        PromptContent::Blocks(shown.chain(said).collect())
+                        let said = (!said.trim().is_empty()).then(|| text(said));
+                        let note = note.map(text).into_iter();
+                        PromptContent::Blocks(note.chain(shown).chain(said).collect())
                     }
                 },
             },
@@ -959,9 +1007,11 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
                 PromptContent::Text(text) => said = text,
                 PromptContent::Blocks(blocks) => {
                     for block in blocks {
+                        // What the user said comes last, after a note.
+                        said.clear();
                         match block {
                             HostBlock::Image { source } => pictures.push(source),
-                            HostBlock::Text { text } => said.push_str(&text),
+                            HostBlock::Text { text } => said = text,
                         }
                     }
                 }

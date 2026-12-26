@@ -6,7 +6,9 @@
 //!
 //! Locks are taken in one order: a thread, or else the lists, then the outcomes
 //! of remote changes. The model catalog is read under a thread's lock and written
-//! under none. A thread's lock is never taken under the lists.
+//! under none. A thread's lock is never taken under the lists. The [`Outfit`] is
+//! asked under a thread's lock, so whatever it locks comes last: nobody may take
+//! a thread's lock, or wait for anything, while holding that.
 
 mod far;
 mod link;
@@ -25,12 +27,12 @@ pub use window::{Greeted, greet};
 
 use crate::{
     accounts::Provider,
-    archive::{Archive, Worker},
+    archive::{Archive, Saving, Worker},
     history::{Record, millis},
     models::{Catalog, Model},
     saved_file,
     store::Unopened,
-    thread::{Acted, Action, Done, Effect, Message, Queue, State, Summary, Thread},
+    thread::{Acted, Action, Done, Effect, Message, Outfit, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
@@ -49,7 +51,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -265,6 +267,8 @@ struct Shared {
     /// What carries out a window's asks of this process.
     asks: Mutex<Option<Arc<Asks>>>,
     commands: Mutex<Option<Arc<Commands>>>,
+    /// What the agents get. A window's engine starts none and has none.
+    outfit: OnceLock<Arc<dyn Outfit>>,
     /// The last run of this engine ended without quitting, and no window has
     /// heard of it yet.
     crashed: AtomicBool,
@@ -383,12 +387,19 @@ impl Engine {
             gate: Mutex::default(),
             asks: Mutex::default(),
             commands: Mutex::default(),
+            outfit: OnceLock::new(),
             served: Mutex::default(),
             linked,
             far,
             #[cfg(feature = "test-support")]
             peer: Mutex::default(),
         }))
+    }
+
+    /// Gives every agent its role, its tools and the project memory from now on.
+    /// Call it once, before any thread is taken in.
+    pub fn set_outfit(&self, outfit: Arc<dyn Outfit>) {
+        let _ = self.0.outfit.set(outfit);
     }
 
     /// Whether the threads are copies, which another engine owns.
@@ -551,6 +562,10 @@ impl Engine {
         lock(&self.0.outcomes).remember(&record);
         let id = record.id.clone();
         let space = space_id(&record.project);
+        // Also in a copy of a thread that another client started, since a copy
+        // tells the engine what the window knows.
+        let known = lists.spaces.iter().find(|s| s.root == record.project);
+        let instructions = known.and_then(|space| space.instructions);
         let (wake, woken) = async_channel::bounded(1);
         // The engine that owns a thread is the only writer of its file.
         let archive = self.0.archive.as_ref().map(|archive| match self.0.linked {
@@ -558,6 +573,10 @@ impl Engine {
             None => archive.clone(),
         });
         let mut thread = Thread::new(record, archive, default_model);
+        thread.set_instructions(instructions);
+        if let Some(outfit) = self.0.outfit.get() {
+            thread.set_outfit(outfit.clone());
+        }
         if self.0.far.is_some() {
             thread.make_far(None);
         }
@@ -1413,6 +1432,18 @@ impl ThreadHandle {
 
     fn client<T>(&self, change: impl FnOnce(&mut Inner, &Catalog) -> T) -> T {
         self.act(By::Client, |inner| change(inner, &self.engine.catalog()))
+    }
+
+    /// The agent wrote this version of the project memory itself, so it needs no
+    /// message about it.
+    pub fn knows_memory(&self, version: String) {
+        self.act(By::Engine, |inner| inner.thread.knows_memory(version));
+    }
+
+    /// Saves the thread as it is now, for a caller that goes on only once that is
+    /// on the disk. Nothing without an archive.
+    pub fn store(&self) -> Option<Saving> {
+        self.lock().thread.store()
     }
 
     pub fn take_news(&self) -> News {

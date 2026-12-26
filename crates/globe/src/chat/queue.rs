@@ -344,7 +344,7 @@ impl Chat {
                             .bordered(false)
                             .aria_label("Queued message")
                             .on_paste(move |item, _, cx| {
-                                chat.update(cx, |chat, cx| chat.refuse_picture(item, cx))
+                                chat.update(cx, |chat, cx| chat.refuse_paste(item, cx))
                                     .unwrap_or_default()
                             })
                             .w_full()

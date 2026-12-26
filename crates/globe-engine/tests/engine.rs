@@ -1368,6 +1368,22 @@ fn a_thread_gets_its_deleted_folder_back() {
     assert!(root.join("received").exists());
 }
 
+/// Claude Code reads such a file without a question only beside its own thread.
+#[test]
+fn a_new_thread_from_there_gets_the_long_text_of_the_prompt() {
+    let host = in_git("");
+    let thread = host.thread();
+    let path = thread.save_pasted("a long log").unwrap();
+    submit(&thread, &format!("Why? @\"{}\"", path.display()));
+    replied(&thread, 1);
+    let new = go_back(&host, &thread, 0);
+    let (_, rest) = new.draft.split_once("@\"").unwrap();
+    let named = Path::new(rest.trim_end_matches('"'));
+    assert_ne!(named, path);
+    assert!(named.to_str().unwrap().contains(&new.id));
+    assert_eq!(fs::read_to_string(named).unwrap(), "a long log");
+}
+
 /// The agent adds a line to a file that nobody commits.
 #[test]
 fn a_deleted_folder_comes_back_with_the_newest_files_that_were_kept_or_none() {

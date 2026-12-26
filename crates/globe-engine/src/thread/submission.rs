@@ -101,6 +101,7 @@ impl Submission {
                     Provider::Claude => self.own,
                     Provider::Codex => Own::default(),
                 },
+                pasted: thread.pasted_folder(),
             },
             model: self.model,
         })

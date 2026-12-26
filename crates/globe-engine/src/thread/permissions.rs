@@ -47,6 +47,10 @@ impl Thread {
     }
 
     fn put_permissions(&mut self, permissions: Permissions) {
+        let codex = self.choice().provider == Provider::Codex;
+        if codex && permissions == Permissions::Plan {
+            return;
+        }
         if self.record.permissions != permissions {
             self.record.permissions = permissions;
             // Also when it changes back before the agent has ended.
@@ -57,6 +61,39 @@ impl Thread {
             self.clear_error();
             self.save();
             self.changed();
+        }
+    }
+
+    /// The user agreed to a plan, so an agent on **Plan first** goes on as on
+    /// **Manual**, and so does everything that was written while it planned. An agent
+    /// on another mode can plan by itself. That changes no choice of the user's.
+    pub(super) fn begin_after_plan(&mut self, with_edits: bool) {
+        let go_on = |permissions: &mut Permissions| {
+            if *permissions == Permissions::Plan {
+                *permissions = Permissions::Manual;
+            }
+        };
+        let agent = self.agent.as_mut();
+        let Some(agent) = agent.filter(|a| a.settings.permissions == Permissions::Plan) else {
+            return;
+        };
+        go_on(&mut agent.settings.permissions);
+        go_on(&mut self.record.permissions);
+        // The user allowed edits for the plan on screen, and not for these.
+        if with_edits && self.record.queue.holds(Permissions::Plan) {
+            self.record.queue.paused = true;
+        }
+        self.record.queue.go_on(go_on);
+        self.dirty = true;
+        self.changed();
+    }
+
+    /// Codex has no such thing, and must not look as if it did.
+    pub(super) fn plan_only_with_claude(&mut self) {
+        if self.choice().provider == Provider::Codex && self.record.permissions == Permissions::Plan
+        {
+            self.record.permissions = Permissions::Manual;
+            self.dirty = true;
         }
     }
 

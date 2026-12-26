@@ -76,6 +76,15 @@ impl Submission {
             && (self.own == catalog.own() || self.model.provider == Provider::Codex)
     }
 
+    pub(super) fn permissions(&self) -> Permissions {
+        self.permissions
+    }
+
+    /// Changes the permissions along with those of the thread.
+    pub(super) fn go_on(&mut self, change: impl Fn(&mut Permissions)) {
+        change(&mut self.permissions);
+    }
+
     pub(super) fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {
         self.matches(thread, catalog).then_some(Confirmed {
             message: self.message,

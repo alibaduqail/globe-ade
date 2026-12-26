@@ -10,6 +10,7 @@ use globe_core::{
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
+    accounts::Provider,
     archive::Worker,
     engine::{
         Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
@@ -725,6 +726,7 @@ fn launched(host: &Host) -> Vec<String> {
 
 fn flag(permissions: Permissions) -> String {
     match permissions {
+        Permissions::Plan => "plan",
         Permissions::Manual => "manual",
         Permissions::Auto => "auto",
         Permissions::Bypass => "bypassPermissions",
@@ -816,6 +818,51 @@ fn a_client_cannot_change_the_mode_of_a_thread_that_has_started() {
         client.until(answered(2));
         assert!(launched(&host).iter().all(|launch| *launch == flag(mode)));
     }
+}
+
+#[test]
+fn a_thread_on_codex_cannot_be_set_to_plan_first() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    let choose = || {
+        let plan = Action::ChangePermissionsAtTheComputer(Permissions::Plan);
+        thread.desk(plan).unwrap();
+        thread.record().permissions
+    };
+    thread
+        .desk(Action::SetModel(Model {
+            provider: Provider::Codex,
+            ..Model::default()
+        }))
+        .unwrap();
+    assert_eq!(choose(), Permissions::Manual);
+    thread.desk(Action::SetModel(Model::default())).unwrap();
+    assert_eq!(choose(), Permissions::Plan);
+}
+
+/// A phone has no word for a plan, so it is told Manual. What it sends goes to an
+/// agent that plans.
+#[test]
+fn a_client_can_write_to_a_thread_that_plans_first() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    thread.desk_with(|t| t.record_mut().permissions = Permissions::Plan);
+    let manual = Permissions::Manual;
+    assert_eq!(ask(&host, &thread, manual, manual), Ok(Accepted::Started));
+    client.until(|c| c.status.state == State::Running);
+    let refused = Err(Rejection::SettingsChanged);
+    assert_eq!(ask(&host, &thread, Permissions::Auto, manual), refused);
+    let pending = {
+        let (asked, seen) = (settings(), settings());
+        let engine = &host.engine;
+        engine.send_prompt("second", thread.id(), "And then?", asked, &seen)
+    };
+    assert_eq!(verdict(pending), Ok(Accepted::Queued));
+    host.release("release");
+    client.until(answered(2));
+    assert_eq!(thread.record().permissions, Permissions::Plan);
+    assert_eq!(launched(&host), [flag(Permissions::Plan)]);
 }
 
 #[test]
@@ -940,6 +987,39 @@ fn a_clients_allow_is_for_one_request_even_when_a_grant_is_offered() {
     assert_eq!(thread.desk(allow), Err(Refusal::NotOpen));
     assert_eq!(thread.read(|t| t.request_id()), Some(id));
     assert!(!holds_a_grant(&thread));
+}
+
+/// Agreeing to a plan with leave to edit is for that plan, and not for what was
+/// written to get a plan of its own.
+#[test]
+fn leave_to_edit_for_a_plan_is_not_for_what_waits() {
+    const PLAN: &str = include_str!("../../../fixtures/claude-code/plan.jsonl");
+    for with_edits in [false, true] {
+        let mut script = replay(PLAN, &[]);
+        script.push_str("read -r line || :\n");
+        let host = Host::new(&script);
+        let thread = host.thread();
+        thread.desk_with(|t| t.record_mut().permissions = Permissions::Plan);
+        submit(&thread, "Date the notes. Show me a plan first.");
+        until(&thread, |t| t.request_id().is_some());
+        thread.desk_with(|t| t.enqueue(&Catalog::loading(), "Then this").unwrap());
+        let request = thread.request_id().unwrap();
+        let first = request.clone();
+        let choices = Vec::new();
+        let answer = match with_edits {
+            true => Action::AllowForSessionAtTheComputer { request },
+            false => Action::Answer {
+                request,
+                reply: Reply::Allow { choices },
+            },
+        };
+        thread.desk(answer).unwrap();
+        until(&thread, |t| t.request_id().is_none_or(|next| next != first));
+        thread.read(|t| {
+            assert_eq!(t.record().permissions, Permissions::Manual);
+            assert_eq!(t.queue().paused(), with_edits);
+        });
+    }
 }
 
 /// Its hooks and MCP servers are programs that run beside an idle agent.

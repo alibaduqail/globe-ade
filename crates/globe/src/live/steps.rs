@@ -31,6 +31,7 @@ fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
         Work::Read => glyph::READ,
         Work::Search | Work::Web => glyph::SEARCH,
         Work::Question => glyph::QUESTION,
+        Work::Plan => glyph::PLAN,
         Work::Agent | Work::Other => glyph::TOOL,
     };
     let mark = mark.draw(ui::pt(16.), ui::FAINT);
@@ -43,9 +44,12 @@ pub(super) fn is_step(item: &Item) -> bool {
     !matches!(item.content, ItemContent::Text(_)) && !asks(item)
 }
 
-/// What the agent asked the user is part of the conversation, not a step.
+/// What the agent asked the user, or proposed, is part of the conversation, not a step.
 fn asks(item: &Item) -> bool {
-    matches!(&item.content, ItemContent::ToolCall(call) if Work::of(&call.name) == Work::Question)
+    let ItemContent::ToolCall(call) = &item.content else {
+        return false;
+    };
+    matches!(Work::of(&call.name), Work::Question | Work::Plan)
 }
 
 /// Text ends a run of steps. An agent can also open a block and leave it empty.
@@ -400,6 +404,7 @@ impl Details {
         .when(self.declined, |row| {
             let said = match self.work {
                 Some(Work::Question) => "Skipped",
+                Some(Work::Plan) => "Not yet",
                 _ => "Declined",
             };
             row.child(outcome("live-declined", ui::WARNING, said.into()))

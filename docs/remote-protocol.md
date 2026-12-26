@@ -177,6 +177,8 @@ Start on `manual`. Ask the user to confirm once more before `bypass`. The space'
 | `auto` | Auto | The provider's own reviewer answers |
 | `bypass` | Bypass permissions | Nothing is asked, even outside the project folder |
 
+The computer has one more choice, **Plan first**, which shows as `manual` here. The agent then sends its plan as a request, and to allow it lets the work begin. A prompt with `manual` goes to such a thread and leaves its choice alone.
+
 ### send_prompt
 
 `settings` is what the prompt runs with. `seen` is what the thread showed when the user pressed send. If the thread's settings are no longer equal to `seen`, the host replies `settings_changed` and sends nothing to the agent. `effort` can be left out.

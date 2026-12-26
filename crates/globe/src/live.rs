@@ -446,8 +446,10 @@ impl Section {
             if let ToolInput::Complete(input) = &tool.input {
                 did = summary(input, folders);
             }
-            answered = !tool.answers.is_empty();
-            if answered {
+            let chose = !tool.answers.is_empty();
+            // A plan is what the rest of the thread follows, so it stays open too.
+            answered = chose || (work == Some(Work::Plan) && tool.result.is_some());
+            if chose {
                 did = visible(&tool.answers.join(" · ")).replace('\n', " ");
             }
             declined = tool.declined && version.refused;
@@ -509,8 +511,11 @@ impl Section {
                     let asked = (details.work == Some(Work::Question))
                         .then(|| exchange(input, &tool.answers))
                         .flatten();
-                    // The answers are all that the output of a question holds.
-                    if asked.is_none() || tool.answers.is_empty() {
+                    // The answers are all that the output of a question holds, and a
+                    // plan's repeats the plan to the model.
+                    let told = asked.is_some() && !tool.answers.is_empty()
+                        || details.work == Some(Work::Plan);
+                    if !told {
                         details.output = tool
                             .result
                             .as_ref()

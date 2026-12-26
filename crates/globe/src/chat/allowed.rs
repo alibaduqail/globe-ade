@@ -2,7 +2,7 @@
 //! on screen. The engine keeps it with the running agent. This draws it and
 //! offers to give it.
 
-use super::{Chat, requests::Verdict};
+use super::{Chat, request_card::session_name, requests::Verdict};
 use crate::{
     press::Fixed,
     ui::{self, Button, button},
@@ -54,6 +54,7 @@ impl Chat {
         &self,
         request: &RequestId,
         partly: bool,
+        plan: bool,
         cx: &mut Context<Self>,
     ) -> Button {
         let provider = self.thread.read(Thread::active_provider).name();
@@ -61,7 +62,7 @@ impl Chat {
             "{provider} forgets this when it restarts, as when you settle the thread, \
              change its model, effort or permissions, or quit Globe"
         );
-        button("allow-session", "Allow for session")
+        button("allow-session", session_name(plan))
             .map(|allow| match partly {
                 true => allow.off("Read to the end first. What it covers is written there"),
                 false => allow.tip(hint),

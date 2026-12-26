@@ -50,6 +50,7 @@ impl Thread {
         let new = self.default_model != default;
         if new {
             self.default_model = default;
+            self.plan_only_with_claude();
         }
         new
     }
@@ -71,6 +72,7 @@ impl Thread {
         if model != old {
             self.record.queue.paused = true;
         }
+        self.plan_only_with_claude();
         self.selected();
     }
 

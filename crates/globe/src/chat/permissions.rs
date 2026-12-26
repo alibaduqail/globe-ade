@@ -17,10 +17,23 @@ pub(super) const SMALL: f32 = 30.;
 const MARGIN: Pixels = px(8.);
 const WARNING: u32 = 0xffcc81;
 
-const CHOICES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
+/// The most careful first. Only Claude Code can plan before it begins.
+fn choices(provider: Provider) -> &'static [Permissions] {
+    const ALL: [Permissions; 4] = [
+        Permissions::Plan,
+        Permissions::Manual,
+        Permissions::Auto,
+        Permissions::Bypass,
+    ];
+    match provider {
+        Provider::Claude => &ALL,
+        Provider::Codex => &ALL[1..],
+    }
+}
 
 fn name(permissions: Permissions) -> &'static str {
     match permissions {
+        Permissions::Plan => "Plan first",
         Permissions::Manual => "Manual",
         Permissions::Auto => "Auto",
         Permissions::Bypass => "Bypass permissions",
@@ -29,6 +42,7 @@ fn name(permissions: Permissions) -> &'static str {
 
 fn detail(permissions: Permissions, provider: Provider) -> &'static str {
     match (permissions, provider) {
+        (Permissions::Plan, _) => "Shows you a plan and waits. Asks before commands",
         (Permissions::Manual, Provider::Claude) => "Asks you before edits and most commands",
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",
         (Permissions::Auto, Provider::Claude) => "Claude Code checks risky steps for you",
@@ -39,6 +53,7 @@ fn detail(permissions: Permissions, provider: Provider) -> &'static str {
 
 fn mark(permissions: Permissions) -> Svg {
     let (icon, color) = match permissions {
+        Permissions::Plan => (glyph::PLAN, 0xbdb8cb),
         Permissions::Manual => (glyph::ASKS, 0xbdb8cb),
         Permissions::Auto => (glyph::REVIEWS, 0xbdb8cb),
         Permissions::Bypass => (glyph::NEVER_ASKS, WARNING),
@@ -98,7 +113,7 @@ impl Chat {
         let current = self.thread.read(|thread| thread.record().permissions);
         let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
-        let items = CHOICES.into_iter().map(|choice| {
+        let items = choices(provider).iter().map(|&choice| {
             let chat = chat.clone();
             let chosen = choice == current;
             // The menu's own check mark is an icon file, and Globe doesn't load those.

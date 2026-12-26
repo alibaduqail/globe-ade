@@ -61,6 +61,9 @@ pub enum Update {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permissions {
+    /// The agent writes a plan and changes nothing until the user agrees to it.
+    /// Then it goes on as on `Manual`. Only Claude Code has this.
+    Plan,
     /// The user answers each request.
     #[default]
     Manual,
@@ -399,12 +402,13 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     }
     // Always passed, because the user's own settings can name another mode.
     let mode = match settings.permissions {
+        Permissions::Plan => "plan",
         Permissions::Manual => "manual",
         Permissions::Auto => "auto",
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
-    process.args(claude::args(settings.own));
+    process.args(claude::args(settings.own, settings.permissions));
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",

@@ -5,7 +5,10 @@ use crate::{
     history::{Delivered, Delivery},
     models::Catalog,
 };
-use globe_core::session::{Command, Decision, Picture, Status};
+use globe_core::{
+    runtime::Permissions,
+    session::{Command, Decision, Picture, Status},
+};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
 
@@ -68,6 +71,19 @@ impl Queue {
                 .prompt
                 .id
                 .take_if(|(id, _)| deliveries.iter().any(|d| d.id == *id));
+        }
+    }
+
+    /// Whether a message was written under these permissions.
+    pub(super) fn holds(&self, permissions: Permissions) -> bool {
+        let mut messages = self.messages.iter();
+        messages.any(|message| message.prompt.permissions() == permissions)
+    }
+
+    /// Changes the permissions that every message was written under.
+    pub(super) fn go_on(&mut self, change: impl Fn(&mut Permissions)) {
+        for message in &mut self.messages {
+            message.prompt.go_on(&change);
         }
     }
 

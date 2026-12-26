@@ -915,7 +915,7 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
         }
     }
     click(w, "choose-permissions");
-    w.simulate_keystrokes("down down enter");
+    w.simulate_keystrokes("down down down enter");
     assert_eq!(permissions(&chat, w), Permissions::Auto);
     w.simulate_input("typed");
     chat.read_with(w, |c, cx| {
@@ -959,7 +959,7 @@ fn bypass_asks_once_in_each_thread_before_it_turns_on(cx: &mut TestAppContext) {
     assert!(!marked(w));
 
     click(w, "choose-permissions");
-    w.simulate_keystrokes("down down down enter");
+    w.simulate_keystrokes("down down down down enter");
     w.run_until_parked();
     w.simulate_keystrokes("down enter");
     w.run_until_parked();

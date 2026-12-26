@@ -848,3 +848,78 @@ fn changes_opens_at_what_is_new_since_the_last_look(cx: &mut TestAppContext) {
     fs::write(checkout.root.join("file"), "newer\n").expect("edit");
     assert_eq!(again(cx), "Not staged file");
 }
+
+/// Whoever sent work back reads the answer first, and not all of the work again.
+#[gpui::test]
+fn what_came_after_the_last_message_can_be_read_alone(cx: &mut TestAppContext) {
+    let (dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    let write = |name: &str, lines: &[&str]| {
+        fs::write(checkout.root.join(name), lines.join("\n") + "\n").expect("edit");
+    };
+    let far: Vec<_> = (0..20).map(|line| line.to_string()).collect();
+    let far: Vec<_> = far.iter().map(String::as_str).collect();
+    write("file", &[&["first"][..], &far].concat());
+    write("other", &["else"]);
+    let stores = dir.path().join("kept");
+    let then = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
+    write("file", &[&["first"][..], &far, &["second"]].concat());
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-since").is_none(), "nobody knows then");
+    let page = page(cx);
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.earlier = Some((then, stores.clone()));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    // The line that is gone is the first one.
+    comment(cx, "git-line-1", "git-comment-on-1", "A better name");
+    press(cx, "enter");
+
+    click(cx, "git-since");
+    let files = |cx: &VisualTestContext| {
+        page.read_with(cx, |page, _| {
+            let snapshot = page.snapshot.as_ref().unwrap();
+            let files = snapshot.changes.files.iter();
+            files.map(|f| f.lines.unwrap().added).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(files(cx), [1]);
+    // A row for what was left out, three lines, and the new one. Nothing here can be staged
+    // or committed.
+    assert!(cx.debug_bounds("git-line-4").is_some());
+    assert!(cx.debug_bounds("git-line-5").is_none());
+    for button in ["git-stage", "git-discard", "git-commit", "git-merge"] {
+        assert!(cx.debug_bounds(button).is_none(), "{button}");
+    }
+    press(cx, "s");
+    assert!(git(&checkout.root, &["diff", "--cached"]).is_empty());
+    comment(cx, "git-line-4", "git-comment-on-4", "Why this?");
+    press(cx, "enter");
+
+    // Both comments are at their lines in the whole change, and neither line is said to be
+    // another one now.
+    click(cx, "git-everything");
+    assert_eq!(files(cx), [22, 1]);
+    assert!(cx.debug_bounds("git-comment-1").is_some());
+    assert!(cx.debug_bounds("git-comment-2").is_some());
+    page.read_with(cx, |page, cx| {
+        let said = page.comments.said(cx).join("\n");
+        assert!(!said.contains("has changed"), "{said}");
+        assert!(
+            said.contains("file:1") && said.contains("file:22"),
+            "{said}"
+        );
+    });
+    assert_eq!(fs::read_dir(&stores).expect("stores").count(), 1);
+
+    // Without an answer since then, that is what it says.
+    let then = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
+    cx.update(|_, cx| page.update(cx, |page, _| page.earlier = Some((then, stores.clone()))));
+    click(cx, "git-since");
+    assert!(cx.debug_bounds("git-empty").is_some());
+    click(cx, "git-everything");
+    assert!(cx.debug_bounds("git-stage").is_some());
+}

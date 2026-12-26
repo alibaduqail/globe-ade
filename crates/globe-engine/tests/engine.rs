@@ -7,7 +7,7 @@ mod common;
 use common::{RESULT, limited, offering, replay};
 use globe_core::{
     git::{
-        Stop,
+        self, Stop,
         github::{Checks, PullRequest, Stage},
     },
     runtime::{ACCOUNTS, Own, Permissions, Update},
@@ -1401,9 +1401,21 @@ fn a_deleted_folder_comes_back_with_the_newest_files_that_were_kept_or_none() {
         root
     };
     for (i, prompt) in ["First", "Second"].into_iter().enumerate() {
+        // After the first message, everything is new since then.
+        assert!(thread.read(|t| t.before_last_message().is_none()));
         submit(&thread, prompt);
         replied(&thread, i + 1);
     }
+    let (kept, stores) = thread.read(Thread::before_last_message).unwrap();
+    let copy = thread.read(Thread::target).unwrap();
+    let since = git::since(&copy, &kept, &stores, &Stop::default()).unwrap();
+    let notes = since.iter().find(|file| file.path == Path::new("notes"));
+    let notes = notes.unwrap().lines.unwrap();
+    assert_eq!(
+        (notes.added, notes.removed),
+        (1, 0),
+        "the first line is older"
+    );
     // Also what the last reply did.
     until(&thread, Thread::kept_last_reply);
     let root = again(&thread);

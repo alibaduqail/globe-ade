@@ -123,7 +123,34 @@ impl Review {
         let snapshot = self.snapshot.as_ref();
         self.adds
             && copy(&self.place).is_some()
-            && snapshot.is_some_and(|s| s.changes.unmerged().next().is_some())
+            && (self.recent || snapshot.is_some_and(|s| s.changes.unmerged().next().is_some()))
+    }
+
+    /// All of the work, or the answer to what was said last.
+    fn views(&self, cx: &Context<Self>) -> Option<Div> {
+        self.earlier.as_ref()?;
+        let view = |id: &'static str, title: &'static str, recent: bool| {
+            self.act(
+                button(id, title)
+                    .small()
+                    .quiet()
+                    .selected(self.recent == recent),
+                self.waiting(),
+                cx,
+                move |this, window, cx| this.look_at(recent, window, cx),
+            )
+        };
+        let note = "To stage, commit or merge, go back to Everything.";
+        let row = bar()
+            .h(ui::pt(38.))
+            .gap(px(4.))
+            .border_b_1()
+            .child(view("git-everything", "Everything", false))
+            .child(view("git-since", "Since your last message", true));
+        Some(match self.recent {
+            true => row.child(label(note).pl(px(6.)).text_color(ui::MUTED)),
+            false => row,
+        })
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
@@ -235,6 +262,7 @@ impl Review {
                 ("git-staged", Some(unstage))
             }
             Part::Committed => ("git-committed", None),
+            Part::Since => ("git-recent", None),
         };
         // One file has its own button.
         let button = button.filter(|_| all > 1 && !none);
@@ -438,6 +466,7 @@ impl Review {
                 header.child(self.command(unstage, reading, job, cx))
             }
             Area::Committed => header.child(div().text_color(ui::MUTED).child("Committed")),
+            Area::Since => header,
         }
     }
 
@@ -450,6 +479,7 @@ impl Review {
                 .justify_center()
                 .text_color(ui::MUTED)
                 .child(match copy(&self.place) {
+                    Some(_) if self.recent => "Nothing has changed since your last message.",
                     Some(_) => "Nothing has changed in this thread’s folder.",
                     None => "Everything in your project is committed.",
                 });
@@ -829,6 +859,7 @@ impl Render for Review {
             .flex_col()
             .text_size(ui::pt(13.))
             .child(self.header(cx))
+            .children(self.views(cx).map(ui::reading))
             // Without a list something else has to hear the keys.
             .when(empty, |card| card.child(div().track_focus(&self.focus)));
         if let Some(snapshot) = &self.snapshot {
@@ -862,7 +893,7 @@ impl Render for Review {
             let line = div().flex_shrink_0().border_t_1().border_color(ui::BORDER);
             card = card.child(ui::reading(line.py(px(8.)).child(bar)));
         }
-        if let Some(snapshot) = &self.snapshot {
+        if let Some(snapshot) = self.snapshot.as_ref().filter(|_| !self.recent) {
             card = card.child(ui::reading(self.footer(snapshot, cx)));
         }
         card

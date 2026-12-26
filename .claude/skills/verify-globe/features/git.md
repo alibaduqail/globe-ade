@@ -23,6 +23,7 @@ Keys: ↑ ↓ or J K choose a file, S stages or unstages, Space scrolls, C goes 
 
 - Stage and unstage files, one at a time or all. Edit a file after its diff was shown, then press S: it is refused. A filter appears above 12 files, and **Stage these** takes only the ones shown.
 - Enter a message and select **Commit** with the number of staged files beside it, such as **Commit 3 files**.
+- Send a second message that edits a file which the first one had changed too, then open **Changes**. `git-since` shows only the second edit, with no button that stages, throws away or commits, and `git-everything` goes back. A comment stays at its line in both. With one message there are no such buttons.
 - Point at a line and choose **Comment** (`git-comment-on-0` for the first line). Enter and Escape close the field (`git-comment-field`) and keep the words, on a card below the line (`git-comment-1` for the first comment) with **Edit** and **Remove**. `git-comments` counts them. **Add all … to the message** (`git-comments-add`), or ⌘Enter in a field, puts the path, the number, the line and the words of each into the draft. Have the agent change such a line: the card moves above the text.
 - A conflict comes first and can't be staged while it has markers.
 - **Discard…** restores a tracked edit or deletion from the index after confirmation. Check that a newer edit invalidates the confirmation. A new file has **Delete…** instead.

@@ -2,6 +2,7 @@ use super::{
     Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
     command::{error, git, lines, run, run_hooked, succeeded, tail, text},
     hooks::{self, Hooks, Started},
+    since::Since,
     validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
@@ -162,7 +163,7 @@ fn sort(files: &mut [Change]) {
         Area::Working if file.kind == 'U' => 0,
         Area::Working => 1,
         Area::Staged => 2,
-        Area::Committed => 3,
+        Area::Committed | Area::Since => 3,
     };
     files.sort_by(|a, b| (part(a), &a.path).cmp(&(part(b), &b.path)));
 }
@@ -392,15 +393,26 @@ fn only_caught_up(root: &Path) -> bool {
 }
 
 fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, String> {
+    let output = git(root, &list_between(from, to))?;
+    let commits = Arc::new((from.to_owned(), to.to_owned()));
+    listed(&output, Area::Committed, &Seen::Commits(commits))
+}
+
+/// The files that differ between two moments of a copy.
+pub(super) fn between(root: &Path, since: &Arc<Since>) -> Result<Vec<Change>, String> {
+    let output = since.git(root, &list_between(&since.then, &since.now))?;
+    listed(&output, Area::Since, &Seen::Since(since.clone()))
+}
+
+fn list_between<'a>(from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
     let range = ["--raw", "--numstat", "-z", "--find-renames"];
     let ends = ["--end-of-options", from, to, "--"];
-    let output = git(
-        root,
-        &with_paths(&[&["diff"], &DIFF[..], &range, &ends].concat(), &[]),
-    )?;
-    let commits = Arc::new((from.to_owned(), to.to_owned()));
+    with_paths(&[&["diff"], &DIFF[..], &range, &ends].concat(), &[])
+}
+
+fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String> {
     let mut files = Vec::new();
-    let mut rest = &output[..];
+    let mut rest = output;
     let field = |rest: &mut &[u8]| {
         let end = rest.iter().position(|&b| b == 0)?;
         let field = &rest[..end];
@@ -423,10 +435,10 @@ fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, Str
         files.push(Change {
             path,
             from,
-            area: Area::Committed,
+            area,
             kind,
             lines: None,
-            seen: Seen::Commits(commits.clone()),
+            seen: seen.clone(),
         });
     }
     let counts = numstat(rest);
@@ -846,8 +858,8 @@ fn unchanged(files: &[Change], now: &[Change], what: &str) -> Result<(), String>
 /// Shows a change as it is now. Stage or discard the one that comes back.
 pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, String> {
     let root = &place.into().place()?.root;
-    let mut change = if change.area == Area::Committed {
-        // Two commits never change.
+    let mut change = if matches!(change.area, Area::Committed | Area::Since) {
+        // Two commits never change, and neither do two moments.
         change.clone()
     } else {
         current(root, std::slice::from_ref(change), change.area)?.remove(0)
@@ -892,6 +904,7 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
     match &change.seen {
         Seen::Index(..) => args.push("--cached"),
         Seen::Commits(commits) => args.extend(["--end-of-options", &commits.0, &commits.1]),
+        Seen::Since(since) => args.extend(["--end-of-options", &since.then, &since.now]),
         // A plain diff against this side, with the markers as added lines.
         _ if change.kind == 'U' => args.push("--ours"),
         _ => {}
@@ -905,13 +918,17 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
     } else {
         args.extend(change.paths().map(Path::as_os_str));
     }
-    let output = run(root, &args)?;
-    if !(output.status.success() || untracked && output.status.code() == Some(1)) {
-        return Err(error(&output));
-    }
+    let bytes = if let Seen::Since(since) = &change.seen {
+        since.git(root, &args)?
+    } else {
+        let output = run(root, &args)?;
+        if !(output.status.success() || untracked && output.status.code() == Some(1)) {
+            return Err(error(&output));
+        }
+        output.stdout
+    };
     // --numstat -z marks binary files with two dashes. A double NUL
     // separates that machine-readable prefix from the unified patch.
-    let bytes = output.stdout;
     let separator = bytes
         .windows(2)
         .position(|pair| pair == b"\0\0")

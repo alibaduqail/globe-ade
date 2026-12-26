@@ -28,7 +28,7 @@ mod tests;
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
 const MOST_FILES: usize = 5_000;
 /// All steps together. A prompt waits for them.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// Why nothing was kept in that time. The next prompt would wait as long.
 pub const TOO_SLOW: &str = "It took too long.";
 const NESTED: &str = "Another Git repository is in the copy.";
@@ -178,6 +178,12 @@ fn store_with(
 }
 
 impl Kept {
+    /// Every file as it was, by a name that Git knows.
+    pub(super) fn tree(&self) -> String {
+        let committed = || format!("{}^{{tree}}", self.head);
+        self.files.clone().unwrap_or_else(committed)
+    }
+
     /// The files that weren't committed then, with the store that has them. Nothing if
     /// everything was committed.
     pub(super) fn open(

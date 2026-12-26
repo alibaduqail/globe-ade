@@ -289,6 +289,7 @@ export type Op =
   | { op: 'send_prompt'; thread: string; text: string; settings: Settings; seen: Settings }
   | { op: 'answer'; thread: string; request: string; answer: Answer }
   | { op: 'stop'; thread: string; turn: string }
+  | { op: 'set_pinned'; thread: string; pinned: boolean }
   | { op: 'mark_read'; thread: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };

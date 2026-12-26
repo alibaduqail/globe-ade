@@ -68,3 +68,48 @@ export function replyText(turn: Turn): string {
     .flatMap((item) => (item.kind === 'text' ? [item.text] : []))
     .join('\n\n');
 }
+
+/** Search once per row so a repeated word in one tool log is one stop. */
+export function matchingRows(rows: Row[], query: string): number[] {
+  const wanted = query.trim().toLowerCase();
+  if (!wanted) return [];
+  const matches: number[] = [];
+  rows.forEach((row, index) => {
+    if (searchFields(row).some((text) => text.toLowerCase().includes(wanted))) matches.push(index);
+  });
+  return matches;
+}
+
+function searchFields(row: Row): string[] {
+  switch (row.type) {
+    case 'prompt':
+      return [row.text];
+    case 'block':
+      return [row.raw];
+    case 'end':
+      return row.errors ? [row.errors] : [];
+    case 'fold': {
+      const item = row.item;
+      if (item.kind !== 'tool') return [item.text];
+      const fields = [item.name, item.input];
+      if (item.state === 'done' || item.state === 'failed') fields.push(item.output);
+      return fields;
+    }
+  }
+}
+
+/** The match can be far down a tall row, or off the side of a tool's output. */
+export function matchExcerpt(row: Row, query: string): string {
+  const wanted = query.trim().toLowerCase();
+  for (const text of searchFields(row)) {
+    const start = text.toLowerCase().indexOf(wanted);
+    if (start < 0) continue;
+    const end = start + wanted.length;
+    return [
+      start > 32 ? '…' : '',
+      text.slice(Math.max(0, start - 32), end + 48).replace(/\s+/g, ' '),
+      end + 48 < text.length ? '…' : '',
+    ].join('');
+  }
+  return '';
+}

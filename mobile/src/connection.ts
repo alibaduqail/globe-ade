@@ -56,7 +56,7 @@ export type Refusal = { code: string; message: string; update?: 'app' | 'compute
 export type ConnectionState =
   | { phase: 'stopped' }
   | { phase: 'connecting' }
-  | { phase: 'connected' }
+  | { phase: 'connected'; features: string[] }
   | { phase: 'waiting'; retryAt: number }
   | { phase: 'offline' }
   | { phase: 'refused'; refusal: Refusal };
@@ -102,7 +102,7 @@ export function versionRefusal(update: 'app' | 'computer'): Refusal {
   return { code: 'version_mismatch', update, message };
 }
 
-type Handshake = { step: 'hello' } | { step: 'auth'; id: string } | { step: 'done' };
+type Handshake = { step: 'hello' } | { step: 'auth'; id: string; features: string[] } | { step: 'done' };
 type Timer = 'open' | 'retry' | 'ping' | 'silence' | 'probe';
 
 export function createConnection(deps: ConnectionDeps, events: ConnectionEvents) {
@@ -291,7 +291,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       return;
     }
     const id = deps.newId();
-    handshake = { step: 'auth', id };
+    handshake = { step: 'auth', id, features: hello.features };
     const op: Op =
       to.auth.kind === 'pair'
         ? { op: 'pair', protocol: version, code: to.auth.code, name: to.auth.name }
@@ -303,7 +303,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     }
   }
 
-  function onSignedIn(result: Result, to: Target) {
+  function onSignedIn(result: Result, to: Target, features: string[]) {
     if (to.auth.kind === 'pair') {
       if (result.kind !== 'paired') return lose();
       to.auth = { kind: 'device', device: result.device, key: result.key };
@@ -315,7 +315,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     handshake = { step: 'done' };
     cancel('open');
     connectedAt = clock.now();
-    setState({ phase: 'connected' });
+    setState({ phase: 'connected', features });
     if (foreground) keepAlive();
     events.connected();
   }
@@ -349,7 +349,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     } else if (handshake.step === 'auth') {
       if (message.type !== 'reply' || message.id !== handshake.id) return;
       if (message.error) onError(message.error);
-      else onSignedIn(message.result, target);
+      else onSignedIn(message.result, target, handshake.features);
     } else if (message.type === 'reply') {
       if (message.error?.code === 'device_removed') return refuse(message.error);
       const done = pending.get(message.id);

@@ -55,9 +55,9 @@ import {
 } from '../present.ts';
 import type { ActReply } from '../acts.ts';
 import type { Answer, Item, Settings, Turn } from '../protocol.ts';
-import { createRows, replyText, type Row } from '../rows.ts';
+import { createRows, matchingRows, matchExcerpt, replyText, type Row } from '../rows.ts';
 import { stateLabel } from '../threads.ts';
-import { Button, ConnectionStrip, IconButton, Notice } from '../ui/common.tsx';
+import { Button, ConnectionStrip, FindField, IconButton, Notice, useSearchBack } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
 import { headerActions } from '../ui/header.tsx';
 import { Icon, type IconName } from '../ui/Icon.tsx';
@@ -138,6 +138,42 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       return next;
     });
   }, []);
+
+  // ----- find in thread -----
+
+  const [find, setFind] = useState<string | null>(null);
+  const [selected, select] = useState<string | null>(null);
+  const search = useCallback((value: string | null) => {
+    setFind(value);
+    select(null);
+  }, []);
+  const closeSearch = useCallback(() => search(null), [search]);
+  useSearchBack(find !== null, closeSearch);
+  const matches = useMemo(() => matchingRows(rows, find ?? ''), [rows, find]);
+  // Keep the same row selected when older turns arrive above it.
+  const position = Math.max(0, matches.findIndex((i) => rows[i]?.key === selected));
+  const index = matches[position];
+  const match = index === undefined ? undefined : rows[index];
+
+  const key = match?.key;
+  const folded = match?.type === 'fold';
+  const listState = useMemo(() => ({ opened, key }), [opened, key]);
+  useEffect(() => {
+    if (index === undefined || !key) return;
+    if (selected !== key) {
+      select(key);
+      return;
+    }
+    if (folded) setOpened((old) => (old.has(key) ? old : new Set(old).add(key)));
+    following.current = false;
+    void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0 });
+  }, [index, key, folded, selected]);
+
+  function step(delta: number) {
+    if (matches.length < 2) return;
+    const next = matches[(position + delta + matches.length) % matches.length];
+    if (next !== undefined) select(rows[next]!.key);
+  }
 
   /** Reads the text at the press, so that a row holds no more than it draws. */
   const copy = useCallback(
@@ -320,6 +356,28 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const asks =
     status && (permissions.map((note) => note.text).join(', ') || PERMISSIONS.manual.label);
 
+  const [pinning, setPinning] = useState(false);
+  const canPin =
+    state.connection.phase === 'connected' &&
+    state.connection.features.includes('set_pinned') &&
+    state.listLive &&
+    thread &&
+    !thread.settled &&
+    !archived;
+  const pinned = thread?.pinned ?? false;
+  const changePin = useCallback(async () => {
+    setPinning(true);
+    const reply = await client.setPinned(id, !pinned);
+    setPinning(false);
+    if (reply.kind === 'error') {
+      setNotice({ text: visible(reply.error.message) });
+    } else if (reply.kind === 'not_sent') {
+      setNotice({ text: 'Reconnect to change the pin.' });
+    } else if (reply.kind === 'lost') {
+      setNotice({ text: 'Check the pin in Threads when you reconnect.' });
+    }
+  }, [id, pinned]);
+
   useLayoutEffect(() => {
     const heading = (
       <Heading title={title} space={spaceName} word={coming ?? word} color={color} />
@@ -333,9 +391,21 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       ],
       ...headerActions([
         {
-          label: 'About this thread',
+          label: 'Thread options',
           icon: ['ellipsis', 'ellipsis-horizontal'],
           menu: [
+            {
+              label: 'Find in thread',
+              onPress: () => search(''),
+            },
+            ...(canPin
+              ? [
+                  {
+                    label: pinned ? 'Unpin thread' : 'Pin thread',
+                    onPress: pinning ? undefined : changePin,
+                  },
+                ]
+              : []),
             ...(branch
               ? [
                   {
@@ -357,10 +427,50 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         },
       ]),
     });
-  }, [navigation, title, spaceName, branch, word, color, asks, coming, space?.id]);
+  }, [
+    navigation, title, spaceName, branch, word, color, asks, coming, space?.id,
+    canPin, pinned, pinning, changePin, search,
+  ]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
+      {find !== null ? (
+        <View style={styles.search}>
+          <FindField label="Find in thread" text={find} write={search} close={closeSearch} />
+          <View style={styles.results}>
+            <Text accessibilityLiveRegion="polite" style={[type.small, styles.resultCount]}>
+              {match ? `${position + 1} of ${matches.length}` : find.trim() ? (
+                view?.earlier ? 'No matches in loaded messages' : 'No matches'
+              ) : 'Search messages'}
+            </Text>
+            {view?.earlier ? (
+              <Button
+                label={loading ? 'Loading…' : 'Load earlier'}
+                tone="quiet"
+                disabled={loading || !connected}
+                onPress={loadEarlier}
+              />
+            ) : null}
+            <IconButton
+              label="Previous match"
+              icon="chevron-up"
+              disabled={matches.length < 2}
+              onPress={() => step(-1)}
+            />
+            <IconButton
+              label="Next match"
+              icon="chevron-down"
+              disabled={matches.length < 2}
+              onPress={() => step(1)}
+            />
+          </View>
+          {match ? (
+            <Text selectable numberOfLines={2} style={[type.small, { color: colors.link }]}>
+              {visible(matchExcerpt(match, find))}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
       <View style={styles.notices}>
         <ConnectionStrip
           state={state}
@@ -378,18 +488,19 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       </View>
 
       {/* An open request and the keyboard leave no room worth keeping for the list. */}
-      <View style={[styles.list, keyboard && request && styles.squeezed]}>
+      <View style={[styles.list, keyboard && request && find === null && styles.squeezed]}>
         {rows.length ? (
           <FlashList
             ref={list}
             data={rows}
             keyExtractor={(row) => row.key}
             getItemType={(row) => row.type}
-            extraData={opened}
+            extraData={listState}
             renderItem={({ item }) => (
               <RowView
                 row={item}
                 open={opened.has(item.key)}
+                matched={item.key === match?.key}
                 waiting={item.type === 'end' && status?.state === 'waiting'}
                 toggle={toggle}
                 copy={copy}
@@ -408,15 +519,16 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             onScrollEndDrag={released}
             onContentSizeChange={(_, content) => resized({ content })}
             onLayout={({ nativeEvent }) => resized({ height: nativeEvent.layout.height })}
-            onStartReached={loadEarlier}
+            onStartReached={find === null ? loadEarlier : undefined}
             onStartReachedThreshold={0.5}
             // A tap on the status bar animates to the top. If earlier turns
             // arrive on the way, FlashList loses its place and draws nothing.
             scrollsToTop={!view?.earlier}
+            keyboardShouldPersistTaps="handled"
             keyboardDismissMode="interactive"
             contentContainerStyle={styles.listContent}
             ListHeaderComponent={
-              view?.earlier ? (
+              view?.earlier && find === null ? (
                 loading ? (
                   <ActivityIndicator color={colors.muted} style={styles.earlier} />
                 ) : (
@@ -455,7 +567,13 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         )}
       </View>
 
-      <View style={[styles.bottom, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
+      <View
+        style={[
+          styles.bottom,
+          find !== null && styles.hidden,
+          { paddingBottom: keyboard ? 8 : insets.bottom + 4 },
+        ]}
+      >
         {lost ? <Notice text={lostNotice(lost)} tone="warning" /> : null}
         {notice ? (
           <Notice text={notice.text} tone={notice.good ? 'plain' : 'warning'}>
@@ -618,12 +736,14 @@ const ENDS = {
 const RowView = memo(function RowView({
   row,
   open,
+  matched,
   waiting,
   toggle,
   copy,
 }: {
   row: Row;
   open: boolean;
+  matched: boolean;
   /** The running turn has stopped to ask. */
   waiting: boolean;
   toggle: (key: string) => void;
@@ -640,7 +760,7 @@ const RowView = memo(function RowView({
           accessibilityActions={[{ name: 'copy', label: 'Copy' }]}
           onAccessibilityAction={() => copy(row.turn, 'prompt')}
           onLongPress={() => copy(row.turn, 'prompt')}
-          style={styles.prompt}
+          style={[styles.prompt, matched && styles.match]}
         >
           {row.text ? <Text style={type.body}>{row.text}</Text> : null}
           {row.pictures ? <Text style={type.small}>{picturesNote(row.pictures)}</Text> : null}
@@ -648,12 +768,16 @@ const RowView = memo(function RowView({
       );
     case 'block':
       return (
-        <View style={styles.row}>
+        <View style={[styles.row, matched && styles.match]}>
           <MarkdownBlock raw={row.raw} />
         </View>
       );
     case 'fold':
-      return <Fold item={row.item} open={open} toggle={() => toggle(row.key)} />;
+      return (
+        <View style={matched && styles.match}>
+          <Fold item={row.item} open={open} toggle={() => toggle(row.key)} />
+        </View>
+      );
     case 'end': {
       const [label, color] =
         waiting && row.state === 'running'
@@ -661,7 +785,7 @@ const RowView = memo(function RowView({
           : ENDS[row.state];
       const busy = row.state === 'running' || row.state === 'stopping';
       return (
-        <View style={styles.row}>
+        <View style={[styles.row, matched && styles.match]}>
           <View style={[styles.end, row.state === 'completed' && styles.iconOnly]}>
             {busy ? <ActivityIndicator size="small" color={color} style={styles.busy} /> : null}
             {/* A reply that ended well needs no word. */}
@@ -776,6 +900,11 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   title: { fontSize: 17, lineHeight: 21, fontWeight: '700', color: colors.text },
   subtitle: { fontSize: 12, lineHeight: 16, color: colors.muted },
+  hidden: { display: 'none' },
+  search: { paddingHorizontal: 12, paddingBottom: 4 },
+  results: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44 },
+  resultCount: { flex: 1 },
+  match: { backgroundColor: colors.chosen, borderLeftWidth: 3, borderLeftColor: colors.link },
   notices: { gap: 8, paddingHorizontal: 12 },
   list: { flex: 1, flexShrink: 1, minHeight: 60 },
   squeezed: { minHeight: 0 },

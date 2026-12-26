@@ -213,6 +213,11 @@ function handle(socket: WebSocket, message: Message) {
       paired = false;
       reply({ kind: 'done' });
       return socket.close();
+    case 'set_pinned':
+      if (!state) return fail('not_found', 'That thread is gone.');
+      if (typeof message.pinned !== 'boolean') return fail('invalid_message', 'Expected a boolean.');
+      reply({ kind: 'done' });
+      return update(state, { pinned: message.pinned });
     case 'watch_threads':
       client.watches.push({ id: message.id, thread: null });
       reply({ kind: 'done' });
@@ -322,7 +327,7 @@ new WebSocketServer({ server, path: '/ws' }).on('connection', (socket) => {
     protocol: version,
     host: { id: 'host-practice', name: 'Practice computer' },
     globe: '0.1.0',
-    features: [],
+    features: ['set_pinned'],
   });
 });
 

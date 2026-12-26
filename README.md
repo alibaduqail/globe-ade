@@ -117,9 +117,9 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 - With your own Claude Code setup on, your `CLAUDE.md`, the names and descriptions of your skills, and what Claude Code remembers of the project go to Anthropic with your messages.
 - Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command.
 - Claude Code and Codex ask their own services how much of your plan is used, when Globe starts and when you open the list of models or **Settings → Usage**.
-- A phone gets your threads only after you [pair it](#use-globe-from-your-phone).
+- A phone or another computer gets your threads only after you [pair it](#use-globe-from-your-phone) or approve it in Globe Connect.
 
-Globe has no server and collects nothing. It keeps your chats on your computer, readable only by your account but not encrypted.
+Globe collects nothing. Its only server is that of Globe Connect, which you use only if you sign in to it. That server can't read your chats, but knows your account's name and your devices by name. Globe keeps your chats on your computer, readable only by your account but not encrypted.
 
 ## Make a space your own
 

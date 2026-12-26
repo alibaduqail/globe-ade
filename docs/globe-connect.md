@@ -257,7 +257,7 @@ Past the day's limit no stream opens. Messages close their connection except whe
 
 ### What it keeps
 
-The device list: names, public keys and times. A count of what the day has used, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The two counts go at midnight UTC.
+The device list: names, public keys and times. A count of what the day has used, and the times of the last hour's requests to join, each with a mark of the sign-in it came from. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The two counts go at midnight UTC.
 
 ## The channel
 

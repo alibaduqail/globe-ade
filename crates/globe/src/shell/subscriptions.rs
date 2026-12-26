@@ -514,7 +514,7 @@ impl Render for Subscriptions {
         .then(|| Self::own_setup(cx));
         let privacy = note(
             "What leaves this computer",
-            "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe has no server and collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone you connect gets a copy of your chats.",
+            "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone or computer you connect gets a copy of your chats. Globe Connect, if you sign in to it, passes them on sealed. Its server can’t read them, but knows your devices by name.",
         )
         .debug_selector(|| "what-leaves".into());
         let sources = [

@@ -623,7 +623,16 @@ fn a_turn_says_what_it_used_and_a_plan_says_what_is_left() {
         "limitId":"codex","primary":{"usedPercent":9,"windowDurationMins":10080,"resetsAt":5}
     }}});
     let done = json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}});
-    let lines = [&used("other", "x"), &used("thread", "t"), &limits, &done];
+    // A subagent has a thread of its own, and works on the same prompt.
+    let helper =
+        json!({"method":"thread/started","params":{"thread":{"id":"helper","model":"small"}}});
+    let lines = [
+        &helper,
+        &used("helper", "x"),
+        &used("thread", "t"),
+        &limits,
+        &done,
+    ];
     let body: String = lines.map(|line| format!("echo '{line}'\n")).concat();
 
     let dir = tempdir().expect("project");
@@ -650,6 +659,6 @@ fn a_turn_says_what_it_used_and_a_plan_says_what_is_left() {
         }
     }
     // Before the end of the turn, so that quitting right after it loses nothing.
-    assert_eq!(told, ["test 90 10", "finished"]);
+    assert_eq!(told, ["small 90 10", "test 90 10", "finished"]);
     assert_eq!(session.context().and_then(|c| c.percent()), Some(25));
 }

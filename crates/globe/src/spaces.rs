@@ -110,6 +110,9 @@ pub struct Settings {
     /// Whether to tell the user about threads while they are in another app.
     #[serde(default = "yes")]
     pub notify: bool,
+    /// Whether to keep the computer awake while agents work.
+    #[serde(default = "yes")]
+    pub stay_awake: bool,
     #[serde(default)]
     pub text_size: TextSize,
     #[serde(default)]
@@ -138,6 +141,7 @@ impl Default for Settings {
             window: None,
             removed: Vec::new(),
             notify: yes(),
+            stay_awake: yes(),
             text_size: TextSize::default(),
             motion: Motion::default(),
             own: Own::default(),
@@ -669,6 +673,7 @@ mod tests {
             sidebar_width: px(366.),
             sidebar_collapsed: true,
             notify: false,
+            stay_awake: false,
             ..Default::default()
         };
         saved.save(&file).unwrap();
@@ -678,7 +683,7 @@ mod tests {
         assert_eq!(read.icon, saved.icon);
         assert_eq!(read.sidebar_width, saved.sidebar_width);
         assert!(read.sidebar_collapsed);
-        assert!(!read.notify);
+        assert!(!read.notify && !read.stay_awake);
 
         let mut legacy = serde_json::to_value(&saved).unwrap();
         for project in legacy["projects"].as_array_mut().unwrap() {
@@ -689,6 +694,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("sidebar_width");
         legacy.as_object_mut().unwrap().remove("sidebar_collapsed");
         legacy.as_object_mut().unwrap().remove("notify");
+        legacy.as_object_mut().unwrap().remove("stay_awake");
         std::fs::write(&file, legacy.to_string()).unwrap();
         let mut read = Settings::load(&file).unwrap();
         assert_eq!(read.projects[1].used_ms, 0);
@@ -699,7 +705,7 @@ mod tests {
         assert_eq!(read.icon, Icon::default());
         assert_eq!(read.sidebar_width, px(264.));
         assert!(!read.sidebar_collapsed);
-        assert!(read.notify);
+        assert!(read.notify && read.stay_awake);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

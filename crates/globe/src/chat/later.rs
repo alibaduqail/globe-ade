@@ -62,7 +62,8 @@ impl Chat {
         });
         // Whoever writes there is about to say something else.
         let draft = self.draft_message(cx);
-        stopped && draft.text.trim().is_empty() && draft.pictures.is_empty()
+        let ready = self.thread.read(|t| t.all_match(cx.global::<Catalog>()));
+        stopped && ready && draft.text.trim().is_empty() && draft.pictures.is_empty()
     }
 
     /// When such a thread would go on, in milliseconds since 1970.
@@ -86,10 +87,13 @@ impl Chat {
     /// first, as **Try again** beside it would send it. Without, only the queue goes on,
     /// as **Resume** would.
     pub(super) fn later_button(&self, again: bool, cx: &mut Context<Self>) -> Option<Button> {
+        let catalog = cx.global::<Catalog>();
         let can = |thread: &Thread| {
             let queue = thread.queue();
             let waits = queue.paused() && !queue.is_empty();
-            !thread.busy() && thread.goes_on_ms().is_none() && (again || waits)
+            // Otherwise the queue needs another yes first, and asks for it.
+            let ready = thread.all_match(catalog);
+            !thread.busy() && thread.goes_on_ms().is_none() && ready && (again || waits)
         };
         if !self.thread.read(can) {
             return None;
@@ -125,6 +129,12 @@ impl Chat {
         let _ = self.thread.desk(action);
         self.hear(window, cx);
         cx.notify();
+    }
+
+    /// **Don’t**, from outside of the thread.
+    pub(crate) fn stay_here(&mut self, cx: &mut Context<Self>) {
+        self.stay();
+        self.follow_quiet(cx);
     }
 
     /// The user stops everything, and that includes what was to go on by itself.

@@ -20,7 +20,7 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
-    thread::{Action, Change, Done, Effect, Refusal, Reply, State, Thread},
+    thread::{Action, Alert, Change, Done, Effect, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
@@ -1815,7 +1815,7 @@ fn stopped(host: &Host, wait: Duration) -> ThreadHandle {
     thread.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
     assert_eq!(thread.read(|t| t.goes_on_ms()), Some(at_ms));
     assert!(thread.read(|t| t.queue().paused() && t.tries_again()));
-    assert!(host.engine.goes_on_later());
+    assert!(host.engine.goes_on_ms().is_some());
     thread
 }
 
@@ -1844,7 +1844,7 @@ fn a_prompt_that_a_limit_stopped_goes_out_again_at_the_time_the_user_chose() {
         turns.map(|turn| turn.prompt.clone()).collect::<Vec<_>>()
     });
     assert_eq!(prompts, vec![Some("What is a git worktree?".to_owned()); 2]);
-    assert!(!host.engine.goes_on_later());
+    assert!(host.engine.goes_on_ms().is_none());
     // It is still for the user to go on.
     submit_held(&thread);
 }
@@ -1868,7 +1868,102 @@ fn a_saved_thread_that_a_limit_stopped_can_be_told_to_go_on() {
     until(&thread, |t| t.goes_on_ms() == Some(at_ms));
     let both = ["What is a git worktree?", "And then?"].map(str::to_owned);
     assert_eq!(waiting(&thread), (both.to_vec(), true));
-    assert!(host.engine.goes_on_later());
+    assert!(host.engine.goes_on_ms().is_some());
+}
+
+/// Whoever thinks of one more thing before bed writes it down here.
+#[test]
+fn a_message_to_a_waiting_thread_waits_with_the_others() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(60));
+    submit(&thread, "And list the dead imports");
+    let all = ["What is a git worktree?", "And list the dead imports"].map(str::to_owned);
+    assert_eq!(waiting(&thread), (all.to_vec(), true));
+    // With other permissions, all of them would need a yes. One click gives it, and the
+    // time is there again.
+    let at = thread.read(|t| t.goes_on_ms());
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+    let at_ms = at.unwrap();
+    let refused = thread.desk(Action::GoOnAt {
+        at_ms,
+        again: false,
+    });
+    assert_eq!(refused, Err(Refusal::SettingsChanged));
+    // Back to what they were written for, nothing stands in their way.
+    let manual = Action::ChangePermissionsAtTheComputer(Permissions::Manual);
+    thread.desk(manual).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), at);
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    thread.desk(Action::UseSelection).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), at);
+    assert_eq!(waiting(&thread), (all.to_vec(), true));
+    // Settling takes it away, and so does Undo bring it back.
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), at);
+    // But not after the user said no.
+    thread.desk(Action::Stay).unwrap();
+    thread.desk(Action::ToggleSettled).unwrap();
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+}
+
+/// Whoever stops or takes out what waits is done with that time.
+#[test]
+fn a_time_that_was_given_up_does_not_come_back_with_other_messages() {
+    let auto = || Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    for give_up in [Action::Stop, Action::RemoveQueued(0)] {
+        let host = Host::new(&limited());
+        let thread = stopped(&host, Duration::from_secs(60));
+        thread.desk(auto()).unwrap();
+        let _ = thread.desk(give_up.clone());
+        thread.desk(Action::UseSelection).unwrap();
+        assert_eq!(thread.read(|t| t.goes_on_ms()), None, "{give_up:?}");
+        host.engine.shutdown();
+    }
+}
+
+/// Such as from the button in the sidebar for all of them.
+#[test]
+fn a_time_that_is_refused_leaves_the_queue_as_it_was() {
+    let host = Host::new(&limited());
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    submit(&thread, "And then?");
+    until(&thread, |t| t.state() == State::Failed);
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(60));
+    let refused = thread.desk(Action::GoOnAt { at_ms, again: true });
+    assert_eq!(refused, Err(Refusal::SettingsChanged));
+    assert_eq!(waiting(&thread), (vec!["And then?".into()], false));
+    assert!(!thread.read(Thread::tries_again));
+}
+
+/// The window was left with a message open for changes.
+#[test]
+fn an_edit_left_open_does_not_hold_a_thread_back() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_millis(400));
+    let number = thread.read(|t| t.queue().previews().next().unwrap().0);
+    thread.desk(Action::HoldQueued(Some(number))).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    until(&thread, |t| !t.busy() && t.queue().is_empty());
+    assert_eq!(thread.state(), State::Done);
+
+    // A later message still waits for the end of its edit.
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(1));
+    submit(&thread, "Not like this");
+    let number = thread.read(|t| t.queue().previews().last().unwrap().0);
+    thread.desk(Action::HoldQueued(Some(number))).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    until(&thread, |t| !t.busy() && t.state() == State::Done);
+    assert_eq!(waiting(&thread).0, ["Not like this"]);
 }
 
 fn submit_held(thread: &ThreadHandle) {
@@ -1884,13 +1979,18 @@ fn a_restart_keeps_the_time_to_go_on_until_it_has_passed() {
     let id = stopped(&host, Duration::from_secs(3)).id().to_owned();
     host.restart();
     let thread = host.engine.thread(&id).unwrap();
-    assert!(host.engine.goes_on_later());
+    assert!(host.engine.goes_on_ms().is_some());
     until(&thread, |t| t.goes_on_ms().is_none() && !t.busy());
     until(&thread, |t| t.state() == State::Done);
     drop(thread);
 
     let mut host = Host::new(&limited());
-    let id = stopped(&host, Duration::from_millis(300)).id().to_owned();
+    let thread = stopped(&host, Duration::from_millis(300));
+    let (id, before) = (
+        thread.id().to_owned(),
+        thread.read(|t| t.summary().into_owned()),
+    );
+    drop(thread);
     host.engine.shutdown();
     let sent = host.received();
     std::thread::sleep(Duration::from_millis(400));
@@ -1900,7 +2000,9 @@ fn a_restart_keeps_the_time_to_go_on_until_it_has_passed() {
     assert_eq!(waiting(&thread).0.len(), 1);
     // The user counted on it.
     assert!(thread.read(|t| t.summary().unread && t.state() == State::Error));
-    assert!(!host.engine.goes_on_later());
+    let alert = thread.read(|t| t.summary().alert(&before));
+    assert_eq!(alert, Some(Alert::Failed));
+    assert!(host.engine.goes_on_ms().is_none());
     assert_eq!(host.received(), sent);
     // The message is about that once.
     host.restart();
@@ -1926,7 +2028,7 @@ fn a_time_to_go_on_is_over_once_the_user_chooses_otherwise() {
         let thread = stopped(&host, Duration::from_secs(60));
         thread.desk(change.clone()).unwrap();
         assert_eq!(thread.read(|t| t.goes_on_ms()), None, "{change:?}");
-        assert!(!host.engine.goes_on_later());
+        assert!(host.engine.goes_on_ms().is_none());
         host.engine.shutdown();
     }
     // A choice that is no other one changes nothing.

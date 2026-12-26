@@ -53,6 +53,8 @@ pub enum Action {
     },
     /// Takes that back.
     Stay,
+    /// See [`Thread::use_selection`].
+    UseSelection,
     /// A message goes by its number in [`Queue::previews`](super::Queue::previews).
     /// Once it has left the queue, these three refuse.
     HoldQueued(Option<usize>),
@@ -202,6 +204,7 @@ impl Thread {
                 return self.go_on_at(catalog, at_ms, again).map(done);
             }
             Action::Stay => self.stay(),
+            Action::UseSelection => return self.use_selection(catalog).map(done),
             Action::HoldQueued(held) => return self.hold_queued(catalog, held).map(done),
             Action::RewriteQueued { number, text } => {
                 return self.rewrite_queued(catalog, number, &text).map(done);

@@ -25,11 +25,48 @@ impl Shell {
         }
     }
 
+    /// Several threads go on by themselves later, in any project. The user can look once
+    /// more before they leave, and take all of it back.
+    fn later_note(&self, cx: &Context<Self>) -> Option<Div> {
+        let threads = self.spaces.iter().flat_map(|space| &space.threads);
+        let waiting = threads.filter_map(|chat| {
+            let at_ms = chat.read(cx).with_summary(|chat| chat.goes_on_ms)?;
+            Some((chat.entity_id(), Serial(usize::try_from(at_ms).ok()?)))
+        });
+        let waiting: Stopped = waiting.collect();
+        let (_, first) = waiting.first().filter(|_| waiting.len() > 1)?;
+        let same = waiting.iter().all(|(_, at)| at == first);
+        let when = usage::when(first.0 as u64, cx).filter(|_| same);
+        let says = match when {
+            Some(when) => format!("{} threads continue {when}.", waiting.len()),
+            None => format!("{} threads continue by themselves later.", waiting.len()),
+        };
+        let stay = button("stay-all", "Don’t")
+            .small()
+            .name("Don’t continue any of them by itself")
+            .tip("Keeps their messages there until you resume each of them")
+            .acts_on(waiting)
+            .on_click(cx.listener(|shell, waiting: &Stopped, _, cx| {
+                let threads = shell.spaces.iter().flat_map(|space| &space.threads);
+                let threads: Vec<_> = threads.cloned().collect();
+                for (id, _) in waiting {
+                    if let Some(chat) = threads.iter().find(|chat| chat.entity_id() == *id) {
+                        chat.update(cx, |chat, cx| chat.stay_here(cx));
+                    }
+                }
+                cx.notify();
+            }));
+        Some(unread::note("later-note", says, None, [stay]))
+    }
+
     /// In a single thread, the button is beside the message.
     pub(super) fn limit_note(&self, cx: &Context<Self>) -> Option<Div> {
         let stopped = self.stopped(cx);
         self.limited.replace(stopped.clone());
-        let (_, first) = stopped.first().filter(|_| stopped.len() > 1)?;
+        if stopped.len() < 2 {
+            return self.later_note(cx);
+        }
+        let (_, first) = stopped.first()?;
         let same = stopped.iter().all(|(_, at)| at == first);
         let when = usage::when(first.0 as u64, cx).filter(|_| same);
         let label = match when {

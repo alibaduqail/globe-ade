@@ -6,7 +6,7 @@
 use super::Shell;
 use crate::{
     chat::{Chat, Summary},
-    ui,
+    ui::{self, Button},
 };
 use globe_engine::thread::Alert;
 use gpui::{prelude::*, *};
@@ -14,6 +14,8 @@ use std::collections::HashSet;
 
 pub(super) struct Notify {
     pub on: bool,
+    /// Whether the host keeps the computer awake while agents work.
+    pub stay_awake: bool,
     /// The threads that a notification still shows.
     shown: HashSet<String>,
     /// The number on the Dock icon.
@@ -46,9 +48,10 @@ pub(crate) fn expect_click(thread: Option<String>, resumes: bool, cx: &mut App) 
 }
 
 impl Notify {
-    pub fn new(on: bool) -> Self {
+    pub fn new(on: bool, stay_awake: bool) -> Self {
         Self {
             on,
+            stay_awake,
             shown: HashSet::new(),
             badge: 0,
             listening: false,
@@ -182,9 +185,20 @@ impl Shell {
 
     /// Tells the host what the user chose, for when this window is gone.
     pub(super) fn share_notify(&self) {
-        if let Ok(ask) = serde_json::to_value(globe_host::Ask::Notify(self.notify.on)) {
-            self.engine.ask_host(ask);
+        let notify = globe_host::Ask::Notify(self.notify.on);
+        let awake = globe_host::Ask::StayAwake(self.notify.stay_awake);
+        for ask in [notify, awake] {
+            if let Ok(ask) = serde_json::to_value(ask) {
+                self.engine.ask_host(ask);
+            }
         }
+    }
+
+    fn set_stay_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.notify.stay_awake = on;
+        self.share_notify();
+        self.save();
+        cx.notify();
     }
 
     fn set_notify(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -221,49 +235,67 @@ impl Shell {
                 .text_color(ui::MUTED)
                 .child(words)
         };
-        let row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .p(px(16.))
-            .bg(ui::RAISED)
-            .rounded(px(10.))
-            .border_1()
-            .border_color(ui::BORDER)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Tell me when I’m in another app"),
-                    )
-                    .child(text(
-                        "When a thread needs you, fails or finishes, Globe shows a notification. \
-                         It also does while its window is closed and agents go on.",
-                    ))
-                    .child(text(more)),
-            )
-            .child(
-                ui::switch("notify-switch", "Tell me when I’m in another app", on)
-                    .acts_on(if on { "turn off" } else { "turn on" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_notify(!on, cx))),
-            );
+        let row = |title: &'static str, words: Vec<&'static str>, switch: Button| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .p(px(16.))
+                .bg(ui::RAISED)
+                .rounded(px(10.))
+                .border_1()
+                .border_color(ui::BORDER)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .children(words.into_iter().map(text)),
+                )
+                .child(switch)
+        };
+        let turns = |on: bool| if on { "turn off" } else { "turn on" };
+        let tells = "Tell me when I’m in another app";
+        let tell = ui::switch("notify-switch", tells, on)
+            .acts_on(turns(on))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_notify(!on, cx)));
+        let row_tell = row(
+            tells,
+            vec![
+                "When a thread needs you, fails or finishes, Globe shows a notification. \
+                 It also does while its window is closed and agents go on.",
+                more,
+            ],
+            tell,
+        );
+        let stays = self.notify.stay_awake;
+        let awake = "Keep this computer awake while agents work";
+        let stay = ui::switch("awake-switch", awake, stays)
+            .acts_on(turns(stays))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_stay_awake(!stays, cx)));
+        let row_awake = row(
+            awake,
+            vec![
+                "It doesn’t go to sleep by itself while an agent works, or while a thread waits \
+                 to continue. On battery it does, and always when you close the lid.",
+            ],
+            stay,
+        );
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(row)
+            .child(row_tell)
             .child(text(
                 "A notification names the thread and its project. It never shows what you or the \
                  agent wrote after that.",
             ))
             .child(text(next))
+            .child(row_awake)
     }
 }

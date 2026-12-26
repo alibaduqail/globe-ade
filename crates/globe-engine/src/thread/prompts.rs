@@ -249,6 +249,7 @@ impl Thread {
     /// finished.
     pub fn stop(&mut self) -> Result<(), Refusal> {
         self.pause_queue();
+        self.taken_time = None;
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
             if let Some(submission) = pending.cancel() {

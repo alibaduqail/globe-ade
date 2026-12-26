@@ -591,6 +591,7 @@ impl Chat {
         // A frame is on its way already, or this chat isn't on screen.
         let waiting = self.needs_sync && !self.unsent();
         self.hold();
+        self.left_while_rewriting(window, cx);
         self.follow_reply(cx);
         if news.changed {
             cx.emit(Changed);

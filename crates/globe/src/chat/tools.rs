@@ -285,6 +285,11 @@ impl Chat {
 
     fn set_narrow(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.narrow = narrow;
+        // The tool would cover them, and they keep the keyboard.
+        if narrow && (self.rename.is_some() || self.picker.is_some()) {
+            self.show_conversation();
+            cx.notify();
+        }
         if !self.tools.docked || self.tools.active.is_none() {
             return;
         }

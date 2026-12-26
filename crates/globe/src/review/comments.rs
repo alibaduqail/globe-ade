@@ -142,13 +142,17 @@ impl Comments {
                 continue;
             }
             let same = |line: &&Spot| line.before == spot.before && line.text == spot.text;
-            let same = lines.iter().filter(same);
-            let near = same.min_by_key(|line| line.number.abs_diff(spot.number));
-            // What changed since the last message is only a part of the file, so a line that
-            // isn't there can be as it was.
-            let halves = || files.iter().filter(|file| spot.is_in(file)).count();
-            let part = file.area == Area::Since || spot.area == Area::Since && halves() > 1;
-            *away = near.is_none() && part;
+            let mut same = lines.iter().filter(same);
+            // The other view shows the same file, so a line has the same number there. Any
+            // other line with these words is another one. What was there before is counted
+            // from another moment in each view.
+            let other_view = (file.area == Area::Since) != (spot.area == Area::Since);
+            let near = match other_view {
+                true => same.find(|line| line.number == spot.number && !line.before),
+                false => same.min_by_key(|line| line.number.abs_diff(spot.number)),
+            };
+            // Both can leave out a line that is as it was.
+            *away = near.is_none() && (other_view || file.area == Area::Since);
             if *away {
                 continue;
             }

@@ -384,6 +384,8 @@ impl Chat {
         // After one that failed, the reason is in view, and the way to another try.
         matches!(self.folders.step, Step::Idle | Step::Failed(_, None))
             && !self.thread.busy()
+            // There it goes on, and adding would bring it in a second time.
+            && self.pull().is_none()
             && missing.is_some_and(|missing| missing.files > 0 && !missing.taken_out)
     }
 

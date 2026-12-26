@@ -91,7 +91,7 @@ fn split_belongs_to_its_space_and_member_clicks_keep_the_group(cx: &mut TestAppC
 
 #[gpui::test]
 fn files_can_share_the_card_with_the_composer(cx: &mut TestAppContext) {
-    let (_, cx) = setup(cx);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     let project = tempfile::tempdir().unwrap();
@@ -121,6 +121,22 @@ fn files_can_share_the_card_with_the_composer(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("composer").is_some());
+
+    // A name that is being written needs the chat, so the tool goes.
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    let chat = shell.read_with(cx, |s, _| s.spaces[s.active].threads[0].clone());
+    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.start_rename(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1100.), px(760.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("explorer").is_none());
+    assert!(cx.debug_bounds("composer").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    click(cx, "files");
+    cx.run_until_parked();
 
     click(cx, "tool-back");
     assert!(cx.debug_bounds("explorer").is_none());

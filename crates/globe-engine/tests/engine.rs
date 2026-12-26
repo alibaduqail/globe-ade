@@ -2567,3 +2567,29 @@ fn work_that_was_never_committed_still_counts_once_its_folder_is_gone() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(thread.read(Thread::outside), files);
 }
+
+/// A command in the background ends, and the agent says so. Nobody sent a message for that.
+#[test]
+fn a_turn_that_the_agent_began_is_no_message_to_go_on_from() {
+    let build = include_str!("../../../fixtures/claude-code/background-command.jsonl");
+    let work = "#!/bin/sh\nset -eu\necho x >> notes\n";
+    let host = Host::new(&replay(build, &[]).replacen("#!/bin/sh\nset -eu\n", work, 1));
+    let project = host.project();
+    git(&project, &["init", "-b", "main"]);
+    git(&project, &["config", "user.name", "Globe"]);
+    git(&project, &["config", "user.email", "test@example.invalid"]);
+    git(&project, &["commit", "--allow-empty", "-m", "Base"]);
+    let thread = host.thread();
+    for (i, text) in ["First", "Second"].into_iter().enumerate() {
+        submit(&thread, text);
+        let turns = 2 * (i + 1);
+        until(&thread, |t| {
+            t.record().session.turns().len() == turns && !t.busy()
+        });
+    }
+    assert!(thread.record().session.turns()[3].prompt.is_none());
+    let then = thread.read(Thread::look_back).unwrap();
+    assert_eq!(then.said, None);
+    let before = thread.record().sources[&2].kept.clone().unwrap();
+    assert_eq!(then.kept, before);
+}

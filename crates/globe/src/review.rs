@@ -137,6 +137,8 @@ enum Row {
 
 struct Snapshot {
     changes: Arc<Changes>,
+    /// Something of all the work isn't merged, also where only a part is shown.
+    unmerged: bool,
     /// The repository around the project, if that is only a folder in it. The list has
     /// all of it, because a commit takes all that is staged.
     around: Option<String>,
@@ -245,6 +247,7 @@ impl Snapshot {
             (Some(files), Some(before)) => git::recheck(place, before, files)?,
             _ => git::changes(place)?,
         };
+        let unmerged = changes.unmerged().next().is_some();
         if let (Workspace::Worktree(target), Some(then)) = (place, earlier) {
             changes.files = git::since(target, &then.kept, &then.stores, &Stop::default())?;
         }
@@ -273,6 +276,7 @@ impl Snapshot {
         let around = around.and_then(|root| Some(root.file_name()?.to_string_lossy().into()));
         Ok(Self {
             around,
+            unmerged,
             changes: Arc::new(changes),
             index,
             body,
@@ -825,7 +829,9 @@ impl Review {
                 self.lines.scroll_to(top);
             }
         }
-        self.snapshot = Some(snapshot);
+        // What it compared is deleted with it, which can be thousands of files.
+        let old = self.snapshot.replace(snapshot);
+        cx.background_spawn(async move { drop(old) }).detach();
         self.settle_comments();
         self.arrange(cx);
         self.reveal();

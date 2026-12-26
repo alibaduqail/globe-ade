@@ -476,6 +476,10 @@ impl Chat {
     pub fn shutdown(&mut self) {
         self.keep_rewriting();
         self.keep_comments();
+        // The page holds files that go away with it.
+        if matches!(self.page, Page::Review(_)) {
+            self.page = Page::Chat;
+        }
         self.tools = Tools::default();
         self.listening = None;
         self.thread.close();

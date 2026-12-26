@@ -121,9 +121,7 @@ impl Review {
 
     fn can_add(&self) -> bool {
         let snapshot = self.snapshot.as_ref();
-        self.adds
-            && copy(&self.place).is_some()
-            && (self.recent || snapshot.is_some_and(|s| s.changes.unmerged().next().is_some()))
+        self.adds && copy(&self.place).is_some() && snapshot.is_some_and(|s| s.unmerged)
     }
 
     /// All of the work, or the answer to what was said last.
@@ -171,7 +169,10 @@ impl Review {
         let files = self.snapshot.as_ref().map(|s| &s.changes.files);
         let files = files.filter(|files| !files.is_empty());
         bar()
-            .h(ui::HEADER)
+            .min_h(ui::HEADER)
+            // In a narrow pane the buttons take a line of their own.
+            .flex_wrap()
+            .py(px(6.))
             .border_b_1()
             .on_mouse_down(MouseButton::Left, |e, w, _| {
                 if e.click_count == 2 {
@@ -190,7 +191,12 @@ impl Review {
                 ),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(branch).text_ellipsis_middle().text_color(ui::MUTED))
+            .child(
+                label(branch)
+                    .min_w(px(60.))
+                    .text_ellipsis_middle()
+                    .text_color(ui::MUTED),
+            )
             .children(files.map(|files| {
                 div()
                     .debug_selector(|| "git-total".into())

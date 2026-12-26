@@ -496,9 +496,12 @@ impl Thread {
     /// isn't known, or if all of the work is since then.
     pub fn look_back(&self) -> Option<LookBack> {
         let parent = self.record.parent();
-        let own = self.record.sources.range(parent.map_or(0, |p| p.turn)..);
-        let own: Vec<_> = own.collect();
         let turns = self.record.session.turns();
+        // An agent can begin a turn by itself, after a command in the background.
+        let said = |turn: usize| turns.get(turn).is_none_or(|turn| turn.prompt.is_some());
+        let own = self.record.sources.range(parent.map_or(0, |p| p.turn)..);
+        let own: Vec<_> = own.filter(|(turn, _)| said(**turn)).collect();
+        let now = self.record.sources.values().next_back()?.after.as_ref();
         // An agent that ended before it said anything has no source.
         let whole = |from: usize, to: usize| {
             let mut between = turns.iter().take(to).skip(from);
@@ -508,7 +511,7 @@ impl Thread {
         let mut at = last;
         // A question changes nothing, and whoever stops a reply hasn't read what it did.
         while at > 0 {
-            let quiet = own[at].1.kept.is_some() && own[at].1.kept == own[last].1.after;
+            let quiet = now.is_some() && own[at].1.kept.as_ref() == now;
             if whole(*own[at - 1].0, *own[at].0) && !quiet {
                 break;
             }

@@ -964,3 +964,56 @@ fn whoever_comes_back_goes_on_with_the_comment(cx: &mut TestAppContext) {
     let said = review.read_with(cx, |review, cx| review.comments.said(cx).join(""));
     assert!(said.ends_with("this line should close"), "{said}");
 }
+
+/// Nothing changes on disk when somebody looks at the other view.
+#[gpui::test]
+fn a_comment_stays_at_its_line_while_the_views_change(cx: &mut TestAppContext) {
+    let (dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    let far = "x\n".repeat(30);
+    let first = format!("fn a() {{\n    one();\n}}\n{far}");
+    fs::write(checkout.root.join("file"), &first).expect("edit");
+    let stores = dir.path().join("kept");
+    let kept = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
+    let second = format!("{first}fn b() {{\n    two();\n}}\n");
+    fs::write(checkout.root.join("file"), second).expect("edit");
+    let review = page(cx);
+    let said = None;
+    let then = LookBack { kept, stores, said };
+    cx.update(|_, cx| review.update(cx, |page, _| page.earlier = Some(then)));
+    click(cx, "git-refresh");
+    // The line that is gone is the first one, and this is the first closing bracket.
+    comment(cx, "git-line-3", "git-comment-on-3", "Why?");
+    press(cx, "enter");
+    let said = |cx: &mut VisualTestContext| {
+        page(cx).read_with(cx, |page, cx| page.comments.said(cx).join(""))
+    };
+    assert!(said(cx).starts_with("file:3\n"), "{}", said(cx));
+    for view in ["git-since", "git-everything", "git-since"] {
+        click(cx, view);
+        assert!(said(cx).starts_with("file:3\n"), "{view} {}", said(cx));
+        assert!(cx.debug_bounds("git-comment-1").is_some(), "{view}");
+    }
+}
+
+/// The way to the project is the button that matters there.
+#[gpui::test]
+fn every_button_at_the_top_is_in_view_in_a_narrow_pane(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    for file in 0..13 {
+        fs::write(checkout.root.join(format!("file-{file}")), "x\n").expect("file");
+    }
+    page(cx).update(cx, |page, _| page.adds = true);
+    click(cx, "git-refresh");
+    for width in [368., 424., 700.] {
+        cx.simulate_resize(size(px(width), px(484.)));
+        cx.run_until_parked();
+        for button in ["git-back", "git-refresh", "git-add"] {
+            let bounds = cx.debug_bounds(button).expect(button);
+            assert!(
+                bounds.right() <= px(width),
+                "{button} {bounds:?} in {width}"
+            );
+        }
+    }
+}

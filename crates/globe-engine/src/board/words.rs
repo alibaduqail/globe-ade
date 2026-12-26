@@ -446,7 +446,7 @@ fn main_role(team: &Team, git: bool) -> Vec<String> {
         String::new(),
         "- Hand work out with task_assign. Don't do it yourself.".into(),
         "- Give each task one clear finish line, and all that the sub-agent must know. It can't see this chat.".into(),
-        "- Give cloud assistants all the material they need. They may answer late.".into(),
+        "- A cloud assistant is for research, writing, reviews of supplied text and work on the web. It sees no files, so put all it needs into the task. It may answer late.".into(),
         "- Never give out two tasks that edit the same files at the same time.".into(),
     ];
     if git {
@@ -497,12 +497,15 @@ pub(super) fn seats(team: &Team) -> String {
             let id = id.replace(|c: char| c.is_control() || breaks_line(c), " ");
             format!(", {}", clip(&id, 128))
         });
-        format!("{} ({provider}{model})", seat.name)
+        format!("{}, called {} ({provider}{model})", seat.name, seat.label())
     });
-    let cloud = team
-        .cloud
-        .iter()
-        .map(|seat| format!("{} (cloud assistant, no files)", seat.name));
+    let cloud = team.cloud.iter().map(|seat| {
+        format!(
+            "{}, called {} (cloud assistant, no files)",
+            seat.name,
+            seat.label()
+        )
+    });
     let seats = local.chain(cloud).collect::<Vec<_>>().join(" | ");
     if seats.is_empty() {
         "[Globe team] No sub-agent seats.".into()

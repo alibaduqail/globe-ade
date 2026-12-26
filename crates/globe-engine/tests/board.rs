@@ -967,7 +967,7 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
         host.board
             .brief()
             .seats()
-            .contains("research (cloud assistant, no files)")
+            .contains("research, called ChatGPT dot Research (cloud assistant, no files)")
     );
 }
 

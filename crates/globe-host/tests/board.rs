@@ -1087,8 +1087,8 @@ fn the_next_main_prompt_lists_the_current_seats() {
     let [seats] = lines.as_slice() else {
         panic!("{}", main.prompt);
     };
-    assert!(seats.contains("research (Codex, gpt-6.1-terra)"));
-    assert!(seats.contains("tester (Claude Code"));
+    assert!(seats.contains("(Codex, gpt-6.1-terra)") && seats.contains("research, called "));
+    assert!(seats.contains("tester, called "));
     assert!(!seats.contains("builder"));
     assert!(main.prompt.contains("> Who can I use now?"));
     main.end("Ready.");

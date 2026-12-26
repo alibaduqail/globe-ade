@@ -34,6 +34,8 @@ Globe settles a thread a week after its last prompt or finished turn. It checks 
 
 ### Order and queues in the sidebar
 
+Let two threads finish with work of their own: they move under **To review** (`review-threads`), ⇧⌘A goes through them once nothing else waits, and after **Add to project** in one, `bring-next` opens the other. A thread whose work is in the project leaves that part.
+
 Let three threads ask something, the lowest one first. Under **Needs you** it is on top, and ⇧⌘A opens it first. Queue a message behind a running reply: the row says **1 queued** before the step. Stop the reply, and it says **1 paused**, also after a restart. While the thread asks something, the question comes first.
 
 ## Permission requests and tool rows

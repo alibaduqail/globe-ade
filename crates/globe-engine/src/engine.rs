@@ -571,6 +571,16 @@ impl Engine {
         tries.collect()
     }
 
+    /// How many other threads have finished work that their project lacks.
+    pub fn others_to_review(&self, id: &str) -> usize {
+        let others = self.slots().into_iter().filter(|slot| slot.id != id);
+        let waits = |slot| {
+            self.handle(slot)
+                .read(|thread| thread.summary().to_review())
+        };
+        others.filter(|slot| waits(slot.clone())).count()
+    }
+
     /// Counts again what the threads of a project have that it lacks, if their base
     /// branch moved since the last time. A merge or a revert outside of Globe tells
     /// nobody. Slow, so not on the owner's thread.

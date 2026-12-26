@@ -100,6 +100,7 @@ pub(super) fn note(
     actions: impl IntoIterator<Item = Button>,
 ) -> Div {
     let actions: Vec<_> = actions.into_iter().collect();
+    let message: SharedString = message.into();
     div()
         .debug_selector(move || name.into())
         .flex_shrink_0()
@@ -119,7 +120,12 @@ pub(super) fn note(
                 .flex()
                 .items_start()
                 .gap(px(4.))
-                .child(div().flex_1().min_w_0().child(message.into()))
+                .child(
+                    ui::said(name, Role::Status, &message)
+                        .flex_1()
+                        .min_w_0()
+                        .child(message),
+                )
                 .children(close),
         )
         .when(!actions.is_empty(), |note| {

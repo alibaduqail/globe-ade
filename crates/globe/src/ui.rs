@@ -198,6 +198,11 @@ enum Kind {
     Quiet,
 }
 
+/// Words that a screen reader finds. Plain text on its own has no place there.
+pub(crate) fn said(id: &'static str, role: Role, text: &str) -> Stateful<Div> {
+    div().id(id).role(role).aria_label(text.to_owned())
+}
+
 /// A push button. Every view uses this one.
 ///
 /// ```ignore

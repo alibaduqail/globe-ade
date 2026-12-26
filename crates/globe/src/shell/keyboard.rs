@@ -141,6 +141,18 @@ impl Shell {
         self.select_thread(id, window, cx);
     }
 
+    /// Leads back to the composer from a button. A tool beside the chat, such as a
+    /// terminal, must not get words that are meant for the agent.
+    pub(super) fn focus_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let covered = self.profile.is_some() || self.overlaid() || self.finder.is_some();
+        let space = &self.spaces[self.active];
+        if covered || self.panel.is_some() || self.importing.is_some() || space.page != Page::Chat {
+            return self.focus_page(window, cx);
+        }
+        let chat = space.threads[space.selected].clone();
+        chat.update(cx, |chat, cx| chat.focus_draft(window, cx));
+    }
+
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.finder.is_some() || self.thread_menu.is_some() {
             return;
@@ -150,7 +162,11 @@ impl Shell {
         } else {
             let chat = self.focused_chat(window, cx);
             if !chat.update(cx, |chat, cx| chat.escape_tool(window, cx)) {
-                return;
+                if self.panel.is_some() || chat.read(cx).keeps_the_keys(window, cx) {
+                    return;
+                }
+                // Nothing is left to close, and what is typed next is for the agent.
+                self.focus_message(window, cx);
             }
         }
         cx.stop_propagation();

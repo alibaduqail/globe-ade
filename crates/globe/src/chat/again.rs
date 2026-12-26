@@ -106,7 +106,12 @@ impl Chat {
                 .gap(px(6.))
                 .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
-                .child(div().min_w(ui::pt(200.)).flex_1().child(says))
+                .child(
+                    ui::said("begun-says", Role::Label, &says)
+                        .min_w(ui::pt(200.))
+                        .flex_1()
+                        .child(says.clone()),
+                )
                 .child(
                     button("open-parent", "Open that thread")
                         .small()

@@ -3,6 +3,7 @@
 use super::bring::names;
 use crate::{
     index::names_a_secret,
+    text_size,
     ui::{self, Shade},
 };
 use globe_core::{
@@ -221,9 +222,13 @@ impl GoingIn {
     }
 
     /// The list in a box that scrolls, no higher than `most`.
-    pub fn view(&self, most: Pixels, window: &Window) -> Div {
-        let row = ui::pt(ROW).to_pixels(window.rem_size());
-        let height = (row * self.rows.len()).min(most.max(row * 2.));
+    pub fn view(&self, most: Pixels, window: &Window, cx: &App) -> Div {
+        // The chat around it has larger text, and the rem of the window doesn't know.
+        let row = ui::pt(ROW).to_pixels(window.rem_size()) * text_size::scale(cx);
+        // Whole rows only, because half of one doesn't look like the end of a list.
+        let fits = ((most.max(row * 2.) / row) as usize).min(self.rows.len());
+        let more = self.rows.len() - fits;
+        let height = row * fits;
         let rows: std::rc::Rc<[Listed]> = self.rows.clone().into();
         let count = rows.len();
         let list = uniform_list("bring-files", count, move |range, _, _| {
@@ -238,17 +243,27 @@ impl GoingIn {
             .text_size(ui::pt(12.))
             .line_height(ui::pt(ROW))
             .child(list.h(height).w_full())
+            .children((more > 0).then(|| {
+                let more = format!("{more} more below. Scroll to see them");
+                div()
+                    .debug_selector(|| "bring-more".into())
+                    .text_color(ui::MUTED)
+                    .child(more)
+            }))
     }
 }
 
 impl Listed {
-    fn view(&self) -> Div {
+    fn view(&self) -> Stateful<Div> {
         let written = |path: &Path| readable::visible(&path.to_string_lossy()).into_owned();
         let path = match &self.from {
             Some(from) => format!("{} → {}", written(from), written(&self.path)),
             None => written(&self.path),
         };
         div()
+            .id(SharedString::from(path.clone()))
+            .role(Role::ListItem)
+            .aria_label(format!("{}, {path}", self.what))
             .h(ui::pt(ROW))
             .flex()
             .gap(px(8.))

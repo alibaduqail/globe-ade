@@ -17,7 +17,7 @@ use globe_core::{
     usage::{Limits, Tokens},
 };
 use globe_engine::usage::Entry;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use jiff::{Timestamp, tz::TimeZone};
 use std::path::PathBuf;
 
@@ -469,4 +469,24 @@ fn a_thread_that_a_limit_stopped_offers_to_go_on_when_it_starts_again(cx: &mut T
     assert_eq!(line(cx), "1 paused · You've hit your weekly limit");
     assert!(cx.debug_bounds("queue-stay").is_none());
     assert!(cx.debug_bounds("go-on-later").is_some());
+
+    // The same with keys. The button goes away with the press, and the keys go on.
+    // Remove, Edit and Resume come before it.
+    cx.simulate_keystrokes("escape shift-tab shift-tab shift-tab shift-tab enter");
+    let keystroke = Keystroke::parse("enter").unwrap();
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("go-on-later").is_none());
+    let draft =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| chat.read(cx).draft_text(cx).unwrap());
+    cx.simulate_input("And then");
+    cx.run_until_parked();
+    assert_eq!(draft(cx), "And then");
+    // Escape leads back from any button.
+    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_input(" nowhere");
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input(" this");
+    cx.run_until_parked();
+    assert_eq!(draft(cx), "And then this");
 }

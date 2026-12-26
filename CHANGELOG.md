@@ -27,6 +27,7 @@
 - **Keys for many agents.** **⇧⌘A** goes on to threads that failed or finished once none needs you. **⌘B** goes back to the thread you were in, and **⌘W** closes the window while agents go on. A number pressed too early no longer turns into a refused question.
 - **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page.
 - **Open page** shows a changed web page in your browser, before and after you add it to your project.
+- **The keyboard reaches more.** Shortcuts go on working after a button that you pressed goes away, Escape leads back to the message, Enter chooses the marked answer, and the command bar has **Add to project** and **New thread from the last message**. Screen readers hear what was added and why something failed.
 - **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
 - **Usage** says what its chart leaves out, and a limit that is used up says when it starts again.
 - **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently. What you say about a plan stays in the thread.

@@ -335,6 +335,17 @@ impl Job {
         })
     }
 
+    /// Whether it has Git run a file that is new there.
+    fn starts_files(&self, place: &Workspace) -> bool {
+        let there = |changes, there| !started(changes, there).is_empty();
+        match self {
+            Self::Commit(_, changes) if copy(place).is_none() => there(changes, Starts::Here),
+            Self::Commit(_, changes) | Self::Push(changes) => there(changes, Starts::Copy),
+            Self::Merge(changes) => there(changes, Starts::There),
+            _ => false,
+        }
+    }
+
     /// The question to ask first, if there is one. `words` are the filter's.
     fn confirmation(&self, place: &Workspace, words: &[String]) -> Option<(&'static str, String)> {
         Some(match self {

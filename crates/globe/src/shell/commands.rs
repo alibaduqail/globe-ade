@@ -32,6 +32,10 @@ enum Destination {
     Sidebar,
     Open(Tool),
     Changes,
+    /// Adds the thread's work to the project, after its question.
+    Bring,
+    /// A new thread that begins before the last message of this one.
+    StartOver,
     Settle,
     Back,
     Model,
@@ -144,6 +148,18 @@ impl Shell {
             if current.reviewable() && !facts.busy && !current.reviewing(cx) {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
+        }
+        if current.can_bring() {
+            let detail = "Action · What this thread changed";
+            add("Add to project", detail, Destination::Bring);
+        }
+        if current.last_prompt().is_some() {
+            let detail = "Action · Same as a right click on it";
+            add(
+                "New thread from the last message",
+                detail,
+                Destination::StartOver,
+            );
         }
         if facts.can_settle {
             let title = if facts.settled {
@@ -315,6 +331,8 @@ impl Shell {
                 commands.chat.update(cx, |chat, cx| match (action, pick) {
                     (Some(Destination::Open(tool)), _) => chat.open_tool(*tool, w, cx),
                     (Some(Destination::Changes), _) => chat.open_review(w, cx),
+                    (Some(Destination::Bring), _) => chat.ask_to_bring(w, cx),
+                    (Some(Destination::StartOver), _) => chat.start_over(cx),
                     (Some(Destination::Settle), _) => chat.toggle_settled(cx),
                     (Some(Destination::Back), _) => chat.leave_tool(w, cx),
                     (Some(Destination::Model), _) => chat.choose_model(w, cx),

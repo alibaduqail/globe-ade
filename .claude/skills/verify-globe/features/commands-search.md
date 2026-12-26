@@ -10,4 +10,6 @@ Run `cargo test --locked -p globe --lib -- command_bar commands_can palette::tes
 
 Press ⇧⌘F, choose it in the command bar, or press Enter in the command bar when nothing matches. Type words from a prompt or a reply. Each thread has a row with its name, then up to three places. The line at the bottom says how many threads are read and whether one couldn't be. Enter opens the thread at the place with its own search open. No thread's transcript opens before that.
 
-Run `cargo test --locked -p globe --lib -- recall`. Selectors include `recall`, `recall-search`, `recall-results`, `recall-<row>`, `recall-empty`, `recall-cancel`, `dismiss-recall` and `palette-elsewhere`.
+Run `cargo test --locked -p globe --lib -- recall`. Selectors include `recall`, `recall-search`, `recall-results`, `recall-<row>`, `recall-empty`, `recall-cancel`, `dismiss-recall`, `palette-elsewhere` and `palette-said`.
+
+Search for two words that are in different messages of a thread, and for one of its name with one of a message: the thread is listed last, with a line for each. Open a result, press ⇧⌘F again, and see the same words selected and the same row chosen. Type in ⌘K, then press ⇧⌘F or **Find “…” in all threads**: the words come along.

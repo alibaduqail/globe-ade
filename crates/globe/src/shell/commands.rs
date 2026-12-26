@@ -51,6 +51,13 @@ pub(super) struct Commands {
     previous: Option<FocusHandle>,
 }
 
+impl Commands {
+    /// What has been typed.
+    pub(super) fn words(&self, cx: &App) -> String {
+        self.view.read(cx).words(cx)
+    }
+}
+
 impl Shell {
     pub(super) fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.commands.is_some() {
@@ -242,9 +249,9 @@ impl Shell {
     }
 
     /// For what takes the focus itself.
-    pub(super) fn leave_overlays(&mut self) {
+    pub(super) fn leave_overlays(&mut self, cx: &App) {
         self.commands = None;
-        self.recall = None;
+        self.forget_recall(cx);
     }
 
     pub(super) fn close_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {

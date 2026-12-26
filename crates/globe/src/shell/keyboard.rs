@@ -102,7 +102,7 @@ impl Shell {
         if self.welcome.is_some() {
             return;
         }
-        self.leave_overlays();
+        self.leave_overlays(cx);
         if self.panel.is_some() {
             self.close_settings(window, cx);
         }

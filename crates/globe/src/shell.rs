@@ -229,6 +229,7 @@ pub struct Shell {
     commands: Option<commands::Commands>,
     /// The search through all threads.
     recall: Option<recall::Open>,
+    recalled: Option<recall::Last>,
     /// The thread that was open before the one that is.
     last: Option<WeakEntity<Chat>>,
     scan: Option<Task<()>>,
@@ -322,6 +323,7 @@ impl Shell {
             panel: None,
             commands: None,
             recall: None,
+            recalled: None,
             last: None,
             scan: None,
             picker: None,
@@ -1294,15 +1296,15 @@ impl Shell {
         if !asking {
             root = root
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_settings(w, cx)
                 }))
                 .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::GitHub, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::Shortcuts, w, cx);
                 }))
                 .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
@@ -1318,8 +1320,11 @@ impl Shell {
                     if this.panel.is_some() {
                         this.close_settings(w, cx);
                     }
+                    // What was typed into the command bar needn't be typed again.
+                    let commands = this.commands.as_ref();
+                    let words = commands.map(|commands| commands.words(cx));
                     this.close_commands(w, cx);
-                    this.toggle_recall(w, cx);
+                    this.recall_for(&words.unwrap_or_default(), w, cx);
                 }));
             root = Self::undo_key(root, cx);
         }

@@ -1,6 +1,7 @@
 use super::{
     Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
-    command::{error, git, git_long, lines, run, run_long, tail, text},
+    command::{error, git, lines, run, run_hooked, succeeded, tail, text},
+    hooks::{self, Hooks},
     validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
@@ -508,7 +509,7 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
             markers.extend(committed.into_iter().map(|path| (Area::Committed, path)));
         }
     }
-    Ok(Changes {
+    let mut changes = Changes {
         head,
         branch,
         merged,
@@ -518,7 +519,10 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
         newer,
         has_origin: has_origin(root)?,
         markers,
-    })
+        runs: BTreeSet::new(),
+    };
+    changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
+    Ok(changes)
 }
 
 impl Changes {
@@ -1044,9 +1048,22 @@ pub fn commit(
     if now.head != reviewed.head || !now.staged().map(content).eq(shown.map(content)) {
         return Err("What is staged changed after it was shown. Review it, then commit.".into());
     }
+    let project = place.project();
+    let mut starts = Hooks::of(project)?.among(&now.files);
+    // Nothing else of a copy's own runs there.
+    let copy = matches!(place, Workspace::Worktree(_));
+    starts.retain(|path| !copy || hooks::of_a_tool(path));
+    if !starts.is_subset(&reviewed.runs) {
+        return Err(
+            "A file that Git runs by itself changed after it was shown. Review it, then commit."
+                .into(),
+        );
+    }
     let nothing_staged = now.staged().next().is_none();
     let args = ["commit", "-m", message].map(OsStr::new);
-    let Err(reason) = git_long(root, &args, stop) else {
+    let own = copy.then(|| hooks::folder_of(project)).transpose()?;
+    let ended = run_hooked(root, &args, stop, own.as_deref());
+    let Err(reason) = ended.and_then(|ended| succeeded(ended, &args)) else {
         return Ok(());
     };
     if nothing_staged {
@@ -1072,7 +1089,8 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
     if !has_origin(root)? {
         return Err("This repository has no origin remote.".into());
     }
-    let result = run_long(
+    let own = hooks::folder_of(&target.project)?;
+    let result = run_hooked(
         root,
         &[
             "push",
@@ -1085,6 +1103,7 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
         ]
         .map(OsStr::new),
         stop,
+        Some(&own),
     )
     .map_err(|why| match stop.stopped() {
         true => "Stopped. If origin has the commits already, pushing again changes nothing.".into(),

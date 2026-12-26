@@ -334,7 +334,7 @@ impl Chat {
         };
         let work = work.clone();
         self.folders.asking = Some(cx.spawn_in(window, async move |this, cx| {
-            let (work, refused) = cx
+            let (work, refused, going_in) = cx
                 .background_spawn(async move {
                     // What the question counts is what comes along.
                     let work = git::changes(&target).map_or(work, Arc::new);
@@ -342,7 +342,8 @@ impl Chat {
                         Ok(standing) => standing.refuses(&target, &work),
                         Err(why) => Some(why),
                     };
-                    (work, refused)
+                    let going_in = GoingIn::of(&work);
+                    (work, refused, going_in)
                 })
                 .await;
             let _ = this.update_in(cx, |chat, window, cx| {
@@ -354,8 +355,9 @@ impl Chat {
                 let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
                 cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
                     match event {
-                        // A key pressed out of habit must not put a password into Git.
-                        InputEvent::PressEnter { .. } if !chat.asks_about_secrets() => {
+                        // A key pressed out of habit must not put a password into Git, or run a
+                        // script that nobody read.
+                        InputEvent::PressEnter { .. } if !chat.asks_for_a_look() => {
                             chat.bring(w, cx)
                         }
                         InputEvent::Change => cx.notify(),
@@ -370,7 +372,7 @@ impl Chat {
                 chat.folders.work = Some(work.clone());
                 chat.set_step(
                     Step::Asking(Question {
-                        going_in: GoingIn::of(&work),
+                        going_in,
                         work,
                         message,
                         refused,
@@ -381,11 +383,11 @@ impl Chat {
         }));
     }
 
-    fn asks_about_secrets(&self) -> bool {
+    fn asks_for_a_look(&self) -> bool {
         let Step::Asking(question) = &self.folders.step else {
             return false;
         };
-        question.going_in.has_secrets()
+        question.going_in.warns()
     }
 
     fn bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,7 +746,7 @@ impl Chat {
             .when(refused.is_none(), |row| {
                 row.child(
                     button("bring-confirm", format!("Add {}", count(changed)))
-                        .when(!going_in.has_secrets(), |button| button.main())
+                        .when(!going_in.warns(), |button| button.main())
                         .when(empty, |button| {
                             button.off("Say in a few words what changed")
                         })

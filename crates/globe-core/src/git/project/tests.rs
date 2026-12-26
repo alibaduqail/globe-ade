@@ -43,13 +43,13 @@ fn a_file_counts_once_however_it_was_changed() {
     assert_eq!(standing(&project).unwrap().uncommitted, names);
 }
 
-fn run(dir: &Path, args: &[&str]) {
+pub(in crate::git) fn run(dir: &Path, args: &[&str]) {
     let args: Vec<_> = args.iter().map(OsStr::new).collect();
     git(dir, &args).unwrap();
 }
 
 /// A website with one committed page, and a thread's copy of it.
-fn website(temp: &Path) -> (PathBuf, Target) {
+pub(in crate::git) fn website(temp: &Path) -> (PathBuf, Target) {
     let root = temp.canonicalize().unwrap();
     let project = root.join("bakery");
     fs::create_dir(&project).unwrap();
@@ -209,7 +209,7 @@ fn work_that_changed_or_would_meet_the_users_own_edits_stays_out() {
 }
 
 /// Adds all of a thread's work, and says how to take it back.
-fn add(target: &Target, message: &str) -> Option<Merged> {
+pub(in crate::git) fn add(target: &Target, message: &str) -> Option<Merged> {
     let work = changes(target).unwrap();
     bring_home(target, &work, message, &Stop::default()).unwrap()
 }

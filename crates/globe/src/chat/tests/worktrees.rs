@@ -868,9 +868,25 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     click(w, "bring-cancel");
     fs::remove_file(&key).unwrap();
 
+    // Nor does it run a script that nobody read.
+    git(&root, &["config", "core.hooksPath", ".husky"]);
+    let hook = copy.join(".husky/pre-commit");
+    fs::create_dir(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\n").unwrap();
+    click(w, "bring-ask");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-runs").is_some());
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-confirm").is_some(), "Enter adds none");
+    click(w, "bring-cancel");
+    fs::remove_dir_all(hook.parent().unwrap()).unwrap();
+    git(&root, &["config", "--unset", "core.hooksPath"]);
+
     click(w, "bring-ask");
     w.run_until_parked();
     assert!(w.debug_bounds("bring-secrets").is_none());
+    assert!(w.debug_bounds("bring-runs").is_none());
     // The question asks what changed, and the thread's name is a first answer.
     w.simulate_keystrokes("secondary-a");
     w.simulate_input("Say more");

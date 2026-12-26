@@ -145,7 +145,7 @@ impl Store {
 }
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, &Stop::default(), QUICK, None)
+    run_until(dir, args, &Stop::default(), QUICK, None, None)
 }
 
 /// [`git`] over a store of Globe's own, for no longer than this.
@@ -156,12 +156,22 @@ pub(super) fn git_with(
     stop: &Stop,
     within: Duration,
 ) -> Result<Vec<u8>, String> {
-    succeeded(run_until(dir, args, stop, within, store)?, args)
+    succeeded(run_until(dir, args, stop, within, store, None)?, args)
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, stop, LONG, None)
+    run_until(dir, args, stop, LONG, None, None)
+}
+
+/// [`run_long`] with the hooks in this folder, or with those that Git finds by itself.
+pub(super) fn run_hooked(
+    dir: &Path,
+    args: &[&OsStr],
+    stop: &Stop,
+    hooks: Option<&Path>,
+) -> Result<Output, String> {
+    run_until(dir, args, stop, LONG, None, hooks)
 }
 
 fn run_until(
@@ -170,6 +180,7 @@ fn run_until(
     stop: &Stop,
     within: Duration,
     store: Option<&Store>,
+    hooks: Option<&Path>,
 ) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore" | "read-tree")) {
@@ -206,7 +217,11 @@ fn run_until(
             "-c",
             "core.quotepath=false",
         ]);
-    if !runs_hooks(args) {
+    if let Some(hooks) = hooks {
+        let mut set = OsString::from("core.hooksPath=");
+        set.push(hooks);
+        cmd.arg("-c").arg(set);
+    } else if !(runs_hooks(args) || args == HOOKS.map(OsStr::new)) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
     if matches!(command, Some("commit" | "merge")) {
@@ -259,6 +274,9 @@ fn ssh(own: Option<String>) -> String {
         command
     }
 }
+
+/// Asks where the hooks are, and runs none.
+pub(super) const HOOKS: [&str; 3] = ["rev-parse", "--git-path", "hooks"];
 
 fn runs_hooks(args: &[&OsStr]) -> bool {
     matches!(
@@ -401,7 +419,7 @@ pub(super) fn git_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Vec<u
     succeeded(run_long(dir, args, stop)?, args)
 }
 
-fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
+pub(super) fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
     if !output.status.success() {
         return Err(if runs_hooks(args) {
             transcript(&output)

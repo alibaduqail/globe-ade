@@ -407,9 +407,12 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
     cx.update(|_, cx| hear(100, cx));
     cx.run_until_parked();
     // Somebody is about to say something else there.
+    let looks = |cx: &mut VisualTestContext| cx.update(|_, cx| second.read(cx).needs_a_look(cx));
+    assert!(!looks(cx));
     cx.simulate_input("Or rather");
     cx.run_until_parked();
     assert!(cx.debug_bounds("limit-note").is_none());
+    assert!(looks(cx));
     cx.simulate_keystrokes("secondary-a backspace");
     cx.run_until_parked();
     click(cx, "continue-all");
@@ -432,6 +435,35 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
     assert_eq!(waits(cx), [false; 3]);
     assert!(cx.debug_bounds("later-note").is_none());
     assert!(cx.debug_bounds("limit-note").is_none());
+    // One click too many costs nothing.
+    click(cx, "undo-stay-all");
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [true, false, true]);
+    assert!(cx.debug_bounds("stayed-note").is_none());
+    // Whoever puts one away has decided about it, and Undo leaves that alone.
+    click(cx, "stay-all");
+    cx.run_until_parked();
+    let settle = |chat: &gpui::Entity<crate::chat::Chat>, cx: &mut VisualTestContext| {
+        chat.update(cx, |chat, cx| chat.toggle_settled(cx));
+        cx.run_until_parked();
+    };
+    settle(&first, cx);
+    click(cx, "undo-stay-all");
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [false, false, true]);
+    settle(&first, cx);
+    first.update_in(cx, |chat, window, cx| {
+        let at_ms = second.read(cx).summary().goes_on_ms.unwrap();
+        chat.go_on_after_all(at_ms, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [true, false, true]);
+    click(cx, "stay-all");
+    cx.run_until_parked();
+    click(cx, "close-stayed");
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [false; 3]);
+    assert!(cx.debug_bounds("stayed-note").is_none());
 }
 
 #[gpui::test]

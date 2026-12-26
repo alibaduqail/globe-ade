@@ -57,7 +57,8 @@ impl Shell {
             .name("Don’t continue any of them by itself")
             .tip("Keeps their messages there until you resume each of them")
             .acts_on(waiting)
-            .on_click(cx.listener(|shell, _: &Stopped, _, cx| {
+            .on_click(cx.listener(|shell, waiting: &Stopped, _, cx| {
+                shell.stayed.clone_from(waiting);
                 // Also those that would only continue once the user undoes a change.
                 let threads = shell.spaces.iter().flat_map(|space| &space.threads);
                 let threads: Vec<_> = threads.cloned().collect();
@@ -69,12 +70,46 @@ impl Shell {
         Some(unread::note("later-note", says, None, [stay]))
     }
 
+    /// One click took the time from all of them. This gives it back, while that is still
+    /// to come.
+    fn stayed_note(&self, cx: &Context<Self>) -> Option<Div> {
+        let threads: Vec<_> = self.spaces.iter().flat_map(|s| &s.threads).collect();
+        let can = |(id, Serial(at_ms)): &&(EntityId, Serial)| {
+            let chat = threads.iter().find(|chat| chat.entity_id() == *id);
+            chat.is_some_and(|chat| chat.read(cx).can_go_on_after_all(*at_ms as u64))
+        };
+        let stayed: Stopped = self.stayed.iter().filter(can).copied().collect();
+        let says = match stayed.len() {
+            0 => return None,
+            1 => "1 thread won’t continue by itself.".into(),
+            count => format!("{count} threads won’t continue by themselves."),
+        };
+        let undo = button("undo-stay-all", "Undo")
+            .small()
+            .name("Let them continue after all")
+            .acts_on(stayed)
+            .on_click(cx.listener(|shell, stayed: &Stopped, window, cx| {
+                shell.stayed.clear();
+                let threads = shell.spaces.iter().flat_map(|space| &space.threads);
+                let threads: Vec<_> = threads.cloned().collect();
+                for (id, Serial(at_ms)) in stayed {
+                    if let Some(chat) = threads.iter().find(|chat| chat.entity_id() == *id) {
+                        let at_ms = *at_ms as u64;
+                        chat.update(cx, |chat, cx| chat.go_on_after_all(at_ms, window, cx));
+                    }
+                }
+                cx.notify();
+            }));
+        let close = unread::close("stayed", cx, |shell, _| shell.stayed.clear());
+        Some(unread::note("stayed-note", says, Some(close), [undo]))
+    }
+
     /// In a single thread, the button is beside the message.
     pub(super) fn limit_note(&self, cx: &Context<Self>) -> Option<Div> {
         let stopped = self.stopped(cx);
         self.limited.replace(stopped.clone());
         if stopped.len() < 2 {
-            return self.later_note(cx);
+            return self.later_note(cx).or_else(|| self.stayed_note(cx));
         }
         let (_, first) = stopped.first()?;
         let same = stopped.iter().all(|(_, at)| at == first);
@@ -91,7 +126,21 @@ impl Shell {
             })
         });
         let names: Vec<_> = names.collect();
-        let says = format!("{} threads stopped at a limit of your plan.", stopped.len());
+        let threads = self.spaces.iter().flat_map(|space| &space.threads);
+        let others = threads.filter(|chat| chat.read(cx).needs_a_look(cx));
+        let others = match others.count() {
+            0 => "",
+            1 => {
+                " One more did, and needs a look first: it has unsent text, or another model or setup is selected now."
+            }
+            _ => {
+                " Others did too, and need a look first: they have unsent text, or another model or setup is selected now."
+            }
+        };
+        let says = format!(
+            "{} threads stopped at a limit of your plan.{others}",
+            stopped.len()
+        );
         let all = button("continue-all", label)
             .small()
             .tip(format!(

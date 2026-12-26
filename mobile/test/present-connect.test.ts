@@ -104,6 +104,22 @@ test('one computer has no name beside its threads, and several do', () => {
   assert.deepEqual([...computerNames(twins).values()], ['A', 'A (paired by code)', 'B⟨U+202E⟩']);
 });
 
+test('no two computers are called the same', () => {
+  const pairing = { via: 'pairing' } as const;
+  const all = [
+    computer('A', { key: 'c.1' }),
+    computer('A', { key: 'c.2', kind: 'server' }),
+    computer('B', { key: 'c.3' }),
+    computer('A', { key: 'c.4' }),
+    computer('A', { key: 'main', ...pairing }),
+    computer('A', { key: 'p.2', ...pairing }),
+  ];
+  assert.deepEqual(
+    [...computerNames(all).values()],
+    ['A', 'A (2)', 'B', 'A (3)', 'A (paired by code)', 'A (paired by code) (2)'],
+  );
+});
+
 test('the list says nothing while every computer is up to date', () => {
   assert.equal(said([computer('A')]), null);
   assert.equal(said([computer('A'), computer('B')]), null);

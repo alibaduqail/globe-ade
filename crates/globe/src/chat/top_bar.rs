@@ -167,6 +167,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let tools = tools && self.has_folder();
         let bar = div()
             .id("thread-bar")
             .debug_selector(|| "thread-bar".into())
@@ -221,25 +222,22 @@ impl Chat {
         )
         .children(self.commands_button(cx))
         .children(self.changes_button(cx))
-        .when(
-            tools && self.has_folder() && self.github_can_help(),
-            |bar| {
-                bar.child(
-                    button("github-shortcut", "GitHub")
-                        .acts_on(match self.supports_github() {
-                            true => PULL_REQUEST,
-                            false => "account",
-                        })
-                        .on_click(cx.listener(|this, page: &&str, window, cx| {
-                            if *page == PULL_REQUEST {
-                                this.open_tool(Tool::GitHub, window, cx);
-                            } else {
-                                window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx);
-                            }
-                        })),
-                )
-            },
-        )
+        .when(tools && self.github_can_help(), |bar| {
+            bar.child(
+                button("github-shortcut", "GitHub")
+                    .acts_on(match self.supports_github() {
+                        true => PULL_REQUEST,
+                        false => "account",
+                    })
+                    .on_click(cx.listener(|this, page: &&str, window, cx| {
+                        if *page == PULL_REQUEST {
+                            this.open_tool(Tool::GitHub, window, cx);
+                        } else {
+                            window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx);
+                        }
+                    })),
+            )
+        })
         .when(tools, |bar| {
             bar.child(self.tool_icon(
                 "files",

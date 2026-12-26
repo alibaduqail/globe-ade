@@ -4,7 +4,7 @@ use crate::{
     text_size::{self, TextSize},
 };
 use globe_core::{
-    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
+    git::{self, Area, Change, Changes, Kept, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
 };
 use gpui::{prelude::*, *};
@@ -61,6 +61,10 @@ pub(crate) struct Review {
     comments: comments::Comments,
     /// The project lacks something of this, as the chat knew when it opened the page.
     pub adds: bool,
+    /// How the files were before the last message, if the chat knows, and where that is.
+    pub earlier: Option<(Kept, PathBuf)>,
+    /// The page shows only what changed since then.
+    recent: bool,
     /// The user comes back to this page, until its list is read again.
     back: bool,
 }
@@ -98,6 +102,7 @@ enum Part {
     Unstaged,
     Staged,
     Committed,
+    Since,
 }
 
 impl Part {
@@ -107,6 +112,7 @@ impl Part {
             Area::Working => Self::Unstaged,
             Area::Staged => Self::Staged,
             Area::Committed => Self::Committed,
+            Area::Since => Self::Since,
         }
     }
 
@@ -116,6 +122,7 @@ impl Part {
             Self::Unstaged => "Not staged",
             Self::Staged => "Staged",
             Self::Committed => "Committed",
+            Self::Since => "Since your last message",
         }
     }
 }
@@ -231,11 +238,15 @@ impl Snapshot {
         worked: bool,
         before: Option<&Changes>,
         follow: &Follow,
+        earlier: Option<&(Kept, PathBuf)>,
     ) -> Result<Self, String> {
         let mut changes = match (job.touches(), before) {
             (Some(files), Some(before)) => git::recheck(place, before, files)?,
             _ => git::changes(place)?,
         };
+        if let (Workspace::Worktree(target), Some((kept, stores))) = (place, earlier) {
+            changes.files = git::since(target, kept, stores, &Stop::default())?;
+        }
         let known = |file: &Change| {
             let mut before = before.iter().flat_map(|before| &before.files);
             before.any(|old| old == file)
@@ -527,6 +538,8 @@ impl Review {
             notice_scroll: ScrollHandle::new(),
             comments: comments::Comments::default(),
             adds: false,
+            earlier: None,
+            recent: false,
             back: false,
         };
         cx.observe_global::<TextSize>(|review, _| review.lines.remeasure())
@@ -541,6 +554,15 @@ impl Review {
         self.place = place;
         self.back = true;
         self.start(Job::Refresh, window, cx);
+    }
+
+    /// Shows only what changed since the last message, or everything.
+    fn look_at(&mut self, recent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recent != recent {
+            self.keep_comment(cx);
+            self.recent = recent;
+            self.start(Job::Refresh, window, cx);
+        }
     }
 
     pub fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -712,6 +734,8 @@ impl Review {
         let follow = self.follow(&job, cx);
         self.back = false;
         let before = self.snapshot.as_ref().map(|s| s.changes.clone());
+        self.recent &= self.earlier.is_some();
+        let earlier = self.earlier.clone().filter(|_| self.recent);
         let stop = Stop::default();
         self.notice = None;
         self.set_phase(
@@ -726,7 +750,14 @@ impl Review {
                 .background_spawn(async move {
                     let notice = job.apply(&place, &stop);
                     let worked = matches!(notice, Some(Ok(_)));
-                    let snapshot = Snapshot::load(&place, &job, worked, before.as_deref(), &follow);
+                    let snapshot = Snapshot::load(
+                        &place,
+                        &job,
+                        worked,
+                        before.as_deref(),
+                        &follow,
+                        earlier.as_ref(),
+                    );
                     (notice, snapshot, job)
                 })
                 .await;

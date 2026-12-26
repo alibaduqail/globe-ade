@@ -149,13 +149,24 @@ impl Chat {
         let Some(place) = self.thread.read(Thread::workspace) else {
             return;
         };
+        let (adds, earlier) = (
+            self.can_bring(),
+            self.thread.read(Thread::before_last_message),
+        );
         let review = match &self.tools.review {
             Some(review) => {
-                review.update(cx, |review, cx| review.reopen(place, window, cx));
+                review.update(cx, |review, cx| {
+                    (review.adds, review.earlier) = (adds, earlier);
+                    review.reopen(place, window, cx);
+                });
                 review.clone()
             }
             None => {
-                let review = cx.new(|cx| Review::new(place, window, cx));
+                let review = cx.new(|cx| {
+                    let mut review = Review::new(place, window, cx);
+                    (review.adds, review.earlier) = (adds, earlier);
+                    review
+                });
                 cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
                     this.back_to_chat(w, cx)
                 })
@@ -180,8 +191,6 @@ impl Chat {
                 self.tools.review.insert(review).clone()
             }
         };
-        let adds = self.can_bring();
-        review.update(cx, |review, _| review.adds = adds);
         self.page = Page::Review(review);
         self.hold();
         self.focus(window, cx);

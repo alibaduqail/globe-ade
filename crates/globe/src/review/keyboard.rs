@@ -127,7 +127,7 @@ impl Review {
         let job = match file.area {
             Area::Working => Job::Stage(vec![file]),
             Area::Staged => Job::Unstage(vec![file]),
-            Area::Committed => return,
+            Area::Committed | Area::Since => return,
         };
         self.start(job, window, cx);
     }

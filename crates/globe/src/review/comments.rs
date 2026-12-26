@@ -110,7 +110,7 @@ pub(super) struct Comments {
 
 impl Comments {
     /// All of them, in the order in which they were written, as they go to the agent.
-    fn said(&self, cx: &App) -> Vec<String> {
+    pub(super) fn said(&self, cx: &App) -> Vec<String> {
         let writing = self.writing.as_ref();
         let field = |open: &Writing| open.field.read(cx).value().to_string();
         let now = |comment: &Comment| {
@@ -140,6 +140,13 @@ impl Comments {
             let same = |line: &&Spot| line.before == spot.before && line.text == spot.text;
             let same = lines.iter().filter(same);
             let near = same.min_by_key(|line| line.number.abs_diff(spot.number));
+            // What changed since the last message is only a part of the file, so a line that
+            // isn't there can be as it was.
+            let halves = || files.iter().filter(|file| spot.is_in(file)).count();
+            let part = file.area == Area::Since || spot.area == Area::Since && halves() > 1;
+            if near.is_none() && part {
+                continue;
+            }
             *gone = near.is_none();
             match near {
                 Some(near) => *spot = near.clone(),
@@ -335,7 +342,10 @@ impl Review {
         let here = |spot: &Spot, _: bool| !files.iter().any(|file| spot.is_in(file));
         let note = |spot: &Spot| {
             let (file, text) = (name(&spot.path), spot.text.trim());
-            Some(format!("{file} isn’t changed any more: {text}"))
+            Some(match self.recent {
+                true => format!("{file}: {text}"),
+                false => format!("{file} isn’t changed any more: {text}"),
+            })
         };
         self.cards(here, note, cx)
     }

@@ -481,6 +481,17 @@ impl Thread {
         last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW))
     }
 
+    /// How the copy was before the last message, and the folder that has it. Nothing if that
+    /// isn't known, or if it was the first message here, so that all of the work is since then.
+    pub fn before_last_message(&self) -> Option<(Kept, PathBuf)> {
+        let own = self.record.parent().map_or(0, |parent| parent.turn);
+        let mut own = self.record.sources.range(own..);
+        let (_, last) = own.next_back()?;
+        own.next_back()?;
+        let stores = self.archive.as_ref()?.kept_folder();
+        Some((last.kept.clone()?, stores))
+    }
+
     /// Whether [`Self::last_kept`] has the last reply too.
     pub fn kept_last_reply(&self) -> bool {
         let last = self.record.sources.values().next_back();

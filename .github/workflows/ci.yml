@@ -11,6 +11,8 @@ concurrency:
 
 jobs:
   check:
+    needs: mobile
+    if: ${{ !cancelled() && (needs.mobile.result != 'success' || needs.mobile.outputs.mobile_only != 'true') }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -26,7 +28,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
 
+  # A failed phone check must not skip the required linux job.
   linux:
+    needs: mobile
+    if: ${{ !cancelled() && (needs.mobile.result != 'success' || needs.mobile.outputs.mobile_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -41,15 +46,20 @@ jobs:
 
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    outputs:
+      mobile_only: ${{ steps.changes.outputs.mobile && steps.scope.outputs.mobile_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - run: scripts/test-ci-changes.sh
+      - id: scope
+        run: scripts/ci-changes.sh "$BASE" >> "$GITHUB_OUTPUT"
       - id: changes
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         # A base that git can't read, as after a new branch, counts as a change.
         run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.mobile

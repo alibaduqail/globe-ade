@@ -16,9 +16,6 @@ impl Thread {
         if !self.record.unsent() {
             return Err(Refusal::Sent);
         }
-        if self.archived() {
-            return Err(Refusal::Archived);
-        }
         if self.busy() {
             return Err(Refusal::Busy);
         }
@@ -29,7 +26,7 @@ impl Thread {
     /// Whether the person at the computer can change the mode. A prompt on its
     /// way through the worktree check keeps what it was sent with.
     pub fn can_change_permissions(&self) -> bool {
-        !self.archived() && self.preparing.is_none()
+        self.preparing.is_none()
     }
 
     /// Changes the mode from the next prompt on. A running reply keeps its own.
@@ -38,10 +35,7 @@ impl Thread {
         permissions: Permissions,
     ) -> Result<(), Refusal> {
         if !self.can_change_permissions() {
-            return Err(match self.archived() {
-                true => Refusal::Archived,
-                false => Refusal::Busy,
-            });
+            return Err(Refusal::Busy);
         }
         // Queued prompts were written for the old one.
         if self.record.permissions != permissions && !self.record.queue.is_empty() {

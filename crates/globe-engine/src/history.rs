@@ -187,7 +187,10 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
     pub title: String,
-    pub archived: bool,
+    /// Only earlier versions set this. See [`Record::settle_archived`]. They
+    /// can't read a thread without it, so it is still written.
+    #[serde(default)]
+    pub(crate) archived: bool,
     #[serde(default)]
     pub pinned: bool,
     /// Done for now. The next prompt reopens the thread.
@@ -386,7 +389,6 @@ impl Record {
             && self.untitled()
             && self.origin.is_none()
             && !self.pinned
-            && !self.archived
             && self.permissions == Permissions::Manual
     }
 
@@ -409,6 +411,11 @@ impl Record {
         self.title = named_after(prompt);
     }
 
+    /// Earlier versions could archive a thread as well as settle it.
+    pub(crate) fn settle_archived(&mut self) {
+        self.settled |= std::mem::take(&mut self.archived);
+    }
+
     /// Records activity, which also reopens a settled thread.
     pub fn touch(&mut self) {
         self.settled = false;
@@ -418,7 +425,6 @@ impl Record {
     pub fn idle(&self, now_ms: u64) -> bool {
         !self.unsent()
             && !self.pinned
-            && !self.archived
             && u128::from(now_ms.saturating_sub(self.updated_ms)) >= SETTLE_AFTER.as_millis()
     }
 

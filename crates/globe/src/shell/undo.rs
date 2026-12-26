@@ -1,5 +1,5 @@
-//! Takes back the last thread that was settled or archived, or the last space
-//! that was removed.
+//! Takes back the last thread that was settled, or the last space that was
+//! removed.
 use super::{Shell, TakeBack, shortcuts};
 use crate::{
     chat::Chat,
@@ -20,7 +20,6 @@ const REPEAT: Duration = Duration::from_secs(1);
 enum Taken {
     Thread {
         chat: Entity<Chat>,
-        archived: bool,
         /// It was on screen, so it returns there.
         shown: bool,
         /// The groups of its space, before and after it left.
@@ -59,12 +58,7 @@ impl Shell {
     }
 
     /// Call it before the thread leaves its group.
-    pub(super) fn offer_thread(
-        &mut self,
-        chat: &Entity<Chat>,
-        archived: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn offer_thread(&mut self, chat: &Entity<Chat>, cx: &mut Context<Self>) {
         let Some(space) = self.spaces.iter().find(|s| s.threads.contains(chat)) else {
             return;
         };
@@ -73,12 +67,10 @@ impl Shell {
         after.detach(chat.read(cx).id());
         let taken = Taken::Thread {
             chat: chat.clone(),
-            archived,
             shown: space.threads[space.selected] == *chat,
             groups: (before, after),
         };
-        let what = if archived { "Archived" } else { "Settled" };
-        let message = format!("{what} “{}”", chat.read(cx).summary().title);
+        let message = format!("Settled “{}”", chat.read(cx).summary().title);
         self.offer(taken, message, cx);
     }
 
@@ -108,7 +100,6 @@ impl Shell {
         match undo.taken {
             Taken::Thread {
                 chat,
-                archived,
                 shown,
                 groups: (before, after),
             } => {
@@ -119,10 +110,7 @@ impl Shell {
                 if chat.read(cx).summary().open() {
                     return;
                 }
-                chat.update(cx, |chat, cx| match archived {
-                    true => chat.toggle_archive(window, cx),
-                    false => chat.toggle_settled(cx),
-                });
+                chat.update(cx, |chat, cx| chat.toggle_settled(cx));
                 let groups = &mut self.spaces[index].project.groups;
                 if *groups == after {
                     *groups = before;

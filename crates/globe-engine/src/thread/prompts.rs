@@ -40,12 +40,9 @@ impl Thread {
         message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
-        if self.can_queue() && !self.archived() && !self.held() {
+        if self.can_queue() && !self.held() {
             let id = id.map(|(id, _)| (id, Delivered::Queued));
             return self.enqueue_as(catalog, message, id);
-        }
-        if self.archived() {
-            return Err(Refusal::Archived);
         }
         if self.busy() {
             return Err(Refusal::Busy);

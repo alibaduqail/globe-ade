@@ -661,7 +661,6 @@ macro_rules! reads {
 
 reads! {
     agent: Option<u64> = |t| t.agent();
-    archived: bool = |t| t.archived();
     busy: bool = |t| t.busy();
     can_queue: bool = |t| t.can_queue();
     choice: Model = |t| t.choice().clone();

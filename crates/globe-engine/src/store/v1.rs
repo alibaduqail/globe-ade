@@ -83,6 +83,7 @@ pub(super) fn read(path: &Path, project: &Path) -> io::Result<Record> {
             );
         }
     }
+    record.settle_archived();
     record.queue.release(&record.deliveries);
     settle(&mut record.session);
     let written = modified(path)?;

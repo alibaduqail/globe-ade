@@ -272,7 +272,7 @@ Send one every 5 seconds. If nothing arrives for 15 seconds, the connection is l
 
 ## The thread list
 
-`watch_threads` first pushes `list`, which holds every space, and every thread that isn't archived. It replaces what the app had. After that the host pushes single changes, also when a thread is archived. Each replaces one entry by `id`, or removes it.
+`watch_threads` first pushes `list`, which holds every space, and every thread. It replaces what the app had. After that the host pushes single changes. Each replaces one entry by `id`, or removes it.
 
 ```json
 {"type":"put_space","watch":"00000000-0000-4000-8000-000000000010","space":{"id":"space-2","name":"tides","symbol":"☾","colors":["#7df2d5","#81caff"],"model":{"provider":"codex","id":"gpt-codex"}}}
@@ -290,7 +290,8 @@ A thread has:
 | `id`, `space`, `title` | Which thread, in which space |
 | `branch` | Git branch, if there is one |
 | `state` | See below |
-| `pinned`, `settled`, `archived` | As on the computer |
+| `pinned`, `settled` | As on the computer |
+| `archived` | Always false. Earlier versions of Globe could archive a thread, and apps need the field |
 | `unread` | A turn ended and nobody has looked |
 | `needs_attention` | The agent waits for an answer |
 | `active_ms` | Last activity, in milliseconds since 1970. Zero if unknown |
@@ -455,7 +456,7 @@ An error has `code` and `message`. Act on `code`. Show `message` if you have not
 | `device_removed` | The key no longer works: removed, unpaired or unused for 30 days | Delete the key and cached threads. Offer to pair |
 | `version_mismatch` | Versions don't overlap | Say which side to update. Don't retry |
 | `not_found` | No such space, thread or request | Refresh the list |
-| `archived` | The thread is archived | Say it can be restored on the computer |
+| `archived` | The thread is archived. Only a computer with an earlier version says so | Say it can be restored on the computer |
 | `settings_changed` | `seen` no longer matches | Show the new settings and let the user send again |
 | `request_closed` | Someone answered first, or the agent withdrew it | Say the answer did not count |
 | `turn_ended` | The turn to stop has ended | Nothing to do |

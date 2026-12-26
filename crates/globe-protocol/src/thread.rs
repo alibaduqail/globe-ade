@@ -85,6 +85,8 @@ pub struct Thread {
     pub state: State,
     pub pinned: bool,
     pub settled: bool,
+    /// Always false. Only computers with an earlier version archive threads,
+    /// and an app needs the field.
     pub archived: bool,
     pub unread: bool,
     pub needs_attention: bool,

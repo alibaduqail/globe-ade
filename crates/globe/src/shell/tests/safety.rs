@@ -152,11 +152,11 @@ fn undo_puts_a_thread_back_into_its_group(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn shortcuts_work_after_archiving_from_a_menu(cx: &mut TestAppContext) {
+fn shortcuts_work_after_settling_from_a_menu(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     list(&shell, w, &["one", "two"]);
     click(w, "composer");
-    pick(w, "archive");
+    pick(w, "settle");
     assert_eq!(closed(&shell, w), ["one"]);
     w.simulate_keystrokes(UNDO);
     assert!(closed(&shell, w).is_empty());

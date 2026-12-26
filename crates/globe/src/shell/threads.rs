@@ -30,24 +30,20 @@ enum Section {
     Pinned,
     Threads,
     Settled,
-    Archived,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::Waiting,
         Self::Drafts,
         Self::Running,
         Self::Pinned,
         Self::Threads,
         Self::Settled,
-        Self::Archived,
     ];
 
     fn of(chat: &Summary) -> Self {
-        if chat.archived {
-            Self::Archived
-        } else if chat.needs_attention {
+        if chat.needs_attention {
             Self::Waiting
         } else if chat.at_work {
             Self::Running
@@ -70,7 +66,6 @@ impl Section {
             Self::Pinned => ("Pinned", "pinned-threads"),
             Self::Threads => ("Threads", "other-threads"),
             Self::Settled => ("Settled", "settled"),
-            Self::Archived => ("Archived", "archived"),
         }
     }
 }
@@ -186,8 +181,8 @@ impl Space {
         sections
     }
 
-    /// The threads of the sidebar from top to bottom, without the settled and
-    /// archived ones.
+    /// The threads of the sidebar from top to bottom, without the settled
+    /// ones.
     pub(super) fn listed(&self, cx: &App) -> Vec<usize> {
         let mut listed = Vec::new();
         for (section, rows) in self.sections(cx) {
@@ -205,18 +200,12 @@ impl Space {
 
     /// Whether a section shows its rows, if it is one that folds.
     fn unfolded(&self, section: Section) -> Option<bool> {
-        match section {
-            Section::Settled => Some(self.show_settled),
-            Section::Archived => Some(self.show_archived),
-            _ => None,
-        }
+        (section == Section::Settled).then_some(self.show_settled)
     }
 
     fn unfold(&mut self, section: Section, open: bool) {
-        match section {
-            Section::Settled => self.show_settled = open,
-            Section::Archived => self.show_archived = open,
-            _ => {}
+        if section == Section::Settled {
+            self.show_settled = open;
         }
     }
 
@@ -325,18 +314,14 @@ impl Shell {
                     space.project.last_thread = last;
                     shell.save();
                 }
-                if chat_state.archived {
-                    // Its composer is gone, and the focus with it.
-                    shell.focus_page(window, cx);
-                }
             }
             shell.mark_read(window, cx);
             shell.watch_selected(cx);
             cx.notify();
         })
         .detach();
-        cx.subscribe(&chat, |shell, chat, closing: &Closing, cx| {
-            shell.offer_thread(&chat, closing.archived, cx);
+        cx.subscribe(&chat, |shell, chat, _: &Closing, cx| {
+            shell.offer_thread(&chat, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Settled, window, cx| {
@@ -513,8 +498,7 @@ impl Shell {
         let switched = shown != self.shown_spaces(width, cx);
         let project = &self.spaces[i].project;
         let last = project.last_thread.as_deref();
-        let shows =
-            |r: &Record| !r.archived && (!r.bare() || project.groups.members(&r.id).is_some());
+        let shows = |r: &Record| !r.bare() || project.groups.members(&r.id).is_some();
         let newest = records
             .iter()
             .position(|r| shows(r) && Some(r.id.as_str()) == last)

@@ -38,7 +38,6 @@ enum Destination {
     Pictures,
     Pin,
     Rename,
-    Archive,
 }
 
 pub(super) struct Commands {
@@ -154,7 +153,7 @@ impl Shell {
         if current.can_open_tool(cx) {
             add("Add pictures or files", "Action", Destination::Pictures);
         }
-        // An empty new thread has no row to pin or archive.
+        // An empty new thread has no row to pin.
         let preparing = matches!(facts.state, State::Preparing(_));
         if facts.open() && !preparing && !facts.vacant {
             let title = if facts.pinned { "Unpin" } else { "Pin" };
@@ -162,10 +161,6 @@ impl Shell {
         }
         if current.can_rename() {
             add("Rename thread", "Action", Destination::Rename);
-        }
-        if !facts.at_work && !facts.vacant {
-            let title = if facts.archived { "Restore" } else { "Archive" };
-            add(&format!("{title} thread"), "Action", Destination::Archive);
         }
         let now = millis(SystemTime::now());
         // Equal matches keep this order: the space on screen, then the ones used last.
@@ -185,9 +180,7 @@ impl Shell {
                 if chat.vacant {
                     continue;
                 }
-                let kind = if chat.archived {
-                    "Archived thread"
-                } else if chat.settled {
+                let kind = if chat.settled {
                     "Settled thread"
                 } else if chat.drafted {
                     "Draft"
@@ -288,14 +281,9 @@ impl Shell {
                     (Some(Destination::Pictures), _) => chat.choose_pictures(w, cx),
                     (Some(Destination::Pin), _) => chat.toggle_pin(cx),
                     (Some(Destination::Rename), _) => chat.start_rename(w, cx),
-                    (Some(Destination::Archive), _) => chat.toggle_archive(w, cx),
                     (_, Pick::File(path)) => chat.open_file(path.clone(), None, w, cx),
                     _ => {}
                 });
-                // Archiving takes the composer away, and the focus with it.
-                if matches!(action, Some(Destination::Archive)) {
-                    self.focus_page(w, cx);
-                }
             }
         }
     }

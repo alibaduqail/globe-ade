@@ -253,50 +253,38 @@ impl Chat {
                     ),
             );
         }
-        if self.thread.archived() {
+        if let Some(request) = self.request_panel(window, cx) {
+            body = body.child(self.watch_card(request, window, cx));
+        }
+        body = body.children(self.allowed_bar(window, cx));
+        if self.thread.settled() && !self.thread.busy() {
             body = body.child(
                 div()
+                    .debug_selector(|| "settled-note".into())
                     .text_center()
                     .text_color(ui::MUTED)
                     .text_size(ui::pt(13.))
-                    .child("Archived · Restore this thread to continue."),
+                    .child("Settled · Your next message reopens this thread."),
             );
-        } else {
-            if let Some(request) = self.request_panel(window, cx) {
-                body = body.child(self.watch_card(request, window, cx));
-            }
-            body = body.children(self.allowed_bar(window, cx));
-            if self.thread.settled() && !self.thread.busy() {
-                body = body.child(
-                    div()
-                        .debug_selector(|| "settled-note".into())
-                        .text_center()
-                        .text_color(ui::MUTED)
-                        .text_size(ui::pt(13.))
-                        .child("Settled · Your next message reopens this thread."),
-                );
-            }
-            body = body
-                .children(self.background_bar(cx))
-                .children(self.bring_bar(cx))
-                .children(self.instructions_bar(cx))
-                .children(self.handoff_bar(cx))
-                .children(self.again_bar(cx))
-                .child(self.composer(window, cx));
         }
+        body = body
+            .children(self.background_bar(cx))
+            .children(self.bring_bar(cx))
+            .children(self.instructions_bar(cx))
+            .children(self.handoff_bar(cx))
+            .children(self.again_bar(cx))
+            .child(self.composer(window, cx));
         body = body.children(self.checkout_line(cx));
         div()
             .size_full()
             .flex()
             .flex_col()
             .relative()
-            .when(!self.thread.archived(), |chat| {
-                chat.group(CHAT)
-                    .on_drag_move(super::attach::feel)
-                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                        this.attach(dropped.paths(), window, cx);
-                    }))
-            })
+            .group(CHAT)
+            .on_drag_move(super::attach::feel)
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                this.attach(dropped.paths(), window, cx);
+            }))
             .child(self.header(show_tools, window, cx))
             .child(ui::reading(
                 div()

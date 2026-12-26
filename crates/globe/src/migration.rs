@@ -273,7 +273,7 @@ impl Thread {
             record.title = "Imported chat".into();
         }
         record.pinned = options.organization && self.pinned;
-        record.archived = self.archived;
+        record.settled = self.archived;
         let mut origin = Origin {
             t3,
             native_ids: self
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(result.imported, 1);
         assert_eq!(result.profiles[&project].model.provider, Provider::Codex);
         let mut saved = history.load(&project).unwrap().remove(0);
-        assert!(saved.pinned && !saved.archived);
+        assert!(saved.pinned && !saved.settled);
         assert_eq!(saved.session.status(), Status::Exited);
         assert!(saved.session.requests().is_empty());
         let turn = &saved.session.turns()[0];

@@ -92,7 +92,7 @@ impl Chat {
             let fresh = record.unsent() && record.worktree().is_none();
             (record.project.clone(), fresh, thread.target())
         });
-        if self.thread.busy() || self.thread.archived() {
+        if self.thread.busy() {
             return;
         }
         let repository = self.thread.repository();

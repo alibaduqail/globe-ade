@@ -621,7 +621,6 @@ fn a_thread_is_not_done_while_its_agent_still_runs_something() {
     assert_eq!(owner.thread.state(), State::Background);
     let agent = owner.thread.agent().expect("it runs");
     // Each of these would end the agent, and the build with it.
-    assert_eq!(owner.thread.toggle_archive(), Err(Refusal::Busy));
     assert_eq!(owner.thread.toggle_settled(), Err(Refusal::Busy));
     assert!(!owner.thread.settle_if_idle(u64::MAX, false));
     owner.thread.set_effort("low".into());
@@ -633,7 +632,7 @@ fn a_thread_is_not_done_while_its_agent_still_runs_something() {
     fs::write(owner.dir.path().join("release"), "").unwrap();
     owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
     assert_eq!(owner.thread.state(), State::Done);
-    owner.thread.toggle_archive().unwrap();
+    owner.thread.toggle_settled().unwrap();
 }
 
 /// The list puts a thread that is at work in another place than one that failed.

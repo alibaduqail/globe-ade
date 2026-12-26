@@ -1013,7 +1013,7 @@ impl ThreadHandle {
                 Effect::Keep(target, stores, turn, stop) => {
                     let handle = self.clone();
                     thread::spawn(move || {
-                        let kept = handle.keep(&target, &stores, &stop);
+                        let kept = handle.keep(&target, &stores, false, &stop);
                         handle.act(By::Engine, |inner| inner.thread.kept_after(turn, kept));
                     });
                     continue;
@@ -1207,10 +1207,16 @@ impl ThreadHandle {
         });
     }
 
-    fn keep(&self, target: &Target, stores: &Path, stop: &Stop) -> Result<git::Kept, String> {
+    fn keep(
+        &self,
+        target: &Target,
+        stores: &Path,
+        before: bool,
+        stop: &Stop,
+    ) -> Result<git::Kept, String> {
         let alone = self.slot.keeping.lock();
         let _alone = alone.unwrap_or_else(PoisonError::into_inner);
-        git::keep(target, stores, &self.slot.id, stop)
+        git::keep(target, stores, &self.slot.id, before, stop)
     }
 
     fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {
@@ -1220,7 +1226,7 @@ impl ThreadHandle {
         let kept = match (&workspace, keep) {
             // A prompt goes out also if this fails.
             (Workspace::Worktree(target), Some((stores, stop))) => {
-                Some(self.keep(target, &stores, &stop))
+                Some(self.keep(target, &stores, true, &stop))
             }
             _ => None,
         };

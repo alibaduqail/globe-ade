@@ -3,7 +3,7 @@
 use super::{Effect, Message, Refusal, Thread, checkout::Preparation, submission::Submission};
 use crate::{
     history::{Delivered, Delivery, millis},
-    models::Catalog,
+    models::{Catalog, Model},
 };
 use globe_core::{
     runtime::Permissions,
@@ -254,8 +254,12 @@ impl Thread {
             let sent = |picture: &Picture| message.pictures.contains(picture);
             self.record.draft_pictures.retain(|picture| !sent(picture));
         }
+        // **Try again** while a limit lasts.
+        let again = !self.tries_again() && self.unanswered().as_ref() == Some(&message);
         let mut next = Submission::new(self, catalog, message);
         next.id = id;
+        next.again = again;
+        next.repeats = self.last_turn().filter(|_| again);
         self.record.queue.join(next);
         self.save();
         self.effects.push(Effect::Taken { queued: true });
@@ -293,12 +297,11 @@ impl Thread {
     /// Goes on at the time that something other than the user's **Don't** took away, if
     /// that is still to come. Returns whether it does.
     pub(super) fn bring_time_back(&mut self) -> bool {
-        let ahead = |at: &u64| *at > millis(SystemTime::now());
-        if self.record.goes_on_ms.is_none()
-            && !self.record.queue.is_empty()
+        if !self.record.queue.is_empty()
             && !self.busy()
-            && let Some(at) = self.taken_time.take().filter(ahead)
+            && let Some(at) = self.taken_time()
         {
+            self.taken_time = None;
             self.record.queue.paused = true;
             self.record.goes_on_ms = Some(at);
             self.effects.push(Effect::Wait(at));
@@ -359,9 +362,11 @@ impl Thread {
     /// The limit that the user told this thread to wait for hasn't started again yet, also
     /// if they changed their mind about going on by itself.
     fn waits_for_a_limit(&self) -> bool {
-        let ahead = |at: u64| at > millis(SystemTime::now());
-        let still = self.record.goes_on_ms.is_some() || self.limited_until.is_some_and(ahead);
-        still && !self.record.queue.is_empty()
+        let still = |(limited, at): &(Model, u64)| {
+            limited == self.choice() && *at > millis(SystemTime::now())
+        };
+        let still = self.limited_until.as_ref().is_some_and(still);
+        (self.record.goes_on_ms.is_some() || still) && !self.record.queue.is_empty()
     }
 
     /// The last prompt, if its reply failed, was stopped or was cut off.
@@ -413,7 +418,7 @@ impl Thread {
         }
         self.record.queue.paused = true;
         self.taken_time = None;
-        self.limited_until = Some(at_ms);
+        self.limited_until = Some((self.choice().clone(), at_ms));
         self.record.goes_on_ms = Some(at_ms);
         self.effects.push(Effect::Wait(at_ms));
         self.save();
@@ -432,9 +437,14 @@ impl Thread {
         self.record.goes_on_ms.is_some() || self.taken_time.is_some()
     }
 
-    /// The time that a change of the selection took away.
+    /// The time that a change of the selection took away, if it is still to come and says
+    /// something about the provider that is selected now.
     pub fn taken_time(&self) -> Option<u64> {
-        self.taken_time.filter(|_| self.record.goes_on_ms.is_none())
+        let here = |(limited, _): &(Model, u64)| limited.provider == self.choice().provider;
+        let here = self.limited_until.as_ref().is_none_or(here);
+        let still = |at: &u64| here && *at > millis(SystemTime::now());
+        let taken = self.taken_time.filter(still);
+        taken.filter(|_| self.record.goes_on_ms.is_none())
     }
 
     /// The queue waits for the user again.

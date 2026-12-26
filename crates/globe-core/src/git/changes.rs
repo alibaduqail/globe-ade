@@ -1134,6 +1134,15 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
     if !has_origin(root)? {
         return Err("This repository has no origin remote.".into());
     }
+    let mut starts = changes(target)?.runs;
+    // Nothing else of a copy's own runs there.
+    starts.files.clear();
+    if !starts.known(&reviewed.runs) {
+        return Err(
+            "A file that a hook of this project runs changed after it was shown. Review it, then push."
+                .into(),
+        );
+    }
     let own = hooks::folder_of(&target.project)?;
     let result = run_hooked(
         root,

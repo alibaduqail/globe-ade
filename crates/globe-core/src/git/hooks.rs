@@ -94,8 +94,10 @@ pub(super) struct Hooks {
     any: bool,
     /// Those that Git starts.
     names: BTreeSet<String>,
-    /// Every word in them, in small letters.
-    words: BTreeSet<String>,
+    /// Files that they name, from the folder that Git works in.
+    paths: BTreeSet<String>,
+    /// Names of files that a program in them reads, wherever they are.
+    read: BTreeSet<&'static str>,
 }
 
 impl Hooks {
@@ -146,26 +148,24 @@ impl Hooks {
         self.names.insert(name.to_owned());
         let text = String::from_utf8_lossy(&text).to_lowercase();
         let lines = text.lines().filter(|line| !line.trim().starts_with('#'));
-        let ends = |c: char| c.is_whitespace() || "\"'`;|&()<>{}=$,".contains(c);
-        let words = lines.flat_map(|line| line.split(ends));
-        let words = words.filter(|word| !word.is_empty());
-        self.words.extend(words.map(str::to_owned));
+        let ends = |c: char| c.is_whitespace() || "\"'`;|&<>,".contains(c);
+        for word in lines.flat_map(|line| line.split(ends)) {
+            let program = word.trim_start_matches(['$', '(', '{', '@']);
+            let program = program.trim_end_matches([')', '}']).rsplit('/').next();
+            let runs = |(name, _): &&(&str, &str)| program == Some(*name);
+            self.read
+                .extend(RUNNERS.iter().find(runs).map(|(_, file)| *file));
+            self.paths.extend(path_in(word));
+        }
     }
 
     /// Whether a hook names this file, or a program that reads it.
     fn call(&self, path: &Path) -> bool {
         let path = small(path);
-        let name = path.file_name().unwrap_or_default();
-        let path = path.to_string_lossy();
-        // `test` is a word of `npm test` too, and `./test` is a file.
-        let clear = path.contains(['/', '.']);
-        let named = self.words.iter().any(|word| {
-            let rest = word.strip_suffix(&*path);
-            rest.is_some_and(|before| before.ends_with('/') || clear && before.is_empty())
-        });
-        let runner =
-            |(program, file): &(&str, &str)| name == *file && self.words.contains(*program);
-        named || RUNNERS.iter().any(runner) || self.any && of_a_tool(Path::new(&*path))
+        let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        self.paths.contains(&*path.to_string_lossy())
+            || self.read.contains(name)
+            || self.any && of_a_tool(&path)
     }
 
     fn start(&self, path: &Path) -> bool {
@@ -195,6 +195,30 @@ impl Hooks {
         started.hooks = self.names;
         started
     }
+}
+
+/// The file that this word of a hook can mean, if it is one of the project. A hook starts
+/// at the top of the checkout, and often asks for that folder to be sure.
+fn path_in(word: &str) -> Option<String> {
+    // `X=./check.sh`, and `(./check.sh)`.
+    let word = word.rsplit('=').next()?;
+    let word = match word.contains("$(") {
+        true => word,
+        false => word.trim_start_matches('(').trim_end_matches(')'),
+    };
+    let after = |end: usize| word[end..].split_once('/').map(|(_, path)| path);
+    let (path, clear) = match word.rfind(['$', '}', ')']) {
+        // `$ROOT/check.sh`, `${ROOT}/check.sh` or the end of `$(…)/check.sh`.
+        Some(end) => (after(end)?, true),
+        None => (word, false),
+    };
+    let mut plain = path;
+    while let Some(rest) = ["./", "../"].iter().find_map(|up| plain.strip_prefix(up)) {
+        plain = rest;
+    }
+    // `test` is a word of `npm test` too, and `./test` is a file.
+    let clear = clear || plain.len() < path.len() || plain.contains(['/', '.']);
+    (clear && !plain.is_empty() && !plain.starts_with('/')).then(|| plain.to_owned())
 }
 
 #[cfg(unix)]

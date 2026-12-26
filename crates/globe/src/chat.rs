@@ -483,6 +483,8 @@ impl Chat {
     /// Copies the composer into the record, after a prompt that is still on its
     /// way. The file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        // From here on the record has what is on screen, and what is on its way.
+        self.filled = None;
         let mut message = self.draft_message(cx);
         if let Some(outgoing) = &self.outgoing {
             message = outgoing.prompt.clone().then(message);

@@ -9,7 +9,7 @@ use globe_core::{
     runtime::{Permissions, Update},
     session::{Command, Event, Outcome},
 };
-use globe_engine::thread::Action;
+use globe_engine::thread::{Action, Message};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 use std::{cell::Cell, fs, path::Path};
 
@@ -1066,4 +1066,55 @@ fn a_thread_with_messages_starts_on_manual(cx: &mut TestAppContext) {
     let (chat, w) = open(cx, record, &worker);
     assert_eq!(permissions(&chat, w), Permissions::Manual);
     assert!(w.debug_bounds("choose-permissions").is_some());
+}
+
+/// Nobody typed these words here: they are a picture, or came back with a key.
+#[gpui::test]
+fn what_was_sent_without_typing_leaves_the_composer(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let release = tmp.path().join("release");
+    let mut worker = Worker::start(tmp.path().join("support"));
+    let left = |chat: &Entity<Chat>, w: &VisualTestContext| {
+        chat.read_with(w, |chat, cx| chat.draft_message(cx))
+    };
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
+    w.write_to_clipboard(super::pictures::copied());
+    w.simulate_keystrokes("secondary-v");
+    w.run_until_parked();
+    assert_eq!(left(&chat, w).pictures.len(), 1);
+    click(w, "send");
+    wait(&chat, w, begun);
+    assert_eq!(left(&chat, w), Message::default());
+    fs::write(&release, "").unwrap();
+    wait(&chat, w, |c| !c.thread.busy());
+    assert_eq!(left(&chat, w), Message::default());
+    w.simulate_input("some words");
+    fs::remove_file(&release).unwrap();
+    click(w, "send");
+    wait(&chat, w, begun);
+    fs::write(&release, "").unwrap();
+    wait(&chat, w, |c| !c.thread.busy());
+    chat.update(w, |c, _| c.shutdown());
+    worker.finish();
+
+    // The same in a chat that was opened again, with Up and Enter.
+    fs::remove_file(&release).unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let listing = worker.archive.load(tmp.path().into(), None);
+    let record = listing.recv_blocking().unwrap().unwrap().records.remove(0);
+    let (chat, w) = open(cx, record, &worker);
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
+    wait(&chat, w, |c| c.thread.opened_here());
+    w.simulate_keystrokes("up");
+    assert_eq!(left(&chat, w).text, "some words");
+    w.simulate_keystrokes("enter");
+    wait(&chat, w, begun);
+    assert_eq!(left(&chat, w), Message::default());
+    fs::write(&release, "").unwrap();
+    wait(&chat, w, |c| !c.thread.busy());
+    assert_eq!(left(&chat, w), Message::default());
+    chat.update(w, |c, _| c.shutdown());
 }

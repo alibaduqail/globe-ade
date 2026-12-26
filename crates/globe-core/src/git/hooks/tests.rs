@@ -1,7 +1,7 @@
 use crate::git::{
     Area, Stop, Target, Workspace, changes, commit, create,
     project::tests::{add, run, website},
-    stage,
+    push, stage,
 };
 use std::{fs, os::unix::fs::symlink, path::Path};
 
@@ -269,6 +269,7 @@ fn a_file_that_a_hook_names_is_named_too() {
         "web/package.json",
         "Makefile",
         "tools/lint",
+        "index.js",
     ] {
         let path = target.root.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -281,7 +282,7 @@ fn a_file_that_a_hook_names_is_named_too() {
     };
     let hooks = project.join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
-    let cases: [(&str, &[&str]); 7] = [
+    let cases: [(&str, &[&str]); 11] = [
         ("cargo test", &[]),
         ("# ./scripts/check.sh", &[]),
         ("sh ./scripts/check.sh --all", &["scripts/check.sh"]),
@@ -292,6 +293,11 @@ fn a_file_that_a_hook_names_is_named_too() {
         ("npm test", &["web/package.json"]),
         ("./test && tools/lint", &["test", "tools/lint"]),
         ("(make lint)", &["Makefile"]),
+        // Another file of that name, and one that isn't in the project.
+        ("node src/index.js || /usr/bin/test", &[]),
+        ("X=$HOME/bin ${ROOT}/tools/lint", &["tools/lint"]),
+        ("$(dirname \"$0\")/../../tools/lint", &["tools/lint"]),
+        ("/usr/local/bin/npm ci", &["web/package.json"]),
     ];
     let own = hooks.join("pre-commit");
     for (line, called) in cases {
@@ -362,4 +368,33 @@ fn a_commit_refuses_a_hook_that_nobody_was_shown() {
     let why = commit(&copy, "Page", &shown, &Stop::default()).unwrap_err();
     assert!(why.contains("runs by itself"), "{why}");
     commit(&copy, "Page", &changes(&copy).unwrap(), &Stop::default()).unwrap();
+}
+
+/// Git starts another hook with a push, and in the copy.
+#[test]
+fn a_push_refuses_a_script_that_nobody_was_shown() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let origin = temp.path().join("origin");
+    run(
+        &project,
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    run(
+        &project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let hooks = project.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    globe_testing::script(&hooks.join("pre-push"), "#!/bin/sh\nsh scripts/check.sh\n");
+    let shown = changes(&target).unwrap();
+    let said = temp.path().join("said");
+    let script = format!("echo ran > '{}'\n", said.display());
+    fs::create_dir_all(target.root.join("scripts")).unwrap();
+    fs::write(target.root.join("scripts/check.sh"), script).unwrap();
+    let why = push(&target, &shown, &Stop::default()).unwrap_err();
+    assert!(why.contains("changed after it was shown"), "{why}");
+    assert!(!said.exists());
+    push(&target, &changes(&target).unwrap(), &Stop::default()).unwrap();
+    assert!(said.exists());
 }

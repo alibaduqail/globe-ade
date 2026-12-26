@@ -404,6 +404,8 @@ pub struct Thread {
     kept: Option<Result<Kept, String>>,
     /// Stops what [`Effect::Keep`] does.
     keeping: Option<Stop>,
+    /// A reply ended while something else was under way in the folder.
+    keep_later: bool,
     /// The commit of the base branch that [`Record::outside`] was counted against.
     counted_at: Option<String>,
     /// It was on this until a Codex model was chosen, which can't do it.
@@ -413,8 +415,9 @@ pub struct Thread {
     /// The time at which the queue was to go on, after a change of the selection or
     /// settling took it away.
     taken_time: Option<u64>,
-    /// When the limit starts again that the user told the thread to wait for.
-    limited_until: Option<u64>,
+    /// The model whose limit the user told the thread to wait for, and when that starts
+    /// again. Another one can have a limit of its own, or none.
+    limited_until: Option<(Model, u64)>,
 }
 
 // An owner on any OS thread can hold one.
@@ -457,6 +460,7 @@ impl Thread {
             tap: None,
             kept: None,
             keeping: None,
+            keep_later: false,
             counted_at: None,
             lost_to_codex: None,
             asked_ms: None,
@@ -466,7 +470,10 @@ impl Thread {
         thread.drop_what_codex_lacks();
         // Nothing may start because Globe does, so a time that has passed is over.
         match thread.record.goes_on_ms {
-            Some(at) if at > millis(SystemTime::now()) => thread.effects.push(Effect::Wait(at)),
+            Some(at) if at > millis(SystemTime::now()) => {
+                thread.limited_until = Some((thread.choice().clone(), at));
+                thread.effects.push(Effect::Wait(at));
+            }
             Some(_) => thread
                 .missed("This was to continue while Globe wasn’t running. Press Resume to go on."),
             None => {}
@@ -1331,7 +1338,7 @@ impl Thread {
                 Event::TurnFinished { outcome } => {
                     completed = *outcome == Outcome::Completed && !self.stopping;
                     if completed {
-                        self.limited_until = None;
+                        self.limited_until.take_if(|(limited, _)| *limited == model);
                     }
                     if !completed {
                         self.pause_queue();
@@ -1390,8 +1397,8 @@ impl Thread {
             if self.preparing.is_none() {
                 // The agent may have changed the branch.
                 self.look();
-                self.keep_after();
             }
+            self.keep_after();
             if !self.record.unread {
                 self.record.unread = true;
                 self.dirty = true;

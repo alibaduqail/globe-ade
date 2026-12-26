@@ -148,12 +148,10 @@ fn called_by_a_hook<'a>(files: impl Iterator<Item = &'a PathBuf>, place: Starts)
 
 /// The project's own hooks work on what the thread did, such as its tests.
 fn own_hooks(runs: &Started) -> Option<String> {
-    let hooks: Vec<_> = runs.hooks.iter().map(String::as_str).collect();
-    // Adding doesn't push.
-    let hooks: Vec<_> = hooks
-        .into_iter()
-        .filter(|hook| *hook != "pre-push")
-        .collect();
+    // Adding commits and merges. It doesn't push, and leaves the project on its branch.
+    let others = ["pre-push", "post-checkout", "post-rewrite"];
+    let hooks = runs.hooks.iter().map(String::as_str);
+    let hooks: Vec<_> = hooks.filter(|hook| !others.contains(hook)).collect();
     let (last, others) = hooks.split_last()?;
     Some(match others {
         [] => format!("Adding this can start your project’s {last} hook."),
@@ -204,8 +202,8 @@ impl GoingIn {
             let from = changes.iter().rev().find_map(|change| change.from.clone());
             let from = from.filter(|_| !new);
             let lines = changes.iter().map(|change| change.lines);
-            let edited =
-                changes.len() > 1 || lines.flatten().any(|lines| lines.added + lines.removed > 0);
+            let edited = lines.flatten().any(|lines| lines.added + lines.removed > 0);
+            let edited = edited || changes.iter().any(|change| change.kind == 'M');
             rows.push(Listed {
                 path: path.to_owned(),
                 what: match () {
@@ -500,7 +498,7 @@ mod tests {
         assert_eq!(
             rows(&work),
             [
-                ("third".into(), "Moved and edited", None),
+                ("third".into(), "Moved", None),
                 ("final".into(), "New", None),
                 ("second".into(), "New", Some((1, 0))),
             ]

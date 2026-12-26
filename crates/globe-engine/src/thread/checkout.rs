@@ -444,6 +444,11 @@ impl Thread {
     /// Writes down how the copy is after a reply, in case somebody deletes it. The next
     /// prompt does that too, but nobody knows when that comes.
     pub(super) fn keep_after(&mut self) {
+        // Whoever checks the folder now goes on with this.
+        self.keep_later = self.preparing.is_some();
+        if self.keep_later {
+            return;
+        }
         let turn = self.record.session.turns().len().checked_sub(1);
         let stores = self.archive.as_ref().map(Archive::kept_folder);
         if let Some(((target, stores), turn)) = self.target().zip(stores).zip(turn)
@@ -584,11 +589,13 @@ impl Thread {
         let stop = Stop::default();
         let stores = self.archive.as_ref().map(Archive::kept_folder);
         let slow = self.keeps_slowly();
+        let keep = stores.filter(|_| prompt && !slow);
         // Two at once would write to the same store, and this one is newer.
-        if let Some(older) = self.keeping.take() {
+        if keep.is_some()
+            && let Some(older) = self.keeping.take()
+        {
             older.now();
         }
-        let keep = stores.filter(|_| prompt && !slow);
         let keep = keep.map(|stores| (stores, stop.clone()));
         self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));
         self.preparing = Some(Preparation::Checking(Some(purpose), stop));
@@ -631,6 +638,9 @@ impl Thread {
         }
         // A reply can have ended well while a tool waited for this check.
         let _ = self.go_on(catalog);
+        if self.keep_later && !self.busy() {
+            self.keep_after();
+        }
         self.changed();
     }
 }

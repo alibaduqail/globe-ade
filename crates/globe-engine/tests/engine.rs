@@ -2389,3 +2389,92 @@ fn an_empty_thread_with_something_in_its_copy_can_be_put_away() {
     thread.desk(Action::ToggleSettled).unwrap();
     assert!(thread.read(|t| t.settled()));
 }
+
+/// The limit is one of Claude's, and the user goes on with another provider meanwhile.
+#[test]
+fn a_limit_holds_back_only_what_goes_to_its_own_model() {
+    for no in [false, true] {
+        let host = Host::new(&limited());
+        let thread = stopped(&host, Duration::from_secs(3600));
+        if no {
+            thread.desk(Action::Stay).unwrap();
+        }
+        let other = |provider, id: &str| Model {
+            provider,
+            id: Some(id.into()),
+            backend: None,
+        };
+        let waits = |t: &Thread| t.can_queue();
+        assert!(thread.read(waits), "it would meet the limit again");
+        // Another model of the same provider can have a limit of its own.
+        let sonnet = other(Provider::Claude, "sonnet");
+        thread.desk(Action::SetModel(sonnet)).unwrap();
+        assert!(!thread.read(waits), "{no}");
+        let codex = other(Provider::Codex, "gpt-6");
+        thread.desk(Action::SetModel(codex)).unwrap();
+        assert!(!thread.read(waits), "{no}");
+        // What waits can go there too, and not at a time that is Claude's.
+        assert_eq!(thread.read(Thread::taken_time), None);
+        thread.desk(Action::UseSelection).unwrap();
+        assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+        assert!(thread.read(|t| t.can_resume(&host.engine.models())));
+    }
+}
+
+#[test]
+fn the_limit_is_known_after_a_restart_and_a_no() {
+    let mut host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(3600));
+    let id = thread.id().to_owned();
+    drop(thread);
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    thread.desk(Action::Stay).unwrap();
+    submit(&thread, "And one more thing");
+    let (texts, goes) = waiting(&thread);
+    assert_eq!(texts, ["What is a git worktree?", "And one more thing"]);
+    assert!(!goes);
+}
+
+/// **Try again** sends the same words, and the button has to go away then.
+#[test]
+fn trying_again_while_a_limit_lasts_queues_one_message() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(3600));
+    submit(&thread, "And then?");
+    thread.desk(Action::Stay).unwrap();
+    let first = thread.read(|t| t.queue().previews().next().unwrap().0);
+    thread.desk(Action::RemoveQueued(first)).unwrap();
+    assert!(!thread.read(Thread::tries_again));
+    submit(&thread, "What is a git worktree?");
+    assert!(thread.read(Thread::tries_again));
+}
+
+#[test]
+fn a_time_that_has_passed_is_not_promised() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_millis(300));
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    assert!(thread.read(Thread::taken_time).is_some());
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(thread.read(Thread::taken_time), None);
+    thread.desk(Action::UseSelection).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+}
+
+/// Git needs a second for each look at the file that the agent writes.
+#[test]
+fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
+    let host = in_git("echo x >> notes");
+    let project = host.project();
+    fs::write(project.join(".gitattributes"), "notes filter=slow\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-m", "Slow"]);
+    git(&project, &["config", "filter.slow.clean", "sleep 1; cat"]);
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    thread.desk(Action::OpenFolder).unwrap();
+    until(&thread, Thread::kept_last_reply);
+}

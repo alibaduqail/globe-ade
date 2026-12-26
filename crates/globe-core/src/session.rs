@@ -302,6 +302,16 @@ pub enum Ask {
     },
 }
 
+impl Ask {
+    /// The plan that the user is asked to agree to, if this is about one.
+    pub fn plan(&self) -> Option<&str> {
+        match self {
+            Self::Permission { tool, input, .. } if tool == claude::PLAN => claude::plan(input),
+            _ => None,
+        }
+    }
+}
+
 /// Why the agent has to ask, as far as it says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Why {
@@ -1204,7 +1214,8 @@ fn streamed_matches(streamed: &ItemContent, completed: &BlockContent) -> bool {
             c.call == *call
                 && c.name == *name
                 && (text.is_empty()
-                    || serde_json::from_str::<Value>(text).is_ok_and(|v| v == *input))
+                    || serde_json::from_str::<Value>(text)
+                        .is_ok_and(|v| v == *input || v == claude::as_streamed(name, input)))
         }
         _ => false,
     }

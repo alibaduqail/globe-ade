@@ -1108,6 +1108,13 @@ impl Thread {
                 }
                 _ => other = true,
             }
+            if let Event::Sent(Command::Answer { request, decision }) = &event
+                && !matches!(decision, Decision::Deny { .. })
+                && let Some(request) = self.record.session.request(request)
+                && request.ask.plan().is_some()
+            {
+                self.begin_after_plan();
+            }
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
                     let prompt = self.prompt(text);

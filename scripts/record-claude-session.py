@@ -635,6 +635,26 @@ def models(session):
         )
 
 
+def plan(session):
+    def asked(tool):
+        return session.wait(
+            lambda m: m.get("type") == "control_request"
+            and m["request"].get("tool_name") == tool,
+            f"the request for {tool}",
+            30,
+        )
+
+    session.say("Date the notes. Show me a plan first.")
+    answer(
+        session,
+        asked("ExitPlanMode"),
+        {"behavior": "deny", "message": "Ask first which file to change."},
+    )
+    allow(session, asked("ExitPlanMode"))
+    allow(session, asked("Bash"))
+    session.wait_result()
+
+
 def plan_usage(session):
     # Without `skip_behaviors`, the CLI first reads every transcript on the computer.
     for request_id, request in (
@@ -732,6 +752,26 @@ HELPERS = [
 ]
 
 
+def write_plan(words):
+    """Writes the plan where Claude Code tells the model to."""
+
+    def answer(body):
+        file = re.search(r'/[^\s"\\]*/plans/[a-z0-9-]+\.md', json.dumps(body)).group(0)
+        return reply(use("Write", file_path=file, content=words))
+
+    return answer
+
+
+PLAN = [
+    ("has been updated", reply(use("ExitPlanMode"))),
+    ("Ask first", write_plan("# Date the notes\n\n1. Ask which file.\n2. Write the date.\n")),
+    ("File created", reply(use("ExitPlanMode"))),
+    ("approved your plan", reply(words("I will write the date."), DATE)),
+    ("tool_result", reply(words("The date is written."))),
+    ("Date the notes", write_plan("# Date the notes\n\n1. Write the date.\n")),
+]
+
+
 def refusal(status, kind, message, **more):
     return [("Say hello.", error(status, kind, message, **more)), ("Say hello.", reply(words("Hello.")))]
 
@@ -771,6 +811,7 @@ OFFLINE = {
     # The rules match what Claude Code passes on, so a reply that names a color proves that
     # the API got a picture.
     "pictures": (PICTURES, API_KEY),
+    "plan": (PLAN, API_KEY),
 }
 MANUAL = (*ASK_HOST, "--permission-mode", "manual")
 SCENARIOS |= {
@@ -786,6 +827,7 @@ SCENARIOS |= {
     "api-error": [("api-error", one_turn, MANUAL)],
     "signed-out": [("signed-out", one_turn, MANUAL)],
     "pictures": [("pictures", pictures, MANUAL)],
+    "plan": [("plan", plan, (*ASK_HOST, "--permission-mode", "plan"))],
 }
 
 
@@ -931,6 +973,8 @@ class Scrubber:
 
         text = json.dumps(msg, ensure_ascii=False)
         text = STAMP.sub(self._stamp, ID.sub(self._id, text))
+        # A plan's file has a new name each time.
+        text = re.sub(r"/plans/[a-z0-9-]+\.md", "/plans/plan.md", text)
         # The folder for a task's output is named after the user's number.
         text = re.sub(r"/claude-\d+/", "/claude-0/", text)
         for task, name in self.tasks.items():

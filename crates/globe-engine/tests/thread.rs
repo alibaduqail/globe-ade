@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use common::{RESULT, replay};
 use globe_core::{
     claude,
-    runtime::{Own, Update},
+    runtime::{Own, Permissions, Update},
     session::{
         BlockContent, Command, Decision, Event, ItemContent, Outcome, Picture, Task, TurnState,
     },
@@ -20,7 +20,10 @@ use globe_engine::{
     models::{Catalog, Model},
     thread::{Effect, Message, Refusal, Reply, State, Thread},
 };
-use std::fs;
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
 
@@ -898,4 +901,65 @@ fn a_handoff_tells_what_was_said_before_a_summary() {
         .unwrap();
     assert!(told.contains("Which flour?") && told.contains("Rye"));
     assert!(!told.contains("compact"), "{told}");
+}
+
+/// Declines the first plan with a remark, agrees to the second, and allows the
+/// command that the work begins with.
+#[test]
+fn a_plan_is_changed_until_the_user_agrees_and_then_the_work_begins() {
+    const PLAN: &str = include_str!("../../../fixtures/claude-code/plan.jsonl");
+    let mut script = replay(PLAN, &[]).replacen("set -eu\n", "set -eu\necho \"$@\" > args\n", 1);
+    // It takes the prompt that waited, and works on it until the test is over.
+    script.push_str("IFS= read -r line\nprintf '%s\\n' \"$line\" > next\nread -r line || :\n");
+    let mut owner = Owner::new(&script);
+    owner.thread.record_mut().permissions = Permissions::Plan;
+    owner.submit("Date the notes. Show me a plan first.");
+    let plan = |thread: &Thread| -> Option<String> {
+        let ask = &thread.record().session.requests().first()?.ask;
+        ask.plan().map(str::to_owned)
+    };
+    owner.run_until(|thread| thread.request_id().is_some());
+    let args = fs::read_to_string(owner.dir.path().join("args")).unwrap();
+    assert!(args.contains("--permission-mode plan"), "{args}");
+    assert!(plan(&owner.thread).unwrap().contains("1. Write the date."));
+    let note = owner.thread.summary().note.unwrap().into_owned();
+    assert_eq!(note, "Has a plan for you");
+    let agent = owner.thread.agent();
+    // Written while it plans, for when the work is done.
+    owner.thread.enqueue(&owner.catalog, "Then commit").unwrap();
+
+    let first = owner.thread.request_id().unwrap();
+    let reason = Some("Ask first which file to change.".into());
+    let answer = Reply::Deny { reason };
+    owner.thread.answer(&owner.catalog, &first, answer).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| thread.request_id().is_some_and(|id| id != first));
+    assert_eq!(owner.thread.record().permissions, Permissions::Plan);
+    assert!(plan(&owner.thread).unwrap().contains("1. Ask which file."));
+
+    let allow = |owner: &mut Owner| {
+        let id = owner.thread.request_id().unwrap();
+        let choices = Vec::new();
+        let answer = Reply::Allow { choices };
+        owner.thread.answer(&owner.catalog, &id, answer).unwrap();
+        owner.carry_out();
+        id
+    };
+    let second = allow(&mut owner);
+    owner.run_until(|thread| thread.request_id().is_some_and(|id| id != second));
+    // The same agent begins, and asks as on Manual.
+    assert_eq!(owner.thread.record().permissions, Permissions::Manual);
+    assert_eq!(owner.thread.agent(), agent);
+    assert_eq!(plan(&owner.thread), None);
+    allow(&mut owner);
+    // What waited goes on by itself, to the same agent.
+    owner.run_until(|thread| thread.queue().is_empty() || thread.queue().paused());
+    assert!(!owner.thread.queue().paused());
+    assert_eq!(owner.thread.agent(), agent);
+    let next = owner.dir.path().join("next");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(&next).is_ok_and(|text| text.contains("Then commit")) {
+        assert!(Instant::now() < deadline, "the prompt never went out");
+        thread::sleep(Duration::from_millis(5));
+    }
 }

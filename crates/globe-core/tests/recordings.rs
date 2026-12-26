@@ -5,10 +5,11 @@ mod common;
 
 use common::{Line, recording, recording_names, records, replay, transcript};
 use globe_core::claude::{self, Decoder};
+use globe_core::readable;
 use globe_core::runtime::Own;
 use globe_core::session::{
-    BlockContent, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session, ToolCall,
-    ToolCallId, ToolInput,
+    Ask, BlockContent, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
+    ToolCall, ToolCallId, ToolInput,
 };
 use serde_json::{Value, json};
 
@@ -78,7 +79,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 34, "the README lists 34 recorded sessions");
+    assert_eq!(names.len(), 35, "the README lists 35 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -622,4 +623,47 @@ fn a_hook_that_refuses_a_prompt_says_so_in_the_thread() {
     );
     assert!(told(json!({"kind":"sent"})).is_empty());
     assert!(told(Value::Null).is_empty());
+}
+
+#[test]
+fn a_plan_can_begin_with_leave_to_edit() {
+    let asked = |step: common::Step| match step.event {
+        Event::RequestOpened { request, ask, .. } => Some((request, ask)),
+        _ => None,
+    };
+    let mut asked = replay(recording("plan"))
+        .steps
+        .into_iter()
+        .filter_map(asked);
+    let (request, ask) = asked.next().unwrap();
+    assert_eq!(ask.plan(), Some("# Date the notes\n\n1. Write the date.\n"));
+    let Ask::Permission {
+        input,
+        grants,
+        tool,
+        ..
+    } = &ask
+    else {
+        panic!("{ask:?}");
+    };
+    // The file that the CLI keeps it in is no part of what is asked.
+    let shown = readable::blocks(input, &[]);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        shown[0].text.trim_end(),
+        "# Date the notes\n\n1. Write the date."
+    );
+    assert_eq!(readable::asks(tool, input, &[]).0, "Start with this plan");
+    assert_eq!(readable::summary(input, &[]), "Date the notes");
+
+    let decision = Decision::AllowForSession {
+        input: input.clone(),
+        grants: grants.clone(),
+    };
+    let line = claude::encode(&Command::Answer { request, decision }, Vec::new(), "");
+    let line: Value = serde_json::from_str(&line).unwrap();
+    let mode = json!([{"type":"setMode","mode":"acceptEdits","destination":"session"}]);
+    assert_eq!(line["response"]["response"]["updatedPermissions"], mode);
+    // The third is about a command, not about a plan.
+    assert_eq!(asked.nth(1).unwrap().1.plan(), None);
 }

@@ -89,7 +89,9 @@ fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Re
 /// The sandbox a thread asks for, the one Codex reports, when it asks and who answers.
 fn rules(permissions: Permissions) -> [&'static str; 4] {
     match permissions {
-        Permissions::Manual => ["workspace-write", "workspaceWrite", "on-request", "user"],
+        Permissions::Plan | Permissions::Manual => {
+            ["workspace-write", "workspaceWrite", "on-request", "user"]
+        }
         Permissions::Auto => [
             "workspace-write",
             "workspaceWrite",

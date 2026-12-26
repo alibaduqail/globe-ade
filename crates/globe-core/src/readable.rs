@@ -49,10 +49,20 @@ pub struct Block {
 /// there.
 pub fn blocks(input: &Value, folders: &[&Path]) -> Vec<Block> {
     let mut out = Vec::new();
+    let plan = claude::plan(input);
     let Value::Object(input) = input else {
         flatten(&mut out, "input".into(), input);
         return out;
     };
+    if let Some(plan) = plan {
+        push(&mut out, Tone::Field, None, plan);
+        let rest = input.iter();
+        for (name, value) in rest.filter(|(name, _)| !claude::PLAN_FIELDS.contains(&name.as_str()))
+        {
+            flatten(&mut out, name.clone(), value);
+        }
+        return out;
+    }
     // The fields that have a place of their own. The rest are listed by name.
     let mut taken = Vec::new();
     let text = |name: &str| input.get(name).and_then(Value::as_str);
@@ -171,6 +181,9 @@ pub fn asks(tool: &str, input: &Value, folders: &[&Path]) -> (String, Option<Str
         };
     }
     let verb = match (Work::of(tool), file.is_some()) {
+        (Work::Plan, _) if claude::plan(input).is_some() => {
+            return ("Start with this plan".into(), None);
+        }
         (Work::Command, _) => return ("Run this command".into(), None),
         (Work::Web, _) => return ("Use the web for this".into(), None),
         (Work::Search, _) => return ("Search for this".into(), None),
@@ -211,6 +224,11 @@ pub fn summary(input: &Value, folders: &[&Path]) -> String {
     if let Some(command) = input["command"].as_str() {
         return line(command);
     }
+    if let Some(plan) = claude::plan(input) {
+        // Its title is a heading.
+        let mut lines = plan.lines().map(|line| line.trim_start_matches(['#', ' ']));
+        return line(lines.find(|line| !line.is_empty()).unwrap_or_default());
+    }
     if let Some(questions) = claude::questions(input) {
         let texts: Vec<_> = questions.iter().map(|q| q.text.as_str()).collect();
         return line(&texts.join(" "));
@@ -240,6 +258,8 @@ pub enum Work {
     Agent,
     /// Asking the user something.
     Question,
+    /// A plan for the user to agree to.
+    Plan,
     Other,
 }
 
@@ -266,6 +286,7 @@ impl Work {
             "WebFetch" | "WebSearch" | "Web search" => Self::Web,
             "Task" | "Agent" => Self::Agent,
             claude::QUESTION => Self::Question,
+            claude::PLAN => Self::Plan,
             _ => Self::Other,
         }
     }
@@ -303,6 +324,13 @@ impl Work {
                 "Tried to search for",
                 "Didn’t search for",
             ],
+            Self::Plan => [
+                "Has a plan:",
+                "Has a plan:",
+                "You agreed to the plan",
+                "Had a plan:",
+                "You asked for another plan than",
+            ],
             Self::Web | Self::Agent | Self::Other => return None,
         };
         Some(match went {
@@ -321,7 +349,7 @@ impl Work {
             Went::Underway | Went::Done => true,
             Went::Failed => !matches!(
                 self,
-                Self::Edit | Self::Read | Self::Search | Self::Question
+                Self::Edit | Self::Read | Self::Search | Self::Question | Self::Plan
             ),
             Went::Asking | Went::Refused => false,
         }
@@ -337,6 +365,7 @@ impl Work {
             Self::Web => format!("used the web {n} time{s}"),
             Self::Agent => format!("asked {n} agent{s}"),
             Self::Question => format!("asked you {n} time{s}"),
+            Self::Plan => format!("made {n} plan{s}"),
             Self::Other if alone => format!("used {n} tool{s}"),
             Self::Other => format!("used {n} other tool{s}"),
         }
@@ -390,6 +419,7 @@ pub fn headline(ask: &Ask, folders: &[&Path]) -> String {
         Work::Read => "Read",
         Work::Search => "Search for",
         Work::Question => return "Has a question".into(),
+        Work::Plan => return "Has a plan for you".into(),
         Work::Web | Work::Agent | Work::Other => return format!("Use {}?", line(tool)),
     };
     // An agent describes a command in fewer words than the command has.

@@ -725,6 +725,7 @@ fn launched(host: &Host) -> Vec<String> {
 
 fn flag(permissions: Permissions) -> String {
     match permissions {
+        Permissions::Plan => "plan",
         Permissions::Manual => "manual",
         Permissions::Auto => "auto",
         Permissions::Bypass => "bypassPermissions",

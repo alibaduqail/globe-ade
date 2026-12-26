@@ -42,11 +42,15 @@ impl Chat {
 
     /// What sending a reply to the open request does.
     pub(super) fn decline_name(&self) -> &'static str {
-        let (sends, asks) = self.thread.read(|thread| {
+        let (sends, asks, plan) = self.thread.read(|thread| {
             let request = thread.record().session.requests().first();
             let asks = request.is_some_and(|r| matches!(r.ask, Ask::Question { .. }));
-            (thread.decline_carries_reply(), asks)
+            let plan = request.is_some_and(|r| r.ask.plan().is_some());
+            (thread.decline_carries_reply(), asks, plan)
         });
+        if plan {
+            return "Send and keep planning";
+        }
         match (asks, sends) {
             (false, true) => "Deny and send",
             (false, false) => "Deny and queue",
@@ -151,6 +155,7 @@ impl Chat {
                 .into_any_element(),
         };
         let offers = matches!(card.body, Body::Permission { offers: true, .. });
+        let plan = matches!(card.body, Body::Permission { plan: true, .. });
         let answered = match &card.body {
             Body::Permission { .. } => None,
             Body::Question { questions, .. } => Some(self.chosen(questions)),
@@ -169,6 +174,7 @@ impl Chat {
             button(
                 "allow",
                 match answered {
+                    None if plan => label("Start", &keys),
                     None => label("Allow once", &keys),
                     Some(_) => label("Answer", &keys),
                 },
@@ -192,11 +198,16 @@ impl Chat {
         let deny = match self.replying_to(cx) {
             Some(_) => label(self.decline_name(), "↵"),
             None => {
-                let deny = if answered.is_some() { "Skip" } else { "Deny" };
+                let deny = match answered {
+                    Some(_) => "Skip",
+                    None if plan => "Keep planning",
+                    None => "Deny",
+                };
                 label(deny, &crate::shell::deny_keys(cx))
             }
         };
-        let session = (offers && !(narrow && partly)).then(|| self.session_button(&id, partly, cx));
+        let session =
+            (offers && !(narrow && partly)).then(|| self.session_button(&id, partly, plan, cx));
         Some(
             div()
                 .id(format!("request-{}", id.as_str()))

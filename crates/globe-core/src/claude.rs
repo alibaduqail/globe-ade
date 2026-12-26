@@ -567,6 +567,28 @@ pub(crate) const SUMMARY: [&str; 5] = ["pattern", "url", "query", "description",
 /// The tool that asks the user something.
 pub(crate) const QUESTION: &str = "AskUserQuestion";
 
+/// The tool that shows the user a plan and asks to begin.
+pub(crate) const PLAN: &str = "ExitPlanMode";
+
+/// The plan in the input of [`PLAN`]. The CLI also names the file it keeps it in,
+/// in a folder of its own.
+pub(crate) fn plan(input: &Value) -> Option<&str> {
+    let [plan, file] = PLAN_FIELDS;
+    input[plan].as_str().filter(|_| input[file].is_string())
+}
+
+pub(crate) const PLAN_FIELDS: [&str; 2] = ["plan", "planFilePath"];
+
+/// A completed call's input as the model wrote it. The CLI adds the plan to
+/// [`PLAN`] once the call has streamed.
+pub(crate) fn as_streamed(tool: &str, input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(fields) = input.as_object_mut().filter(|_| tool == PLAN) {
+        fields.retain(|name, _| !PLAN_FIELDS.contains(&name.as_str()));
+    }
+    input
+}
+
 /// The questions in the input of [`QUESTION`].
 pub(crate) fn questions(input: &Value) -> Option<Vec<Question>> {
     input.get("questions")?;
@@ -635,6 +657,10 @@ fn suggested(suggestion: &Value) -> Option<Vec<Grant>> {
 /// the command and not the path, so without something that covers the path the
 /// same command would be asked again.
 fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool) -> Vec<Grant> {
+    // The CLI suggests nothing for a plan, and takes the mode it goes on in.
+    if tool == PLAN {
+        return vec![Grant::Edits];
+    }
     let grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
     let covers_path = grants.iter().any(|grant| match grant {
         Grant::Edits => true,

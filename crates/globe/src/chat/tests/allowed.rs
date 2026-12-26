@@ -1,8 +1,11 @@
 //! Allowing a request for the session, through a scripted CLI.
 
 use super::{Chat, Record, Worker, click, open, wait};
+use crate::{chat::request_card::session_name, models::Catalog};
 use globe_core::claude;
-use globe_core::session::{Command, Decision, Grant};
+use globe_core::runtime::Permissions;
+use globe_core::session::{Ask, Command, Decision, Event, Grant, RequestId, ToolCallId};
+use globe_engine::thread::Action;
 use gpui::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
@@ -218,4 +221,64 @@ fn a_small_window_shows_the_request_first_and_the_grant_before_it_can_be_given(
     let answer = last_answer(folder.path());
     assert!(matches!(answer, Decision::AllowForSession { .. }));
     chat.update(cx, |chat, _| chat.shutdown());
+}
+
+#[gpui::test]
+fn a_plan_has_buttons_that_say_what_they_begin(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    w.simulate_resize(size(px(1000.), px(800.)));
+    let ask = Ask::Permission {
+        tool: "ExitPlanMode".into(),
+        input: json!({"plan":"# Bake\n\n1. Mix\n2. Wait","planFilePath":"/plans/a.md"}),
+        description: None,
+        grants: vec![Grant::Edits],
+        why: Default::default(),
+    };
+    let request = Event::RequestOpened {
+        request: RequestId::new("r"),
+        call: ToolCallId::new("c"),
+        ask,
+    };
+    let events = vec![Event::Sent(Command::Prompt("Bake".into())), request];
+    w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
+    w.run_until_parked();
+    for button in ["allow", "allow-session", "deny", "session-offer"] {
+        assert!(w.debug_bounds(button).is_some(), "{button}");
+    }
+    chat.read_with(w, |chat, _| {
+        assert_eq!(chat.decline_name(), "Send and keep planning");
+        assert_eq!(session_name(true), "Start and allow edits");
+    });
+}
+
+#[gpui::test]
+fn only_claude_code_offers_to_plan_first(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    w.simulate_resize(size(px(1000.), px(800.)));
+    click(w, "choose-permissions");
+    w.run_until_parked();
+    click(w, "permissions-plan");
+    w.run_until_parked();
+    let permissions =
+        |w: &VisualTestContext| chat.read_with(w, |chat, _| chat.thread.record().permissions);
+    assert_eq!(permissions(w), Permissions::Plan);
+    // Codex can't, so the thread doesn't say that it does.
+    let codex = w.update(|_, cx| cx.global::<Catalog>().groups()[1].model("gpt-6.2-sol"));
+    chat.read_with(w, |chat, _| {
+        chat.thread.desk(Action::SetModel(codex)).unwrap()
+    });
+    w.run_until_parked();
+    assert_eq!(permissions(w), Permissions::Manual);
+    click(w, "choose-permissions");
+    w.run_until_parked();
+    assert!(w.debug_bounds("permissions-auto").is_some());
+    assert!(w.debug_bounds("permissions-plan").is_none());
 }

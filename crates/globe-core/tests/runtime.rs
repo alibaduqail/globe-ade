@@ -139,6 +139,7 @@ fn play(session: &mut Session, scenario: &str) {
 #[test]
 fn claude_receives_the_selected_settings() {
     for (permissions, mode) in [
+        (Permissions::Plan, "plan"),
         (Permissions::Manual, "manual"),
         (Permissions::Auto, "auto"),
         (Permissions::Bypass, "bypassPermissions"),

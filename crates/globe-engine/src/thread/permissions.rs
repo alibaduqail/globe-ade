@@ -60,6 +60,23 @@ impl Thread {
         }
     }
 
+    /// The user agreed to a plan, so the agent goes on as on **Manual**, and so does
+    /// everything that was written while it planned.
+    pub(super) fn begin_after_plan(&mut self) {
+        let go_on = |permissions: &mut Permissions| {
+            if *permissions == Permissions::Plan {
+                *permissions = Permissions::Manual;
+            }
+        };
+        go_on(&mut self.record.permissions);
+        if let Some(agent) = &mut self.agent {
+            go_on(&mut agent.settings.permissions);
+        }
+        self.record.queue.go_on(go_on);
+        self.dirty = true;
+        self.changed();
+    }
+
     /// An agent keeps the permissions it started with, and what it was allowed
     /// since, and can start a turn by itself. So one whose permissions aren't
     /// the thread's, or whose grants a change of them ends, ends as soon as it

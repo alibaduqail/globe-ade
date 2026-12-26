@@ -4,7 +4,7 @@ use crate::{
     accounts::Provider,
     models::{Catalog, Model},
 };
-use globe_core::{claude, session::ItemContent, usage::Context};
+use globe_core::{claude, runtime::Permissions, session::ItemContent, usage::Context};
 
 impl Thread {
     /// The saved choice, which may leave the model to the provider. See [`Self::model`].
@@ -70,6 +70,10 @@ impl Thread {
         self.record.model = Some(model.clone());
         if model != old {
             self.record.queue.paused = true;
+        }
+        // Codex has no such thing, and must not look as if it did.
+        if model.provider == Provider::Codex && self.record.permissions == Permissions::Plan {
+            self.record.permissions = Permissions::Manual;
         }
         self.selected();
     }

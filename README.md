@@ -80,7 +80,7 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 ### What it may do without asking
 
-The button beside the model says what your next prompt runs with. Every new thread starts on **Manual**.
+The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Bypass permissions** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
 
 - **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.

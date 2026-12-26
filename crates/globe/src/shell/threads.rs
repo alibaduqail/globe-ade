@@ -620,7 +620,7 @@ impl Shell {
             return;
         }
         let chat = self.chat(
-            Record::new(space.project.root.clone()),
+            space.project.new_thread(),
             &space.project,
             space.environment.clone(),
             space.graph.clone(),

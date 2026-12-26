@@ -5,7 +5,6 @@ use crate::{
     chat::Chat,
     glyph::{self, Glyph},
     graph::Graph,
-    history::Record,
     icon::Icon,
     models::{Catalog, Model},
     motion::{self, Motion, reduce_motion},
@@ -604,7 +603,7 @@ impl Shell {
         .detach();
         let graph = cx.new(|_| Graph::new(project.theme));
         let chat = self.chat(
-            Record::new(project.root.clone()),
+            project.new_thread(),
             &project,
             environment.clone(),
             graph.clone(),

@@ -27,6 +27,7 @@
 - **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
 - **Usage** says what its chart leaves out, and a limit that is used up says when it starts again.
 - **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently. What you say about a plan stays in the thread.
+- **Choose what new threads start on.** **Edit space…** has **Plan first**, **Manual** and **Auto** beside the model, for each project.
 - **Try something another way.** Right-click a prompt and choose **New thread from here**. The new thread knows what was said before it, has your files as they were then, and holds the prompt for you to change. The other thread stays as it is. **Use again** puts an earlier prompt back into the composer.
 - **Continue when a limit starts again.** When a limit of your plan stops a thread, press **Continue at 2:06 AM**, or whenever yours starts again. Globe sends the message then, also with the window closed, as long as the computer is awake. If several threads stopped, one button in the sidebar does it for all.
 - **Your own skills and commands.** Turn them on in **Settings → Accounts**, then type **/** to pick one. Your agents, plugins, your own `CLAUDE.md` and Claude Code’s memory come along. A second switch adds your hooks and the MCP servers you added for all projects. What a project brings stays off, as before.

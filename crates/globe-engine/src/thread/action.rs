@@ -66,6 +66,8 @@ pub enum Action {
     StartFresh(usize),
     /// A client never does this: it changes a thread that has started.
     ChangePermissionsAtTheComputer(Permissions),
+    /// What new threads of the space start on. See [`Thread::start_on`].
+    StartOn(Permissions),
     /// A client never does this: its allow is for one request only. Allows the
     /// request and what it offers, until the agent's process ends.
     AllowForSessionAtTheComputer {
@@ -98,6 +100,7 @@ impl Action {
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
+                | Self::StartOn(_)
                 | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
@@ -125,6 +128,7 @@ impl Action {
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
+                | Self::StartOn(_)
                 | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
@@ -206,6 +210,7 @@ impl Thread {
                 return self.remove_queued(catalog, number).map(done);
             }
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
+            Action::StartOn(permissions) => self.start_on(permissions),
             Action::ChangePermissionsAtTheComputer(permissions) => {
                 return self
                     .change_permissions_at_the_computer(permissions)

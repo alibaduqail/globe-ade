@@ -501,6 +501,15 @@ fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
         assert!(!record.vacant());
         assert!(!record.bare());
     }
+    // The space started this one on it, so nobody has chosen anything.
+    let mut record = Record::new("/b".into());
+    record.permissions = Permissions::Auto;
+    record.started_on = Permissions::Auto;
+    disk.open().save(&record).unwrap();
+    let mut record = disk.only(&record);
+    assert!(record.vacant());
+    record.permissions = Permissions::Manual;
+    assert!(!record.vacant());
 }
 
 /// Archiving is gone. What was archived is settled, and stays as the user

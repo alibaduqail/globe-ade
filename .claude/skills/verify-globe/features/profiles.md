@@ -22,6 +22,12 @@ Swipe sideways over the sidebar, use **Control+Tab** and **Control+Shift+Tab**, 
 3. In **Edit space…**, **Project instructions** shows the answer. **Cancel** must not change it.
 4. `cargo test --locked -p globe-core --test hostile_repository -- --ignored` checks with both installed CLIs that the text arrives and that nothing else of the project runs.
 
+## Check what new threads start on
+
+1. In **Edit space…**, choose **Plan first** under **They start on** and save. The button beside the model says so in the empty thread, in the next new thread and after a restart. Threads that have begun keep theirs, and so does an empty thread for which you chose something else.
+2. Choose a Codex model there. **Plan first** goes away and **Manual** is chosen, because Codex can't plan first. Back on Claude Code, it is **Plan first** again.
+3. **Bypass permissions** isn't offered. Make the window 720×500 and check that the choice fits beside the model.
+
 ## Verification
 
 - `cargo test --locked -p globe --lib shell::profile::` exercises profiles, shortcuts, pins, reordering and the switcher.
@@ -30,4 +36,4 @@ Swipe sideways over the sidebar, use **Control+Tab** and **Control+Shift+Tab**, 
 - `cargo test --locked -p globe-core --test codex` checks model routing, streaming, approvals, stop, failure and resume.
 - `cargo test --locked -p globe --lib installed_clis -- --ignored --nocapture` prints the models each installed CLI lists, the effort each would run at, and which one is set. It sends no prompt.
 
-Selectors of the question are `instructions-bar`, `instructions-read`, `instructions-yes`, `instructions-no` and `instructions-note`. Profile selectors include `profile`, `profile-name`, `profile-symbol-0`, `profile-model`, `profile-instructions`, `profile-save` and `profile-cancel`. Panel selectors include `choose-model`, `model-picker`, `model-search`, `model-current`, `model-note`, `effort`, `effort-slider`, `effort-none` and `handoff`. A version is `model-<id>`, such as `model-opus`, a level is `effort-<level>`, such as `effort-xhigh`, and a typed ID is `model-typed-claude` or `model-typed-codex`. Tests use the sample lists in `models/tests.rs`.
+Selectors of the question are `instructions-bar`, `instructions-read`, `instructions-yes`, `instructions-no` and `instructions-note`. Profile selectors include `profile`, `profile-name`, `profile-symbol-0`, `profile-model`, `profile-Plan`, `profile-Manual`, `profile-Auto`, `profile-instructions`, `profile-save` and `profile-cancel`. Panel selectors include `choose-model`, `model-picker`, `model-search`, `model-current`, `model-note`, `effort`, `effort-slider`, `effort-none` and `handoff`. A version is `model-<id>`, such as `model-opus`, a level is `effort-<level>`, such as `effort-xhigh`, and a typed ID is `model-typed-claude` or `model-typed-codex`. Tests use the sample lists in `models/tests.rs`.

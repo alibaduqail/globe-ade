@@ -367,6 +367,8 @@ pub struct Thread {
     kept: Option<Result<Kept, String>>,
     /// The commit of the base branch that [`Record::outside`] was counted against.
     counted_at: Option<String>,
+    /// It was on **Plan first** until a Codex model was chosen.
+    plan_lost: bool,
 }
 
 // An owner on any OS thread can hold one.
@@ -409,6 +411,7 @@ impl Thread {
             tap: None,
             kept: None,
             counted_at: None,
+            plan_lost: false,
         };
         thread.plan_only_with_claude();
         // Nothing may start because Globe does, so a time that has passed is over.

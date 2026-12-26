@@ -79,6 +79,7 @@ impl Thread {
             tap: _,
             kept: _,
             counted_at: _,
+            plan_lost: _,
         } = self;
         Live {
             queue: record.queue.course(),

@@ -37,7 +37,7 @@ pub(crate) mod instructions;
 mod keyboard;
 mod later;
 mod mentions;
-mod permissions;
+pub(crate) mod permissions;
 pub(crate) use going_in::secrets_in_commits;
 pub(crate) use permissions::never_asks;
 mod questions;
@@ -395,9 +395,7 @@ impl Chat {
         self.can_reuse()
             && self.thread.read(|thread| {
                 let record = thread.record();
-                record.model.is_none()
-                    && record.effort.is_none()
-                    && record.permissions == Default::default()
+                record.model.is_none() && record.effort.is_none()
             })
     }
 

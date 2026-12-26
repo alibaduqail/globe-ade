@@ -1,5 +1,6 @@
 use super::Shell;
 use crate::{accounts::Provider, spaces::Settings};
+use globe_core::runtime::Permissions;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
@@ -32,6 +33,47 @@ fn pick(cx: &mut VisualTestContext, line: &'static str) {
     click(cx, line);
 }
 
+/// Somebody who always plans first says so once.
+#[gpui::test]
+fn new_threads_start_on_what_the_space_says(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let threads = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let ids = s.spaces[0].threads.iter().map(|chat| chat.read(cx).id());
+            let threads = ids.map(|id| s.engine.thread(id).unwrap());
+            let on = threads.map(|thread| thread.record().permissions);
+            on.collect::<Vec<_>>()
+        })
+    };
+    let choose = |cx: &mut VisualTestContext, selectors: &[&'static str]| {
+        click(cx, "space-menu");
+        click(cx, "profile");
+        for selector in selectors {
+            click(cx, selector);
+        }
+        click(cx, "profile-save");
+    };
+    choose(cx, &["profile-Plan"]);
+    assert_eq!(threads(cx), [Permissions::Plan]);
+    // An empty one is still empty, and takes no row.
+    click(cx, "new-thread");
+    assert_eq!(threads(cx), [Permissions::Plan]);
+    cx.simulate_input("Something");
+    click(cx, "new-thread");
+    assert_eq!(threads(cx), [Permissions::Plan; 2]);
+
+    // What was begun keeps what it has.
+    choose(cx, &["profile-Auto"]);
+    assert_eq!(threads(cx), [Permissions::Auto, Permissions::Plan]);
+    choose(cx, &["profile-Plan"]);
+
+    // Codex can't plan first, and with Claude Code all of them go back to it.
+    choose(cx, &["profile-model", "model-gpt-6.3-astra"]);
+    assert_eq!(threads(cx), [Permissions::Manual; 2]);
+    choose(cx, &["profile-model", "model-opus"]);
+    assert_eq!(threads(cx), [Permissions::Plan; 2]);
+}
+
 #[gpui::test]
 fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
@@ -45,9 +87,13 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     click(cx, "profile");
     cx.simulate_input("  Side project  ");
     click(cx, "profile-symbol-9");
+    // Only Claude Code can plan first.
+    assert!(cx.debug_bounds("profile-Plan").is_some());
+    click(cx, "profile-Auto");
     click(cx, "profile-model");
     click(cx, "model-gpt-6.3-astra");
     assert!(cx.debug_bounds("model-picker").is_none());
+    assert!(cx.debug_bounds("profile-Plan").is_none());
     assert!(!file.exists());
     click(cx, "profile-save");
     assert!(cx.debug_bounds("composer").is_some());
@@ -57,6 +103,16 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     assert_eq!(saved.name(), "Side project");
     assert_eq!(saved.profile.symbol, "⚑");
     assert_eq!(saved.profile.model.provider, Provider::Codex);
+    assert_eq!(saved.profile.permissions, Permissions::Auto);
+    let starts_on = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let thread = s.spaces[0].threads[0].read(cx).id().to_owned();
+            let thread = s.engine.thread(&thread).unwrap();
+            thread.record().permissions
+        })
+    };
+    // The empty thread on screen follows, and so does the next one.
+    assert_eq!(starts_on(cx), Permissions::Auto);
     shell.read_with(cx, |s, cx| {
         assert_eq!(
             s.spaces[0].threads[0].read(cx).model(cx),

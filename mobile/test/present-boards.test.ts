@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createBoards } from '../scripts/practice-boards.ts';
 import type { Act } from '../src/acts.ts';
 import type { ComputerState } from '../src/client.ts';
 import type { OutboxItem } from '../src/outbox.ts';
@@ -96,6 +97,22 @@ test('posts in a row by one author show it once', () => {
     lines.map((line) => (line.type === 'post' ? line.joined : line.type)),
     ['day', false, true, false, false, true, false, 'note', false],
   );
+});
+
+test('Main Chat shows a task progress post with its thread link and no attention marker', () => {
+  const practice = createBoards(() => {}, () => {});
+  const space = 'space-1';
+  const current = practice.get(space)!;
+  const lines = postLines(practice.page({ space }).posts, current.username, undefined, Date.now());
+  const progress = lines.find((line) => line.type === 'post' && line.post.text.startsWith('It works in one space.'));
+  assert.ok(progress?.type === 'post');
+  assert.equal(progress.post.kind, 'text');
+  assert.equal(progress.post.by.kind, 'task');
+  assert.equal(progress.forYou, false);
+  const task = progress.post.details?.task;
+  assert.ok(task !== undefined && current.tasks.some(({ id }) => id === task));
+  assert.ok(practice.page({ space, task }).posts.some(({ id }) => id === progress.post.id));
+  assert.ok(!needs(current, {}).some((need) => need.at === progress.post.id));
 });
 
 test('each day starts with its name, and names the author again', () => {

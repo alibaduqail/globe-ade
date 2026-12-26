@@ -24,6 +24,7 @@ use globe_engine::{
 };
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -1329,6 +1330,64 @@ fn a_thread_gets_its_deleted_folder_back() {
     assert!(root.join("received").exists());
 }
 
+/// The agent adds a line to a file that nobody commits.
+#[test]
+fn a_deleted_folder_comes_back_with_the_newest_files_that_were_kept_or_none() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    let again = |thread: &ThreadHandle| {
+        let root = thread.read(|t| t.working_directory());
+        fs::remove_dir_all(&root).unwrap();
+        thread.desk(Action::RecreateFolder).unwrap();
+        until(thread, |t| !t.busy());
+        assert_eq!(thread.error(), None);
+        root
+    };
+    for (i, prompt) in ["First", "Second"].into_iter().enumerate() {
+        submit(&thread, prompt);
+        replied(&thread, i + 1);
+    }
+    let root = again(&thread);
+    assert_eq!(runs(&thread), 1);
+
+    // A new thread from there has them too, before it has sent anything.
+    let new = go_back(&host, &thread, 1);
+    let new = host.engine.adopt(new, Model::default());
+    again(&new);
+    assert_eq!(runs(&new), 1);
+
+    // Nothing could be kept before the last message. What was kept before that is older
+    // than the work.
+    git(&root, &["init", "nested"]);
+    submit(&thread, "Third");
+    replied(&thread, 3);
+    assert!(thread.read(|t| t.last_kept().is_none()));
+    again(&thread);
+    assert!(!root.join("notes").exists());
+}
+
+#[test]
+fn what_a_full_disk_refused_is_saved_as_soon_as_it_can_be() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    // The folder is there once the first save is done.
+    thread.drain_saves();
+    let folder = thread.read(|t| t.pictures_folder().unwrap());
+    let folder = folder.parent().unwrap().to_owned();
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    let _ = thread.desk(Action::Rename("Renamed".into()));
+    until(&thread, |t| t.save_error().is_some());
+    assert!(host.engine.holds_unwritten());
+    // Nothing more happens in the thread, and nobody presses Retry.
+    allow(0o700);
+    until(&thread, |t| t.save_error().is_none());
+    assert!(!host.engine.holds_unwritten());
+    assert!(host.saved().iter().any(|record| record.title == "Renamed"));
+}
+
 #[test]
 fn stopping_a_checkout_sends_nothing_and_the_next_try_works() {
     let host = in_git("");
@@ -1387,7 +1446,12 @@ fn a_checkout_that_ends_before_the_stop_reaches_it_is_kept() {
     let effects = thread.take_effects();
     assert!(effects.iter().any(|e| matches!(e, Effect::Record(_))));
     assert!(thread.busy());
-    thread.recorded(&catalog, Ok(()));
+    // If that fails, the next save has to bring it.
+    thread.recorded(&catalog, Err("Couldn’t save".into()));
+    assert!(thread.save_error().is_some());
+    thread.save_if_dirty();
+    let effects = thread.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Save(_))));
     assert!(!thread.busy() && thread.agent().is_none());
     assert!(thread.working_directory().join(".git").exists());
 }

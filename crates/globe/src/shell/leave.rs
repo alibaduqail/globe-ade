@@ -31,6 +31,8 @@ struct Work {
     waiting: usize,
     /// These go on by themselves at some time.
     later: usize,
+    /// What is new in these is on no disk.
+    unsaved: usize,
     names: Vec<String>,
 }
 
@@ -40,13 +42,14 @@ impl Work {
         for space in spaces {
             for thread in &space.threads {
                 thread.read(cx).with_summary(|chat| {
+                    work.unsaved += usize::from(chat.unsaved);
                     if chat.at_work && chat.needs_attention {
                         work.waiting += 1;
                     } else if chat.at_work {
                         work.working += 1;
                     } else if chat.goes_on_ms.is_some() {
                         work.later += 1;
-                    } else {
+                    } else if !chat.unsaved {
                         return;
                     }
                     let name = space.project.name();
@@ -57,8 +60,24 @@ impl Work {
         work
     }
 
+    /// Whether there is something to ask about.
+    fn any(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// The threads that would stop.
     fn count(&self) -> usize {
         self.working + self.waiting + self.later
+    }
+
+    fn lost(&self) -> Option<String> {
+        match self.unsaved {
+            0 => None,
+            1 => Some("1 thread couldn’t be saved, and what is new in it would be lost.".into()),
+            n => Some(format!(
+                "{n} threads couldn’t be saved, and what is new in them would be lost."
+            )),
+        }
     }
 
     /// Such as "2 agents are still working and 1 is waiting for your answer."
@@ -71,6 +90,8 @@ impl Work {
         };
         let now = match (self.working, self.waiting) {
             (0, 0) if self.later > 0 => return later,
+            // Such a thread may have been saved while the question is open.
+            (0, 0) if self.unsaved > 0 => return String::new(),
             (0, 0) => "The agents have finished.".into(),
             (n, 0) => format!("{n} {} still working.", agents(n)),
             (0, n) => format!("{n} {} waiting for your answer.", agents(n)),
@@ -155,7 +176,7 @@ impl Shell {
 
     /// Whether quitting now would end something, or leave it running unseen.
     fn has_work(&self, cx: &App) -> bool {
-        Work::of(self.spaces.iter(), cx).count() > 0
+        Work::of(self.spaces.iter(), cx).any()
             || self.host.apart()
                 && (self.engine.working() > 0
                     || self.phone.read(cx).is_on()
@@ -195,7 +216,7 @@ impl Shell {
         let Some(index) = self.find(space) else {
             return;
         };
-        if Work::of(self.spaces[index..=index].iter(), cx).count() > 0 {
+        if Work::of(self.spaces[index..=index].iter(), cx).any() {
             self.ask(Leave::Remove(space), window, cx);
         } else if !self.just_took(cx) {
             self.remove(space, window, cx);
@@ -288,7 +309,7 @@ impl Shell {
             Says::Updating if goes_on => {
                 "Agents that started before the update may still be working.".to_owned()
             }
-            _ if goes_on && work.count() == 0 => match self.may_be_working() {
+            _ if goes_on && !work.any() => match self.may_be_working() {
                 true => "Agents worked while Globe was closed, and may still be.".to_owned(),
                 false => String::new(),
             },
@@ -297,6 +318,9 @@ impl Shell {
         if work.count() > 0 {
             let them = if work.count() == 1 { "it" } else { "them" };
             happens = format!("{happens} {does} {them}.");
+        }
+        if let Some(lost) = work.lost() {
+            happens = format!("{happens} {lost}").trim_start().into();
         }
         if goes_on && self.phone.read(cx).is_on() {
             let and = if happens.is_empty() { "" } else { " " };
@@ -396,5 +420,31 @@ impl Shell {
             )
             .with_priority(3),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Work;
+
+    #[test]
+    fn what_would_be_lost_is_said_beside_what_would_stop() {
+        let work = |working, unsaved| Work {
+            working,
+            unsaved,
+            ..Default::default()
+        };
+        // A thread at work that couldn't be saved is one that stops, and not two.
+        let both = work(1, 1);
+        assert_eq!(both.count(), 1);
+        assert_eq!(both.sentence(), "1 agent is still working.");
+        assert!(
+            both.lost()
+                .is_some_and(|lost| lost.starts_with("1 thread couldn’t be saved"))
+        );
+        let only = work(0, 2);
+        assert_eq!((only.count(), only.sentence()), (0, String::new()));
+        assert!(only.lost().is_some());
+        assert!(work(1, 0).lost().is_none());
     }
 }

@@ -2,6 +2,7 @@ use super::{
     Area, Change, Changes, Repository, Stop, Target, Unusable, Worktree,
     changes::status,
     command::{LONG, Store, error, git, git_long, git_with, run, text},
+    keep::Kept,
 };
 use std::{
     collections::BTreeSet,
@@ -317,7 +318,7 @@ fn make(
 }
 
 /// Puts the files of a tree into an empty worktree. None of them is staged.
-fn fill(target: &Target, files: &str, store: &Store, stop: &Stop) -> Result<(), String> {
+pub(super) fn fill(target: &Target, files: &str, store: &Store, stop: &Stop) -> Result<(), String> {
     let root = &target.root;
     // Until the commit takes its place, the index names what only the store has. An
     // index like that in the repository would keep `git gc` from working there if
@@ -349,29 +350,64 @@ pub(super) fn remove_new(project: &Path, root: &Path, branch: &str, head: &str) 
     delete_branch(project, &branch, head);
 }
 
+/// A folder that is there again.
+#[derive(Debug)]
+pub struct Again {
+    pub tree: Worktree,
+    /// Why the files that weren't committed aren't, although they were kept.
+    pub without: Option<String>,
+}
+
 /// Makes the folder of a thread again after somebody deleted it, on the branch
 /// it had last. What was never committed is lost, and so says [`Unusable::Gone`].
 ///
 /// Without that branch, it starts from the base as it is now. People delete a
 /// branch once it is merged, and the commit the thread began at lacks its work.
-pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
+///
+/// With `kept`, how the copy was the last time and where the stores are, the files are
+/// as they were then, if the branch hasn't moved since.
+pub fn recreate(
+    target: &Target,
+    kept: Option<(&Kept, &Path)>,
+    stop: &Stop,
+) -> Result<Again, String> {
     let Target {
         project,
         root,
         tree,
     } = target;
-    if root.symlink_metadata().is_ok() {
+    let half_made = || {
+        let entry = registration(project, root).ok().flatten();
+        entry.is_some_and(|entry| field(&entry, "locked ") == Some(HALF_MADE))
+    };
+    if root.symlink_metadata().is_ok() && !half_made() {
         return Err("This thread’s folder is back. Send your message again.".into());
     }
     let start = commit_id(&tree.start)?;
     let branch = last_branch(target);
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
+    let tip = tip(project, &branch)?;
+    // They take the place of a checkout. On top of one, a file that the thread had
+    // deleted would be there again.
+    let files = match kept.map(|(kept, stores)| (kept.open(stores, project, stop), kept)) {
+        Some((Ok(Some(_)), kept)) if tip.as_ref() != Some(&kept.head) => Err(match tip {
+            Some(_) => "The branch has moved on since Globe kept them.".into(),
+            None => "The thread’s branch is gone.".into(),
+        }),
+        Some((files, _)) => files,
+        None => Ok(None),
+    };
     // Git still lists the deleted folder, and refuses to add it twice.
     unregister(project, root);
-    let (made, start) = if tip(project, &branch)?.is_some() {
-        let made = add(project, root, &[], &branch, stop);
-        (made, start.to_owned())
+    let (made, start) = if tip.is_some() {
+        let empty: &[_] = match files {
+            // Without a file, it would look as if the thread had deleted all of them. If
+            // Globe ends now, the lock says that nobody has worked there.
+            Ok(Some(_)) => &["--no-checkout", "--lock"],
+            _ => &[],
+        };
+        (add(project, root, empty, &branch, stop), start.to_owned())
     } else {
         let start = base_now(project, tree)?.unwrap_or(start.to_owned());
         // Git makes the branch first, and one left behind would be taken for the
@@ -392,12 +428,43 @@ pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
             None => why,
         }
     })?;
+    let without = match files {
+        Ok(None) => None,
+        Err(why) => Some(why),
+        Ok(Some((files, store))) => match fill(target, files, &store, stop) {
+            Ok(()) => None,
+            // Half of it would look like the thread's work.
+            Err(why) if stop.stopped() || !as_committed(root) => {
+                unregister(project, root);
+                return Err(why);
+            }
+            Err(why) => Some(why),
+        },
+    };
+    let unlock = ["worktree", "unlock", "--"].map(OsStr::new);
+    if half_made() {
+        git(project, &[&unlock[..], &[root.as_os_str()]].concat())?;
+    }
     validate(target)?;
-    Ok(Worktree {
+    let tree = Worktree {
         branch,
         start,
         ..tree.clone()
-    })
+    };
+    Ok(Again { tree, without })
+}
+
+/// What Git writes down about a folder that `git worktree add --lock` made.
+const HALF_MADE: &str = "added with --lock";
+
+/// Makes a folder that nobody has worked in what its commit says, whatever is there.
+/// Nothing stops it halfway.
+fn as_committed(root: &Path) -> bool {
+    let run = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+        git_long(root, &args, &Stop::default()).is_ok()
+    };
+    run(&["reset", "--hard", "--quiet"]) && run(&["clean", "-ffdxq"])
 }
 
 /// The newest commit of a thread's base, if it has all that the thread began with.
@@ -672,6 +739,12 @@ pub(super) fn validate(target: &Target) -> Result<Place, Unusable> {
     if canonical(&back_link).ok() != Some(root.join(".git")) {
         return Err(foreign());
     }
+    let locked = fs::read_to_string(place.git_dir.join("locked"));
+    if locked.is_ok_and(|why| why.trim_end() == HALF_MADE) {
+        return Err(Unusable::Gone(
+            "Globe closed before this thread’s copy was complete. Nobody has worked in it.".into(),
+        ));
+    }
     // The record is about this folder of the project.
     if subdir != tree.subdir {
         return Err(foreign());
@@ -731,7 +804,7 @@ fn gone(target: &Target) -> Result<String, String> {
     let place = target.root.display();
     Ok(if tip(&target.project, &branch)?.is_some() {
         format!(
-            "This thread’s folder was deleted or moved. Its branch {branch} is still in the project, without edits that were never committed. If you moved the folder, put it back first, because Git forgets it once Globe makes a new one. It was at {place}."
+            "This thread’s folder was deleted or moved. Its branch {branch} is still in the project. Edits that were never committed aren’t on it. If you moved the folder, put it back first, because Git forgets it once Globe makes a new one. It was at {place}."
         )
     } else {
         let newest = base_now(&target.project, &target.tree).ok().flatten();

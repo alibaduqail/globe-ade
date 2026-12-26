@@ -316,6 +316,9 @@ pub struct Record {
     pub(crate) fork: Option<Fork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<Parent>,
+    /// The files that the thread began with, if they come from another thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) began_with: Option<Kept>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// When the file of an earlier build was written that this is a copy of.
@@ -353,6 +356,7 @@ impl Record {
             sources: BTreeMap::new(),
             fork: None,
             parent: None,
+            began_with: None,
             deliveries: Vec::new(),
             copied_ms: None,
             saved: false,
@@ -604,6 +608,7 @@ impl Record {
             sources,
             fork,
             parent,
+            began_with,
             deliveries,
             copied_ms,
             saved: _,
@@ -628,6 +633,7 @@ impl Record {
             && *sources == other.sources
             && *fork == other.fork
             && *parent == other.parent
+            && *began_with == other.began_with
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
             && *goes_on_ms == other.goes_on_ms

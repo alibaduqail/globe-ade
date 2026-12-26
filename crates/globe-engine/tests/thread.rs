@@ -70,6 +70,7 @@ impl Owner {
                     Effect::Agent(id, updates) => self.agent = Some((id, updates)),
                     Effect::Save(reply) => {
                         let saved = matches!(reply.recv_blocking(), Ok(Ok(())));
+                        let saved = saved.then_some(()).ok_or("No space left".to_owned());
                         self.thread.saved(saved);
                     }
                     Effect::Open(archive, transcript) => {

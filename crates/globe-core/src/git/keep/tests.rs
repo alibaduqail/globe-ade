@@ -1,5 +1,8 @@
-use super::{super::worktree::create, Kept, create_from};
-use crate::git::{Stop, Target, changes, command::text};
+use super::{
+    super::worktree::{create, recreate, validate},
+    Kept, create_from,
+};
+use crate::git::{Stop, Target, Unusable, changes, command::text};
 use std::{
     ffi::OsStr,
     fs,
@@ -131,6 +134,98 @@ fn a_copy_comes_back_as_it_was_and_the_old_one_stays_as_it_is() {
     git(&new.root, &["fsck"]);
     assert_eq!(git(&old.root, &["rev-parse", "HEAD"]), after);
     assert_eq!(read(&old.root, "page").as_deref(), Some("four"));
+}
+
+/// Somebody cleans up their worktrees, and the edits were never committed.
+#[test]
+fn a_deleted_copy_is_made_again_with_the_files_that_were_kept() {
+    let temp = tempdir().expect("temp");
+    let task = thread(temp.path());
+    write(
+        &task.root,
+        "to be renamed",
+        "a few words that stay the same",
+    );
+    git(&task.root, &["add", "-A"]);
+    git(&task.root, &["commit", "-qm", "Two files"]);
+    write(&task.root, "page", "edited");
+    write(&task.root, "new/file é", "new");
+    fs::remove_file(task.root.join("old")).expect("delete");
+    let to = task.root.join("renamed");
+    fs::rename(task.root.join("to be renamed"), to).expect("rename");
+    let status = |task: &Target| git(&task.root, &["status", "--porcelain"]);
+    let before = status(&task);
+    let kept = keep(&task).expect("keep");
+    let stores = stores(&task);
+    let again = |kept: &Kept| {
+        fs::remove_dir_all(&task.root).expect("delete");
+        let again = recreate(&task, Some((kept, &stores)), &Stop::default());
+        again.expect("recreate").without
+    };
+    assert_eq!(again(&kept), None);
+    assert_eq!(read(&task.root, "page").as_deref(), Some("edited"));
+    assert_eq!(read(&task.root, "new/file é").as_deref(), Some("new"));
+    // What was deleted or had another name isn't there again. Nothing is committed,
+    // and nothing staged.
+    assert_eq!(status(&task), before);
+
+    // The branch has moved on since, so those files are older than what is on it.
+    git(&task.root, &["add", "-A"]);
+    write(&task.root, "page", "committed");
+    git(&task.root, &["commit", "-qam", "On"]);
+    assert!(again(&kept).is_some_and(|why| why.contains("moved on")));
+    assert_eq!(read(&task.root, "page").as_deref(), Some("committed"));
+    assert_eq!(status(&task), "");
+
+    // The file of one object is missing, which shows only in the middle. The rest must
+    // not look like the thread's work.
+    write(&task.root, "a", "comes first");
+    write(&task.root, "page", "once more");
+    let kept = keep(&task).expect("keep");
+    let object = git(&task.root, &["hash-object", "page"]);
+    let object = Path::new(&object[..2]).join(&object[2..]);
+    fs::remove_file(stores.join("thread/objects").join(object)).expect("delete");
+    assert!(again(&kept).is_some());
+    assert_eq!(read(&task.root, "page").as_deref(), Some("committed"));
+    assert_eq!(status(&task), "");
+
+    // The same without the store.
+    fs::remove_dir_all(&stores).expect("delete");
+    assert_eq!(again(&kept).as_deref(), Some(super::GONE));
+    assert_eq!(status(&task), "");
+
+    // Globe ended before the files were in it. Nobody may work there, and it is made
+    // again.
+    let half = |task: &Target| {
+        fs::remove_dir_all(&task.root).expect("delete");
+        git(&task.project, &["worktree", "prune"]);
+        let root = task.root.to_str().expect("name");
+        let branch = task.tree.branch.as_str();
+        let add = [
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            "--lock",
+            root,
+            branch,
+        ];
+        git(&task.project, &add);
+    };
+    half(&task);
+    assert!(matches!(validate(&task), Err(Unusable::Gone(_))));
+    recreate(&task, None, &Stop::default()).expect("recreate");
+    assert_eq!(status(&task), "");
+    validate(&task).expect("a whole copy");
+
+    // Stopped on the way, it leaves no folder, and the branch stays.
+    let stop = Stop::default();
+    stop.now();
+    fs::remove_dir_all(&task.root).expect("delete");
+    assert!(recreate(&task, Some((&kept, &stores)), &stop).is_err());
+    assert!(!task.root.exists());
+    recreate(&task, None, &Stop::default()).expect("recreate");
+    assert_eq!(read(&task.root, "page").as_deref(), Some("committed"));
 }
 
 #[test]

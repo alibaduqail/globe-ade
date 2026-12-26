@@ -293,7 +293,7 @@ fn wait(
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
-        let working = engine.working() > 0 || engine.goes_on_later();
+        let working = engine.working() > 0 || engine.goes_on_later() || engine.holds_unwritten();
         if matches!(how, Ok(Left::Bye | Left::Lost)) {
             // Nobody sees the code any more.
             phone.ask(phone::Ask::CancelPairing);

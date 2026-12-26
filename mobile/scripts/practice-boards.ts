@@ -106,7 +106,8 @@ export function createBoards(changed: (space: string) => void, posted: (place: P
     const build = task('space-1', builder, 'Add a dark mode toggle to the settings page', `Add a toggle for dark mode to the settings page.\n\n- Follow the setting of the system until somebody presses it.\n- Keep the choice for each space.\n\n${LONG}`, 95, {
       running: true, thread: 't-ask', branch: 'globe/add-a-dark-mode-toggle', needs_attention: true });
     write(build, { by: builder, text: 'I found the page. The toggle goes below **Grain**, and it uses the same row:\n\n```tsx\n<Toggle label="Dark mode" on={dark} change={setDark} />\n```', ago: 80 });
-    write(build, { by: builder, text: 'It works in one space. Next I check the others.', ago: 78 });
+    const progress = write(build, { by: builder, text: 'It works in one space. Next I check the others.', ago: 78 });
+    posts.set(key(one), [...at(one), { ...progress, details: { task: build.task } }]);
     write(build, { by: tester, text: 'Tell me when I can start. I need the branch.', ago: 60 });
     const check = task('space-1', tester, 'Test the toggle in every space', 'Try the toggle in each space and with every text size. Report what you can’t read.', 90, {
       state: 'ready', thread: 't-queue', branch: 'globe/test-the-toggle' });

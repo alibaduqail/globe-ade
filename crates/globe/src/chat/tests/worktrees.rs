@@ -852,7 +852,13 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     let outside = |w: &gpui::VisualTestContext| chat.read_with(w, |chat, _| chat.summary().outside);
     assert_eq!(outside(w), 0);
 
-    // It isn't what they wanted. The project goes back, and the thread keeps it.
+    // It isn't what they wanted, but they have edited it since. The way back stays.
+    fs::write(root.join("module"), "edited").unwrap();
+    click(w, "bring-undo");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_some());
+    git(&root, &["restore", "module"]);
+    // The project goes back, and the thread keeps it.
     click(w, "bring-undo");
     w.run_until_parked();
     assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Base");

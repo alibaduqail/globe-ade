@@ -23,7 +23,7 @@ fn validate(target: &Target) -> Result<PathBuf, Unusable> {
 }
 
 /// Merges what Changes shows now.
-fn merge(target: &Target) -> Result<Merged, String> {
+fn merge(target: &Target) -> Result<Option<Merged>, String> {
     super::merge(target, &changes(target)?, &Stop::default())
 }
 

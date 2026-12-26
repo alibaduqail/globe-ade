@@ -246,7 +246,7 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 
 Click **Add to project…** above the composer. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
 
-**Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses once your project has a newer commit, an edit in one of those files, or was pushed.
+**Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses if something could get lost, and says what: once your project has a newer commit or staged changes, if you edited one of those files or put your own where an old one would come back, or if the work was pushed or another branch started from it. Clear that away and press **Undo** again.
 
 A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. Globe doesn't settle it by itself, and a new thread tells you that it starts without that work.
 

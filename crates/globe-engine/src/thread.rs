@@ -757,17 +757,17 @@ impl Thread {
         Ok(())
     }
 
-    /// Drafts too, but not a new thread that holds nothing yet.
+    /// Drafts too, but not a new thread that holds nothing yet, not even in its copy.
     pub fn can_settle(&self) -> bool {
-        !self.record.bare() && !self.at_work()
+        (!self.record.bare() || self.outside() > 0) && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
     pub fn toggle_settled(&mut self) -> Result<(), Refusal> {
         if !self.can_settle() {
-            return Err(match self.record.bare() {
-                true => Refusal::Unsent,
-                false => Refusal::Busy,
+            return Err(match self.at_work() {
+                true => Refusal::Busy,
+                false => Refusal::Unsent,
             });
         }
         if self.settled() {
@@ -788,6 +788,11 @@ impl Thread {
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.would_settle(now_ms, in_use);
+        if idle && !self.counted() {
+            // The next check has the answer.
+            self.look();
+            return false;
+        }
         if idle {
             self.settle();
         }

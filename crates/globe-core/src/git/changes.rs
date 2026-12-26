@@ -2,7 +2,7 @@ use super::{
     Area, Change, Changes, Lines, Preview, Seen, Stop, Target,
     command::{error, git, git_long, lines, run, run_long, tail, text},
     validate,
-    worktree::{ancestor, name_files, occupied},
+    worktree::{Checkout, ancestor, brings_nothing, name_files, occupied, tip},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -530,26 +530,26 @@ pub fn outside(target: &Target, work: &Changes) -> Result<usize, String> {
     };
     let (open, mut committed) = (paths(false), paths(true));
     committed.retain(|path| !open.contains(path));
-    if let Some(base) = &target.tree.base
-        && !committed.is_empty()
-    {
-        let base = format!("refs/heads/{base}");
-        let args = [
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &base,
-            &work.head,
-            "--",
-        ];
-        // Without that branch, nothing of it is there.
-        if let Ok(differ) = git(&target.root, &args.map(OsStr::new)) {
-            let differ = differ.split(|&b| b == 0);
-            let differ: HashSet<_> = differ
-                .map(|name| Path::new(OsStr::from_bytes(name)))
-                .collect();
-            committed.retain(|path| differ.contains(path));
+    if !committed.is_empty() {
+        let base = target.tree.base.as_deref();
+        // A branch that has another name now is most likely the one the project is on.
+        let base = match base.map(|base| tip(&target.project, base)).transpose()? {
+            Some(Some(base)) => base,
+            _ => Checkout::open(&target.project)?.head()?,
+        };
+        let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+        args.extend(DIFF);
+        args.extend([base.as_str(), &work.head, "--"]);
+        let args: Vec<_> = args.into_iter().map(OsStr::new).collect();
+        let differ = git(&target.root, &args)?;
+        let differ = differ.split(|&b| b == 0);
+        let differ: HashSet<_> = differ
+            .map(|name| Path::new(OsStr::from_bytes(name)))
+            .collect();
+        committed.retain(|path| differ.contains(path));
+        // The project can have changed the same files since.
+        if !committed.is_empty() && brings_nothing(&target.root, &base, &work.head) {
+            committed.clear();
         }
     }
     Ok(open.len() + committed.len())

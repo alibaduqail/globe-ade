@@ -33,7 +33,7 @@ use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
-    git::{self, Checked, Stop, Workspace},
+    git::{self, Checked, Stop, Unusable, Workspace},
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
@@ -522,6 +522,18 @@ impl Engine {
         named.collect()
     }
 
+    /// Counts the work of those threads again. A merge outside of Globe tells nobody.
+    pub fn count_outside(&self, project: &Path) {
+        let space = space_id(project);
+        let slots = self.slots().into_iter().filter(|slot| slot.space == space);
+        for thread in slots.map(|slot| self.handle(slot)) {
+            let waits = |thread: &Thread| thread.outside() > 0 && thread.open() && !thread.busy();
+            if thread.read(waits) {
+                let _ = thread.desk(Action::LookForRepository);
+            }
+        }
+    }
+
     pub fn thread(&self, id: &str) -> Option<ThreadHandle> {
         let slot = lock(&self.0.lists).threads.get(id).cloned()?;
         Some(self.handle(slot))
@@ -884,8 +896,18 @@ impl ThreadHandle {
                 Effect::Look(workspace) => {
                     let handle = self.clone();
                     thread::spawn(move || {
-                        // Whatever is wrong with the folder is said when it is used.
-                        let Ok(place) = workspace.check() else { return };
+                        let place = match workspace.check() {
+                            Ok(place) => place,
+                            // Nothing can come from a copy that is gone.
+                            Err(Unusable::Gone(_)) => {
+                                handle.act(By::Engine, |inner| {
+                                    inner.thread.note_outside(0);
+                                });
+                                return;
+                            }
+                            // Whatever is wrong with the folder is said when it is used.
+                            Err(Unusable::Other(_)) => return,
+                        };
                         let outside = match &workspace {
                             Workspace::Worktree(target) => git::changes(target)
                                 .and_then(|work| git::outside(target, &work))

@@ -1,9 +1,11 @@
 use super::{bring_home, git, init, installed, standing, text};
-use crate::git::{Stop, Target, changes, create, outside, take_back};
+use crate::git::{Merged, Stop, Target, changes, create, outside, take_back};
 use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 #[test]
@@ -206,6 +208,142 @@ fn work_that_changed_or_would_meet_the_users_own_edits_stays_out() {
     );
 }
 
+/// Adds all of a thread's work, and says how to take it back.
+fn add(target: &Target, message: &str) -> Option<Merged> {
+    let work = changes(target).unwrap();
+    bring_home(target, &work, message, &Stop::default()).unwrap()
+}
+
+/// Why it can't be taken back. The project has to stay as it is.
+fn refused(project: &Path, merged: &Merged) -> String {
+    let state = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+        text(project, &args).unwrap()
+    };
+    let now = || {
+        (
+            state(&["rev-parse", "HEAD"]),
+            state(&["status", "--short", "--ignored"]),
+        )
+    };
+    let before = now();
+    let why = take_back(merged, &Stop::default()).unwrap_err();
+    assert_eq!(now(), before, "{why}");
+    why
+}
+
+/// One thread is added while the user takes another one back.
+#[test]
+fn taking_back_looks_again_once_nobody_else_changes_the_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    let merged = add(&target, "New").unwrap();
+    let busy = fs::File::open(project.join(".git")).unwrap();
+    busy.lock().unwrap();
+    let undo = thread::spawn(move || take_back(&merged, &Stop::default()));
+    // Long enough for it to have looked, if it did that before it waited.
+    thread::sleep(Duration::from_millis(300));
+    run(
+        &project,
+        &["commit", "--allow-empty", "-m", "Another thread"],
+    );
+    drop(busy);
+    let why = undo.join().unwrap().unwrap_err();
+    assert!(why.contains("newer commits"), "{why}");
+}
+
+#[test]
+fn taking_back_loses_nothing_that_git_does_not_know_or_that_is_staged() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    // The thread takes a file out of Git, and the user writes their own.
+    fs::write(target.root.join(".gitignore"), "index.html\ndata\n").unwrap();
+    run(&target.root, &["rm", "-q", "--cached", "index.html"]);
+    fs::remove_file(target.root.join("index.html")).unwrap();
+    let merged = add(&target, "Ignore the page").unwrap();
+    assert!(!project.join("index.html").exists());
+    fs::write(project.join("index.html"), "a key").unwrap();
+    let why = refused(&project, &merged);
+    assert!(
+        why.contains("files of its own") && why.contains("index.html"),
+        "{why}"
+    );
+    fs::remove_file(project.join("index.html")).unwrap();
+
+    fs::write(project.join("mine.txt"), "one").unwrap();
+    run(&project, &["add", "mine.txt"]);
+    fs::write(project.join("mine.txt"), "two").unwrap();
+    let why = refused(&project, &merged);
+    assert!(
+        why.contains("staged changes") && why.contains("mine.txt"),
+        "{why}"
+    );
+    run(&project, &["reset", "-q"]);
+    take_back(&merged, &Stop::default()).unwrap();
+    let read = |name: &str| fs::read_to_string(project.join(name)).unwrap();
+    assert_eq!(
+        (read("index.html"), read("mine.txt")),
+        ("old".into(), "two".into())
+    );
+}
+
+#[test]
+fn what_others_have_or_build_on_is_not_taken_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let origin = temp.path().join("origin");
+    run(
+        &project,
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    run(
+        &project,
+        &["remote", "add", "team/up", origin.to_str().unwrap()],
+    );
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    let merged = add(&target, "New").unwrap();
+    // This is only the thread, wherever it went.
+    run(&target.root, &["push", "-q", "team/up", "globe/x"]);
+    run(&project, &["branch", "another"]);
+    let why = refused(&project, &merged);
+    assert!(why.contains("another started from this"), "{why}");
+    run(&project, &["branch", "-D", "another"]);
+    let base = target.tree.base.clone().unwrap();
+    run(
+        &project,
+        &["push", "-q", "team/up", &format!("{base}:production")],
+    );
+    let why = refused(&project, &merged);
+    assert!(why.contains("pushed to team/up/production"), "{why}");
+    run(&project, &["push", "-q", "team/up", ":production"]);
+    // Without the thread, nothing else has the work.
+    let root = target.root.to_str().unwrap();
+    run(&project, &["worktree", "remove", root]);
+    run(&project, &["branch", "-D", "globe/x"]);
+    let why = refused(&project, &merged);
+    assert!(why.contains("the only place that has this work"), "{why}");
+}
+
+/// Such as one that installs something and commits a lock file.
+#[test]
+fn a_hook_that_goes_on_from_the_merge_leaves_no_way_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    let hooks = project.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    globe_testing::script(
+        &hooks.join("post-merge"),
+        "#!/bin/sh\ngit commit -q --allow-empty -m 'By the user'\n",
+    );
+    assert_eq!(add(&target, "New"), None);
+    assert_eq!(
+        fs::read_to_string(project.join("index.html")).unwrap(),
+        "new"
+    );
+}
+
 /// The thread keeps its commit, so it can be added again.
 #[test]
 fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
@@ -219,10 +357,7 @@ fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
     // The user's own files stay, known to Git or not.
     fs::write(project.join("notes.txt"), "mine").unwrap();
     let before = head(&project);
-    let bring = |message: &str| {
-        let work = changes(&target).unwrap();
-        bring_home(&target, &work, message, &stop).unwrap()
-    };
+    let bring = |message: &str| add(&target, message).unwrap();
     let merged = bring("A new page");
     assert_eq!(read("index.html").as_deref(), Some("new"));
     take_back(&merged, &stop).unwrap();
@@ -237,7 +372,7 @@ fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
     let merged = bring("Again");
     fs::write(project.join("index.html"), "edited since").unwrap();
     let why = take_back(&merged, &stop).unwrap_err();
-    assert!(why.contains("Nothing was taken back"), "{why}");
+    assert!(why.contains("You changed index.html since"), "{why}");
     assert_eq!(read("index.html").as_deref(), Some("edited since"));
     // Its commit.
     run(&project, &["commit", "-am", "By the user"]);
@@ -246,7 +381,8 @@ fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
 
     // Others may have it.
     fs::write(target.root.join("more.html"), "x").unwrap();
-    run(&target.root, &["merge", "main"]);
+    let base = target.tree.base.clone().unwrap();
+    run(&target.root, &["merge", &base]);
     let merged = bring("More");
     let origin = temp.path().join("origin");
     run(&project, &["init", "--bare", origin.to_str().unwrap()]);
@@ -254,10 +390,9 @@ fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
         &project,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    let base = target.tree.base.clone().unwrap();
     run(&project, &["push", "origin", &base]);
     let why = take_back(&merged, &stop).unwrap_err();
-    assert!(why.contains("was pushed"), "{why}");
+    assert!(why.contains(&format!("pushed to origin/{base}")), "{why}");
     assert!(read("more.html").is_some());
     run(&project, &["switch", "-c", "other"]);
     let why = take_back(&merged, &stop).unwrap_err();
@@ -284,6 +419,21 @@ fn work_counts_as_missing_until_the_project_has_the_same_files() {
     run(&project, &["merge", "--squash", &target.tree.branch]);
     run(&project, &["commit", "-m", "Both at once"]);
     assert!(!changes(&target).unwrap().merged);
+    assert_eq!(missing(), 0);
+    // The project changes the same file elsewhere, and its branch gets a new name.
+    fs::write(project.join("about.html"), "more\n1\n2\n3\n4\nfoot").unwrap();
+    run(&project, &["commit", "-qam", "Longer"]);
+    let base = target.tree.base.clone().unwrap();
+    run(&target.root, &["merge", "-q", "-X", "theirs", &base]);
+    fs::write(target.root.join("about.html"), "MORE\n1\n2\n3\n4\nfoot").unwrap();
+    run(&target.root, &["commit", "-qam", "Louder"]);
+    assert_eq!(missing(), 1);
+    run(&project, &["merge", "-q", "--squash", &target.tree.branch]);
+    run(&project, &["commit", "-qm", "Louder too"]);
+    fs::write(project.join("about.html"), "MORE\n1\n2\n3\n4\nFOOT").unwrap();
+    run(&project, &["commit", "-qam", "And on"]);
+    assert_eq!(missing(), 0);
+    run(&project, &["branch", "-m", "trunk"]);
     assert_eq!(missing(), 0);
     fs::write(target.root.join("index.html"), "and on").unwrap();
     assert_eq!(missing(), 1);

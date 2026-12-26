@@ -138,7 +138,7 @@ pub fn bring_home(
     reviewed: &Changes,
     message: &str,
     stop: &Stop,
-) -> Result<Merged, String> {
+) -> Result<Option<Merged>, String> {
     if let Some(why) = standing(&target.project)?.refuses(target, reviewed) {
         return Err(why);
     }

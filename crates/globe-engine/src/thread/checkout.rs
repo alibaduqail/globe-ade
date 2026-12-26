@@ -203,6 +203,11 @@ impl Thread {
         self.record.outside.unwrap_or_default()
     }
 
+    /// Whether that is known, or nobody ever worked there. An older build never counted.
+    pub(super) fn counted(&self) -> bool {
+        self.record.outside.is_some() || self.record.bare() || self.target().is_none()
+    }
+
     /// Somebody looked. Returns whether that is news.
     pub fn note_outside(&mut self, count: usize) -> bool {
         let news = self.record.outside != Some(count);

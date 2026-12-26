@@ -63,6 +63,7 @@
 - **Small windows** keep the chat in sight: two threads in a split view take turns when there is no room for both, and what an agent may do without asking is one line above the composer.
 - **Find in all threads.** Press **⇧⌘F** and type a few words of what you or an agent wrote. Enter opens the thread at that place. It finds words that are spread over a thread, doesn’t mind accents, and goes on where you were when you open it again. The command bar hands over what you typed there.
 - **Click a file in the project graph** to open it.
+- **Results of a search** read like the reply, without the signs of its Markdown, and the bar of a terminal names the project of a copy.
 - **The keyboard reaches more.** Shortcuts go on working after a button that you pressed goes away, Escape leads back to the message, Enter chooses the marked answer, and the command bar has **Add to project** and **New thread from the last message**. Screen readers hear what was added and why something failed.
 - **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
 - **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page. It asks for a name and no longer welcomes you again.

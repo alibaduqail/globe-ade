@@ -103,6 +103,8 @@ impl EventEmitter<TerminalAction> for TerminalPane {}
 
 pub(crate) struct TerminalPane {
     cwd: PathBuf,
+    /// The project, for a copy of it. The folder of a copy has only a number for a name.
+    copy_of: Option<SharedString>,
     shell: String,
     terminal: Result<(Entity<Terminal>, Shell), String>,
     focus: FocusHandle,
@@ -129,7 +131,12 @@ pub(crate) fn style(ground: ui::Shade, cx: &App) -> TerminalStyle {
 }
 
 impl TerminalPane {
-    pub fn new(cwd: Checked, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        cwd: Checked,
+        copy_of: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let cwd = cwd.into_path();
         let shell = if cfg!(test) {
             "/bin/sh".into()
@@ -167,6 +174,7 @@ impl TerminalPane {
         };
         Self {
             cwd,
+            copy_of,
             shell,
             terminal,
             focus,
@@ -195,7 +203,11 @@ impl Render for TerminalPane {
             .terminal
             .as_ref()
             .is_ok_and(|(term, _)| !term.read(cx).is_alive());
-        let path = ui::path(&self.cwd);
+        let path = SharedString::from(ui::path(&self.cwd));
+        let place = match &self.copy_of {
+            Some(project) => format!("{project} · this thread’s copy").into(),
+            None => path.clone(),
+        };
         let header = div()
             .flex()
             .items_center()
@@ -209,12 +221,15 @@ impl Render for TerminalPane {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Terminal"))
             .child(
                 div()
+                    .id("terminal-place")
+                    .debug_selector(|| "terminal-place".into())
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_ellipsis_middle()
                     .text_color(ui::MUTED)
-                    .child(path),
+                    .when(self.copy_of.is_some(), |s| s.tooltip(ui::Tip::view(path)))
+                    .child(place),
             )
             .when(exited, |s| {
                 s.child(
@@ -323,7 +338,7 @@ mod tests {
         cx.executor().allow_parking();
         let folder = Workspace::Project(std::env::temp_dir()).check().unwrap();
         let (root, cx) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| TerminalPane::new(folder, window, cx));
+            let pane = cx.new(|cx| TerminalPane::new(folder, None, window, cx));
             Root::new(pane, window, cx)
         });
         let pane = root.read_with(cx, |root, _| root.view().clone().downcast().unwrap());

@@ -48,7 +48,7 @@ fn stores(old: &Target) -> PathBuf {
 }
 
 fn keep(old: &Target) -> Result<Kept, String> {
-    super::keep(old, &stores(old), "thread", &Stop::default())
+    super::keep(old, &stores(old), "thread", true, &Stop::default())
 }
 
 fn go_back(old: &Target, kept: &Kept, name: &str) -> Result<Target, String> {
@@ -316,7 +316,7 @@ fn what_can_not_be_kept_says_why() {
 
     let stop = Stop::default();
     stop.now();
-    let why = super::keep(&old, &stores(&old), "thread", &stop).expect_err("stopped");
+    let why = super::keep(&old, &stores(&old), "thread", true, &stop).expect_err("stopped");
     assert_eq!(why, "Stopped.");
 
     git(&old.root, &["init", "-q", "nested"]);

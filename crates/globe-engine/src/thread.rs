@@ -16,7 +16,7 @@ use crate::{
 use checkout::Purpose;
 use globe_core::{
     git::{
-        Again, Checked, Kept, Stop, Workspace,
+        Again, Checked, Kept, Stop, Target, Workspace,
         github::{Checks, PullRequest, Stage},
     },
     readable,
@@ -305,6 +305,11 @@ pub enum Effect {
     ///
     /// [`git::keep`]: globe_core::git::keep
     Check(Workspace, Option<(PathBuf, Stop)>),
+    /// Off the owner's thread, run [`git::keep`] with these stores, and then call
+    /// [`Thread::kept_after`] for this turn.
+    ///
+    /// [`git::keep`]: globe_core::git::keep
+    Keep(Target, PathBuf, usize, Stop),
     /// Call [`Thread::time_is_up`] at this time, in milliseconds since 1970.
     Wait(u64),
     /// Run this off the owner's thread, however long it takes, then call
@@ -397,6 +402,10 @@ pub struct Thread {
     tap: Option<Vec<Event>>,
     /// How the copy was before the prompt that is on its way, or why nobody knows.
     kept: Option<Result<Kept, String>>,
+    /// Stops what [`Effect::Keep`] does.
+    keeping: Option<Stop>,
+    /// A reply ended while something else was under way in the folder.
+    keep_later: bool,
     /// The commit of the base branch that [`Record::outside`] was counted against.
     counted_at: Option<String>,
     /// It was on this until a Codex model was chosen, which can't do it.
@@ -406,6 +415,9 @@ pub struct Thread {
     /// The time at which the queue was to go on, after a change of the selection or
     /// settling took it away.
     taken_time: Option<u64>,
+    /// The model whose limit the user told the thread to wait for, and when that starts
+    /// again. Another one can have a limit of its own, or none.
+    limited_until: Option<(Model, u64)>,
 }
 
 // An owner on any OS thread can hold one.
@@ -447,15 +459,21 @@ impl Thread {
             log: None,
             tap: None,
             kept: None,
+            keeping: None,
+            keep_later: false,
             counted_at: None,
             lost_to_codex: None,
             asked_ms: None,
             taken_time: None,
+            limited_until: None,
         };
         thread.drop_what_codex_lacks();
         // Nothing may start because Globe does, so a time that has passed is over.
         match thread.record.goes_on_ms {
-            Some(at) if at > millis(SystemTime::now()) => thread.effects.push(Effect::Wait(at)),
+            Some(at) if at > millis(SystemTime::now()) => {
+                thread.limited_until = Some((thread.choice().clone(), at));
+                thread.effects.push(Effect::Wait(at));
+            }
             Some(_) => thread
                 .missed("This was to continue while Globe wasn’t running. Press Resume to go on."),
             None => {}
@@ -1019,6 +1037,7 @@ impl Thread {
                     reached: before.reached,
                     kept,
                     not_kept,
+                    after: None,
                 },
             );
         }
@@ -1318,6 +1337,9 @@ impl Thread {
                 Event::RequestOpened { .. } => checkpoint = true,
                 Event::TurnFinished { outcome } => {
                     completed = *outcome == Outcome::Completed && !self.stopping;
+                    if completed {
+                        self.limited_until.take_if(|(limited, _)| *limited == model);
+                    }
                     if !completed {
                         self.pause_queue();
                     }
@@ -1376,6 +1398,7 @@ impl Thread {
                 // The agent may have changed the branch.
                 self.look();
             }
+            self.keep_after();
             if !self.record.unread {
                 self.record.unread = true;
                 self.dirty = true;

@@ -284,6 +284,8 @@ struct Slot {
     /// The space it is in, which never changes.
     space: String,
     inner: Mutex<Inner>,
+    /// Held while something writes to the thread's store of kept files.
+    keeping: Mutex<()>,
 }
 
 /// One thread. Cheap to clone and to send between threads.
@@ -370,13 +372,20 @@ impl Engine {
             let held = self.0.catalog.write();
             *held.unwrap_or_else(PoisonError::into_inner) = catalog;
         }
+        let now = self.models();
         // The settings of a watched thread can read differently now, and lists come
         // after an install.
         for slot in self.slots() {
             let handle = self.handle(slot);
             let mut inner = handle.lock();
+            // What waits was written for the user's setup too, and each row has to say
+            // whether it still goes out.
+            let waits = inner.thread.may_go_on();
+            if waits {
+                inner.thread.stay_if_changed(&now);
+            }
             // Also what an idle agent was given and may no longer have.
-            if inner.thread.retire_setup(own) | inner.thread.look_for_provider() {
+            if inner.thread.retire_setup(own) | inner.thread.look_for_provider() | waits {
                 handle.carry_out(&mut inner, By::Engine);
             } else {
                 handle.publish(&mut inner);
@@ -489,6 +498,7 @@ impl Engine {
                 #[cfg(feature = "test-support")]
                 trip: false,
             }),
+            keeping: Mutex::default(),
         });
         lists.threads.insert(id, slot.clone());
         slot
@@ -1000,6 +1010,14 @@ impl ThreadHandle {
                     thread::spawn(move || handle.check(workspace, keep));
                     continue;
                 }
+                Effect::Keep(target, stores, turn, stop) => {
+                    let handle = self.clone();
+                    thread::spawn(move || {
+                        let kept = handle.keep(&target, &stores, false, &stop);
+                        handle.act(By::Engine, |inner| inner.thread.kept_after(turn, kept));
+                    });
+                    continue;
+                }
                 Effect::Create(make) => {
                     let handle = self.clone();
                     thread::spawn(move || {
@@ -1189,6 +1207,18 @@ impl ThreadHandle {
         });
     }
 
+    fn keep(
+        &self,
+        target: &Target,
+        stores: &Path,
+        before: bool,
+        stop: &Stop,
+    ) -> Result<git::Kept, String> {
+        let alone = self.slot.keeping.lock();
+        let _alone = alone.unwrap_or_else(PoisonError::into_inner);
+        git::keep(target, stores, &self.slot.id, before, stop)
+    }
+
     fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {
         self.engine.wait_while_held();
         // The agent may be in a folder that only the user's shell knows.
@@ -1196,7 +1226,7 @@ impl ThreadHandle {
         let kept = match (&workspace, keep) {
             // A prompt goes out also if this fails.
             (Workspace::Worktree(target), Some((stores, stop))) => {
-                Some(git::keep(target, &stores, &self.slot.id, &stop))
+                Some(self.keep(target, &stores, true, &stop))
             }
             _ => None,
         };

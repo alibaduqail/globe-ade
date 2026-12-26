@@ -33,6 +33,7 @@ pub(crate) struct Live {
     lost: bool,
     lost_to_codex: Option<Permissions>,
     taken_time: Option<u64>,
+    limited_until: Option<(Model, u64)>,
     asked_ms: Option<u64>,
     default_model: Model,
     instructions: Option<bool>,
@@ -81,9 +82,12 @@ impl Thread {
             lost,
             tap: _,
             kept: _,
+            keeping: _,
+            keep_later: _,
             counted_at: _,
             lost_to_codex,
             taken_time,
+            limited_until,
             asked_ms,
         } = self;
         Live {
@@ -109,6 +113,7 @@ impl Thread {
             lost: *lost,
             lost_to_codex: *lost_to_codex,
             taken_time: *taken_time,
+            limited_until: limited_until.clone(),
             asked_ms: *asked_ms,
             default_model: default_model.clone(),
             instructions: *instructions,
@@ -142,6 +147,7 @@ impl Thread {
         self.lost = live.lost;
         self.lost_to_codex = live.lost_to_codex;
         self.taken_time = live.taken_time;
+        self.limited_until = live.limited_until;
         self.asked_ms = live.asked_ms;
         self.default_model = live.default_model;
         self.instructions = live.instructions;

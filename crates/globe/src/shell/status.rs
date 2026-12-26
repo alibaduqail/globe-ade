@@ -195,7 +195,9 @@ pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App)
         parts.push("Unsent text".into());
     }
     parts.extend(queued(chat));
-    if !(chat.unsent || chat.queued > 0) {
+    if chat.unsent || chat.queued > 0 {
+        parts.extend(pull(chat).or_else(|| not_added(chat)));
+    } else {
         parts.extend(pull(chat).or_else(|| not_added(chat)));
         parts.extend(age(chat.used_ms, now_ms));
         let branch = chat.branch.as_deref();
@@ -219,7 +221,12 @@ fn later(chat: &Summary, cx: &App) -> Option<String> {
 
 /// The messages that wait behind a reply, or for the user.
 fn queued(chat: &Summary) -> Option<String> {
-    let word = if chat.paused { "paused" } else { "queued" };
+    let word = match (chat.paused, chat.busy || chat.at_work) {
+        (true, _) => "paused",
+        (false, true) => "queued",
+        // Only an open edit holds a message back then.
+        (false, false) => "waiting for your edit",
+    };
     (chat.queued > 0).then(|| format!("{} {word}", chat.queued))
 }
 

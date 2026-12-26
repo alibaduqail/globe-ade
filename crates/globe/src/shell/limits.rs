@@ -37,22 +37,32 @@ impl Shell {
         let (_, first) = waiting.first().filter(|_| waiting.len() > 1)?;
         let same = waiting.iter().all(|(_, at)| at == first);
         let when = usage::when(first.0 as u64, cx).filter(|_| same);
+        let threads = self.spaces.iter().flat_map(|space| &space.threads);
+        let asks = threads.filter(|chat| chat.read(cx).asks_later()).count();
+        let asks = match asks {
+            0 => String::new(),
+            1 => " 1 of them stops at its first question.".into(),
+            n if n == waiting.len() => " Each stops at its first question.".into(),
+            n => format!(" {n} of them stop at their first question."),
+        };
         let says = match when {
-            Some(when) => format!("{} threads continue {when}.", waiting.len()),
-            None => format!("{} threads continue by themselves later.", waiting.len()),
+            Some(when) => format!("{} threads continue {when}.{asks}", waiting.len()),
+            None => format!(
+                "{} threads continue by themselves later.{asks}",
+                waiting.len()
+            ),
         };
         let stay = button("stay-all", "Don’t")
             .small()
             .name("Don’t continue any of them by itself")
             .tip("Keeps their messages there until you resume each of them")
             .acts_on(waiting)
-            .on_click(cx.listener(|shell, waiting: &Stopped, _, cx| {
+            .on_click(cx.listener(|shell, _: &Stopped, _, cx| {
+                // Also those that would only continue once the user undoes a change.
                 let threads = shell.spaces.iter().flat_map(|space| &space.threads);
                 let threads: Vec<_> = threads.cloned().collect();
-                for (id, _) in waiting {
-                    if let Some(chat) = threads.iter().find(|chat| chat.entity_id() == *id) {
-                        chat.update(cx, |chat, cx| chat.stay_here(cx));
-                    }
+                for chat in threads {
+                    chat.update(cx, |chat, cx| chat.stay_here(cx));
                 }
                 cx.notify();
             }));

@@ -49,8 +49,15 @@ pub struct Kept {
 
 /// Writes down every file that Git would commit, in the folder `name` of `stores`. It
 /// changes no file, nothing about what is staged and nothing in the repository. An
-/// error is the reason why nothing was kept, for a menu.
-pub fn keep(target: &Target, stores: &Path, name: &str, stop: &Stop) -> Result<Kept, String> {
+/// error is the reason why nothing was kept, for a menu. A store that is full starts over
+/// only `before` a prompt, because what it has is all there is to go back to.
+pub fn keep(
+    target: &Target,
+    stores: &Path,
+    name: &str,
+    before: bool,
+    stop: &Stop,
+) -> Result<Kept, String> {
     let until = Instant::now() + PATIENCE;
     let store = &stores.join(name);
     let place = validate(target).map_err(|why| why.to_string())?;
@@ -79,6 +86,9 @@ pub fn keep(target: &Target, stores: &Path, name: &str, stop: &Stop) -> Result<K
     let changed = run(&changed, None)?;
     small_enough(root, &changed)?;
     if stored(&store.join("objects")) > MOST_STORED {
+        if !before {
+            return Err("What Globe keeps of this thread is full.".into());
+        }
         fs::remove_dir_all(store).map_err(|e| e.to_string())?;
     }
     let index = root.join(text(

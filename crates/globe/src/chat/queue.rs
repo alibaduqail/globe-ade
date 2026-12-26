@@ -186,10 +186,13 @@ impl Chat {
         let queue = self.thread.queue();
         let waits = !queue.is_empty();
         let later = self.goes_on(cx);
+        // Nothing runs that it could wait for, so it waits for the end of an edit.
+        let edited = !queue.paused() && !self.thread.busy();
         let label = match &later {
             Some(later) => later,
             None if queue.sending() => "Sending",
             None if queue.paused() => "Paused",
+            None if edited => "Waits for your edit",
             None => "Queued",
         };
         // Beside the reply that failed, the button has a place already.
@@ -206,10 +209,17 @@ impl Chat {
                 Permissions::Manual | Permissions::Plan | Permissions::Edits
             )
         };
+        let taken = self.thread.read(Thread::taken_time);
+        let taken = taken
+            .and_then(|at| crate::usage::when(at, cx))
+            .filter(|_| other);
         let why = if other {
-            Some("The model, effort or permissions changed since these were written.")
+            Some(match &taken {
+                Some(when) => format!("The model, effort, permissions or your own setup changed since these were written, so they won’t continue {when}."),
+                None => "The model, effort, permissions or your own setup changed since these were written.".into(),
+            })
         } else if later.is_some() && self.thread.read(asks) {
-            Some("The agent stops at its first question until you answer.")
+            Some("The agent stops at its first question until you answer.".into())
         } else {
             None
         };
@@ -230,14 +240,19 @@ impl Chat {
                 title.child(
                     button("queue-adopt", "Use what is selected now")
                         .small()
-                        .tip("Sends all of these with the model, effort and permissions beside the message")
+                        .tip(match &taken {
+                            Some(when) => format!("They continue {when}, with the model, effort and permissions beside the message"),
+                            None => "Sends all of these with the model, effort and permissions beside the message".into(),
+                        })
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.change_time(Action::UseSelection, w, cx);
                         })),
                 )
             })
-            .when(self.can_resume_queue(cx), |title| {
+            // As long as the limit is used up, that would only meet it again. A second
+            // click on what was here before would do just that.
+            .when(self.can_resume_queue(cx) && !(later.is_some() && self.limited(cx)), |title| {
                 title.children(go_on).child(
                     button(
                         "queue-resume",

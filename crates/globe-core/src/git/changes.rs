@@ -512,6 +512,49 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
     })
 }
 
+impl Changes {
+    /// What the thread did that isn't merged.
+    pub fn unmerged(&self) -> impl Iterator<Item = &Change> {
+        let files = self.files.iter();
+        files.filter(|file| file.area != Area::Committed || !self.merged)
+    }
+}
+
+/// How many files the project lacks as they are in the thread's copy. Work that
+/// came into the base as another commit, as GitHub makes one, is there.
+pub fn outside(target: &Target, work: &Changes) -> Result<usize, String> {
+    let paths = |committed: bool| -> BTreeSet<&Path> {
+        let files = work.unmerged();
+        let files = files.filter(|file| (file.area == Area::Committed) == committed);
+        files.map(|file| file.path.as_path()).collect()
+    };
+    let (open, mut committed) = (paths(false), paths(true));
+    committed.retain(|path| !open.contains(path));
+    if let Some(base) = &target.tree.base
+        && !committed.is_empty()
+    {
+        let base = format!("refs/heads/{base}");
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &base,
+            &work.head,
+            "--",
+        ];
+        // Without that branch, nothing of it is there.
+        if let Ok(differ) = git(&target.root, &args.map(OsStr::new)) {
+            let differ = differ.split(|&b| b == 0);
+            let differ: HashSet<_> = differ
+                .map(|name| Path::new(OsStr::from_bytes(name)))
+                .collect();
+            committed.retain(|path| differ.contains(path));
+        }
+    }
+    Ok(open.len() + committed.len())
+}
+
 /// The files that some commit of the range adds or changes.
 fn files_in(root: &Path, range: &str) -> Result<Vec<PathBuf>, String> {
     let args = [

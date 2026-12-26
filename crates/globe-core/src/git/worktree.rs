@@ -881,18 +881,25 @@ pub(super) fn name_files(files: &[&Path]) -> String {
     }
 }
 
+/// A merge into the project's own folder, for [`take_back`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merged {
+    root: PathBuf,
+    /// The branch, and the commits it was on before and after.
+    base: String,
+    before: String,
+    after: String,
+}
+
 /// Merges the thread's branch into its base, in the project's own folder. No file
 /// that Git knows has an edit there when this starts, and the folder is as it was
 /// if this fails. Files that Git doesn't know stay as they are.
-pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), String> {
+pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<Merged, String> {
     let base = target.tree.base.as_deref().ok_or(
         "This thread started from a commit without a branch, so there is no branch to merge into.",
     )?;
     let original = Checkout::open(&target.project)?;
-    // Serialize only merges into this checkout. Closing the directory releases the lock.
-    let lock = fs::File::open(&original.git_dir).map_err(|e| e.to_string())?;
-    lock.lock()
-        .map_err(|e| format!("Cannot lock the project for merge. {e}"))?;
+    let _lock = lock(&original)?;
     let root = &original.root;
     let ready = || -> Result<([String; 3], BTreeSet<PathBuf>), String> {
         let place = validate(target)?;
@@ -959,13 +966,17 @@ pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Str
         ],
         stop,
     );
-    let Err(why) = merged else {
-        return Ok(());
-    };
-    if ancestor(root, incoming, "HEAD")? {
-        // Only a hook that runs after the merge failed or was stopped.
-        return Ok(());
+    // Without a refusal, or if only a hook that runs after the merge failed or was
+    // stopped.
+    if merged.is_ok() || ancestor(root, incoming, "HEAD")? {
+        return Ok(Merged {
+            root: root.clone(),
+            base: base.to_owned(),
+            before: current.clone(),
+            after: Checkout::open(root)?.head()?,
+        });
     }
+    let why = merged.err().unwrap_or_default();
     // A hook refused, or the merge was stopped. No file that Git knows had an edit.
     let _ = git(root, &["merge", "--abort"].map(OsStr::new));
     let left = status(root, &[])?.files.into_iter().map(|file| file.path);
@@ -979,5 +990,56 @@ pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Str
             root.display(),
             name_files(&left)
         )
+    })
+}
+
+/// Serializes what Globe does to the branch of this checkout. Closing the directory
+/// releases the lock.
+fn lock(checkout: &Checkout) -> Result<fs::File, String> {
+    let lock = fs::File::open(&checkout.git_dir).map_err(|e| e.to_string())?;
+    lock.lock()
+        .map_err(|e| format!("Cannot lock the project for merge. {e}"))?;
+    Ok(lock)
+}
+
+/// Puts the project's folder back to how it was before a merge. The thread keeps its
+/// commits. It does nothing if that would lose anything: a newer commit, an edit, or
+/// what others may have already.
+pub fn take_back(merged: &Merged, stop: &Stop) -> Result<(), String> {
+    let Merged {
+        root,
+        base,
+        before,
+        after,
+    } = merged;
+    let checkout = Checkout::open(root)?;
+    let _lock = lock(&checkout)?;
+    if checkout.branch.as_ref() != Some(base) {
+        return Err(format!(
+            "Your project is on another branch now. Switch it back to {base} first."
+        ));
+    }
+    if checkout.head()? != *after {
+        return Err(format!(
+            "{base} has newer commits, so this can’t be taken back here any more."
+        ));
+    }
+    let pushed = [
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        after,
+        &format!("refs/remotes/*/{base}"),
+    ];
+    if !text(root, &pushed.map(OsStr::new))?.is_empty() {
+        return Err(format!(
+            "{base} was pushed since, so others may have this already. Ask the agent to revert it with a new commit."
+        ));
+    }
+    // It refuses to touch a file with an edit.
+    let reset = ["reset", "--keep", "--end-of-options", before].map(OsStr::new);
+    git_long(root, &reset, stop).map(drop).map_err(|why| {
+        format!("{why}\nNothing was taken back. Commit or undo your own edits first.")
     })
 }

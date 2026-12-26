@@ -222,7 +222,7 @@ Drag one thread onto another in the sidebar. Drop more onto the group to add the
 
 ### Settle a thread
 
-**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. You can settle a draft too, and it keeps its text.
+**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread, holds unsent text or changed files that your project doesn't have yet. You can settle a draft too, and it keeps its text.
 
 ### Try something another way
 
@@ -245,6 +245,10 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 ### Add everything at once
 
 Click **Add to project…** above the composer. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
+
+**Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses once your project has a newer commit, an edit in one of those files, or was pushed.
+
+A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. Globe doesn't settle it by itself, and a new thread tells you that it starts without that work.
 
 ### Review it line by line
 

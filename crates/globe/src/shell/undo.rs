@@ -70,7 +70,13 @@ impl Shell {
             shown: space.threads[space.selected] == *chat,
             groups: (before, after),
         };
-        let message = format!("Settled “{}”", chat.read(cx).summary().title);
+        let summary = chat.read(cx).summary();
+        let outside = match summary.outside {
+            0 => "",
+            1 => ". 1 file isn’t in your project",
+            n => &format!(". {n} files aren’t in your project"),
+        };
+        let message = format!("Settled “{}”{outside}", summary.title);
         self.offer(taken, message, cx);
     }
 

@@ -1,5 +1,5 @@
 use super::{Stop, Target, Unusable, Worktree, discover, recreate, text};
-use crate::git::{Workspace, changes, has_commit};
+use crate::git::{Merged, Workspace, changes, has_commit};
 use std::{
     ffi::OsStr,
     fs,
@@ -23,7 +23,7 @@ fn validate(target: &Target) -> Result<PathBuf, Unusable> {
 }
 
 /// Merges what Changes shows now.
-fn merge(target: &Target) -> Result<(), String> {
+fn merge(target: &Target) -> Result<Merged, String> {
     super::merge(target, &changes(target)?, &Stop::default())
 }
 

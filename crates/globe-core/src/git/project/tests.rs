@@ -1,5 +1,5 @@
-use super::{bring_home, git, init, installed, standing};
-use crate::git::{Stop, Target, changes, create};
+use super::{bring_home, git, init, installed, standing, text};
+use crate::git::{Stop, Target, changes, create, outside, take_back};
 use std::{
     ffi::OsStr,
     fs,
@@ -204,4 +204,87 @@ fn work_that_changed_or_would_meet_the_users_own_edits_stays_out() {
         (read("shopping.txt"), read("secret.env")),
         ("milk".into(), "key".into())
     );
+}
+
+/// The thread keeps its commit, so it can be added again.
+#[test]
+fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let read = |name: &str| fs::read_to_string(project.join(name)).ok();
+    let head = |dir: &Path| text(dir, &["rev-parse", "HEAD"].map(OsStr::new)).unwrap();
+    let stop = Stop::default();
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    fs::write(target.root.join("about.html"), "added").unwrap();
+    // The user's own files stay, known to Git or not.
+    fs::write(project.join("notes.txt"), "mine").unwrap();
+    let before = head(&project);
+    let bring = |message: &str| {
+        let work = changes(&target).unwrap();
+        bring_home(&target, &work, message, &stop).unwrap()
+    };
+    let merged = bring("A new page");
+    assert_eq!(read("index.html").as_deref(), Some("new"));
+    take_back(&merged, &stop).unwrap();
+    assert_eq!(head(&project), before);
+    assert_eq!(read("index.html").as_deref(), Some("old"));
+    assert_eq!(read("about.html"), None);
+    assert_eq!(read("notes.txt").as_deref(), Some("mine"));
+    let work = changes(&target).unwrap();
+    assert!(!work.merged && work.files.len() == 2, "{work:?}");
+
+    // An edit to a file that came with it.
+    let merged = bring("Again");
+    fs::write(project.join("index.html"), "edited since").unwrap();
+    let why = take_back(&merged, &stop).unwrap_err();
+    assert!(why.contains("Nothing was taken back"), "{why}");
+    assert_eq!(read("index.html").as_deref(), Some("edited since"));
+    // Its commit.
+    run(&project, &["commit", "-am", "By the user"]);
+    let why = take_back(&merged, &stop).unwrap_err();
+    assert!(why.contains("newer commits"), "{why}");
+
+    // Others may have it.
+    fs::write(target.root.join("more.html"), "x").unwrap();
+    run(&target.root, &["merge", "main"]);
+    let merged = bring("More");
+    let origin = temp.path().join("origin");
+    run(&project, &["init", "--bare", origin.to_str().unwrap()]);
+    run(
+        &project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let base = target.tree.base.clone().unwrap();
+    run(&project, &["push", "origin", &base]);
+    let why = take_back(&merged, &stop).unwrap_err();
+    assert!(why.contains("was pushed"), "{why}");
+    assert!(read("more.html").is_some());
+    run(&project, &["switch", "-c", "other"]);
+    let why = take_back(&merged, &stop).unwrap_err();
+    assert!(why.contains("another branch"), "{why}");
+}
+
+/// GitHub can put a branch into the base as one new commit.
+#[test]
+fn work_counts_as_missing_until_the_project_has_the_same_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let missing = || outside(&target, &changes(&target).unwrap()).unwrap();
+    assert_eq!(missing(), 0);
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    assert_eq!(missing(), 1);
+    run(&target.root, &["commit", "-am", "One"]);
+    fs::write(target.root.join("about.html"), "more").unwrap();
+    // One is committed and changed again, which is still one file.
+    fs::write(target.root.join("index.html"), "newer").unwrap();
+    assert_eq!(missing(), 2);
+    run(&target.root, &["add", "."]);
+    run(&target.root, &["commit", "-m", "Two"]);
+    assert_eq!(missing(), 2);
+    run(&project, &["merge", "--squash", &target.tree.branch]);
+    run(&project, &["commit", "-m", "Both at once"]);
+    assert!(!changes(&target).unwrap().merged);
+    assert_eq!(missing(), 0);
+    fs::write(target.root.join("index.html"), "and on").unwrap();
+    assert_eq!(missing(), 1);
 }

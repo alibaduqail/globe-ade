@@ -1862,3 +1862,30 @@ fn only_what_the_button_is_beside_goes_on() {
     let refused = thread.desk(Action::GoOnAt { at_ms, again: true });
     assert_eq!(refused, Err(Refusal::NothingQueued));
 }
+
+/// No window has to look for that.
+#[test]
+fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
+    let mut host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "Take a note");
+    replied(&thread, 1);
+    // The note, and what the stand-in for the agent writes down.
+    until(&thread, |t| t.outside() == 2);
+    thread.desk(Action::MarkRead).unwrap();
+    assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
+    let next = host.thread();
+    let left = host.engine.left_outside(&host.project(), next.id());
+    assert_eq!(left, [("Take a note".to_owned(), 2)]);
+    let id = thread.id().to_owned();
+    drop((thread, next));
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(thread.read(|t| t.summary().outside), 2);
+    // Whoever settles it by hand has seen that.
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert!(host.engine.left_outside(&host.project(), "").is_empty());
+    thread.desk(Action::ToggleSettled).unwrap();
+    thread.desk(Action::NoteOutside(0)).unwrap();
+    assert!(thread.read(|t| t.would_settle(u64::MAX, false)));
+}

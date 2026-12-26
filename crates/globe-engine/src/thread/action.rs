@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub enum Action {
     OpenTranscript,
     LookForRepository,
+    /// How many files of its copy the project lacks.
+    NoteOutside(usize),
     TogglePin,
     MarkRead,
     Hold(bool),
@@ -88,6 +90,7 @@ impl Action {
             self,
             Self::OpenTranscript
                 | Self::LookForRepository
+                | Self::NoteOutside(_)
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
@@ -113,6 +116,7 @@ impl Action {
             self,
             Self::OpenTranscript
                 | Self::LookForRepository
+                | Self::NoteOutside(_)
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
@@ -163,6 +167,7 @@ impl Thread {
             Action::ClearError => self.clear_error(),
             Action::Report(error) => self.report(error),
             Action::LookForRepository => return did(self.look_for_repository()),
+            Action::NoteOutside(count) => return did(self.note_outside(count)),
             Action::MarkRead => return did(self.mark_read()),
             Action::SetDefault(model) => return did(self.set_default(model)),
             Action::SetInstructions(answer) => return did(self.set_instructions(answer)),

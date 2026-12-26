@@ -18,6 +18,8 @@
 - **Agents no longer write Claude Code's memory without a question.** Later sessions read it, also in a terminal, so a text hidden in a project could have planted something there.
 - **Add to project** lists every file that goes in, and warns about files that usually hold passwords or keys, also if a commit of the thread had one and a later one deleted it. **Merge** and **Push** warn as well. After a conflict, one click writes the request that asks the agent to resolve it.
 - **A thread whose copy was deleted** gets a new one from the project as it is now, and not from where the thread began.
+- **Undo after Add to project** puts your project back to how it was, as long as nothing would be lost by that. The thread keeps its changes.
+- **Work that isn’t in your project yet** is easy to see: the sidebar says how many files of a thread weren’t added, a new thread tells you what it starts without, and Globe no longer settles such a thread by itself.
 - **Keys for many agents.** **⇧⌘A** goes on to threads that failed or finished once none needs you. **⌘B** goes back to the thread you were in, and **⌘W** closes the window while agents go on. A number pressed too early no longer turns into a refused question.
 - **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page.
 - **Open page** shows a changed web page in your browser, before and after you add it to your project.

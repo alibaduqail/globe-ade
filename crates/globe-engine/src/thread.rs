@@ -131,6 +131,8 @@ pub struct Summary<'a> {
     pub queued: usize,
     /// When they go out by themselves, in milliseconds since 1970.
     pub goes_on_ms: Option<u64>,
+    /// How many files of its copy aren't in the project yet, as far as Globe knows.
+    pub outside: usize,
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
@@ -643,6 +645,7 @@ impl Thread {
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
             goes_on_ms: self.record.goes_on_ms,
+            outside: self.outside(),
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
         }
@@ -801,6 +804,8 @@ impl Thread {
             && !in_use
             && !self.record.has_draft()
             && self.record.queue.is_empty()
+            // Nobody would think of it again.
+            && self.outside() == 0
     }
 
     fn settle(&mut self) {

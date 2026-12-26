@@ -142,6 +142,7 @@ pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App)
         parts.push(format!("{} queued", chat.queued));
     }
     if !(chat.unsent || chat.queued > 0) {
+        parts.extend(not_added(chat));
         parts.extend(age(chat.used_ms, now_ms));
         let branch = chat.branch.as_deref();
         parts.extend(branch.filter(|b| !b.starts_with("globe/")).map(Into::into));
@@ -162,6 +163,15 @@ fn later(chat: &Summary, cx: &App) -> Option<String> {
     crate::usage::continues(chat.goes_on_ms.filter(|_| waits(chat))?, cx)
 }
 
+/// The work of a thread that the project doesn't have.
+fn not_added(chat: &Summary) -> Option<String> {
+    match chat.outside {
+        0 => None,
+        1 => Some("1 file not added".into()),
+        n => Some(format!("{n} files not added")),
+    }
+}
+
 /// One word for a thread, the same one that a space and the command bar use.
 pub(super) fn state(chat: &Summary) -> &'static str {
     match Mark::of(chat) {
@@ -178,6 +188,13 @@ pub(super) fn tip(chat: &Summary, now_ms: u64, cx: &App) -> String {
     lines.extend(chat.note.as_ref().map(ToString::to_string));
     let state = [Some(state(chat).to_owned()), age(chat.used_ms, now_ms)];
     lines.push(state.into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    if chat.outside > 0 {
+        let files = if chat.outside == 1 { "file" } else { "files" };
+        lines.push(format!(
+            "{} {files} of its copy not in your project",
+            chat.outside
+        ));
+    }
     lines.push(crate::models::name(&chat.model, cx));
     lines.extend(chat.branch.as_ref().map(ToString::to_string));
     lines.join("\n")

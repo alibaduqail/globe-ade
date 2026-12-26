@@ -8,7 +8,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::{
-    git::{self, Area, Change, Changes, Standing, Stop},
+    git::{self, Changes, Merged, Standing, Stop},
     instructions,
 };
 use globe_engine::thread::{Action, Thread};
@@ -26,6 +26,9 @@ pub(super) struct Folders {
     github: Option<bool>,
     /// What the thread's copy has and the project doesn't.
     work: Option<Arc<Changes>>,
+    /// How many files of that the project lacks. A merge on GitHub can bring them
+    /// there without a commit of the thread.
+    outside: Option<usize>,
     looking: Option<Task<()>>,
     was_busy: bool,
     step: Step,
@@ -39,9 +42,18 @@ enum Step {
     Idle,
     Asking(Question),
     Working(Stop),
-    /// So many files are in the project now, and a page among them.
-    Done(usize, Option<PathBuf>),
+    /// The project goes back to how it was before.
+    Undoing,
+    Done(Added),
     Failed(String),
+}
+
+/// What has just come into the project.
+struct Added {
+    files: usize,
+    /// One of them that a browser can show.
+    page: Option<PathBuf>,
+    merged: Merged,
 }
 
 struct Question {
@@ -52,14 +64,8 @@ struct Question {
     refused: Option<String>,
 }
 
-/// The files that the project doesn't have as they are here.
-pub(super) fn missing(work: &Changes) -> impl Iterator<Item = &Change> {
-    let files = work.files.iter();
-    files.filter(|file| file.area != Area::Committed || !work.merged)
-}
-
 fn files(work: &Changes) -> BTreeSet<&PathBuf> {
-    missing(work).map(|file| &file.path).collect()
+    work.unmerged().map(|file| &file.path).collect()
 }
 
 /// Whether the project and the thread changed the same lines, as Git's merge says.
@@ -122,25 +128,34 @@ impl Chat {
                 let standing = (fresh && repository).then(|| git::standing(&project));
                 let instructions = instructions::files(&project);
                 let github = repository && git::github::hosts(&project);
-                let work = target
-                    .filter(|_| !fresh)
-                    .map(|target| git::changes(&target));
+                let work = target.filter(|_| !fresh).and_then(|target| {
+                    let work = git::changes(&target).ok()?;
+                    let outside = git::outside(&target, &work).ok();
+                    Some((work, outside))
+                });
                 (standing, instructions, work, github)
             });
             let (standing, instructions, work, github) = found.await;
             let _ = this.update(cx, |chat, cx| {
                 // A folder that Git can't read says so once it is used.
                 let standing = standing.and_then(Result::ok);
-                let work = work.and_then(Result::ok).map(Arc::new);
+                let (work, outside) = work.unzip();
+                let (work, outside) = (work.map(Arc::new), outside.flatten());
+                if let Some(count) = outside {
+                    let _ = chat.thread.desk(Action::NoteOutside(count));
+                    chat.follow_quiet(cx);
+                }
                 let folders = &mut chat.folders;
                 if folders.standing != standing
                     || folders.instructions != instructions
                     || folders.work != work
+                    || folders.outside != outside
                     || folders.github != Some(github)
                 {
                     folders.standing = standing;
                     folders.instructions = instructions;
                     folders.work = work;
+                    folders.outside = outside;
                     folders.github = Some(github);
                     cx.notify();
                 }
@@ -163,7 +178,7 @@ impl Chat {
     pub(super) fn follow_reply(&mut self, cx: &mut Context<Self>) {
         let busy = self.thread.busy();
         if busy != std::mem::replace(&mut self.folders.was_busy, busy) && !busy {
-            if !matches!(self.folders.step, Step::Working(_)) {
+            if !self.bringing() {
                 self.set_step(Step::Idle, cx);
             }
             self.look_at_folders(cx);
@@ -173,7 +188,7 @@ impl Chat {
     /// Whether the thread's work is on its way into the project, so that no
     /// prompt may change it.
     pub(super) fn bringing(&self) -> bool {
-        matches!(self.folders.step, Step::Working(_))
+        matches!(self.folders.step, Step::Working(_) | Step::Undoing)
     }
 
     fn set_step(&mut self, step: Step, cx: &mut Context<Self>) {
@@ -220,6 +235,28 @@ impl Chat {
                     "Your edits in {} aren’t in the copy, because Git has no commit of them yet: {}",
                     count(files.len()),
                     names(files.iter())
+                ),
+                ui::WARNING,
+            ));
+        }
+        let left = match copy {
+            true => self
+                .thread
+                .engine()
+                .left_outside(&project, self.thread.id()),
+            false => Vec::new(),
+        };
+        if let Some((title, files)) = left.first() {
+            let others = match left.len() - 1 {
+                0 => String::new(),
+                1 => " One more thread has such work.".into(),
+                n => format!(" {n} more threads have such work."),
+            };
+            notes.push(note(
+                "left-outside",
+                format!(
+                    "“{title}” changed {} that your project doesn’t have yet, so this thread starts without that. To build on it, open that thread and add it to your project first.{others}",
+                    count(*files)
                 ),
                 ui::WARNING,
             ));
@@ -323,7 +360,33 @@ impl Chat {
                 .await;
             let _ = this.update(cx, |chat, cx| {
                 let step = match result {
-                    Ok(()) => Step::Done(count, page),
+                    Ok(merged) => Step::Done(Added {
+                        files: count,
+                        page,
+                        merged,
+                    }),
+                    Err(why) => Step::Failed(why),
+                };
+                chat.set_step(step, cx);
+                chat.look_at_folders(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Puts the project back to how it was before the work came in.
+    fn undo_adding(&mut self, cx: &mut Context<Self>) {
+        let Step::Done(Added { merged, .. }) = &self.folders.step else {
+            return;
+        };
+        let (merged, stop) = (merged.clone(), Stop::default());
+        self.set_step(Step::Undoing, cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { git::take_back(&merged, &stop) });
+            let result = result.await;
+            let _ = this.update(cx, |chat, cx| {
+                let step = match result {
+                    Ok(()) => Step::Idle,
                     Err(why) => Step::Failed(why),
                 };
                 chat.set_step(step, cx);
@@ -421,7 +484,7 @@ impl Chat {
             Step::Idle => {
                 let work = self.folders.work.as_ref()?;
                 let changed = files(work).len();
-                if changed == 0 {
+                if changed == 0 || self.folders.outside == Some(0) {
                     return None;
                 }
                 bar.child(says(format!(
@@ -456,13 +519,21 @@ impl Chat {
                         })),
                 )
             }
-            Step::Done(changed, page) => {
+            Step::Undoing => bar.child(says("Taking it back…".into())),
+            Step::Done(Added { files, page, .. }) => {
                 let project = self.thread.read(|thread| thread.record().project.clone());
                 bar.child(
-                    says(format!("Added {} to your project.", count(*changed)))
+                    says(format!("Added {} to your project.", count(*files)))
                         .text_color(ui::GOOD),
                 )
                 .children(show(page.clone()))
+                .child(
+                    button("bring-undo", "Undo")
+                        .small()
+                        .tip("Puts your project back to how it was. The thread keeps its changes")
+                        .acts_on(serial)
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_adding(cx))),
+                )
                 .child(
                     button("bring-show", open::SHOW)
                         .small()

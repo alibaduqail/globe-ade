@@ -502,6 +502,26 @@ impl Engine {
         })
     }
 
+    /// The threads of a project whose work isn't in it yet, the one used last first,
+    /// each with how many files. A new thread starts without them.
+    pub fn left_outside(&self, project: &Path, id: &str) -> Vec<(String, usize)> {
+        let space = space_id(project);
+        let slots = self.slots().into_iter();
+        let mut outside: Vec<_> = slots
+            .filter(|slot| slot.space == space && slot.id != id)
+            .filter_map(|slot| {
+                self.handle(slot).read(|thread| {
+                    let summary = thread.summary();
+                    let waits = summary.outside > 0 && summary.open();
+                    waits.then(|| (summary.used_ms, summary.title.into_owned(), summary.outside))
+                })
+            })
+            .collect();
+        outside.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        let named = outside.into_iter().map(|(_, title, files)| (title, files));
+        named.collect()
+    }
+
     pub fn thread(&self, id: &str) -> Option<ThreadHandle> {
         let slot = lock(&self.0.lists).threads.get(id).cloned()?;
         Some(self.handle(slot))
@@ -865,9 +885,19 @@ impl ThreadHandle {
                     let handle = self.clone();
                     thread::spawn(move || {
                         // Whatever is wrong with the folder is said when it is used.
-                        if let Ok(place) = workspace.check() {
-                            handle.act(By::Engine, |inner| inner.thread.looked(&place));
-                        }
+                        let Ok(place) = workspace.check() else { return };
+                        let outside = match &workspace {
+                            Workspace::Worktree(target) => git::changes(target)
+                                .and_then(|work| git::outside(target, &work))
+                                .ok(),
+                            Workspace::Project(_) => None,
+                        };
+                        handle.act(By::Engine, |inner| {
+                            inner.thread.looked(&place);
+                            if let Some(count) = outside {
+                                inner.thread.note_outside(count);
+                            }
+                        });
                     });
                     continue;
                 }

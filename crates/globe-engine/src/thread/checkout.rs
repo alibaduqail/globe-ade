@@ -198,6 +198,22 @@ impl Thread {
         }
     }
 
+    /// How many files of the copy aren't in the project, as far as anybody looked.
+    pub fn outside(&self) -> usize {
+        self.record.outside.unwrap_or_default()
+    }
+
+    /// Somebody looked. Returns whether that is news.
+    pub fn note_outside(&mut self, count: usize) -> bool {
+        let news = self.record.outside != Some(count);
+        if news {
+            self.record.outside = Some(count);
+            self.save();
+            self.changed();
+        }
+        news
+    }
+
     /// The result of an [`Effect::Look`].
     pub fn looked(&mut self, place: &Checked) {
         if let Some(branch) = place.branch()

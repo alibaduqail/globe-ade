@@ -62,3 +62,23 @@ npx expo run:ios --configuration Release
 ```
 
 The camera, key storage, haptics and clipboard are native parts. The simulator has no camera, so scan a QR code on a real phone.
+
+
+## Android sharing and alerts
+
+Build a native app with `pnpm exec expo run:android`. After changing the Android
+manifest or share filters, run `pnpm exec expo prebuild --platform android` first.
+Expo Go lacks the local Android module.
+
+- Share text or a link from another app with Globe. Check the space and edit the
+  new prompt before sending it. Closing the shared draft leaves your regular draft alone.
+- In Settings, enable **Approvals and questions**. In a thread’s **…** menu,
+  choose **Notify when reply finishes** for that thread. Answer a request on
+  the computer to dismiss its alert. Tap an alert to open the thread.
+- Both options use the paired computer’s thread list over the existing connection.
+  A connected-device service displays an ongoing notification while watching.
+  It holds no pairing secret. Network loss, Android suspending or stopping the app,
+  or quitting the task can delay or interrupt alerts. Open Globe to resume.
+  Turning both options off or unpairing stops the service.
+- To flag a thread for later, use **… → Mark unread** on a computer that
+  advertises `mark_unread`. Check the **Unread** filter and the computer’s list.

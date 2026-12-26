@@ -829,6 +829,13 @@ impl Thread {
         Ok(())
     }
 
+    pub(crate) fn mark_unread(&mut self) {
+        if !self.record.unread {
+            self.record.unread = true;
+            self.save();
+        }
+    }
+
     /// Returns whether there was anything unread.
     pub fn mark_read(&mut self) -> bool {
         let unread = std::mem::take(&mut self.record.unread);

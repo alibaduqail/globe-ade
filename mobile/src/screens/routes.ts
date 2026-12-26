@@ -16,7 +16,7 @@ export type Routes = {
   Pair: undefined;
   Home: NavigatorScreenParams<HomeTabs> | undefined;
   Thread: { id: string } & Chosen;
-  NewThread: ({ space?: string } & Chosen) | undefined;
+  NewThread: ({ space?: string; sharedText?: string } & Chosen) | undefined;
   /** `from` is the key of the route that gets `chosen`. */
   Model: { from: string; settings: Settings };
 };

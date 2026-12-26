@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import type { AlertSink } from '../src/alerts.ts';
 import { createClient } from '../src/client.ts';
 import type { SocketEvents } from '../src/connection.ts';
 import { PAIRING_KEY, memoryStore, type Store } from '../src/storage.ts';
@@ -116,6 +117,7 @@ function fakeSocket(url: string, events: SocketEvents) {
 }
 
 export type Options = {
+  notifications?: AlertSink;
   paired?: boolean;
   secrets?: Map<string, string>;
   data?: Map<string, string>;
@@ -137,6 +139,7 @@ export function rig(options: Options = {}) {
     secrets.set(PAIRING_KEY, JSON.stringify({ ...PAIRING, url: options.url ?? URL_ }));
   }
   const client = createClient({
+    notifications: options.notifications,
     open(url, events) {
       const socket = fakeSocket(url, events);
       sockets.push(socket);

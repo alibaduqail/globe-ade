@@ -76,6 +76,9 @@ pub enum Op {
         thread: ThreadId,
         pinned: bool,
     },
+    MarkUnread {
+        thread: ThreadId,
+    },
     MarkRead {
         thread: ThreadId,
     },
@@ -87,7 +90,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 16] = [
+const OPS: [&str; 17] = [
     "pair",
     "sign_in",
     "unpair",
@@ -102,6 +105,7 @@ const OPS: [&str; 16] = [
     "stop",
     "set_pinned",
     "mark_read",
+    "mark_unread",
     "outcome",
     "ping",
 ];

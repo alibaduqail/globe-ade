@@ -630,13 +630,13 @@ fn thread_list() {
     replay.to(6);
     let ask = claude::ask("request-1", 0, "Bash", &tests_input(), "Run the tests");
     replay.say(2, &[ask]);
-    replay.to(16);
-    engine.set_spaces(renamed.clone());
-    replay.to(17);
-    sketch.close();
-    replay.to(18);
-    chart.close();
     replay.to(19);
+    engine.set_spaces(renamed.clone());
+    replay.to(20);
+    sketch.close();
+    replay.to(21);
+    chart.close();
+    replay.to(22);
     engine.set_spaces(renamed[..1].to_vec());
     replay.finish();
 }

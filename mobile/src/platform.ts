@@ -6,6 +6,8 @@ import * as Network from 'expo-network';
 import * as SecureStore from 'expo-secure-store';
 import Database from 'expo-sqlite/kv-store';
 import { AppState } from 'react-native';
+import { watching } from './alerts.ts';
+import { android } from './android.ts';
 import { createClient, type Client } from './client.ts';
 import type { OpenSocket } from './connection.ts';
 import type { Store } from './storage.ts';
@@ -39,11 +41,29 @@ const data: Store = {
 
 /** The one client of the app, connected and following the phone. */
 export function createPhoneClient(): Client {
+  const scheduled = new Map<number, () => void>();
+  let nextTimer = 0;
+  android?.addListener('timer', ({ id }) => {
+    const run = scheduled.get(id);
+    scheduled.delete(id);
+    run?.();
+  });
   const client = createClient({
+    notifications: android ?? undefined,
     open,
     clock: {
       now: () => Date.now(),
       setTimeout(run, ms) {
+        if (android) {
+          // React Native suspends JS timers when Android stops the activity.
+          const id = ++nextTimer;
+          scheduled.set(id, run);
+          android.schedule(id, ms);
+          return () => {
+            scheduled.delete(id);
+            android?.cancel(id);
+          };
+        }
         const timer = setTimeout(run, ms);
         return () => clearTimeout(timer);
       },
@@ -54,9 +74,40 @@ export function createPhoneClient(): Client {
     secrets,
     data,
   });
+  let active = AppState.currentState !== 'background';
+  let watchingHost = false;
+  let release: (() => void) | undefined;
+
+  function syncWatch() {
+    if (!android) return;
+    const { host, alerts } = client.getState();
+    const wanted = !!host && watching(alerts);
+    if (watchingHost === wanted || (wanted && !active)) return;
+    watchingHost = wanted;
+    if (wanted) {
+      try {
+        android.watch(true);
+        release = client.openList();
+      } catch {
+        watchingHost = false;
+        return;
+      }
+    } else {
+      android.watch(false);
+      android.clear();
+      release?.();
+      release = undefined;
+    }
+    client.setForeground(active, watchingHost);
+  }
+  client.subscribe(syncWatch);
   AppState.addEventListener('change', (state) => {
     // `inactive` is a passing cover, such as Control Center on iPhone.
-    if (state === 'active' || state === 'background') client.setForeground(state === 'active');
+    if (state !== 'active' && state !== 'background') return;
+    active = state === 'active';
+    if (active) syncWatch();
+    else client.viewingThread(null);
+    client.setForeground(active, watchingHost);
   });
   let network = '';
   Network.addNetworkStateListener(({ type, isConnected }) => {
@@ -66,6 +117,7 @@ export function createPhoneClient(): Client {
     network = next;
     client.setOnline(isConnected !== false);
   });
+  syncWatch();
   client.start();
   return client;
 }

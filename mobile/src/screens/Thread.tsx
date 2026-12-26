@@ -53,6 +53,7 @@ import {
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
+import { android, allowAlerts } from '../android.ts';
 import type { ActReply } from '../acts.ts';
 import type { Answer, Item, Settings, Turn } from '../protocol.ts';
 import { createRows, matchingRows, matchExcerpt, replyText, type Row } from '../rows.ts';
@@ -215,15 +216,26 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   }
 
   // The computer counts the thread as read once its end has been on screen.
+  const marking = useRef(false);
+  const focused = useIsFocused();
+  useEffect(() => {
+    if (focused) marking.current = false;
+  }, [focused]);
+  const active = useAppActive();
+  useEffect(() => {
+    if (!focused || !active) return;
+    client.viewingThread(id);
+    return () => client.viewingThread(null);
+  }, [active, focused, id]);
   const saw = sawEnd({
-    focused: useIsFocused(),
-    active: useAppActive(),
+    focused,
+    active,
     atEnd,
     live,
     unread: status?.unread ?? false,
   });
   useEffect(() => {
-    if (saw) void client.markRead(id);
+    if (saw && !marking.current) void client.markRead(id);
   }, [saw, id]);
 
   // ----- the composer -----
@@ -356,6 +368,28 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const asks =
     status && (permissions.map((note) => note.text).join(', ') || PERMISSIONS.manual.label);
 
+  const replies = state.alerts.replies.includes(id);
+  const toggleReplies = useCallback(async () => {
+    if (replies || (await allowAlerts())) client.setAlerts(!replies, id);
+  }, [id, replies]);
+  const canMark =
+    state.connection.phase === 'connected' &&
+    state.connection.features.includes('mark_unread') &&
+    live &&
+    !archived;
+  const markUnread = useCallback(async () => {
+    if (marking.current) return;
+    marking.current = true;
+    const reply = await client.markUnread(id);
+    if (reply.kind === 'result') {
+      if (navigation.isFocused()) navigation.goBack();
+      return;
+    }
+    marking.current = false;
+    setNotice({
+      text: reply.kind === 'error' ? visible(reply.error.message) : 'Check Unread when you reconnect.',
+    });
+  }, [navigation, id]);
   const [pinning, setPinning] = useState(false);
   const canPin =
     state.connection.phase === 'connected' &&
@@ -398,6 +432,13 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
               label: 'Find in thread',
               onPress: () => search(''),
             },
+            ...(android && (!archived || replies)
+              ? [{
+                  label: replies ? 'Turn off reply alerts' : 'Notify when reply finishes',
+                  onPress: toggleReplies,
+                }]
+              : []),
+            ...(canMark ? [{ label: 'Mark unread', onPress: markUnread }] : []),
             ...(canPin
               ? [
                   {
@@ -429,7 +470,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     });
   }, [
     navigation, title, spaceName, branch, word, color, asks, coming, space?.id,
-    canPin, pinned, pinning, changePin, search,
+    canPin, pinned, pinning, changePin, search, canMark, markUnread, replies, toggleReplies,
   ]);
 
   return (

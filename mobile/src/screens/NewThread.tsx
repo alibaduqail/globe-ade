@@ -40,7 +40,9 @@ export function NewThreadScreen({
   const connected = state.connection.phase === 'connected';
   const { space: spaceId, chosen } = route.params ?? {};
   const space = state.spaces.find((s) => s.id === spaceId) ?? state.spaces[0];
-  const [text, setText] = useState(() => client.draft('new'));
+  // A share is a separate draft, even if another composer is already open.
+  const shared = route.params?.sharedText;
+  const [text, setText] = useState(() => shared ?? client.draft('new'));
   /** The field's text now. A press handler can be older than what the field shows. */
   const typed = useRef(text);
   const [permissions, setPermissions] = useState<Permissions>('manual');
@@ -75,7 +77,7 @@ export function NewThreadScreen({
   function write(next: string) {
     typed.current = next;
     setText(next);
-    client.setDraft('new', next);
+    if (shared === undefined) client.setDraft('new', next);
   }
 
   function start() {
@@ -119,6 +121,9 @@ export function NewThreadScreen({
         keyboardDismissMode="interactive"
       >
         <ConnectionStrip state={state} live={connected} retry={client.retry} />
+        {shared !== undefined && !sent ? (
+          <Notice text="Shared from Android. Review the text and space before sending." />
+        ) : null}
         {rows.map((row) => (
           <PromptCard key={row.id} row={row} act={act} />
         ))}

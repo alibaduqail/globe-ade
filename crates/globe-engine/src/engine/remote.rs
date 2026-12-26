@@ -353,6 +353,14 @@ impl Engine {
         })
     }
 
+    /// Flag the thread for later on every client.
+    pub fn mark_unread(&self, change: &str, thread: &str) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            handle.client(|inner, _| inner.thread.mark_unread());
+            Some(Ok(Accepted::Done))
+        })
+    }
+
     /// Clears the unread mark, here and on the desktop.
     pub fn mark_read(&self, change: &str, thread: &str) -> Pending {
         self.on_thread(change, thread, |handle| {

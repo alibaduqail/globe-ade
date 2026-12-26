@@ -1,13 +1,14 @@
 // The paired computer, how the connection stands, and unpair.
 
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { android, allowAlerts } from '../android.ts';
 import { nextStep, timeLabel, visible } from '../present.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
 
 export function SettingsScreen() {
-  const { host, connection, lastContact } = useClient();
+  const { host, connection, lastContact, alerts } = useClient();
   const name = visible(host?.name ?? '');
   const connected = connection.phase === 'connected';
   const status = {
@@ -87,6 +88,40 @@ export function SettingsScreen() {
         A paired phone can read your threads and approve commands on that computer. You can also
         remove this phone in Globe’s settings there.
       </Text>
+      {android ? (
+        <>
+          <Text accessibilityRole="header" style={[styles.heading, styles.apart]}>
+            Android notifications
+          </Text>
+          <View style={styles.card}>
+            <View style={styles.row}>
+              <Text style={[type.label, styles.text]}>Approvals and questions</Text>
+              <Switch
+                accessibilityLabel="Approvals and questions"
+                value={alerts.attention}
+                onValueChange={async (enabled) => {
+                  if (!enabled || (await allowAlerts())) client.setAlerts(enabled);
+                }}
+              />
+            </View>
+            {alerts.replies.length ? (
+              <Pressable
+                style={[styles.row, styles.next]}
+                accessibilityRole="button"
+                onPress={client.stopReplyAlerts}
+              >
+                <Text style={[type.label, { color: colors.link }]}>
+                  Turn off reply alerts ({alerts.replies.length})
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+          <Text style={styles.foot}>
+            Turn on reply alerts in a thread’s menu. Either setting keeps a visible connection
+            to your computer in the background and uses extra battery. Alerts stop when you quit Globe.
+          </Text>
+        </>
+      ) : null}
       <View style={[styles.card, styles.apart]}>
         <Pressable
           accessibilityRole="button"

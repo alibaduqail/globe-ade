@@ -2,6 +2,15 @@
 // threads and the prompts on their way. `subscribe` and `getState` fit React's
 // `useSyncExternalStore`. Nothing here writes to a log.
 
+import {
+  configure,
+  createAlerts,
+  NO_ALERTS,
+  readAlerts,
+  watching,
+  type Alerts,
+  type AlertSink,
+} from './alerts.ts';
 import { createActs, type Act, type ActOp, type ActReply } from './acts.ts';
 import {
   TIMINGS,
@@ -48,6 +57,7 @@ import {
 } from './threads.ts';
 
 export type ClientDeps = ConnectionDeps & {
+  notifications?: AlertSink;
   /** Protected storage that stays on this phone. */
   secrets: Store;
   /** Storage for the thread cache and the outbox. */
@@ -64,6 +74,7 @@ export type ThreadView = ThreadCopy & {
 };
 
 export type ClientState = {
+  alerts: Alerts;
   /** The paired computer, or `null` before pairing. */
   host: { name: string } | null;
   connection: ConnectionState;
@@ -99,12 +110,17 @@ function deviceName(name: string): string {
 
 export function createClient(deps: ClientDeps) {
   const { clock, secrets, data, dev = false } = deps;
+  const alertKey = 'alerts.v1';
+  const notify = deps.notifications && createAlerts(deps.notifications);
+  let alerts = readAlerts(readJson(data, alertKey));
+  let viewing: string | null = null;
   const cache = createCache(data);
   const drafts = createDrafts(data);
   let lastContact = readJson<number>(data, CONTACT_KEY);
   let pairing = readJson<Pairing>(secrets, PAIRING_KEY);
   let pairingWith: Omit<Pairing, 'device' | 'key'> | null = null;
   let pairingDone: ((refusal: Refusal | null) => void) | null = null;
+  if (!pairing) alerts = NO_ALERTS;
   let list: ThreadList | null = cache.readList();
   let listLive = false;
   let listRefs = 0;
@@ -202,8 +218,17 @@ export function createClient(deps: ClientDeps) {
 
   let state = build();
 
+  function saveAlerts(next: Alerts) {
+    if (!pairing || !notify) return;
+    data.set(alertKey, JSON.stringify(next));
+    alerts = next;
+    if (list) notify(list.threads, list.threads, alerts, viewing);
+    changed();
+  }
+
   function build(): ClientState {
     return {
+      alerts,
       host: pairing && { name: pairing.hostName },
       connection: connection.state(),
       spaces: list?.spaces ?? [],
@@ -230,6 +255,9 @@ export function createClient(deps: ClientDeps) {
   /** Removes the key and every saved chat of the computer. */
   function wipe() {
     pairing = null;
+    if (notify) notify([], [], NO_ALERTS, null);
+    alerts = NO_ALERTS;
+    viewing = null;
     list = null;
     listLive = false;
     lastContact = null;
@@ -241,6 +269,7 @@ export function createClient(deps: ClientDeps) {
     for (const erase of [
       () => secrets.delete(PAIRING_KEY),
       () => data.delete(CONTACT_KEY),
+      () => data.delete(alertKey),
       cache.clear,
       outbox.clear,
       drafts.clear,
@@ -301,6 +330,9 @@ export function createClient(deps: ClientDeps) {
   function applyToList(push: ListPush) {
     const next = applyListPush(list, push);
     if (!next) return;
+    if (notify && watching(alerts) && next.threads !== list?.threads) {
+      notify(list?.threads ?? [], next.threads, alerts, viewing);
+    }
     list = next;
     if (push.type === 'list') {
       listLive = true;
@@ -343,6 +375,16 @@ export function createClient(deps: ClientDeps) {
 
   return {
     getState: () => state,
+    stopReplyAlerts() {
+      saveAlerts({ ...alerts, replies: [] });
+    },
+    setAlerts(enabled: boolean, thread?: string) {
+      saveAlerts(configure(alerts, enabled, thread));
+    },
+    viewingThread(id: string | null) {
+      viewing = id;
+      if (notify && watching(alerts) && list) notify(list.threads, list.threads, alerts, viewing);
+    },
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => void listeners.delete(listener);
@@ -354,8 +396,9 @@ export function createClient(deps: ClientDeps) {
       const { url, hostId, device, key } = pairing;
       connection.connect({ url, hostId, auth: { kind: 'device', device, key } });
     },
-    setForeground(active: boolean) {
-      connection.setForeground(active);
+    setForeground(active: boolean, keepConnected = false) {
+      // Save open turns on background even while the list watch stays online.
+      connection.setForeground(active || keepConnected);
       if (active) return;
       if (state.connection.phase === 'connected') {
         touch();
@@ -526,6 +569,7 @@ export function createClient(deps: ClientDeps) {
     /** `turn` is the running turn that the user sees. */
     stopTurn: (thread: string, turn: string) => act({ op: 'stop', thread, turn }),
     setPinned: (thread: string, pinned: boolean) => request({ op: 'set_pinned', thread, pinned }),
+    markUnread: (thread: string) => request({ op: 'mark_unread', thread }),
     markRead: (thread: string) => request({ op: 'mark_read', thread }),
     listModels: () => request({ op: 'list_models' }),
   };

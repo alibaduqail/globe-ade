@@ -18,6 +18,8 @@ import {
 import { RELAY_TIMINGS, readMessage, type Relay } from './relay.ts';
 import type { SocketEvents } from '../connection.ts';
 
+type Removal = { ids: string[]; since: number };
+
 export type JoinedSaved = {
   step: 'joined';
   account: string;
@@ -27,6 +29,7 @@ export type JoinedSaved = {
   list: SignedList;
   /** What this phone signed for the place after `list`. Gone once `list` has moved on. */
   signed?: Entry;
+  removing?: Removal[];
   /** Somebody signed two lists. Nothing is trusted until this phone joins again. */
   forked: boolean;
 };
@@ -39,6 +42,7 @@ export type CutOff = 'not_listed' | 'gone' | 'forked';
 
 export type DeviceRow = Device & {
   self: boolean;
+  removing?: boolean;
   /** `null` for a phone, because the relay names only devices that can be opened. */
   online: boolean | null;
   /** The devices still listed that it approved, or that those did, and so on. */
@@ -114,8 +118,11 @@ function notAppended(code: string): Refusal {
 
 type Approvals = Pick<DeviceRow, 'approved' | 'approvedBy'>;
 
-/** Who approved whom, for each device that is still listed. */
-function approvals({ entries, state }: SignedList): Map<string, Approvals> {
+/**
+ * Who approved whom, for each device that is still listed. What this phone
+ * approved was the person's own decision, so no chain goes on past it.
+ */
+export function approvals({ entries, state }: SignedList, self: string): Map<string, Approvals> {
   const names = new Map<string, string>();
   const signers = new Map<string, string>();
   for (const { body } of entries) {
@@ -125,7 +132,10 @@ function approvals({ entries, state }: SignedList): Map<string, Approvals> {
     if (add.id !== by) signers.set(add.id, by);
   }
   const below = (id: string): string[] =>
-    [...signers].flatMap(([other, by]) => (by === id ? [other, ...below(other)] : []));
+    [...signers].flatMap(([other, by]) => {
+      if (by !== id) return [];
+      return other === self ? [other] : [other, ...below(other)];
+    });
   const isListed = (id: string) => state.devices.some((device) => device.id === id);
   return new Map(
     state.devices.map(({ id }) => {
@@ -183,6 +193,8 @@ export function createMembership(
   const replies = new Map<number, (code: string) => void>();
   /** One merge at a time, each on top of the one before. */
   let merging: Promise<unknown> = Promise.resolve();
+  let appending: Promise<Refusal | null> = Promise.resolve(null);
+  let leaving = false;
   let rows: { list: SignedList; approvals: Map<string, Approvals> } | null = null;
 
   function newApprover() {
@@ -297,7 +309,8 @@ export function createMembership(
       if (over) return null;
       if (list !== saved.list) {
         const added = saved.signed && (JSON.parse(saved.signed.body) as Body).add;
-        keep({ ...saved, list, signed: undefined });
+        const removing = saved.removing?.filter(({ ids, since }) => goingWith(list, ids, since).length);
+        keep({ ...saved, list, signed: undefined, removing });
         if (!isListed(keys.id)) {
           stop();
           on.removed();
@@ -363,9 +376,12 @@ export function createMembership(
       readOnline(message.online);
       link.ready();
       // What was on its way when the connection was lost.
-      void fromRelay(message.entries).then(() => append(() => null));
+      void fromRelay(message.entries).then(() => append());
     } else if (type === 'entry') {
-      void fromRelay([message.entry]);
+      const before = saved.list;
+      void fromRelay([message.entry]).then(() => {
+        if (saved.list !== before && saved.removing?.length) void append();
+      });
     } else if (type === 'online') {
       readOnline(message.online);
       on.changed();
@@ -405,11 +421,21 @@ export function createMembership(
     return entry;
   }
 
-  /** `wanted` says what is still to be done after the list as it is now. */
-  async function append(wanted: () => Change | null): Promise<Refusal | null> {
+  function pending() {
+    return [...new Set(saved.removing?.flatMap(({ ids, since }) => goingWith(saved.list, ids, since)))];
+  }
+
+  function append(wanted?: () => Change | null) {
+    appending = appending.then(() => sendEntries(wanted));
+    return appending;
+  }
+
+  async function sendEntries(wanted?: () => Change | null): Promise<Refusal | null> {
     for (;;) {
       await merging;
-      const change = wanted();
+      const remove = pending();
+      const change = remove.length ? { remove } : (!leaving && wanted?.()) || null;
+      if (over) return isListed(keys.id) ? notAppended('offline') : null;
       if (!change && !saved.signed) return null;
       if (link.state().phase !== 'connected') return notAppended('offline');
       const entry = nextEntry(change);
@@ -425,10 +451,28 @@ export function createMembership(
       // Somebody else was first, so it is signed anew after theirs. But the
       // relay's word alone, without their entry, is no reason to try again.
       const moved = saved.list.entries.length > length;
+      if (!isListed(keys.id)) return null;
       if (moved && (code === 'done' || code === 'conflict')) continue;
       const kept = saved.signed && change && isSame(change, JSON.parse(saved.signed.body) as Body);
       return kept ? notAppendedYet(code, change) : notAppended(code);
     }
+  }
+
+  async function remove(ids: string[], since: number): Promise<Refusal | null> {
+    if (over) return notAppended('offline');
+    if (!goingWith(saved.list, ids, since).length) return null;
+    const next = { ...saved, removing: [...(saved.removing ?? []), { ids, since }] };
+    try {
+      on.save(next);
+    } catch {
+      return notAppended('could_not_save');
+    }
+    saved = next;
+    on.changed();
+    const refused = await append();
+    return refused && saved.removing?.length
+      ? notAppendedYet(refused.code, { remove: ids })
+      : refused;
   }
 
   const isListed = (id: string) => saved.list.state.devices.some((device) => device.id === id);
@@ -459,11 +503,13 @@ export function createMembership(
     },
     get devices(): DeviceRow[] {
       const { list } = saved;
-      if (rows?.list !== list) rows = { list, approvals: approvals(list) };
+      if (rows?.list !== list) rows = { list, approvals: approvals(list, keys.id) };
       const { approvals: found } = rows;
+      const removing = pending();
       return list.state.devices.map((device) => ({
         ...device,
         self: device.id === keys.id,
+        removing: removing.includes(device.id),
         online: device.id === keys.id ? null : isOnline(device),
         ...found.get(device.id)!,
       }));
@@ -507,11 +553,12 @@ export function createMembership(
       on.changed();
     },
     /** `since` is how many entries there were when the person was asked. */
-    remove: (ids: string[], since: number) =>
-      append(() => {
-        const remove = goingWith(saved.list, ids, since);
-        return remove.length > 0 ? { remove } : null;
-      }),
+    remove,
+    leave() {
+      leaving = true;
+      const added = saved.signed && (JSON.parse(saved.signed.body) as Body).add;
+      return remove(added ? [keys.id, added.id] : [keys.id], Number.MAX_SAFE_INTEGER);
+    },
     async deleteAccount(): Promise<Refusal | null> {
       const code = await request({ type: 'delete_account' });
       if (code === 'lost') {
@@ -523,7 +570,7 @@ export function createMembership(
     /** A sealed channel to a computer that is on the list. */
     openComputer(id: string, events: SocketEvents) {
       const computer = saved.list.state.devices.find((device) => device.id === id);
-      if (over || !computer) throw new Error('not on the list');
+      if (over || leaving || !computer) throw new Error('not on the list');
       if (link.state().phase === 'refused') throw new Error('the clock is wrong');
       return openChannel(
         {

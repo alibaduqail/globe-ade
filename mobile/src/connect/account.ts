@@ -245,7 +245,7 @@ export function createAccount(
     reachable: (id: string): boolean | null =>
       membership && !stopped && !membership.newer ? membership.reachable(id) : null,
     openComputer(id: string, events: SocketEvents) {
-      if (!membership || stopped) throw new Error('not joined');
+      if (!membership || stopped || membership.newer) throw new Error('not joined');
       return membership.openComputer(id, events);
     },
     start() {
@@ -324,11 +324,7 @@ export function createAccount(
       },
       /** `confirmed` is false when the other devices may still list this phone. */
       async leave(): Promise<{ confirmed: boolean }> {
-        const mine = membership;
-        const id = mine?.saved.keys.id;
-        // Whoever this phone approved stays.
-        const refused =
-          mine && id && !stopped ? await mine.remove([id], Infinity) : CUT_OFF.not_listed;
+        const refused = membership && !stopped ? await membership.leave() : CUT_OFF.not_listed;
         forget(null);
         return { confirmed: refused === null };
       },

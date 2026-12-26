@@ -284,7 +284,8 @@ export function requestText({ name, opened, code, approved }: RequestRow) {
 }
 
 /** What a device is, and how it stands. */
-export function deviceStatus({ kind, self, online, approvedBy }: DeviceRow): string {
+export function deviceStatus({ kind, self, online, approvedBy, removing }: DeviceRow): string {
+  if (removing) return 'Removing';
   return [
     self ? 'This phone' : KINDS[kind],
     online === null ? '' : online ? 'on' : 'off',
@@ -297,7 +298,7 @@ export function deviceStatus({ kind, self, online, approvedBy }: DeviceRow): str
 /** The question before a device goes. `also` are those that it had let in. */
 export function removal(device: DeviceRow, devices: DeviceRow[], unsent: boolean) {
   const name = visible(device.name);
-  const also = devices.filter((one) => device.approved.includes(one.id) && !one.self);
+  const also = devices.filter((one) => device.approved.includes(one.id) && !one.self && !one.removing);
   const message = [
     device.kind === 'server'
       ? 'Your phones and computers can’t open it any more.'

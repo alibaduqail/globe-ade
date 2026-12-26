@@ -192,7 +192,7 @@ export function AccountBody({
             label={visible(device.name)}
             detail={deviceStatus(device)}
             hint="Asks whether to remove it"
-            disabled={busy}
+            disabled={busy || device.removing}
             press={device.self ? undefined : () => askToRemove(device)}
           />
         ))}

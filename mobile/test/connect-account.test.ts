@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CONNECT_KEY, createAccount } from '../src/connect/account.ts';
 import { signEntry, type Device, type Entry, type Keys } from '../src/connect/list.ts';
+import { approvals } from '../src/connect/membership.ts';
 import { relayAddress } from '../src/connect/relay.ts';
 import { accountTrouble } from '../src/present-connect.ts';
 import { memoryStore, type Store } from '../src/storage.ts';
@@ -245,7 +246,7 @@ test('joining: an account that too many asked to join says when to try again', a
   relay.full = true;
   const r = rig({ relay });
   await r.signIn();
-  assert.match(r.state('signed_out').notice!.message, /Try again in an hour/);
+  assert.match(r.state('signed_out').notice!.message, /Too many requests to join/);
   assert.equal(r.clock.pending(), 0);
 });
 
@@ -481,19 +482,51 @@ test('a relay that says no or nothing never gets two entries for one place', asy
   const second = r.actions.remove(server.device.id, [], 3);
   await settle();
   await r.reconnect();
-  // Only the first wish is kept, so nobody is told that this one is.
-  assert.deepEqual([(await second)?.code, /Try again/.test((await second)!.message)], ['lost', true]);
+  // Both wishes are kept, and show.
+  assert.deepEqual([(await second)?.code, /tries again/.test((await second)!.message)], ['lost', true]);
+  assert.deepEqual(r.state('joined').devices.map((one) => one.removing), [false, true, true]);
   assert.equal(got.length, 3);
   assert.deepEqual(new Set(got.map((entry) => entry.body)).size, 1);
 
-  // The same after a restart. The first wish is done once the relay takes it.
+  // The same after a restart. Both are done once the relay takes entries again.
   r.relay.instead = null;
   const again = rig({ relay: r.relay, secrets: r.secrets, clock: r.clock });
   await settle();
-  assert.deepEqual(again.state('joined').devices.map((one) => one.name), ['This phone', 'Test server']);
-  assert.equal(again.reopened(), 1);
+  assert.deepEqual(again.state('joined').devices.map((one) => one.name), ['This phone']);
+  assert.equal(again.reopened(), 2);
   assert.equal(r.relay.list.entries[3]!.body, got[0]!.body);
-  assert.equal(JSON.parse(r.secrets.get(CONNECT_KEY)!).signed, undefined);
+  const kept = JSON.parse(r.secrets.get(CONNECT_KEY)!);
+  assert.deepEqual([kept.signed, kept.removing], [undefined, []]);
+});
+
+test('a removal whose place somebody else took goes out again, also after a restart', async () => {
+  const r = await household();
+  const { entries } = r.state('joined');
+  r.relay.instead = () => 'silence';
+  const removing = r.actions.remove(computer.device.id, [], entries);
+  await settle();
+  // The answer never comes. Meanwhile the computer lets somebody in.
+  r.relay.instead = null;
+  r.relay.list.put(signEntry(r.relay.list.state, { add: tablet.device }, computer.keys, 5));
+  r.relay.down = true;
+  r.relay.cut();
+  await settle();
+  assert.match((await removing)!.message, /tries again/);
+  r.account.setOnline(false);
+  r.relay.down = false;
+
+  const again = rig({ relay: r.relay, secrets: r.secrets, clock: r.clock });
+  await settle();
+  assert.deepEqual(r.relay.list.state.devices.map((one) => one.name), ['This phone', 'Test server']);
+  assert.deepEqual(again.state('joined').devices.map((one) => one.removing), [false, false]);
+  assert.equal(r.relay.list.entries.length, entries + 2);
+});
+
+test('what this phone let in is not named with the device that let this phone in', () => {
+  const all = newList().add(computer, computer).add(other, computer).add(server, other);
+  const letIn = (self: string) => approvals(all, self).get(computer.device.id)!.approved;
+  assert.deepEqual(letIn(other.device.id), [other.device.id]);
+  assert.deepEqual(letIn(computer.device.id), [other.device.id, server.device.id]);
 });
 
 test('approving: a device that is added later than the approval is said', async () => {
@@ -543,14 +576,19 @@ test('nothing is sent that could not be saved first', async () => {
   assert.equal((await r.actions.remove(computer.device.id, [], 2))?.code, 'could_not_save');
 });
 
-test('removing without a connection says so and changes nothing', async () => {
+test('removing without a connection says so, and is done once there is one', async () => {
   const r = await household();
   r.relay.down = true;
   r.relay.cut();
   await settle();
-  assert.equal((await r.actions.remove(computer.device.id, [], 3))?.code, 'offline');
-  assert.equal(r.state('joined').devices.length, 3);
+  const refused = await r.actions.remove(computer.device.id, [], 3);
+  assert.deepEqual([refused?.code, /tries again/.test(refused!.message)], ['offline', true]);
+  assert.deepEqual(r.state('joined').devices.map((one) => one.removing), [false, true, false]);
   assert.equal(r.reopened(), 0);
+  r.relay.down = false;
+  r.clock.advance(60_000);
+  await settle();
+  assert.deepEqual(r.relay.list.state.devices.map((one) => one.name), ['This phone', 'Test server']);
 });
 
 test('a signed removal of this phone signs it out for good', async () => {
@@ -695,8 +733,11 @@ test('a wrong clock is put right with the time of the relay', async () => {
 });
 
 test('the relay is not believed about a clock that is a day wrong', async () => {
-  const r = await joined();
-  for (const ahead of [25 * 3_600_000, -25 * 3_600_000]) {
+  const r = await household();
+  for (const [ahead, { device }] of [
+    [25 * 3_600_000, computer],
+    [-25 * 3_600_000, server],
+  ] as const) {
     r.relay.ahead = ahead;
     await r.reconnect();
     r.clock.advance(5_000);
@@ -704,7 +745,7 @@ test('the relay is not believed about a clock that is a day wrong', async () => 
     const state = r.state('joined');
     assert.equal(state.connection.phase, 'refused');
     assert.match(accountTrouble(state)!, /clock of this phone is wrong/);
-    assert.equal((await r.actions.remove(r.self().id, [], 1))?.code, 'offline');
+    assert.equal((await r.actions.remove(device.id, [], 3))?.code, 'offline');
     r.relay.log.length = 0;
     r.clock.advance(3_600_000);
     await settle();
@@ -713,6 +754,7 @@ test('the relay is not believed about a clock that is a day wrong', async () => 
     r.actions.retry();
     await settle();
     assert.equal(r.state('joined').connection.phase, 'connected');
+    assert.ok(!r.state('joined').devices.some((one) => one.id === device.id), 'now it is');
   }
 });
 
@@ -768,6 +810,18 @@ test('leaving takes this phone off the list, or says that it could not', async (
   assert.deepEqual(r.account.state(), { phase: 'signed_out', notice: null });
   assert.equal(r.secrets.size, 0);
   assert.equal(r.relay.list.state.devices.length, 2);
+
+  // An approval that got no answer goes out first, and is taken back.
+  const late = await joined();
+  const { request } = await requestOf(late);
+  late.actions.openRequest(request.id);
+  await settle();
+  late.relay.instead = () => 'conflict';
+  await late.actions.approve(request.id);
+  late.relay.instead = null;
+  assert.deepEqual(await late.actions.leave(), { confirmed: true });
+  assert.equal(late.relay.list.entries.length, 3);
+  assert.deepEqual(late.relay.list.state.devices, []);
 
   const offline = await household();
   offline.relay.down = true;

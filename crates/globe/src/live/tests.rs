@@ -527,7 +527,8 @@ fn what_the_user_said_about_a_plan_stays_in_the_thread(cx: &mut TestAppContext) 
     let (view, cx) = open(cx);
     let recording = include_str!("../../../../fixtures/claude-code/plan.jsonl");
     let said = "Ask first which file to change.";
-    let sent = format!("The user wants you to change the plan and said:\\n{said}");
+    let more = "Leave the page alone.";
+    let sent = format!("The user wants you to change the plan and said:\\n{said}\\n\\n{more}");
     replay(&view, &recording.replace(said, &sent), cx);
     let plans = view.read_with(cx, |live, _| {
         let details = live.sections.iter().filter_map(|s| s.details.as_ref());
@@ -539,11 +540,22 @@ fn what_the_user_said_about_a_plan_stays_in_the_thread(cx: &mut TestAppContext) 
     assert_eq!(
         plans,
         [
-            (format!("You said: {said}"), false),
+            (format!("You said: {said}  {more}"), false),
             // The one that the work follows is open.
             ("Date the notes".to_owned(), true),
         ]
     );
+    // The line has no room for all of a long answer. Opened, the plan has it below.
+    let found = view.read_with(cx, |live, _| {
+        let sections = live.sections.iter();
+        let mut plans = sections.filter(|s| {
+            let details = s.details.as_ref();
+            details.is_some_and(|d| d.work == Some(globe_core::readable::Work::Plan))
+        });
+        let details = plans.next().unwrap().details.as_ref().unwrap();
+        details.unopened.is_some()
+    });
+    assert!(found, "it is put together when it is opened");
 }
 
 /// The words on screen that count as the agent's reply.

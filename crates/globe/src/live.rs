@@ -531,6 +531,14 @@ impl Section {
                             .as_ref()
                             .map(|r| Body::plain(&printed(&r.output)));
                     }
+                    // The line has room for the first words of it only.
+                    if details.work == Some(Work::Plan)
+                        && tool.declined
+                        && let Some(result) = &tool.result
+                        && let Some(words) = said_against(&printed(&result.output))
+                    {
+                        details.output = Some(Body::plain(&visible(words)));
+                    }
                     let shown = asked.unwrap_or_else(|| blocks(input, folders));
                     details.input = match details.work {
                         Some(Work::Plan) => plan_pieces(shown),

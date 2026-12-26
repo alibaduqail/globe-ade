@@ -308,7 +308,9 @@ impl Row {
     fn size(&self) -> usize {
         // A blank line takes room as well.
         let lines = |text: &str| text.len() + 40 * text.matches('\n').count();
-        lines(&self.spoken())
+        let own = lines(&self.spoken());
+        // Each line of a plan is a row of its own.
+        own + if matches!(self, Self::Plan(_)) { 40 } else { 0 }
     }
 
     /// Whether `next` goes on with the same change or the same text, so that no

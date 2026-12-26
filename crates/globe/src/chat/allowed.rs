@@ -47,6 +47,16 @@ fn lines(grants: &[Grant], cx: &App) -> impl Iterator<Item = Div> {
         })
 }
 
+/// All of it in a few words. The list says exactly what.
+fn allowed(grants: &[Grant]) -> &'static str {
+    let edits = grants.iter().any(|grant| matches!(grant, Grant::Edits));
+    match (edits, grants.len()) {
+        (true, 1) => "Edits are allowed",
+        (true, _) => "Edits and some commands are allowed",
+        (false, _) => "Some steps are allowed",
+    }
+}
+
 impl Chat {
     /// It waits until the end of the card has been in view, because what it
     /// covers is written there.
@@ -92,15 +102,20 @@ impl Chat {
         let working = self.thread.busy();
         let hint =
             format!("Restarts {provider} for your next message. Anything it left running stops");
-        let content = div()
-            .id("grants")
-            .min_h_0()
-            .max_h(window.viewport_size().height * 0.12)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(lines(&grants, cx));
+        let open = self.shows_allowed;
+        let content = open.then(|| {
+            let content = div()
+                .id("grants")
+                .min_h_0()
+                .max_h(window.viewport_size().height * 0.12)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(lines(&grants, cx));
+            crate::readable::with_more_below("allowed-list".into(), content, window, cx)
+        });
+        let show = if open { "Hide" } else { "Show" };
         Some(
             div()
                 .debug_selector(|| "allowed".into())
@@ -109,25 +124,37 @@ impl Chat {
                 .flex_shrink_0()
                 .gap(px(4.))
                 .px(px(13.))
-                .py(px(9.))
+                .py(px(5.))
                 .rounded(px(12.))
                 .border_1()
-                .border_color(ui::ASKS)
-                .text_size(ui::pt(13.))
+                .border_color(ui::BORDER)
+                .text_size(ui::pt(12.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Allowed until {provider} restarts")),
+                                .truncate()
+                                .child(format!("{} until {provider} restarts", allowed(&grants))),
+                        )
+                        .child(
+                            button("allowed-show", show)
+                                .small()
+                                .quiet()
+                                .name(format!("{show} what is allowed"))
+                                .acts_on(show)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.shows_allowed = !this.shows_allowed;
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             button("ask-again", "Ask again")
+                                .small()
                                 .map(|ask| match working {
                                     true => ask.off("Stop the reply or wait for it to end"),
                                     false => ask.tip(hint),
@@ -136,12 +163,7 @@ impl Chat {
                                 .on_click(cx.listener(|this, _, w, cx| this.ask_again(w, cx))),
                         ),
                 )
-                .child(crate::readable::with_more_below(
-                    "allowed-list".into(),
-                    content,
-                    window,
-                    cx,
-                )),
+                .children(content),
         )
     }
 }

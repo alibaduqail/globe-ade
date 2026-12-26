@@ -739,26 +739,17 @@ fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
-    let shown = cx.debug_bounds("request").unwrap();
-    scroll(
-        cx,
-        if shown.left() < px(400.) {
-            -4000.
-        } else {
-            4000.
-        },
-    );
+    // One pane is in view at a time, and the other one is beside it.
+    let shown = cx.debug_bounds("request").unwrap().center();
+    let away = match cx.debug_bounds("split-left").unwrap().contains(&shown) {
+        true => -4000.,
+        false => 4000.,
+    };
+    scroll(cx, away);
     pass(cx, SETTLED);
     allow(cx);
     assert_eq!(first.state(cx), State::Waiting);
-    scroll(
-        cx,
-        if shown.left() < px(400.) {
-            4000.
-        } else {
-            -4000.
-        },
-    );
+    scroll(cx, -away);
     pass(cx, SETTLED);
     allow(cx);
     told(&first, cx, &["r1 allow"]);

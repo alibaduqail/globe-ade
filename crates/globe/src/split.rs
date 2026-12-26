@@ -3,7 +3,7 @@
 use gpui::{prelude::*, *};
 
 /// A chat or a tool can't be used in less.
-const LEAST: Pixels = px(424.);
+pub(crate) const LEAST: Pixels = px(424.);
 /// What two of them and the line between them need.
 pub(crate) const BOTH: Pixels = px(849.);
 

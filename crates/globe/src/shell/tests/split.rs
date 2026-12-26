@@ -33,6 +33,35 @@ fn split_keeps_both_drafts_and_closes_to_the_original_thread(cx: &mut TestAppCon
         assert_eq!(shell.read_with(cx, |s, _| s.spaces[0].selected), i);
     }
 
+    // In a narrow window one of them has all of the room, and one click leads to the other.
+    cx.simulate_click(point(left.center().x, input_y), Modifiers::default());
+    cx.simulate_resize(size(px(960.), px(700.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("swap-panes").is_none());
+    let card = cx.debug_bounds("card").unwrap();
+    for (pane, draft) in [
+        ("split-left", "second draft"),
+        ("split-right", "first draft"),
+    ] {
+        let shown = cx.debug_bounds(pane).unwrap();
+        assert!(
+            shown.left() >= card.left() - px(1.),
+            "{pane} {shown:?} {card:?}"
+        );
+        assert!(
+            shown.right() <= card.right() + px(1.),
+            "{pane} {shown:?} {card:?}"
+        );
+        assert_draft(cx, draft);
+        click(cx, "next-pane");
+        cx.run_until_parked();
+    }
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("next-pane").is_none());
+    let right = cx.debug_bounds("split-right").unwrap();
+    assert!(cx.debug_bounds("split-left").unwrap().right() <= right.left());
+
     click(cx, "close-split");
     assert!(cx.debug_bounds("split-right").is_none());
     assert_draft(cx, "second draft");
@@ -86,7 +115,6 @@ fn files_can_share_the_card_with_the_composer(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1100.), px(760.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("composer").is_none());
-    assert!(cx.debug_bounds("tool-split").is_none());
     let explorer = cx.debug_bounds("explorer").unwrap();
     assert!(explorer.right() <= cx.debug_bounds("card").unwrap().right());
     cx.simulate_input("unseen");

@@ -213,6 +213,10 @@ struct Arrival {
     since: Option<Instant>,
 }
 
+/// The user clicked this file of the project.
+pub(crate) struct OpenFile(pub PathBuf);
+impl EventEmitter<OpenFile> for Graph {}
+
 pub struct Graph {
     atlas: Arc<Atlas>,
     arrival: Arrival,
@@ -220,6 +224,8 @@ pub struct Graph {
     orbit: Orbit,
     drag: Option<Point<Pixels>>,
     hover: Option<usize>,
+    /// The file under the pointer when the button went down, and where that was.
+    pressed: Option<(PathBuf, Point<Pixels>)>,
     bounds: Bounds<Pixels>,
     status: Option<&'static str>,
     /// The folder to show, once a view has asked for it.
@@ -253,6 +259,7 @@ impl Graph {
             orbit: Orbit::facing(0.24, -0.18),
             drag: None,
             hover: None,
+            pressed: None,
             bounds: Bounds::default(),
             status: Some("Reading files…"),
             root: None,
@@ -923,6 +930,10 @@ impl Render for Graph {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    // After the files come their folders.
+                    let file = this.hover.filter(|i| *i < this.atlas.data.files.len());
+                    let file = file.and_then(|i| this.atlas.paths.get(i));
+                    this.pressed = file.map(|path| (path.clone(), event.position));
                     this.stop();
                     this.drag = Some(event.position);
                     cx.notify();
@@ -930,7 +941,17 @@ impl Render for Graph {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.drag = None),
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.drag = None;
+                    let Some((path, from)) = this.pressed.take() else {
+                        return;
+                    };
+                    // Whoever turned the globe meant no file.
+                    let moved = event.position - from;
+                    if f32::from(moved.x).hypot(f32::from(moved.y)) < 4. {
+                        cx.emit(OpenFile(path));
+                    }
+                }),
             )
             .child(
                 canvas(
@@ -1081,10 +1102,10 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Atlas, Graph, Snapshot, Theme, label_size, visible_edges};
+    use super::{Atlas, Graph, OpenFile, Snapshot, Theme, label_size, visible_edges};
     use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
     use std::{
-        path::Path,
+        path::{Path, PathBuf},
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -1231,5 +1252,39 @@ mod tests {
         cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
         assert_ne!(graph.read_with(cx, |g, _| g.orbit.orientation), angles);
+    }
+
+    /// Whoever turns the globe has a file under the pointer too.
+    #[gpui::test]
+    fn a_click_opens_a_file_and_a_turn_does_not(cx: &mut TestAppContext) {
+        let (graph, cx) = cx.add_window_view(|_, cx| {
+            let mut graph = Graph::new(Theme::for_space(0));
+            graph.install(
+                project(&["a.rs", "b.rs"]),
+                &[],
+                cx.background_executor().now(),
+            );
+            graph
+        });
+        cx.run_until_parked();
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let heard = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&graph, move |_, OpenFile(path), _| {
+                heard.borrow_mut().push(path.clone());
+            })
+            .detach();
+        });
+        let first = graph.read_with(cx, |g, _| g.screen(g.atlas.points[0]).0);
+        cx.simulate_mouse_move(first, None, Modifiers::default());
+        cx.simulate_click(first, Modifiers::default());
+        assert_eq!(*opened.borrow(), [PathBuf::from("a.rs")]);
+        let now = graph.read_with(cx, |g, _| g.screen(g.atlas.points[0]).0);
+        cx.simulate_mouse_move(now, None, Modifiers::default());
+        cx.simulate_mouse_down(now, MouseButton::Left, Modifiers::default());
+        let to = now + point(px(25.), px(10.));
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert_eq!(opened.borrow().len(), 1);
     }
 }

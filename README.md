@@ -65,7 +65,7 @@ The `target` folder grows with every build, to 50 GB after some weeks. Run `scri
 2. **Choose a project.** Open the folder of your project, or let **New project…** make one. You can also import chats from Claude Code, Codex and T3 Code. **Skip for now** starts in `~/GlobeProjects/Untitled`.
 3. **Ask something.** Click **New thread** and type, "What does this project do, and which file should I read first?" Press Enter to send.
 
-While the agent works, a small globe of your project turns to the files it opens. Click the graph button at the top of the sidebar for the whole map. Turn it, and point at a file to see what it is linked to.
+While the agent works, a small globe of your project turns to the files it opens. Click the graph button at the top of the sidebar for the whole map. Turn it, point at a file to see what it is linked to, and click the file to open it.
 
 ![The project map: the bakery website's files as linked dots on a globe, with a key below it](assets/globe-map.jpg)
 
@@ -96,7 +96,7 @@ The request shows the command, or the file and the lines it changes, and every o
 
 - **Allow once** works when you have seen the end of the request. Until then the button says **Read on**. **⌘↩** does the same as the button, and **⌘D** denies.
 - **Deny with a reason:** type what to do instead and press Enter. Codex can't take a reason, so Globe sends the text as your next message.
-- **Allow for session** appears when the agent offers it, and the card says what it covers. It ends with the agent's process, for example when you quit Globe, settle the thread or change its permissions. **Ask again** above the composer ends it earlier. Globe saves none of it.
+- **Allow for session** appears when the agent offers it, and the card says what it covers. It ends with the agent's process, for example when you quit Globe, settle the thread or change its permissions. A line above the composer says so meanwhile, **Show** there lists what is allowed, and **Ask again** ends it earlier. Globe saves none of it.
 - **Answer a question** with the keys 1 to 9, or with ↑ ↓ and Space.
 
 **Stop**, or **⌘.**, ends a reply. It doesn't undo what the agent already did.
@@ -221,7 +221,7 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 ### See threads side by side
 
-Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files or its terminal, click **Split** in the tool. If the window gets too narrow for both, the tool is alone until there is room again.
+Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. In a narrow window you see one thread at a time, and **Next thread** leads to the other. To keep a chat beside its files or its terminal, click **Split** in the tool. If the window gets too narrow for both, the tool is alone until there is room again.
 
 ### Settle a thread
 

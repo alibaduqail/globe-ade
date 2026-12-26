@@ -274,6 +274,12 @@ impl Shell {
         let second = space.threads[panes[1]].entity_id();
         let space_id = space.id();
         let action = |id: &'static str, label: &'static str| button(id, label).small().quiet();
+        // Nothing was drawn yet at first.
+        let room = space.pane_room.get();
+        let one = room > px(0.) && room < crate::split::BOTH;
+        let selected = panes.iter().position(|i| *i == space.selected);
+        let at = selected.unwrap_or_default();
+        let next = space.threads[panes[(at + 1) % panes.len()]].entity_id();
         let bar = div()
             .h(px(36.))
             .flex_shrink_0()
@@ -286,9 +292,22 @@ impl Shell {
             .text_size(px(12.))
             .text_color(ui::MUTED)
             .child(glyph::SPLIT.draw(px(16.), ui::MUTED))
-            .child(format!("Split view · {} threads", panes.len()))
+            .child(match one {
+                true => format!("Split view · {} of {}", at + 1, panes.len()),
+                false => format!("Split view · {} threads", panes.len()),
+            })
             .child(div().flex_1())
-            .when(panes.len() == 2, |s| {
+            .when(one, |s| {
+                s.child(
+                    action("next-pane", "Next thread")
+                        .tip("Shows the other one. In a wider window they are side by side")
+                        .acts_on(next)
+                        .on_click(cx.listener(|this, next, w, cx| {
+                            this.select_thread(*next, w, cx);
+                        })),
+                )
+            })
+            .when(panes.len() == 2 && !one, |s| {
                 s.child(
                     action("swap-panes", "Swap")
                         .acts_on((first, second))
@@ -318,7 +337,6 @@ impl Shell {
             .w_full()
             .overflow_x_scroll()
             .track_scroll(&space.pane_scroll);
-        let selected = panes.iter().position(|i| *i == space.selected);
         for (pos, i) in panes.into_iter().enumerate() {
             let thread = &space.threads[i];
             let front = selected == Some(pos);
@@ -334,9 +352,11 @@ impl Shell {
                     .relative()
                     .flex_grow(1.)
                     .flex_shrink_0()
-                    .flex_basis(px(424.))
-                    // The smallest window has less room than that.
-                    .max_w_full()
+                    // Half of one is of no use, so where two don't fit each has all of it.
+                    .map(|pane| match one {
+                        true => pane.w_full(),
+                        false => pane.flex_basis(crate::split::LEAST),
+                    })
                     .h_full()
                     .overflow_hidden()
                     .when(pos > 0, |s| s.border_l_1().border_color(rgb(0x4a4656)))
@@ -367,12 +387,24 @@ impl Shell {
         // A narrower window can leave the selected pane outside, and the keyboard
         // with it. This runs before the strip takes its place.
         let (scroll, room) = (space.pane_scroll.clone(), space.pane_room.clone());
+        let shell = cx.entity().downgrade();
         let keep_in_view = canvas(
-            move |bounds, _, _| {
-                if room.replace(bounds.size.width) != bounds.size.width
-                    && let Some(at) = selected
-                {
+            move |bounds, window, cx| {
+                let now = bounds.size.width;
+                if room.replace(now) == now {
+                    return;
+                }
+                if let Some(at) = selected {
                     scroll.scroll_to_item(at);
+                }
+                if one != (now < crate::split::BOTH) {
+                    // The panes get another width now, and the one in front another place.
+                    window.defer(cx, move |_, cx| {
+                        if let Some(at) = selected {
+                            scroll.scroll_to_item(at);
+                        }
+                        let _ = shell.update(cx, |_, cx| cx.notify());
+                    });
                 }
             },
             |_, _, _, _| {},

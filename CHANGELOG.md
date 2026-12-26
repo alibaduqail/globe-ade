@@ -52,6 +52,9 @@
 - **Settle is the only way to put a thread away.** Archive is gone, and your archived threads are now under **Settled**. You can settle a draft too, and it keeps its text.
 - **Add to project… is in Changes too,** so whoever has read them doesn’t have to go back for the button.
 - **A calmer look.** A new thread has its composer in the middle of the page. Each space shows its colours at the bottom of the sidebar, notes no longer push **New thread** down, and a thread that continues later has a clock. A terminal beside a chat no longer loses its right edge in a narrow window, and with large text nothing is printed over the branch.
+- **Small windows** keep the chat in sight: two threads side by side take turns when there is no room for both, and what an agent may do without asking is one line above the composer.
+- **Click a file in the project graph** to open it.
+- **The question about `CLAUDE.md`** says that the agent works without it until you answer.
 - **A title bar on Linux** that covers nothing, also where the desktop draws none.
 
 Good to know:

@@ -54,7 +54,8 @@ pub(crate) use message::opening;
 pub use message::{Message, counted};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
-pub use requests::{Reply, denial};
+pub(crate) use requests::denial;
+pub use requests::{Reply, said_against};
 use submission::Submission;
 
 /// The longest that text an agent sent stays only in memory. It leaves time for

@@ -37,6 +37,7 @@ use globe_core::{
         ToolInput, Turn, TurnState,
     },
 };
+use globe_engine::thread::said_against;
 use gpui::{prelude::*, *};
 use gpui_base::{SelectableText, TextSelection};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
@@ -447,8 +448,17 @@ impl Section {
                 did = summary(input, folders);
             }
             let chose = !tool.answers.is_empty();
-            // A plan is what the rest of the thread follows, so it stays open too.
-            answered = chose || (work == Some(Work::Plan) && tool.result.is_some());
+            // The plan that the rest of the thread follows stays open too. One that
+            // was turned down gives its place to what the user said about it.
+            let plan = work == Some(Work::Plan);
+            answered = chose || (plan && tool.result.is_some() && !tool.declined);
+            if plan
+                && tool.declined
+                && let Some(result) = &tool.result
+                && let Some(words) = said_against(&printed(&result.output))
+            {
+                did = format!("You said: {}", visible(words).replace('\n', " "));
+            }
             if chose {
                 did = visible(&tool.answers.join(" · ")).replace('\n', " ");
             }

@@ -104,9 +104,12 @@ impl Chat {
 
     /// Whether it could still go on at this time after **Don’t**. Whoever settled it, or
     /// gave it another time, has decided something since.
-    pub(crate) fn can_go_on_after_all(&self, at_ms: u64) -> bool {
+    pub(crate) fn can_go_on_after_all(&self, at_ms: u64, cx: &App) -> bool {
+        // Otherwise it waits for **Use what is selected now**.
+        let ready = self.thread.read(|t| t.all_match(cx.global::<Catalog>()));
         let ahead = u64::try_from(usage::now().as_millisecond()).is_ok_and(|now| at_ms > now);
-        ahead
+        ready
+            && ahead
             && self.thread.read(|thread| {
                 let summary = thread.summary();
                 let waits = summary.open() && summary.queued > 0;
@@ -116,7 +119,7 @@ impl Chat {
 
     /// Takes back **Don’t**, from outside of the thread.
     pub(crate) fn go_on_after_all(&mut self, at_ms: u64, w: &mut Window, cx: &mut Context<Self>) {
-        if self.can_go_on_after_all(at_ms) {
+        if self.can_go_on_after_all(at_ms, cx) {
             let again = false;
             self.change_time(Action::GoOnAt { at_ms, again }, w, cx);
         }

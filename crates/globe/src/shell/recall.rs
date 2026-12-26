@@ -135,38 +135,76 @@ pub(super) struct Recall {
 
 impl EventEmitter<Answer> for Recall {}
 
-/// A reply as somebody reads it, without the signs for bold text, code and headings. They
-/// stay if they were searched for.
-fn without_signs(text: &str, query: &Key) -> String {
-    if query.to_string().contains(['*', '`', '#']) {
-        return text.to_owned();
-    }
-    let words = text.split(' ').filter(|word| {
-        let heading = !word.is_empty() && word.len() <= 6 && word.bytes().all(|b| b == b'#');
-        !heading
-    });
-    let text = words.collect::<Vec<_>>().join(" ").replace('`', "");
-    // Two stars are bold text only at the edge of a word, and not in `2**3` or `a ** b`.
+/// A reply as somebody reads it, without the signs for bold text, code and headings. What
+/// is code stays as it is, and so does everything if the query has such a sign.
+fn without_signs(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("**") {
-        plain.push_str(&rest[..at]);
-        let after = &rest[at + 2..];
-        let sides = [plain.chars().next_back(), after.chars().next()];
-        let word = |c: &Option<char>| c.is_some_and(char::is_alphanumeric);
-        let space = |c: &Option<char>| c.is_none_or(char::is_whitespace);
-        if sides.iter().all(word) || sides.iter().all(space) {
-            plain.push_str("**");
+    let mut rest = text;
+    // Where a pair of stars ends, counted from the end of the text.
+    let mut closes = None;
+    while let Some(next) = rest.chars().next() {
+        let begins = plain.is_empty() || plain.ends_with('\n');
+        let ticks = rest.len() - rest.trim_start_matches('`').len();
+        if ticks > 0 {
+            let sign = &rest[..ticks];
+            rest = &rest[ticks..];
+            // The first line of a block names its language.
+            if begins && ticks >= 3 {
+                rest = rest.split_once('\n').map_or("", |(_, code)| code);
+            }
+            let end = rest.find(sign).unwrap_or(rest.len());
+            plain.push_str(&rest[..end]);
+            rest = rest[end..].strip_prefix(sign).unwrap_or("");
+            continue;
         }
-        rest = after;
+        let marks = rest.len() - rest.trim_start_matches('#').len();
+        if begins && (1..=6).contains(&marks) && rest[marks..].starts_with(' ') {
+            rest = &rest[marks + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**") {
+            if closes == Some(rest.len()) {
+                closes = None;
+                rest = after;
+                continue;
+            }
+            // It ends in the same paragraph, right after a word.
+            let paragraph = after.split("\n\n").next().unwrap_or(after);
+            let end = |(at, _): &(usize, &str)| {
+                let before = paragraph[..*at].chars().next_back();
+                before.is_some_and(|c| !c.is_whitespace())
+            };
+            let opens = after.chars().next().is_some_and(|c| !c.is_whitespace());
+            let end = paragraph.match_indices("**").find(end).filter(|_| opens);
+            if closes.is_none()
+                && let Some((at, _)) = end
+            {
+                closes = Some(after.len() - at);
+                rest = after;
+                continue;
+            }
+            plain.push_str("**");
+            rest = after;
+            continue;
+        }
+        plain.push(next);
+        rest = &rest[next.len_utf8()..];
     }
-    plain + rest
+    plain
 }
 
 /// A line of `text` around the words that it is listed for, and where they are in it.
 fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
-    let text = &said.passage.text;
     let markdown = said.passage.markdown;
+    // The thread is searched as it was written, and the line reads as it is drawn.
+    let there = !search::places(query, &said.passage.text, markdown).is_empty();
+    let signs = query.to_string().contains(['*', '`', '#']);
+    let plain = match markdown && !signs {
+        true => Some(without_signs(&said.passage.text)),
+        false => None,
+    };
+    let markdown = markdown && signs;
+    let text = plain.as_deref().unwrap_or(&said.passage.text);
     let whole = search::places(query, text, markdown).into_iter();
     let whole = whole.map(|place| place.start).next();
     // Other words can be in the name or in another message. A long one is the least
@@ -185,8 +223,9 @@ fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
     let mut start = before.take(BEFORE).last().map_or(at, |(start, _)| start);
     if start > 0 {
         // It begins with a whole word, if there is one.
-        let gap = text[start..at].find(char::is_whitespace);
-        start += gap.map_or(0, |gap| gap + 1);
+        let mut letters = text[start..at].char_indices();
+        let gap = letters.find(|(_, c)| c.is_whitespace());
+        start += gap.map_or(0, |(gap, space)| gap + space.len_utf8());
     }
     let shown = text[start..].chars().take(LINE);
     let shown: String = shown
@@ -194,10 +233,6 @@ fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
         .collect();
     let cut = if start > 0 { "…" } else { "" };
     let shown = globe_core::readable::visible(shown.trim()).into_owned();
-    let shown = match markdown {
-        true => without_signs(&shown, query),
-        false => shown,
-    };
     let text = format!("{cut}{shown}");
     let mut marks: Vec<_> = match whole {
         Some(_) => search::places(query, &text, false),
@@ -223,7 +258,7 @@ fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
         yours: said.passage.yours,
         text: text.into(),
         marks,
-        find: if whole.is_some() { query } else { &longest }.to_string(),
+        find: if there { query } else { &longest }.to_string(),
     }
 }
 
@@ -1046,12 +1081,60 @@ mod tests {
                 vec!["one fails".into()]
             )
         );
-        let (shown, _) = reply("**Powers:** `2**3` and a ** b are **not** it", "powers");
-        assert_eq!(shown, "Powers: 2**3 and a ** b are not it");
+        for (written, read) in [
+            ("**Powers:** 2**3 and a ** b", "Powers: 2**3 and a ** b"),
+            (
+                "Look in `src/**/*.rs`, **not** here",
+                "Look in src/**/*.rs, not here",
+            ),
+            (
+                "```sh\nmake # never twice\n```\nDone",
+                "make # never twice  Done",
+            ),
+            ("Issue #7, and # alone", "Issue #7, and # alone"),
+            ("日本**語**と 日本**語", "日本語と 日本**語"),
+            ("**open\n\nand **bold**", "**open  and bold"),
+            ("****", "****"),
+            ("`", ""),
+        ] {
+            let plain = super::without_signs(written);
+            assert_eq!(plain.replace('\n', " "), read, "{written}");
+        }
         // Whoever looks for the signs sees them.
         let (shown, marks) = reply(text, "**one");
         assert!(shown.contains("**one fails**"), "{shown}");
         assert_eq!(marks, ["**one"]);
+    }
+
+    /// What an agent writes can be any text, and a mistake here would end the whole app.
+    #[test]
+    fn any_text_can_be_listed() {
+        let signs = [
+            "a", "é", "語", " ", "\u{a0}", "\u{3000}", "**", "*", "`", "```", "#", "\n", "\n\n",
+            "🥐", "\u{202e}", "\r",
+        ];
+        let mut seed = 7u32;
+        let mut next = |most: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % most
+        };
+        for _ in 0..4_000 {
+            let count = next(90);
+            let text: String = (0..count).map(|_| signs[next(signs.len())]).collect();
+            let text = format!("{text}oven{}", signs[next(signs.len())]);
+            let mut session = globe_core::session::Session::new();
+            session.import_exchange("Which?".into(), text.clone());
+            for query in ["oven", "a", "** o", "語 oven"] {
+                for passage in said(&session) {
+                    let key = Key::new(&passage.text);
+                    let query = Key::new(query);
+                    let line = line(&Said { passage, key }, &query, &query.words());
+                    for mark in &line.marks {
+                        assert!(line.text.get(mark.clone()).is_some(), "{text:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1078,6 +1161,21 @@ mod tests {
         assert_eq!(find, "bread");
         let (_, marks, _) = shown("overrun", "over overrun");
         assert_eq!(marks, ["overrun"]);
+
+        // A space can have more than one byte, before a colon in French or in Japanese.
+        for (text, query) in [
+            (
+                "Regarde dans le dossier internationalisation\u{a0}: puis lance recall.rs",
+                "recall.rs",
+            ),
+            (
+                "テストは全部通りました。\u{3000}次に時間の計算を直して、もう一度確認しました。最後に報告します",
+                "報告",
+            ),
+        ] {
+            let (_, marks, _) = shown(text, query);
+            assert_eq!(marks, [query]);
+        }
 
         // Letters of more than one byte, and none that change the direction.
         let (text, marks, _) = shown("Süß\u{202e} wie ガ und 🥐 Brot", "brot");

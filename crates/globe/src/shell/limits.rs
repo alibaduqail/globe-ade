@@ -3,6 +3,7 @@
 use super::{Shell, unread};
 use crate::{press::Serial, ui::button, usage};
 use gpui::*;
+use std::time::Duration;
 
 /// Those threads, each with the time that it can go on, in milliseconds since 1970.
 pub(super) type Stopped = Vec<(EntityId, Serial)>;
@@ -59,6 +60,7 @@ impl Shell {
             .acts_on(waiting)
             .on_click(cx.listener(|shell, waiting: &Stopped, _, cx| {
                 shell.stayed.clone_from(waiting);
+                shell.stayed_at = Some(cx.background_executor().now());
                 // Also those that would only continue once the user undoes a change.
                 let threads = shell.spaces.iter().flat_map(|space| &space.threads);
                 let threads: Vec<_> = threads.cloned().collect();
@@ -76,7 +78,7 @@ impl Shell {
         let threads: Vec<_> = self.spaces.iter().flat_map(|s| &s.threads).collect();
         let can = |(id, Serial(at_ms)): &&(EntityId, Serial)| {
             let chat = threads.iter().find(|chat| chat.entity_id() == *id);
-            chat.is_some_and(|chat| chat.read(cx).can_go_on_after_all(*at_ms as u64))
+            chat.is_some_and(|chat| chat.read(cx).can_go_on_after_all(*at_ms as u64, cx))
         };
         let stayed: Stopped = self.stayed.iter().filter(can).copied().collect();
         let says = match stayed.len() {
@@ -89,6 +91,12 @@ impl Shell {
             .name("Let them continue after all")
             .acts_on(stayed)
             .on_click(cx.listener(|shell, stayed: &Stopped, window, cx| {
+                // It is where **Don’t** was, and a double click there means no.
+                let now = cx.background_executor().now();
+                let just = |at| now.duration_since(at) < Duration::from_millis(600);
+                if shell.stayed_at.is_some_and(just) {
+                    return;
+                }
                 shell.stayed.clear();
                 let threads = shell.spaces.iter().flat_map(|space| &space.threads);
                 let threads: Vec<_> = threads.cloned().collect();

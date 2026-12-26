@@ -28,6 +28,16 @@ uuid = { version = "1", features = ["v5"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["socket", "user"] }
 
+# Notifications while no window is open. GPUI brings the same crates for a window.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4"
+
 [dev-dependencies]
 # A test acts as a phone.
 async-channel = "2"

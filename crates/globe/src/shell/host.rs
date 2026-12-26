@@ -242,6 +242,7 @@ impl Shell {
             self.crashed = Some(Crash::new(window, true, last, self.preferences.as_deref()));
         }
         self.phone.read(cx).report_again();
+        self.share_notify();
         // Those read before there was a link couldn't be settled yet, and the
         // one on screen couldn't look at its project.
         self.settle_every_idle(cx);

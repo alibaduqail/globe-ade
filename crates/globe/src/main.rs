@@ -9,6 +9,9 @@ fn main() -> ExitCode {
     {
         return globe_host::main(data.into());
     }
-    globe::run();
+    // A click on a notification starts it like this, on Linux.
+    let mut words = args.iter().filter_map(|word| word.to_str());
+    let thread = words.find_map(|word| word.strip_prefix(globe_host::THREAD));
+    globe::run(thread.map(str::to_owned));
     ExitCode::SUCCESS
 }

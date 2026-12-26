@@ -38,8 +38,9 @@ main() {
     else
         found=$(shasum -a 256 "$work/$archive")
     fi
-    [ "${#wanted}" -eq 64 ] && [ "${found%% *}" = "$wanted" ] ||
+    if [ "${#wanted}" -ne 64 ] || [ "${found%% *}" != "$wanted" ]; then
         fail 'The download is damaged: its SHA-256 is not the one of the release. Nothing was installed.'
+    fi
     tar -xzf "$work/$archive" -C "$work" globe-server || fail 'The download is damaged. Nothing was installed.'
     chmod 755 "$work/globe-server"
     mv -f "$work/globe-server" "$folder/globe-server"

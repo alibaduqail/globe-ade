@@ -645,6 +645,7 @@ impl Engine {
             self.unlink();
             #[cfg(feature = "test-support")]
             self.stop_peer();
+            self.hush();
             return;
         }
         for slot in self.slots() {
@@ -658,6 +659,20 @@ impl Engine {
         }
         lock(&self.0.lists).watchers.clear();
         self.finish_saving();
+        self.hush();
+    }
+
+    /// Says nothing more to the window. A thread of the engine can still be at work, such
+    /// as one that counts files, and GPUI ends the process if a task of a window that is
+    /// gone is woken from another thread.
+    fn hush(&self) {
+        let desk = lock(&self.0.lists).desk.take();
+        if let Some(desk) = desk {
+            desk.close();
+        }
+        for slot in self.slots() {
+            lock(&slot.inner).wake.close();
+        }
     }
 
     /// Waits until every save asked for so far is on disk. Nothing saves after.

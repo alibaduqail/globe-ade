@@ -95,7 +95,7 @@ pub fn account(provider: Provider) -> Account {
     };
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let limit = Limit::Prefix(64 * 1024);
-    let said = capture(&mut command, STATUS_TIMEOUT, limit, Leftovers::Stop, || {
+    let said = capture(&mut command, STATUS_TIMEOUT, limit, Leftovers::Stop, |_| {
         false
     });
     let Ok(said) = said else {

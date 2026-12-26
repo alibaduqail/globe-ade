@@ -26,7 +26,7 @@ impl Chat {
             .text_color(ui::MUTED)
             .child(glyph::BRANCH.draw(ui::pt(16.), ui::ACCENT));
         let name = |name: String| div().min_w_0().truncate().child(name);
-        let can_edit = !self.thread.busy() && !self.thread.archived() && self.rename.is_none();
+        let can_edit = !self.thread.busy() && self.rename.is_none();
         let branch = self
             .thread
             .read(|thread| thread.record().worktree().map(|tree| tree.branch.clone()));

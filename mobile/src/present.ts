@@ -55,21 +55,18 @@ export function providerName(provider: string): string {
 }
 
 export type Section = {
-  title: 'Needs you' | 'Running' | 'Recent' | 'Settled' | 'Archived';
+  title: 'Needs you' | 'Running' | 'Recent' | 'Settled';
   data: Thread[];
 };
 
 /**
- * The main list in the plan's three groups, then the settled and the archived
- * threads, which the screen keeps folded. `space` narrows it to one space, and
- * `find` to titles and branches that contain it. Archived threads are only
- * there if `restores` says that they can be restored from here.
+ * The main list, followed by a folded Settled group that includes threads
+ * archived by an older host. Filter by space, title or branch.
  */
 export function sections(
   threads: Thread[],
   space: string | null,
   find = '',
-  restores: (thread: Thread) => boolean = () => false,
 ): Section[] {
   const wanted = find.trim().toLowerCase();
   const shown = threads.filter(
@@ -83,8 +80,7 @@ export function sections(
     { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
     { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
     { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
-    { title: 'Settled', data: shown.filter((t) => t.settled && !t.archived).sort(latest) },
-    { title: 'Archived', data: shown.filter((t) => t.archived && restores(t)).sort(latest) },
+    { title: 'Settled', data: shown.filter((t) => t.settled || t.archived).sort(latest) },
   ];
   return groups.filter((group) => group.data.length > 0);
 }

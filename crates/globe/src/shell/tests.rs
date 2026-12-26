@@ -14,6 +14,37 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     (shell, cx)
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn linux_controls_have_their_own_row_only_with_client_decorations(cx: &mut TestAppContext) {
+    let (_, cx) = setup(cx);
+    let handle = cx.update(|window, _| window.window_handle());
+    cx.simulate_window_decorations_change(
+        handle,
+        gpui::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    for width in [1320., 720.] {
+        cx.simulate_resize(size(px(width), px(500.)));
+        cx.run_until_parked();
+        let close = cx.debug_bounds("window-close").unwrap();
+        let card = cx.debug_bounds("card").unwrap();
+        let minimize = cx.debug_bounds("window-minimize").unwrap();
+        let maximize = cx.debug_bounds("window-maximize").unwrap();
+        assert!(minimize.right() <= maximize.left());
+        assert!(maximize.right() <= close.left());
+        assert_eq!(close.right(), card.right() + CARD_INSET);
+        assert!(close.bottom() <= card.top());
+        assert_eq!(card.bottom() + CARD_INSET + close.top(), px(500.));
+    }
+    cx.simulate_window_decorations_change(handle, gpui::Decorations::Server);
+    cx.simulate_resize(size(px(1320.), px(600.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("window-close").is_none());
+    assert_eq!(cx.debug_bounds("card").unwrap().top(), CARD_INSET);
+}
+
 #[gpui::test]
 fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
     let (_, cx) = setup(cx);
@@ -455,6 +486,29 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn github_account_is_available_without_a_repository(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let (shell, cx) = setup(cx);
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_folders(vec![project.path().to_owned()], window, cx);
+        });
+    });
+    cx.run_until_parked();
+    finish_slide(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "github-shortcut");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("github-account-panel").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("composer").is_some());
+    cx.simulate_keystrokes("secondary-,");
+    click(cx, "github-settings");
+    assert!(cx.debug_bounds("github-account-panel").is_some());
+}
+
+#[gpui::test]
 fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1240.), px(820.)));
@@ -634,7 +688,7 @@ fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext) {
+fn drafts_rename_and_settle_follow_the_selected_thread(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.update(|_, app| app.set_reduce_motion(true));
@@ -646,7 +700,7 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
             (
                 space.threads.len(),
                 chat.summary().title.into_owned(),
-                chat.summary().archived,
+                chat.summary().settled,
             )
         })
     };
@@ -666,14 +720,12 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     cx.simulate_input("discarded");
     cx.simulate_keystrokes("escape");
     assert_eq!(selected(cx).1, "First change");
-    pick(cx, "archive");
-    assert!(cx.debug_bounds("composer").is_none());
-    click(cx, "new-thread");
+    pick(cx, "settle");
     assert_eq!(selected(cx), (2, "New thread".into(), false));
-    click(cx, "archived");
+    click(cx, "settled");
     click(cx, "thread-1");
     assert!(selected(cx).2);
-    pick(cx, "archive");
+    pick(cx, "settle");
     assert!(!selected(cx).2);
     click(cx, "graph-toggle");
     click(cx, "back");
@@ -701,7 +753,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.open_folders(vec![path.clone()], w, cx);
         });
     });
@@ -731,17 +783,36 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
             s.engine.finish_saving();
         });
     });
-    let opened = |s: &Shell, cx: &gpui::App| {
-        let space = &s.spaces[s.active];
-        !space.threads[space.selected].read(cx).turns().is_empty()
-    };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    view.run_until_parked();
-    while !shell.read_with(view, opened) {
-        assert!(Instant::now() < deadline, "the thread never opened");
-        std::thread::sleep(Duration::from_millis(5));
+    let mut until = |what: &str, done: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
         view.run_until_parked();
-    }
+        while !done(view) {
+            assert!(Instant::now() < deadline, "the thread was never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            view.run_until_parked();
+        }
+    };
+    until("listed", &mut |view| {
+        view.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let mut threads = s.spaces[s.active].threads.iter();
+                let sent = threads.find(|chat| chat.read(cx).summary().title == "test prompt");
+                let Some(sent) = sent.cloned() else {
+                    return false;
+                };
+                // Over a link the window can read the disk before the engine's last
+                // save. Then the thread comes a moment later, beside a new one.
+                s.open_thread(&sent, w, cx);
+                true
+            })
+        })
+    });
+    until("opened", &mut |view| {
+        shell.read_with(view, |s, cx| {
+            let space = &s.spaces[s.active];
+            !space.threads[space.selected].read(cx).turns().is_empty()
+        })
+    });
     shell.read_with(view, |s, cx| {
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 1);
@@ -771,7 +842,7 @@ fn check_partial_reply(cx: &mut TestAppContext, close_window: bool) {
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.open_folders(vec![path.clone()], w, cx);
             s.spaces[s.active].threads[0].update(cx, |chat, cx| chat.receive_partial_reply(w, cx));
         });
@@ -806,7 +877,7 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.open_folders(paths.into(), w, cx);
             s.new_thread(w, cx);
             // Finish the queued reads before GPUI handles their results.
@@ -1092,7 +1163,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.preferences = Some(settings.clone());
-            s.use_storage(home.clone(), cx);
+            s.use_storage(home.clone(), w, cx);
             s.placeholder = true;
             s.welcome_step(super::welcome::Step::Accounts, w, cx);
         })
@@ -1235,7 +1306,7 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     let (shell, cx) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let root = shell.read_with(cx, |s, _| s.spaces[0].project.root.clone());
-    for title in ["One conversation", "Another conversation"] {
+    for title in ["One conversation", "Another conversation", "A third"] {
         let mut saved = Record::new(root.clone());
         saved.title = title.into();
         History::new(storage.path().into()).save(&saved).unwrap();
@@ -1243,29 +1314,32 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     cx.simulate_resize(size(px(1200.), px(800.)));
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.load_threads(0, w, cx);
             s.engine.finish_saving();
         })
     });
     cx.run_until_parked();
+    click(cx, "thread-2");
     let row = cx.debug_bounds("thread-0").unwrap().center();
     cx.simulate_mouse_down(row, Left, Modifiers::default());
-    let [pressed, other] =
-        shell.read_with(cx, |s, _| [0, 1].map(|i| s.spaces[0].threads[i].clone()));
-    cx.update(|w, cx| pressed.update(cx, |chat, cx| chat.toggle_archive(w, cx)));
+    let [pressed, other, open] =
+        shell.read_with(cx, |s, _| [0, 1, 2].map(|i| s.spaces[0].threads[i].clone()));
+    pressed.update(cx, |chat, cx| chat.toggle_settled(cx));
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("thread-1").unwrap().center(), row);
     cx.simulate_mouse_up(row, Left, Modifiers::default());
+    // The project's `last_thread` can't tell: the one on screen is noted there
+    // whenever something about it changes.
     let selected = |cx: &VisualTestContext| {
-        shell.read_with(cx, |s, _| s.spaces[0].project.last_thread.clone())
+        shell.read_with(cx, |s, _| {
+            let space = &s.spaces[0];
+            space.threads[space.selected].clone()
+        })
     };
-    assert_eq!(selected(cx), None);
+    assert_eq!(selected(cx), open);
     click(cx, "thread-1");
-    assert_eq!(
-        selected(cx),
-        Some(other.read_with(cx, |chat, _| chat.id().to_owned()))
-    );
+    assert_eq!(selected(cx), other);
 }
 
 #[gpui::test]

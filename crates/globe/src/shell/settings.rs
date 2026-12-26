@@ -19,17 +19,19 @@ pub(super) enum Panel {
     Spaces,
     Import,
     Subscriptions,
+    GitHub,
     Phone,
     Shortcuts,
     Notifications,
 }
 
 impl Panel {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Spaces,
         Self::Import,
         Self::Subscriptions,
+        Self::GitHub,
         Self::Phone,
         Self::Notifications,
         Self::Shortcuts,
@@ -49,6 +51,7 @@ impl Panel {
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "Accounts",
+            Self::GitHub => "GitHub",
             Self::Phone => "Phone access",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Notifications => "Notifications",
@@ -62,6 +65,7 @@ impl Panel {
             Self::Spaces => ("spaces", glyph::SPACES),
             Self::Import => ("import-projects", glyph::IMPORT),
             Self::Subscriptions => ("subscriptions", glyph::ACCOUNTS),
+            Self::GitHub => ("github-settings", glyph::BRANCH),
             Self::Phone => ("phone", glyph::PHONE),
             Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
             Self::Notifications => ("notifications", glyph::BELL),
@@ -84,7 +88,6 @@ impl Shell {
             // An import covers the page, and its result is closed with a key.
             && self.importing.is_none()
             && space.page == Page::Chat
-            && !space.threads[space.selected].read(cx).summary().archived
         {
             space.threads[space.selected].update(cx, |chat, cx| {
                 chat.draft_focus(window, cx).focus(window, cx);
@@ -156,6 +159,9 @@ impl Shell {
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         self.connect.update(cx, |connect, cx| connect.close(cx));
+        if self.panel == Some(Panel::GitHub) {
+            self.github_account.update(cx, |view, _| view.cancel());
+        }
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -174,6 +180,9 @@ impl Shell {
         if self.panel == Some(panel) && self.profile.is_none() {
             return;
         }
+        if self.panel == Some(Panel::GitHub) {
+            self.github_account.update(cx, |view, _| view.cancel());
+        }
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -187,6 +196,8 @@ impl Shell {
         self.focus_page(window, cx);
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
+        } else if panel == Panel::GitHub {
+            self.github_account.update(cx, |view, cx| view.check(cx));
         } else if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
         } else if panel == Panel::Import {
@@ -230,8 +241,8 @@ impl Shell {
             .flex()
             .flex_col()
             .px(px(14.))
-            .pt(super::SIDEBAR_TOP)
-            .pb(px(18.))
+            .pt(super::SIDEBAR_TOP + px(8.))
+            .pb(px(16.))
             .gap(px(4.))
             .child(
                 div()
@@ -252,14 +263,14 @@ impl Shell {
                     } else {
                         ui::NONE
                     })
-                    .h(px(39.))
-                    .rounded(px(10.))
+                    .h(px(34.))
+                    .rounded(px(8.))
                     .px(px(11.))
                     .justify_start()
                     .gap(px(10.))
                     .text_size(px(14.))
                     .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
-                    .child(icon.draw(px(18.), rgba(0xffffffe6)))
+                    .child(icon.draw(px(16.), rgba(0xffffffe6)))
                     .child(item.visible_title(connect))
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
@@ -304,7 +315,8 @@ impl Shell {
         } else {
             panel.visible_title(self.connect.read(cx).is_set_up())
         };
-        let mut heading = div()
+        let mut actions = div().flex().items_center().gap(px(8.));
+        let heading = div()
             .w_full()
             .flex()
             .items_center()
@@ -313,13 +325,15 @@ impl Shell {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(if compact { 22. } else { 27. }))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(16.))
                     .child(title),
             );
         let body = match panel {
             Panel::Appearance => {
                 if !self.spaces[self.active].is_elsewhere() {
-                    heading = heading.child(
+                    actions = actions.child(
                         button("reset-theme", "Reset theme")
                             .acts_on(self.spaces[self.active].id())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -333,7 +347,7 @@ impl Shell {
                 if let Some(editor) = &self.profile {
                     editor.view(&self.spaces[self.active].project, cx)
                 } else {
-                    heading = heading.child(
+                    actions = actions.child(
                         button("add-space", "Add project…")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
@@ -343,7 +357,7 @@ impl Shell {
             }
             Panel::Import => {
                 if let Some(picker) = &self.picker {
-                    heading = heading.child(
+                    actions = actions.child(
                         button("refresh-projects", "Refresh")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_projects(cx))),
@@ -356,7 +370,7 @@ impl Shell {
                 }
             }
             Panel::Subscriptions => {
-                heading = heading.child(button("refresh", "Refresh").acts_on(Fixed).on_click(
+                actions = actions.child(button("refresh", "Refresh").acts_on(Fixed).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.subscriptions.update(cx, |view, cx| view.refresh(cx));
                     }),
@@ -366,29 +380,46 @@ impl Shell {
             Panel::Phone if self.connect.read(cx).is_set_up() => {
                 div().w_full().child(self.connect.clone())
             }
+            Panel::GitHub => div().w_full().child(self.github_account.clone()),
             Panel::Phone => div().w_full().child(self.phone.clone()),
             Panel::Shortcuts => shortcuts_view(cx),
             Panel::Notifications => self.notify_panel(cx),
         };
+        let heading = heading
+            .flex_shrink_0()
+            .min_h(px(52.))
+            .px(px(if compact { 14. } else { 24. }))
+            .border_b_1()
+            .border_color(ui::BORDER)
+            .child(actions.when(self.profile.is_none(), |actions| {
+                actions.child(
+                    button("done", "Close settings")
+                        .icon(glyph::CLOSE)
+                        .quiet()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
+                )
+            }));
         let content = div()
             .w_full()
             .when(panel == Panel::Import, |s| s.h_full())
-            .max_w(px(if self.profile.is_some() { 480. } else { 668. }))
+            .max_w(px(if self.profile.is_some() { 480. } else { 752. }))
             .flex()
             .flex_col()
             .gap(px(if compact { 18. } else { 27. }))
-            .child(heading)
             .children(self.error_notes(cx))
             .child(body);
         let section = div()
             .id(title)
             .debug_selector(|| "settings-panel".into())
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .when(panel != Panel::Import, |s| {
                 s.overflow_y_scroll().track_scroll(&self.page_scroll)
             })
-            .px(px(if compact { 24. } else { 40. }))
-            .py(px(if compact { 26. } else { 52. }))
+            .px(px(if compact { 16. } else { 32. }))
+            .py(px(if compact { 20. } else { 32. }))
             .child(
                 div()
                     .w_full()
@@ -419,9 +450,12 @@ impl Shell {
                                 div()
                                     .size_full()
                                     .bg(ui::CARD)
+                                    .flex()
+                                    .flex_col()
                                     .rounded(px(12.))
                                     .shadow_lg()
                                     .overflow_hidden()
+                                    .child(heading)
                                     .child(section),
                             ),
                     ),

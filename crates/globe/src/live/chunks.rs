@@ -64,6 +64,20 @@ impl Body {
         }
     }
 
+    /// Copy the original message without the code fences repeated for display.
+    pub fn source_text(&self) -> String {
+        match self {
+            Self::Shared(rows) => reply(&rows.item).to_owned(),
+            Self::Copied(chunks) => {
+                let mut text = String::new();
+                for (index, part) in chunks.parts.iter().enumerate() {
+                    text.push_str(&part[part.len() - self.bytes(index)..]);
+                }
+                text
+            }
+        }
+    }
+
     pub fn extend(&mut self, source: &str, markdown: bool) {
         if let Self::Copied(chunks) = self {
             chunks.extend(source, markdown);
@@ -545,6 +559,19 @@ mod tests {
             "block": 1, "state": "Completed", "content": { "Text": text }
         });
         Body::Shared(Rows::new(Arc::new(serde_json::from_value(item).unwrap())))
+    }
+
+    #[test]
+    fn copying_a_streaming_or_settled_message_keeps_the_original_fences() {
+        let text = format!(
+            "Example:\n\n```rust\n{}```\n",
+            "let fruit = '🍊';\n".repeat(220)
+        );
+        let mut streaming = Body::default();
+        streaming.extend(&text, true);
+        assert!(streaming.len() > 2);
+        assert_eq!(streaming.source_text(), text);
+        assert_eq!(settled(&text).source_text(), text);
     }
 
     fn rows(text: &str) -> Vec<String> {

@@ -497,6 +497,32 @@ fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
     }
 }
 
+/// Archiving is gone. What was archived is settled, and stays as the user
+/// leaves it from then on.
+#[test]
+fn a_thread_that_an_earlier_version_archived_is_settled() {
+    let mut record = Record::new("/a".into());
+    record.title = "Put away".into();
+    record.archived = true;
+    // Nothing showed that, so nobody can have cleared it.
+    record.unread = true;
+    let old = Disk::new();
+    old.write_v1(&record, &[]);
+    let new = Disk::new();
+    new.open().save(&record).unwrap();
+    for disk in [old, new] {
+        let mut loaded = disk.only(&record);
+        assert!(loaded.settled && !loaded.archived && !loaded.unread);
+        loaded.touch();
+        disk.open().save(&loaded).unwrap();
+        assert!(!disk.only(&record).settled);
+        // Version 0.3.0 can't read a thread without the key.
+        let meta = fs::read(disk.file(&record, META)).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&meta).unwrap();
+        assert_eq!(meta["archived"], false);
+    }
+}
+
 #[test]
 fn threads_are_isolated_by_project_and_the_last_used_comes_first() {
     let disk = Disk::new();
@@ -513,7 +539,7 @@ fn threads_are_isolated_by_project_and_the_last_used_comes_first() {
     history.save(&Record::new(other.to_owned())).unwrap();
 
     first.title = "Review résumé".into();
-    first.archived = true;
+    first.settled = true;
     first.updated_ms = 3;
     history.save(&first).unwrap();
 
@@ -521,7 +547,7 @@ fn threads_are_isolated_by_project_and_the_last_used_comes_first() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].id, first.id);
     assert_eq!(records[0].title, first.title);
-    assert!(records[0].archived);
+    assert!(records[0].settled);
     assert_eq!(records[1].id, second.id);
     assert_eq!(disk.load(other).len(), 1);
 }

@@ -204,7 +204,7 @@ impl Phone {
             store: store.clone(),
             listening: listening.clone(),
             status: Status::default(),
-            reported: Status::default(),
+            reported: None,
             again: None,
             doubted: false,
             report: Box::new(report),
@@ -277,7 +277,9 @@ struct Worker {
     store: Arc<Store>,
     listening: Listening,
     status: Status,
-    reported: Status,
+    /// Nothing until the first report, so that one goes out even when it says
+    /// that everything is off.
+    reported: Option<Status>,
     /// When to look for Tailscale again.
     again: Option<Instant>,
     /// The last check of a link that worked failed, so the next one decides.
@@ -362,9 +364,9 @@ impl Worker {
             };
         }
         self.status.devices = devices;
-        if self.status != self.reported {
-            self.reported = self.status.clone();
-            (self.report)(&self.reported);
+        if self.reported.as_ref() != Some(&self.status) {
+            (self.report)(&self.status);
+            self.reported = Some(self.status.clone());
         }
     }
 
@@ -416,7 +418,7 @@ impl Worker {
                     self.status.notice = listener.remove_device(&device).err();
                 }
             }
-            Ask::Report => self.reported = Status::default(),
+            Ask::Report => self.reported = None,
         }
     }
 

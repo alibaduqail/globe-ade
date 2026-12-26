@@ -157,6 +157,42 @@ fn a_notification_names_the_thread_and_a_click_opens_it(cx: &mut TestAppContext)
     assert_eq!(open(&shell, w), "Prices");
 }
 
+/// The host showed it while no window was open. On a Mac the click starts Globe,
+/// which hears of it before there is a window, and before the threads are listed.
+#[gpui::test]
+fn a_click_that_starts_globe_opens_the_thread_once_it_is_listed(cx: &mut TestAppContext) {
+    for early in [true, false] {
+        let mut cx = cx.clone();
+        cx.update(|cx| crate::shell::expect_click(None, true, cx));
+        let click = |cx: &TestAppContext| {
+            cx.simulate_system_notification_response(SystemNotificationResponse {
+                tag: "told".into(),
+                action_id: None,
+            })
+        };
+        if early {
+            click(&cx);
+            cx.run_until_parked();
+        }
+        let (shell, w) = window(&mut cx, &["Footer"]);
+        if !early {
+            click(w);
+            w.run_until_parked();
+        }
+        assert_eq!(open(&shell, w), "Footer");
+        list(&shell, w, 0, &["Prices"], |record| {
+            record.id = "told".into()
+        });
+        assert_eq!(open(&shell, w), "Prices");
+        // Once: what is listed later doesn't take the user back.
+        let footer = thread(&shell, w, "Footer");
+        w.update(|window, cx| shell.update(cx, |s, cx| s.open_thread(&footer, window, cx)));
+        list(&shell, w, 0, &["Hours"], |_| {});
+        assert_eq!(open(&shell, w), "Footer");
+        w.update(|window, _| window.remove_window());
+    }
+}
+
 #[gpui::test]
 fn a_reply_that_ends_in_the_background_stays_unread_until_the_user_is_back(
     cx: &mut TestAppContext,

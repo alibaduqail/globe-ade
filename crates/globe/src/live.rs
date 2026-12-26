@@ -21,7 +21,7 @@ use crate::{
     motion::reduce_motion,
     pictures,
     press::Fixed,
-    readable::{Found, Piece, found_ground, marked, with_words},
+    readable::{Found, Piece, found_ground, highlights, with_words},
     text_size,
     ui::{self, button},
     work::{self, Part},
@@ -35,11 +35,12 @@ use globe_core::{
     readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
         BlockId, BlockState, Item, ItemContent, Picture, Session, Status, ToolCall, ToolCallId,
-        ToolInput, TurnState,
+        ToolInput, Turn, TurnState,
     },
 };
 use gpui::{prelude::*, *};
-use gpui_base::TextSelection;
+use gpui_base::{SelectableText, TextSelection};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 pub(crate) use links::OpenFile;
 use links::{Asked, Target};
@@ -74,6 +75,8 @@ impl EventEmitter<AtTop> for Live {}
 const NEAR_TOP: usize = 5;
 
 pub(crate) struct Live {
+    // Plain selectable text needs a focus target for the root's Copy action.
+    focus: FocusHandle,
     list: ListState,
     /// Where the thread is, unless it is on this computer.
     computer: Option<Entity<Computer>>,
@@ -99,6 +102,8 @@ pub(crate) struct Live {
     asking: Vec<ToolCallId>,
     finished_turns: usize,
     finished_sections: usize,
+    /// How the last of those turns ended.
+    ended: Option<Ended>,
     /// The text of the last row, when the last frame showed one.
     tail: Option<WeakEntity<TextViewState>>,
     reveal: Reveal,
@@ -136,6 +141,28 @@ pub(crate) struct Update<'a> {
     pub pictures: Option<PathBuf>,
     /// When the oldest news came, or `None` if all of it is from before the chat was shown.
     pub arrived: Option<Instant>,
+}
+
+/// What a turn looked like when it was drawn for good.
+struct Ended {
+    state: TurnState,
+    reason: Option<String>,
+    items: usize,
+}
+
+impl Ended {
+    fn of(turn: &Turn) -> Self {
+        Self {
+            state: turn.state.clone(),
+            reason: turn.reason.clone(),
+            items: turn.items.len(),
+        }
+    }
+
+    fn is(&self, turn: &Turn) -> bool {
+        let items = self.items == turn.items.len();
+        items && self.state == turn.state && self.reason == turn.reason
+    }
 }
 
 /// The rows that the mouse has passed while selecting text.
@@ -531,6 +558,7 @@ impl Live {
         let list = ListState::new(0, ListAlignment::Top, px(90.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
+            focus: cx.focus_handle(),
             list,
             computer: None,
             earlier: false,
@@ -547,6 +575,7 @@ impl Live {
             asking: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
+            ended: None,
             tail: None,
             reveal: Reveal::new(graph, cx.background_executor().now()),
             room: Rc::default(),
@@ -658,6 +687,7 @@ impl Live {
             self.folder = folder.into();
         }
         self.asking = session.asking().cloned().collect();
+        self.start_over_if_wrong(session);
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
@@ -762,6 +792,7 @@ impl Live {
                 if i == self.finished_turns && in_background.is_none_or(|turn| i < turn) {
                     self.finished_turns += 1;
                     self.finished_sections = next;
+                    self.ended = Some(Ended::of(turn));
                 }
             }
         }
@@ -798,6 +829,25 @@ impl Live {
         }
         self.look_again(session, cx);
         cx.notify();
+    }
+
+    /// A window shows what is on disk before its engine answers. There, a reply
+    /// that still runs counts as cut off. The engine knows better.
+    fn start_over_if_wrong(&mut self, session: &Session) {
+        let Some(ended) = &self.ended else {
+            return;
+        };
+        let now = session.turns().get(self.finished_turns - 1);
+        if now.is_some_and(|turn| ended.is(turn)) {
+            return;
+        }
+        self.sections.clear();
+        (self.finished_turns, self.finished_sections) = (0, 0);
+        self.ended = None;
+        self.selection = None;
+        self.tail = None;
+        self.jump = None;
+        self.list.reset(0);
     }
 
     /// Adds streamed text to the reply at the end without drawing a frame. Its
@@ -1027,8 +1077,16 @@ impl Live {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
+        let plain = matches!(section.key, Key::Prompt(_) | Key::Notice(_))
+            || (section.details.is_some() && part > 0);
         let found = self.marks(section, part);
         let row = div()
+            .when(plain, |row| {
+                let focus = self.focus.clone();
+                row.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    focus.focus(window, cx)
+                })
+            })
             .flex()
             .flex_col()
             .w_full()
@@ -1044,6 +1102,7 @@ impl Live {
                 .child(pictures::shown(&section.pictures, &self.pictures)),
             Key::Prompt(_) => row.items_end().child(
                 div()
+                    .debug_selector(|| "live-prompt".into())
                     .max_w(relative(0.9))
                     .px(px(18.))
                     .py(px(12.))
@@ -1051,7 +1110,10 @@ impl Live {
                     .rounded_br(px(5.))
                     .bg(ui::BUBBLE)
                     .text_color(ui::STRONG)
-                    .child(marked(section.body.part(part), &found)),
+                    .child(
+                        SelectableText::new(("prompt", index), section.body.part(part))
+                            .highlights(highlights(&found)),
+                    ),
             ),
             Key::Author(_) => {
                 let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
@@ -1070,10 +1132,10 @@ impl Live {
                     .child(logo::mark(provider, ui::pt(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
-            Key::Notice(_) => row
-                .text_size(ui::pt(13.))
-                .text_color(rgb(0xffbf9f))
-                .child(marked(section.body.part(part), &found)),
+            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(rgb(0xffbf9f)).child(
+                SelectableText::new(("notice", index), section.body.part(part))
+                    .highlights(highlights(&found)),
+            ),
             Key::Wait => {
                 let room = self.room.clone();
                 let height = self.reveal.room(cx.background_executor().now());
@@ -1116,7 +1178,10 @@ impl Live {
                             .text_size(ui::pt(13.))
                             .line_height(ui::pt(20.))
                             .when(error, |el| el.text_color(ui::DANGER))
-                            .child(marked(text, &found))
+                            .child(
+                                SelectableText::new(("tool-output", index), text)
+                                    .highlights(highlights(&found)),
+                            )
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
                         ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
@@ -1266,6 +1331,33 @@ impl Live {
                 .debug_selector(|| "waiting".into())
                 .role(Role::Status)
                 .aria_label(self.retry.clone().unwrap_or_else(|| "Working".into()))
+                .into_any_element();
+        }
+        if matches!(section.key, Key::Prompt(_) | Key::Notice(_) | Key::Item(_))
+            && section.details.is_none()
+        {
+            let live = cx.entity().downgrade();
+            let key = section.key;
+            return row
+                .id(("message", index))
+                .context_menu(move |menu, window, cx| {
+                    // Snapshot only when the menu opens. A streaming reply can change
+                    // and a virtual row can be reused before the user chooses Copy.
+                    let selected = TextSelection::selected_text(window, cx);
+                    let mut menu = menu;
+                    if !selected.is_empty() {
+                        menu = menu.item(copy_item("Copy selection", selected));
+                    }
+                    if let Some(view) = live.upgrade() {
+                        let view = view.read(cx);
+                        if let Some(section) =
+                            view.sections.get(section_ix).filter(|s| s.key == key)
+                        {
+                            menu = menu.item(copy_item("Copy message", section.body.source_text()));
+                        }
+                    }
+                    menu
+                })
                 .into_any_element();
         }
         row.into_any_element()
@@ -1493,6 +1585,12 @@ impl Live {
     }
 }
 
+fn copy_item(label: &'static str, text: String) -> PopupMenuItem {
+    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    })
+}
+
 impl Render for Live {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tail = None;
@@ -1523,6 +1621,7 @@ impl Render for Live {
         };
         div()
             .debug_selector(|| "live-transcript".into())
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .min_h_0()

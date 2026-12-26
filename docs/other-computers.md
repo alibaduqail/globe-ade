@@ -63,7 +63,7 @@ A new thread exists only here until its first prompt goes out. The reply names t
 | `KeepDraft`, `SaveIfDirty`, `Save` | Kept in the file of unsent text |
 | `Hold`, `ClearError`, `Report`, `FailFolder` | On the copy only |
 | `LookForRepository`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
-| `TogglePin`, `ToggleArchive`, `ToggleSettled` | `set_pinned`, `set_archived` or `set_settled`, with the opposite of what the copy shows |
+| `TogglePin`, `ToggleSettled` | `set_pinned` or `set_settled`, with the opposite of what the copy shows |
 | `Rename` | `rename` |
 | `ResumeQueue`, `RemoveQueued` | `resume_queue` or `remove_queued`, with the name of the first prompt |
 | `TakeQueued` | `remove_queued`. The text comes back through `News::returned`, not in the answer |

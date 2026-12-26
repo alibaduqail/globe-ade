@@ -295,7 +295,7 @@ fn memory(pid: Pid) -> Option<u64> {
             .stderr(Stdio::null());
         let limit = crate::process::Limit::Complete(100);
         let leftovers = crate::process::Leftovers::Stop;
-        let said = crate::process::capture(&mut ps, LOOK * 20, limit, leftovers, || false).ok()?;
+        let said = crate::process::capture(&mut ps, LOOK * 20, limit, leftovers, |_| false).ok()?;
         String::from_utf8(said.stdout).ok()?
     };
     Some(kib.trim().parse::<u64>().ok()? * 1024)

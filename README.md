@@ -34,6 +34,8 @@ Then open **Globe ADE** from your apps. The script copies the program to `~/.loc
 
 Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 
+On GNOME, Globe opens its window through X11, because GNOME draws a title bar only there.
+
 <details>
 <summary>Build it yourself</summary>
 
@@ -145,7 +147,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project.
 
-While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
+While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
 
 A thread stays under **Running** while the agent has a command or a helper at work, also after its reply. The line above the composer names it and can stop it.
 
@@ -169,6 +171,7 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 
 - Steps such as commands and edits fold into one line. Click it to see them, and click a step for its input and output.
 - Click a path in a reply to open the file at that line.
+- Drag across a prompt or a reply to select text, and press **⌘C** to copy it. Right-click a message and choose **Copy message** for all of it, with its Markdown.
 - The strip at the right edge is a map of the conversation and its scroll bar. Click to jump, or drag to skim.
 - **⌘F** finds words in the thread. Page Up and Page Down scroll while you type.
 - **⌘+**, **⌘−** and **⌘0** change the size of the text in threads, Changes, Files and terminals.
@@ -197,11 +200,11 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
 
-### Settle, archive and undo
+### Settle and undo
 
-**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. **Archive** puts it away until you restore it.
+**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. You can settle a draft too, and it keeps its text.
 
-For ten seconds **Undo** takes back settling, archiving or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
+For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
 
 ## Bring the work into your project
 
@@ -221,10 +224,12 @@ A thread follows its folder. If the agent switches or renames the branch, Globe 
 
 ### Open a pull request
 
-You need the [GitHub CLI](https://cli.github.com), signed in, and a project on GitHub.com.
+Open **Settings → GitHub** to check your GitHub.com account, even before opening a repository. Globe uses the same account as GitHub CLI (`gh`). If prompted, install GitHub CLI and click **Refresh**. Choose **Sign in with GitHub**, then **Copy code and open GitHub**. Paste the one-time code into GitHub and approve the request in your browser. The CLI manages the credentials for all projects.
+
+You need a project on GitHub.com.
 
 1. Commit and push in **Changes**.
-2. Choose **GitHub** in the menu under the thread's name.
+2. Click **GitHub** in the thread toolbar or choose it in the menu under the thread's name.
 3. Check the base branch and the text, then create a draft or a ready pull request.
 
 The page then shows the checks and recent feedback. **Add to chat** copies feedback into your draft. Globe shows you a comment once more before it posts it.
@@ -234,7 +239,8 @@ The page then shows the checks and recent feedback. **Add to chat** copies feedb
 Agents run in a process of their own, `globe host`, which the window starts. A closed or crashed window stops no agent.
 
 - **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
-- **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask.
+- **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
+- **While no window is open, a notification tells you** when a thread needs you, fails or finishes, unless you turned them off. A paired phone shows it too, and so does the next window.
 - With no window and phone access off, the host ends 10 minutes after the last work ended.
 - The terminal and the commands of **Run** belong to the window and end with it.
 - The computer has to be awake. Agents don't run while it sleeps.
@@ -303,7 +309,7 @@ Press **⌘/** to see this list in Globe.
 | Next or previous thread | ⌥⌘↓ or ⌥⌘↑ | Ctrl+Page Down or Ctrl+Page Up |
 | Next thread that needs you | ⇧⌘A | Ctrl+Shift+A |
 | Settle or reopen the thread | ⇧⌘S | Ctrl+Shift+S |
-| Undo settling or archiving | ⌘Z | Ctrl+Z |
+| Undo settling | ⌘Z | Ctrl+Z |
 | Allow or deny what the agent asks for | ⌘↩ or ⌘D | Ctrl+Enter or Ctrl+D |
 | Stop the reply | ⌘. | Ctrl+. |
 | Previous or next prompt | ⌥↑ or ⌥↓ | Alt+↑ or Alt+↓ |

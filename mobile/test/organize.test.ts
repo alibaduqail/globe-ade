@@ -192,10 +192,10 @@ const thread = (extra: Partial<Thread> = {}): Thread => ({
 test('the menu has what the computer would do, and waits for the agent', () => {
   const menu = (extra: Partial<Thread>, state: Thread['state'] = 'done') =>
     threadActs(thread(extra), state).map(({ label, busy }) => (busy ? `(${label})` : label));
-  assert.deepEqual(menu({}), ['Pin', 'Rename…', 'Settle', 'Archive']);
-  assert.deepEqual(menu({ pinned: true }, 'running'), ['Unpin', 'Rename…', '(Settle)', '(Archive)']);
-  assert.deepEqual(menu({ settled: true }), ['Reopen', 'Rename…', 'Archive']);
-  assert.deepEqual(menu({ archived: true, settled: true }), ['Restore']);
+  assert.deepEqual(menu({}), ['Pin', 'Rename…', 'Settle']);
+  assert.deepEqual(menu({ pinned: true }, 'running'), ['Unpin', 'Rename…', '(Settle)']);
+  assert.deepEqual(menu({ settled: true }), ['Reopen', 'Rename…']);
+  assert.deepEqual(menu({ archived: true, settled: true }), []);
 });
 
 test('a waiting prompt can be acted on only while the thread is up to date', () => {
@@ -214,7 +214,7 @@ test('says why a change did not count', () => {
   assert.match(organizeNotice(refused('not_found'), 'resume_queue')!, /queue has changed/);
   assert.match(organizeNotice(refused('not_found'), 'take_back')!, /no longer waiting/);
   assert.match(organizeNotice(refused('settings_changed'), 'resume_queue')!, /send it again/);
-  assert.match(organizeNotice(refused('busy'), 'set_archived')!, /No\.$/);
+  assert.match(organizeNotice(refused('busy'), 'set_settled')!, /No\.$/);
   assert.match(organizeNotice({ kind: 'lost' }, 'take_back')!, /comes back here/);
   assert.match(organizeNotice({ kind: 'not_sent' }, 'rename')!, /offline/);
 });

@@ -186,10 +186,7 @@ impl Chat {
     pub(super) fn permissions_button(
         &self,
         cx: &mut Context<Self>,
-    ) -> Option<impl Fn(bool, &mut Window) -> Stateful<Div> + use<>> {
-        if self.thread.read(Thread::archived) {
-            return None;
-        }
+    ) -> impl Fn(bool, &mut Window) -> Stateful<Div> + use<> {
         let permissions = self.thread.read(|thread| thread.record().permissions);
         let name = name(permissions);
         let running = self.thread.read(Thread::still_running_on);
@@ -213,7 +210,7 @@ impl Chat {
         };
         let enabled = self.thread.read(Thread::can_change_permissions);
         let chat = cx.entity();
-        Some(move |labelled: bool, window: &mut Window| {
+        move |labelled: bool, window: &mut Window| {
             let (tip, chat) = (tip.clone(), chat.clone());
             let next = running.map(|_| {
                 div()
@@ -269,7 +266,7 @@ impl Chat {
                             chat.update(cx, |chat, cx| chat.open_permissions(w, cx));
                         })
                 })
-        })
+        }
     }
 }
 

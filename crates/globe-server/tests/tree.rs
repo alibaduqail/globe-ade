@@ -17,7 +17,7 @@ fn the_server_links_nothing_that_needs_a_screen() {
         .stderr(Stdio::piped());
     let limit = Limit::Complete(1 << 20);
     let minute = Duration::from_secs(60);
-    let output = process::capture(&mut cargo, minute, limit, Leftovers::Stop, || false)
+    let output = process::capture(&mut cargo, minute, limit, Leftovers::Stop, |_| false)
         .expect("run cargo tree");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{error}");

@@ -42,12 +42,9 @@ impl Thread {
         message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
-        if self.can_queue() && !self.archived() && !self.held() {
+        if self.can_queue() && !self.held() {
             let id = id.map(|(id, _)| (id, Delivered::Queued));
             return self.enqueue_as(catalog, message, id);
-        }
-        if self.archived() {
-            return Err(Refusal::Archived);
         }
         if self.busy() {
             return Err(Refusal::Busy);
@@ -71,6 +68,8 @@ impl Thread {
         if self.record.unsent() || self.choice().id.is_none() {
             self.record.model = Some(model);
         }
+        // Should it fail on its way, the thread is where the user looks for it.
+        self.record.settled = false;
         self.effects.push(Effect::Taken { queued: false });
         let mut submission = Submission::new(self, catalog, message);
         submission.id = id;

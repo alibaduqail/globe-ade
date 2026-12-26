@@ -149,7 +149,7 @@ fn dropping_threads_groups_moves_and_detaches_without_closing_drafts(cx: &mut Te
 }
 
 #[gpui::test]
-fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
+fn restoring_a_group_resolves_persisted_ids_and_settling_detaches_one_member(
     cx: &mut TestAppContext,
 ) {
     use crate::spaces::Settings;
@@ -162,7 +162,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     w.simulate_resize(size(px(1320.), px(840.)));
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), window, cx);
             s.preferences = Some(file.clone());
             s.open_folders(vec![path], window, cx);
         })
@@ -200,10 +200,10 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
             .collect::<Vec<_>>();
         assert_eq!(titles, ["Original", "unsent"]);
     });
-    pick(w, "archive");
+    pick(w, "settle");
     assert!(w.debug_bounds("thread-group").is_none());
     assert!(w.debug_bounds("composer").is_some());
-    assert!(w.debug_bounds("archived").is_some());
+    assert!(w.debug_bounds("settled").is_some());
     assert!(Settings::load(&file).unwrap().projects[1].groups.is_empty());
 }
 
@@ -281,7 +281,7 @@ fn swiping_overflowing_panes_scrolls_them_and_keeps_the_space(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn archiving_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
+fn settling_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
     w.update(|w, _| w.activate_window());
     w.simulate_resize(size(px(1320.), px(840.)));
@@ -294,7 +294,7 @@ fn archiving_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
     w.simulate_click(left.center(), Modifiers::default());
     w.run_until_parked();
     assert_eq!(shell.read_with(w, |s, _| s.spaces[0].selected), 0);
-    pick(w, "archive");
+    pick(w, "settle");
     w.run_until_parked();
     assert!(w.debug_bounds("split-right").is_none());
     w.simulate_keystrokes(COMMANDS);
@@ -320,7 +320,7 @@ fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppCo
     w.simulate_input("New ");
     w.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.load_threads(0, w, cx);
             s.engine.finish_saving();
         })

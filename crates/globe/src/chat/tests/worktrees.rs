@@ -30,7 +30,7 @@ fn git(path: &Path, args: &[&str]) -> String {
     let timeout = Duration::from_secs(30);
     let limit = Limit::Complete(1 << 20);
     let out =
-        capture(&mut command, timeout, limit, Leftovers::Stop, || false).expect("run fixture Git");
+        capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).expect("run fixture Git");
     assert!(
         out.status.success(),
         "{args:?}: {}",
@@ -333,10 +333,10 @@ fn cancelling_a_prompt_during_its_checkout_never_starts_the_agent(cx: &mut TestA
         assert_eq!(chat.thread.error(), None);
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
     });
-    pick(w, "archive");
+    pick(w, "settle");
     worker.finish();
     let record = History::new(storage).load(&root).unwrap().remove(0);
-    assert!(record.archived);
+    assert!(record.settled);
     assert!(record.session.turns().is_empty());
 }
 
@@ -787,7 +787,7 @@ fn branch(chat: &crate::chat::Chat) -> Option<String> {
 }
 
 #[gpui::test]
-fn archiving_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
+fn settling_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().unwrap();
@@ -795,6 +795,10 @@ fn archiving_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
     fs::create_dir(&cwd).unwrap();
     let worker = Worker::start(temp.path().join("support"));
     let (chat, w) = open(cx, Record::new(cwd.clone()), &worker);
+    w.simulate_input("A draft");
+    wait(&chat, w, |chat| {
+        chat.thread.read(|thread| thread.record().drafted())
+    });
     let lives = |pid: &str| {
         let mut kill = Command::new("/bin/kill");
         kill.args(["-0", pid]).stderr(Stdio::null());
@@ -811,20 +815,20 @@ fn archiving_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
         let pid = read();
         assert!(lives(pid.trim()));
         if from_here {
-            chat.update_in(w, |chat, window, cx| chat.toggle_archive(window, cx));
+            chat.update_in(w, |chat, _, cx| chat.toggle_settled(cx));
         } else {
             // The engine takes it for another device, and only tells the window.
             chat.read_with(w, |chat, _| {
-                chat.thread.desk_with(|thread| thread.toggle_archive())
+                chat.thread.desk_with(|thread| thread.toggle_settled())
             })
             .unwrap();
         }
         wait(&chat, w, |chat| {
-            chat.thread.archived() && !chat.tools.in_use()
+            chat.thread.settled() && !chat.tools.in_use()
         });
         assert!(w.debug_bounds("terminal-pane").is_none());
         wait(&chat, w, |_| !lives(pid.trim()));
-        chat.update_in(w, |chat, window, cx| chat.toggle_archive(window, cx));
+        chat.update_in(w, |chat, _, cx| chat.toggle_settled(cx));
     }
 }
 
@@ -956,7 +960,8 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     fs::write(cwd.join("go"), "").unwrap();
     wait(&chat, w, |chat| !chat.summary().commands);
     pick(w, "run");
-    w.run_until_parked();
+    // The folder is checked first, and until then the composer has the keyboard.
+    wait_for(w, "Run to open", |w| w.debug_bounds("run-save").is_some());
     w.simulate_input("true;");
     assert!(!settles(w), "an edit isn't saved");
     click(w, "run-save");

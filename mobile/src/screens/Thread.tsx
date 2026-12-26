@@ -631,17 +631,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           </Notice>
         ) : null}
 
-        {archived && organizes ? (
-          <Notice text="This thread is archived. Restore it to continue.">
-            <Button
-              label="Restore"
-              tone="quiet"
-              disabled={!connected}
-              onPress={() => void organize({ op: 'set_archived', archived: false })}
-              style={styles.inNotice}
-            />
-          </Notice>
-        ) : archived ? (
+        {archived ? (
           <Notice text="This thread is archived. Restore it on your computer to continue." />
         ) : (
           <>

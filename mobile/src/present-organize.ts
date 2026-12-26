@@ -24,7 +24,7 @@ export function threadActs(thread: Thread, state: ThreadState): ThreadAct[] {
   const busy = isRunning(state);
   const { archived, settled, pinned } = thread;
   if (archived) {
-    return [{ label: 'Restore', what: { op: 'set_archived', archived: false }, busy: false }];
+    return [];
   }
   const rename: ThreadAct = { label: 'Rename…', what: null, busy: false };
   const settle: ThreadAct = {
@@ -32,14 +32,13 @@ export function threadActs(thread: Thread, state: ThreadState): ThreadAct[] {
     what: { op: 'set_settled', settled: !settled },
     busy,
   };
-  const archive: ThreadAct = { label: 'Archive', what: { op: 'set_archived', archived: true }, busy };
-  if (settled) return [settle, rename, archive];
+  if (settled) return [settle, rename];
   const pin: ThreadAct = {
     label: pinned ? 'Unpin' : 'Pin',
     what: { op: 'set_pinned', pinned: !pinned },
     busy: false,
   };
-  return [pin, rename, settle, archive];
+  return [pin, rename, settle];
 }
 
 /**

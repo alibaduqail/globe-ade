@@ -30,24 +30,20 @@ enum Section {
     Pinned,
     Threads,
     Settled,
-    Archived,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::Waiting,
         Self::Drafts,
         Self::Running,
         Self::Pinned,
         Self::Threads,
         Self::Settled,
-        Self::Archived,
     ];
 
     fn of(chat: &Summary) -> Self {
-        if chat.archived {
-            Self::Archived
-        } else if chat.needs_attention {
+        if chat.needs_attention {
             Self::Waiting
         } else if chat.at_work {
             Self::Running
@@ -70,7 +66,6 @@ impl Section {
             Self::Pinned => ("Pinned", "pinned-threads"),
             Self::Threads => ("Threads", "other-threads"),
             Self::Settled => ("Settled", "settled"),
-            Self::Archived => ("Archived", "archived"),
         }
     }
 }
@@ -186,8 +181,8 @@ impl Space {
         sections
     }
 
-    /// The threads of the sidebar from top to bottom, without the settled and
-    /// archived ones.
+    /// The threads of the sidebar from top to bottom, without the settled
+    /// ones.
     pub(super) fn listed(&self, cx: &App) -> Vec<usize> {
         let mut listed = Vec::new();
         for (section, rows) in self.sections(cx) {
@@ -205,18 +200,12 @@ impl Space {
 
     /// Whether a section shows its rows, if it is one that folds.
     fn unfolded(&self, section: Section) -> Option<bool> {
-        match section {
-            Section::Settled => Some(self.show_settled),
-            Section::Archived => Some(self.show_archived),
-            _ => None,
-        }
+        (section == Section::Settled).then_some(self.show_settled)
     }
 
     fn unfold(&mut self, section: Section, open: bool) {
-        match section {
-            Section::Settled => self.show_settled = open,
-            Section::Archived => self.show_archived = open,
-            _ => {}
+        if section == Section::Settled {
+            self.show_settled = open;
         }
     }
 
@@ -330,18 +319,14 @@ impl Shell {
                     space.project.last_thread = last;
                     shell.save();
                 }
-                if chat_state.archived {
-                    // Its composer is gone, and the focus with it.
-                    shell.focus_page(window, cx);
-                }
             }
             shell.mark_read(window, cx);
             shell.watch_selected(cx);
             cx.notify();
         })
         .detach();
-        cx.subscribe(&chat, |shell, chat, closing: &Closing, cx| {
-            shell.offer_thread(&chat, closing.archived, cx);
+        cx.subscribe(&chat, |shell, chat, _: &Closing, cx| {
+            shell.offer_thread(&chat, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Settled, window, cx| {
@@ -408,6 +393,7 @@ impl Shell {
         let chat = self.chat(record, &space.project, space.home(), window, cx);
         self.spaces[i].threads.insert(0, chat);
         self.spaces[i].selected += 1;
+        self.open_wanted(window, cx);
         cx.notify();
     }
 
@@ -530,10 +516,10 @@ impl Shell {
         let last = project.last_thread.as_deref();
         let grouped = |r: &Record| project.groups.members(&r.id).is_some();
         // The turns of a thread elsewhere aren't here yet, so it only looks bare.
-        let shows = |r: &Record| !r.archived && (elsewhere || !r.bare() || grouped(r));
+        let shows = |r: &Record| elsewhere || !r.bare() || grouped(r);
         let newest = records
             .iter()
-            .position(|r| shows(r) && Some(r.id.as_str()) == last)
+            .position(|r| shows(r) && !r.settled && Some(r.id.as_str()) == last)
             .or_else(|| records.iter().position(|r| shows(r) && !r.settled));
         let project = &self.spaces[i].project;
         let chats = records
@@ -574,6 +560,7 @@ impl Shell {
             space.restore_groups(cx);
         }
         let _ = self.spaces[i].settle_idle(cx);
+        self.open_wanted(window, cx);
         if redraw {
             cx.notify();
         }

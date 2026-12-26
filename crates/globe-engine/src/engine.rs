@@ -276,6 +276,8 @@ struct Inner {
     watched: Option<watch::Watched>,
     /// What the window this engine serves was told, if it holds this thread.
     link: Option<Box<serve::Told>>,
+    /// The prompts that window was told have gone out, once its link is over.
+    sent: Vec<(u64, Message)>,
     /// Kept by a copy.
     mirror: window::Mirror,
     /// Who waits for the transcript.
@@ -540,6 +542,7 @@ impl Engine {
                 theirs: None,
                 watched: None,
                 link: None,
+                sent: Vec::new(),
                 mirror: window::Mirror::default(),
                 openers: Vec::new(),
                 #[cfg(feature = "test-support")]
@@ -750,7 +753,6 @@ macro_rules! reads {
 
 reads! {
     agent: Option<u64> = |t| t.agent();
-    archived: bool = |t| t.archived();
     busy: bool = |t| t.busy();
     can_queue: bool = |t| t.can_queue();
     choice: Model = |t| t.choice().clone();
@@ -1147,8 +1149,9 @@ impl ThreadHandle {
         let (runtime, pump) = {
             let mut inner = self.lock();
             inner.closed = true;
-            // Nothing new may start while the last words arrive.
-            inner.thread.set_held(true);
+            // Nothing new may start while the last words arrive, whatever a window
+            // asks for.
+            inner.thread.retire();
             (inner.thread.halt(), inner.pump.take())
         };
         // Joins the writer. What it said is still in the channel, which the

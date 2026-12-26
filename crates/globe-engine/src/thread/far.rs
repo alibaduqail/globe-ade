@@ -148,7 +148,6 @@ impl Action {
         match self {
             Self::TogglePin
             | Self::Rename(_)
-            | Self::ToggleArchive
             | Self::ToggleSettled
             | Self::ResumeQueue
             | Self::HoldQueued(_)
@@ -277,7 +276,6 @@ impl Thread {
             | Action::SettleIfIdle { .. } => return Ok(Done::No),
             Action::TogglePin
             | Action::Rename(_)
-            | Action::ToggleArchive
             | Action::ToggleSettled
             | Action::ResumeQueue
             | Action::HoldQueued(Some(_))
@@ -334,25 +332,17 @@ impl Thread {
                 }
                 Op::Rename { thread, title }
             }
-            Action::TogglePin if self.archived() => return Err(Refusal::Archived),
             Action::TogglePin if self.settled() => return Err(Refusal::Settled),
             Action::TogglePin => Op::SetPinned {
                 thread,
                 pinned: !self.record.pinned,
             },
-            Action::ToggleSettled if self.archived() => return Err(Refusal::Archived),
-            Action::ToggleSettled | Action::ToggleArchive | Action::StartFresh(_)
-                if self.busy() =>
-            {
+            Action::ToggleSettled | Action::StartFresh(_) if self.busy() => {
                 return Err(Refusal::Busy);
             }
             Action::ToggleSettled => Op::SetSettled {
                 thread,
                 settled: !self.settled(),
-            },
-            Action::ToggleArchive => Op::SetArchived {
-                thread,
-                archived: !self.archived(),
             },
             Action::StartFresh(_) => Op::StartFresh {
                 thread,
@@ -409,9 +399,7 @@ impl Thread {
         line: &Line,
         wishes: &mut Vec<Wish>,
     ) -> Acted {
-        let refusal = if self.archived() {
-            Some(Refusal::Archived)
-        } else if self.held() {
+        let refusal = if self.held() {
             Some(Refusal::Held)
         } else if message.is_blank() {
             Some(Refusal::Empty)
@@ -632,8 +620,7 @@ impl Thread {
         far.attention = listed.needs_attention;
         self.record.title.clone_from(&listed.title);
         self.record.pinned = listed.pinned;
-        self.record.settled = listed.settled;
-        self.record.archived = listed.archived;
+        self.record.settled = listed.settled || listed.archived;
         self.record.updated_ms = listed.active_ms;
         self.record.unread = listed.unread;
         self.calm_far();

@@ -359,7 +359,7 @@ mod tests {
             let entries = [
                 ("Toggle terminal", "Action"),
                 ("Debug panel", "Thread · Terminal"),
-                ("Terminal test", "Archived thread"),
+                ("Terminal test", "Settled thread"),
                 ("Term", "Space"),
             ]
             .into_iter()

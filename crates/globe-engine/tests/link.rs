@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
-    session::{Event, Picture, Retry, Task, TaskId},
+    session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
 };
 use globe_engine::{
     archive::Worker,
@@ -17,7 +17,7 @@ use globe_engine::{
         Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
     },
     history::{History, Record},
-    models::Model,
+    models::{Catalog, Model},
     thread::{Action, Done, Message, Refusal, Reply, State, Thread},
 };
 use std::{
@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
@@ -252,6 +252,136 @@ fn a_link_cut_while_ten_agents_stream_loses_and_repeats_nothing() {
     }
 }
 
+/// The prompts that started a turn, in order.
+fn prompts(thread: &Thread) -> Vec<String> {
+    let turns = thread.record().session.turns();
+    turns
+        .iter()
+        .filter_map(|turn| turn.prompt.clone())
+        .collect()
+}
+
+/// The engine can be busy elsewhere for longer than the window waits. The user is
+/// told, and sends again.
+#[test]
+fn what_the_window_gave_up_on_does_not_happen_later() {
+    let host = Host::new(None);
+    host.release("go");
+    let mut window = Window::new(&host);
+    let (other, owner_of_other) = window.thread(&host);
+    let (copy, owner) = window.thread(&host);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holds) = std::sync::mpsc::channel();
+    let slow = thread::spawn(move || {
+        owner_of_other.read(|_| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+    });
+    holds.recv().unwrap();
+    // The engine reads this first and waits for the thread, so the prompt is in
+    // its hands when the window stops waiting.
+    let _ = other.desk(Action::Remember);
+    let refused = copy.desk(Action::Submit("Once".into()));
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("before it heard back")));
+    release.send(()).unwrap();
+    slow.join().unwrap();
+    window.gone();
+    assert_eq!(owner.read(prompts), Vec::<String>::new());
+
+    window.relink(&host);
+    copy.desk(Action::Submit("Once".into())).unwrap();
+    until(&copy, done);
+    assert_eq!(owner.read(prompts), ["Once"]);
+}
+
+/// The prompt goes out while the window has no link. Its draft still has the
+/// words, and would bring them back.
+#[test]
+fn a_window_that_links_again_hears_that_its_prompt_went_out() {
+    let host = Host::new(None);
+    host.release("go");
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let typed = |text: &str| Action::KeepDraft(text.into());
+    copy.desk(typed("Once")).unwrap();
+    copy.drain_saves();
+    window.cut();
+    owner.desk(Action::Submit("Once".into())).unwrap();
+    // Nobody hears the engine's news without a window, so nothing here may.
+    while !owner.read(done) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Typed behind it, with nobody to save it.
+    copy.desk(typed("Once\n\nand more")).unwrap();
+    copy.take_news();
+
+    window.relink(&host);
+    copy.drain_saves();
+    assert_eq!(owner.read(|t| t.record().draft.clone()), "and more");
+    let sent = |notice: &Notice| matches!(notice, Notice::Sent(prompt) if *prompt == "Once".into());
+    assert_eq!(
+        copy.take_news().notices.iter().filter(|n| sent(n)).count(),
+        1
+    );
+
+    // It has heard now.
+    window.cut();
+    window.relink(&host);
+    copy.drain_saves();
+    assert!(!copy.take_news().notices.iter().any(sent));
+}
+
+#[test]
+fn a_copy_that_does_not_know_the_answer_about_instructions_leaves_it() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    for answer in [Some(true), Some(false)] {
+        let record = Record::new(host.project());
+        let owner = host.engine.adopt(record.clone(), Model::default());
+        owner.desk(Action::SetInstructions(answer)).unwrap();
+        // As when the window hears of a thread that a phone started.
+        let copy = window.engine.adopt(record, Model::default());
+        copy.drain_saves();
+        assert_eq!(owner.read(Thread::instructions), answer);
+    }
+}
+
+/// Undo brings a space back at once. The window reads the disk by itself, here
+/// before the engine had saved the thread, so its list lacks it.
+#[test]
+fn a_thread_of_a_space_that_is_back_is_offered_if_the_window_missed_it() {
+    let host = Host::new(None);
+    host.release("go");
+    let window = Window::new(&host);
+    let (copy, _) = window.thread(&host);
+    copy.desk(Action::Submit("Keep me".into())).unwrap();
+    until(&copy, done);
+    copy.close();
+    while window.feed.try_recv().is_ok() {}
+    window.engine.loaded(&host.project());
+    let back = loop {
+        if let Feed::Created(back) = window.feed.recv_blocking().unwrap() {
+            break back;
+        }
+    };
+    assert_eq!(back.id(), copy.id());
+    assert_eq!(back.read(|t| t.record().heading().into_owned()), "Keep me");
+}
+
+#[test]
+fn a_thread_that_was_shut_down_starts_no_agent_whatever_is_asked() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    owner.shutdown();
+    let _ = owner.desk(Action::Hold(false));
+    assert!(owner.desk(Action::Submit("Too late".into())).is_err());
+    let _ = copy.desk(Action::Hold(false));
+    assert!(copy.desk(Action::Submit("Too late".into())).is_err());
+    assert_eq!(owner.read(Thread::agent), None);
+}
+
 #[test]
 fn a_window_that_stops_reading_is_dropped_and_holds_nothing_up() {
     let host = Host::new(None);
@@ -412,6 +542,18 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     assert_ne!(copy.read(view), kept, "the window says why");
     let typed = unsent.desk(Action::KeepDraft("Typed while lost".into()));
     assert_eq!(typed, Ok(Done::Yes));
+    assert!(window.engine.holds_unsaved());
+    // A window sets these as it opens, before it has a link.
+    let default = Model {
+        id: Some("sonnet".into()),
+        ..Model::default()
+    };
+    for action in [
+        Action::SetInstructions(Some(true)),
+        Action::SetDefault(default.clone()),
+    ] {
+        assert_eq!(unsent.desk(action), Ok(Done::Yes));
+    }
     assert_eq!(
         unsent.read(|t| t.record().draft.clone()),
         "Typed while lost"
@@ -435,6 +577,33 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     let owner = host.engine.thread(unsent.id()).unwrap();
     same(&unsent, &owner);
     assert_eq!(owner.read(|t| t.record().draft.clone()), "Typed while lost");
+    assert_eq!(owner.read(Thread::instructions), Some(true));
+    assert_eq!(owner.read(|t| t.model(&Catalog::loading())), default);
+    assert!(!window.engine.holds_unsaved());
+    // It has a file by now, without another change.
+    owner.drain_saves();
+    let saved = host.saved();
+    let draft = saved.iter().find(|record| record.id == unsent.id());
+    assert_eq!(draft.unwrap().draft, "Typed while lost");
+}
+
+/// As after a host that died before the first save of a thread.
+#[test]
+fn a_thread_that_only_the_window_has_is_saved_as_the_engine_takes_it_up() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .apply(Event::Sent(session::Command::Prompt("Go".into())));
+    let outcome = Outcome::Completed;
+    record.session.apply(Event::TurnFinished { outcome });
+    let id = record.id.clone();
+    window.engine.adopt(record, Model::default()).drain_saves();
+    host.engine.thread(&id).unwrap().drain_saves();
+    let saved = host.saved();
+    let turns = saved.iter().find(|record| record.id == id).unwrap();
+    assert_eq!(turns.session.turns().len(), 1);
 }
 
 impl Host {
@@ -754,8 +923,11 @@ fn background_work_shows_in_the_next_window_and_stops_from_there() {
     same(&copy, &owner);
     assert_eq!(copy.state(), State::Background);
     assert!(copy.read(|t| t.at_work() && !t.busy()));
-    assert_eq!(copy.desk(Action::ToggleArchive), Err(Refusal::Busy));
+    assert_eq!(copy.desk(Action::ToggleSettled), Err(Refusal::Busy));
+    let events = copy.read(|t| t.record().session.event_count());
     copy.desk(Action::Stop).unwrap();
+    // Stop returns before the runtime records sending the interrupt.
+    until(&copy, |t| t.record().session.event_count() > events);
     same(&copy, &owner);
     assert!(copy.stopping());
 }
@@ -810,6 +982,8 @@ fn a_reply_that_nobody_saw_is_unread_in_the_next_window_and_after_a_restart() {
     let copy = again.engine.adopt(record, Model::default());
     copy.drain_saves();
     let owner = host.engine.thread(copy.id()).unwrap();
+    // The copy came with its transcript, so the engine reads its own.
+    assert!(owner.opened().recv_blocking().is_err());
     assert!(unread(&copy) && unread(&owner));
     copy.desk(Action::MarkRead).unwrap();
     same(&copy, &owner);
@@ -966,12 +1140,7 @@ fn alike(thread: &Thread) -> String {
     format!(
         "{:#?}",
         (
-            (
-                &record.title,
-                record.pinned,
-                record.archived,
-                record.settled
-            ),
+            (&record.title, record.pinned, record.settled),
             (
                 thread.summary().unread,
                 &record.draft,
@@ -1089,17 +1258,17 @@ fn every_action_does_the_same_to_a_copy() {
         let text = "Fifth".into();
         step(Action::RewriteQueued { number: 2, text }, now);
         step(Action::HoldQueued(None), now);
-        step(Action::Stop, &|t| t.stopping());
+        step(Action::Stop, &|t| {
+            t.record().session.status() == SessionStatus::Interrupting
+        });
         step(Action::Save, now);
         step(Action::SaveIfDirty, now);
         host.release("go0");
         until(&copy, |t| !t.busy());
         settle(&copy, &owner);
         step(Action::MarkRead, now);
-        step(Action::ResumeQueue, now);
         host.release("go");
-        until(&copy, |t| !t.busy() && t.queue().is_empty());
-        settle(&copy, &owner);
+        step(Action::ResumeQueue, &|t| !t.busy() && t.queue().is_empty());
         step(Action::MarkRead, now);
         step(Action::ToggleSettled, now);
         step(Action::ToggleSettled, now);
@@ -1118,9 +1287,8 @@ fn every_action_does_the_same_to_a_copy() {
             },
             now,
         );
-        step(Action::ToggleArchive, now);
-        step(Action::Rename("Archived".into()), now);
-        step(Action::ToggleArchive, now);
+        step(Action::Rename("Settled".into()), now);
+        step(Action::ToggleSettled, now);
         step(Action::StartFresh(0), now);
         step(Action::OpenFolder, &|t| !t.busy());
 

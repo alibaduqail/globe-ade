@@ -831,6 +831,7 @@ fn host_process() {
         idle: Duration::from_millis(500),
         program: None,
         tailscale: "/no-tailscale".into(),
+        shown: None,
     });
 }
 

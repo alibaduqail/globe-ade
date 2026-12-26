@@ -61,17 +61,22 @@ pub enum Leftovers {
 }
 
 /// Capture the streams configured with Stdio::piped(). Run off the UI thread.
+///
+/// Asks `cancelled` all the time whether to end the command, and shows it what
+/// stderr has said so far, for a command that waits for the user.
 pub fn capture(
     command: &mut Command,
     timeout: Duration,
     limit: Limit,
     leftovers: Leftovers,
-    cancelled: impl Fn() -> bool,
+    mut cancelled: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<Output> {
-    if cancelled() {
+    if cancelled(&[]) {
         return Err(io::Error::other("Command cancelled."));
     }
-    capture_watched(command, timeout, limit, leftovers, |_| cancelled())
+    capture_watched(command, timeout, limit, leftovers, |_, stderr| {
+        cancelled(stderr)
+    })
 }
 
 /// [`capture`] for a caller that looks at the running process, to decide whether
@@ -81,7 +86,7 @@ pub fn capture_watched(
     timeout: Duration,
     limit: Limit,
     leftovers: Leftovers,
-    mut cancelled: impl FnMut(Pid) -> bool,
+    mut cancelled: impl FnMut(Pid, &[u8]) -> bool,
 ) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     let mut child = command.process_group(0).spawn()?;
@@ -96,10 +101,11 @@ pub fn capture_watched(
             let exited = waitid(WaitId::Pid(pid), options)?.is_some();
             let out = limit.drain(&mut child.stdout, &mut stdout)?;
             let err = limit.drain(&mut child.stderr, &mut stderr)?;
+            let cancelled = cancelled(pid, &stderr);
             if exited {
                 return Ok(());
             }
-            if cancelled(pid) {
+            if cancelled {
                 return Err(io::Error::other("Command cancelled."));
             }
             if Instant::now() >= deadline {
@@ -176,7 +182,7 @@ fn read_birth(id: Pid) -> Option<String> {
         .stderr(Stdio::null());
     let timeout = Duration::from_secs(2);
     let limit = Limit::Complete(4096);
-    let output = capture(&mut ps, timeout, limit, Leftovers::Stop, || false).ok()?;
+    let output = capture(&mut ps, timeout, limit, Leftovers::Stop, |_| false).ok()?;
     let time = String::from_utf8(output.stdout).ok()?;
     Some(time.trim().to_owned()).filter(|time| !time.is_empty())
 }
@@ -207,7 +213,7 @@ mod tests {
     /// What the command wrote, unless it was cancelled or ran out of time.
     fn run(command: &mut Command, timeout: Duration, cancelled: &AtomicBool) -> Option<String> {
         let limit = Limit::Prefix(LIMIT);
-        let output = capture(command, timeout, limit, Leftovers::Stop, || {
+        let output = capture(command, timeout, limit, Leftovers::Stop, |_| {
             cancelled.load(Ordering::Relaxed)
         });
         let output = output.ok()?;

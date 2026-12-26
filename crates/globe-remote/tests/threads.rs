@@ -188,15 +188,15 @@ fn what_became_of_a_change_comes_before_a_transcript() {
 }
 
 #[test]
-fn a_new_list_leaves_out_archived_threads() {
+fn a_new_list_says_which_threads_are_settled() {
     let computer = Computer::new(&replay(TEXT, &[]));
     let mut ids = Vec::new();
-    for archived in [false, true] {
+    for settled in [false, true] {
         let mut record = Record::new(computer.project());
         record
             .session
             .import_exchange("Question".into(), "Answer".into());
-        record.archived = archived;
+        record.settled = settled;
         let thread = computer.engine.adopt(record, Default::default());
         ids.push(thread.id().to_owned());
     }
@@ -205,8 +205,13 @@ fn a_new_list_leaves_out_archived_threads() {
     phone.reply(&watch);
     let list = phone.next();
     let threads = list["threads"].as_array().unwrap();
-    assert_eq!(threads.len(), 1, "{list}");
-    assert_eq!(threads[0]["id"], ids[0].as_str());
+    for (id, settled) in ids.iter().zip([false, true]) {
+        let thread = threads.iter().find(|t| t["id"] == id.as_str());
+        let thread = thread.unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(thread["settled"], settled);
+        // An app from before threads could only be settled needs it.
+        assert_eq!(thread["archived"], false);
+    }
 }
 
 /// A CLI that asks to run the tests and offers to stop asking about them.
@@ -553,11 +558,17 @@ fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
     other.result("ping", Value::Null);
     // Longer than the largest message may take, which ends both: one is still
     // being written to, and the other has been silent.
-    computer
-        .listener()
-        .advance(Duration::from_secs(10 + 21 * 1024 / 32));
-    ended.recv_blocking().unwrap();
-    ended.recv_blocking().unwrap();
+    // Either can begin to wait only after the clock has moved, so it moves again.
+    let mut open = 2;
+    while open > 0 {
+        computer
+            .listener()
+            .advance(Duration::from_secs(10 + 21 * 1024 / 32));
+        std::thread::sleep(Duration::from_millis(20));
+        while ended.try_recv().is_ok() {
+            open -= 1;
+        }
+    }
     assert_eq!(computer.listener().connections(), 0);
 }
 
@@ -826,9 +837,9 @@ fn a_thread_is_organized_from_afar() {
         phone.ask(op, fields)["error"]["message"].clone()
     };
     let there = computer.engine.thread(&thread).unwrap();
-    let is = |wanted: [bool; 3]| {
-        let shown = there.read(|t| (t.summary().pinned, t.settled(), t.archived()));
-        assert_eq!(<[bool; 3]>::from(shown), wanted);
+    let is = |wanted: [bool; 2]| {
+        let shown = there.read(|t| (t.summary().pinned, t.settled()));
+        assert_eq!(<[bool; 2]>::from(shown), wanted);
     };
     assert_eq!(
         said(&mut phone, "set_settled", set("settled", true)),
@@ -836,34 +847,33 @@ fn a_thread_is_organized_from_afar() {
     );
     phone.result("send_prompt", prompt(&thread, "First."));
     // It still replies.
-    assert_eq!(phone.refused("set_archived", set("archived", true)), "busy");
+    assert_eq!(phone.refused("set_settled", set("settled", true)), "busy");
     computer.release("go");
     watched.until(&mut phone, |w| w.finished(1));
 
     // Saying it twice is saying it once.
     for _ in 0..2 {
         phone.result("set_pinned", set("pinned", true));
-        is([true, false, false]);
+        is([true, false]);
     }
     for _ in 0..2 {
         phone.result("set_settled", set("settled", true));
-        is([true, true, false]);
+        is([true, true]);
     }
     assert_eq!(
         said(&mut phone, "set_pinned", set("pinned", false)),
         "This thread is settled. Reopen it first."
     );
     phone.result("set_settled", set("settled", false));
-    for _ in 0..2 {
-        phone.result("set_archived", set("archived", true));
-        is([true, false, true]);
-    }
     assert_eq!(
-        phone.refused("send_prompt", prompt(&thread, "Hello?")),
-        "archived"
+        said(&mut phone, "set_archived", set("archived", true)),
+        "Archiving is no longer supported. Use Settle instead."
     );
-    phone.result("set_archived", set("archived", false));
-    is([true, false, false]);
+    assert_eq!(
+        phone.refused("set_archived", set("archived", false)),
+        "failed"
+    );
+    is([true, false]);
     phone.result("rename", json!({"thread": thread, "title": " Worktrees "}));
     assert_eq!(there.read(|t| t.summary().title.to_string()), "Worktrees");
     let gone = json!({"thread": "nowhere", "title": "Name"});

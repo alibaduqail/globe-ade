@@ -132,7 +132,7 @@ fn version(program: &Path) -> Option<String> {
         Duration::from_secs(10),
         limit,
         Leftovers::Stop,
-        || false,
+        |_| false,
     );
     let said = said.ok().filter(|said| said.status.success())?;
     let version = String::from_utf8(said.stdout).ok()?.trim().to_owned();

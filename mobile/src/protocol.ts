@@ -315,7 +315,6 @@ export type Op =
   | { op: 'rename'; thread: string; title: string }
   | { op: 'set_pinned'; thread: string; pinned: boolean }
   | { op: 'set_settled'; thread: string; settled: boolean }
-  | { op: 'set_archived'; thread: string; archived: boolean }
   | { op: 'start_fresh'; thread: string; turn: string }
   | { op: 'list_changes'; thread: string }
   | { op: 'read_change'; thread: string; change: string }
@@ -335,7 +334,6 @@ export type Organize = WithoutThread<
         | 'rename'
         | 'set_pinned'
         | 'set_settled'
-        | 'set_archived'
         | 'start_fresh';
     }
   >

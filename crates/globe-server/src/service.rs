@@ -46,7 +46,7 @@ fn tell(program: &str, args: &[&str]) -> Outcome<String> {
         command.env("XDG_RUNTIME_DIR", folder);
     }
     let limit = Limit::Prefix(64 * 1024);
-    let said = capture(&mut command, PATIENCE, limit, Leftovers::Keep, || false)
+    let said = capture(&mut command, PATIENCE, limit, Leftovers::Keep, |_| false)
         .map_err(|error| format!("{program}: {error}"))?;
     if said.status.success() {
         Ok(String::from_utf8_lossy(&said.stdout).into_owned())

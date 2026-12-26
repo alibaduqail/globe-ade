@@ -243,8 +243,8 @@ function reset() {
     said('1', 'Give the tables shorter names.', 'Done. They are `warm` and `cool` now.'),
   ], { state: 'error' });
   lost.lost = '1';
-  add('t-old', 'space-1', 'Sketch a paper plane', [said('1', 'Draw a plane.', 'Here it is.')], { archived: true });
-  add('t-older', 'space-2', 'Compare two tide tables', [said('1', 'Which one is right?', 'The second.')], { archived: true, settled: true, pinned: true });
+  add('t-old', 'space-1', 'Sketch a paper plane', [said('1', 'Draw a plane.', 'Here it is.')], { settled: true });
+  add('t-older', 'space-2', 'Compare two tide tables', [said('1', 'Which one is right?', 'The second.')], { settled: true, pinned: true });
 }
 
 // ----- sending -----
@@ -405,7 +405,6 @@ const organize: Record<string, (state: State, message: Message) => [string, stri
   rename: ({ summary }, { title }) => void (summary.title = title),
   set_pinned: ({ summary }, { pinned }) => void (summary.pinned = pinned),
   set_settled: ({ summary }, { settled }) => void (summary.settled = settled),
-  set_archived: ({ summary }, { archived }) => void (summary.archived = archived),
   start_fresh(state) {
     delete state.lost;
     state.summary.state = 'done';

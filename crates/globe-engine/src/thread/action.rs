@@ -27,7 +27,6 @@ pub enum Action {
     Save,
     SaveIfDirty,
     Rename(String),
-    ToggleArchive,
     ToggleSettled,
     SettleIfIdle {
         now_ms: u64,
@@ -164,7 +163,6 @@ impl Thread {
             }
             Action::TogglePin => return self.toggle_pin().map(done),
             Action::Rename(name) => return self.rename(&name).map(done),
-            Action::ToggleArchive => return self.toggle_archive().map(done),
             Action::ToggleSettled => return self.toggle_settled().map(done),
             Action::Submit(message) => return self.submit(catalog, message).map(done),
             Action::Enqueue(message) => return self.enqueue(catalog, message).map(done),

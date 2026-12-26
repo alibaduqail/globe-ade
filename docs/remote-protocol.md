@@ -115,7 +115,7 @@ A push has `watch`, which is the `id` of the message that opened the watch. The 
 | `rename` | Give a thread a new title. Needs `organize` | `done` |
 | `set_pinned` | Pin or unpin. Needs `organize` | `done` |
 | `set_settled` | Settle or reopen. Needs `organize` | `done` |
-| `set_archived` | Archive or restore. Needs `organize` | `done` |
+| `set_archived` | Legacy request. Use `set_settled` | Refused with `failed` |
 | `start_fresh` | Go on without a lost session. Needs `organize` | `done` |
 | `list_changes` | The files an agent changed. Needs `changes` | `change_list` |
 | `read_change` | The diff of one of them. Needs `changes` | `change_diff` |
@@ -287,19 +287,19 @@ To let the user edit a prompt, save its text on the phone first. Then send `remo
 {"type":"reply","id":"00000000-0000-4000-8000-000000000032","result":{"kind":"done"}}
 ```
 
-The next three say what you want, so sending one twice does no harm. If the thread is that way already, the reply is `done`.
+The next two say what you want, so sending one twice does no harm. If the thread is that way already, the reply is `done`.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000033","op":"set_pinned","thread":"thread-1","pinned":true}
 {"id":"00000000-0000-4000-8000-000000000034","op":"set_settled","thread":"thread-1","settled":true}
-{"id":"00000000-0000-4000-8000-000000000035","op":"set_archived","thread":"thread-1","archived":false}
 ```
 
 | Operation | Refused when |
 | --- | --- |
-| `set_pinned` | The thread is archived: `archived`. It is settled: `failed` |
-| `set_settled` | The thread is archived: `archived`. It has no messages yet: `failed`. The agent works: `busy` |
-| `set_archived` | The agent works: `busy` |
+| `set_pinned` | The thread is settled: `failed` |
+| `set_settled` | The thread is empty: `failed`. The agent works: `busy` |
+
+An older client can still send `set_archived`. The host refuses it with `failed` and directs the client to Settle.
 
 `start_fresh` is for a thread whose `status` has `lost_session`. The agent can no longer resume that session, so every prompt fails. Tell the user that the agent won't remember the conversation, and ask first. Send the value of `lost_session` as `turn`. If the thread has moved on, the reply is `failed`.
 
@@ -377,7 +377,7 @@ Send one every 5 seconds. If nothing arrives for 15 seconds, the connection is l
 
 ## The thread list
 
-`watch_threads` first pushes `list`, which holds every space, and every thread that isn't archived. It replaces what the app had. After that the host pushes single changes, also when a thread is archived. Each replaces one entry by `id`, or removes it.
+`watch_threads` first pushes `list`, which holds every space, and every thread. It replaces what the app had. After that the host pushes single changes. Each replaces one entry by `id`, or removes it.
 
 ```json
 {"type":"put_space","watch":"00000000-0000-4000-8000-000000000010","space":{"id":"space-2","name":"tides","symbol":"☾","colors":["#7df2d5","#81caff"],"model":{"provider":"codex","id":"gpt-codex"}}}
@@ -395,12 +395,13 @@ A thread has:
 | `id`, `space`, `title` | Which thread, in which space |
 | `branch` | Git branch, if there is one |
 | `state` | See below |
-| `pinned`, `settled`, `archived` | As on the computer |
+| `pinned`, `settled` | As on the computer |
+| `archived` | Always false. Earlier versions of Globe could archive a thread, and apps need the field |
 | `unread` | A turn ended and nobody has looked |
 | `needs_attention` | The agent waits for an answer |
 | `active_ms` | Last activity, in milliseconds since 1970. Zero if unknown |
 
-Show threads that need attention first, then running ones, then the rest by `active_ms`. Keep settled and archived threads out of the main list. The host leaves out empty new threads, as the computer's sidebar does.
+Show threads that need attention first, then running ones, then the rest by `active_ms`. Group settled threads and threads archived by an earlier host under Settled. The host leaves out empty new threads, as the computer's sidebar does.
 
 The states use the same words as the computer:
 
@@ -548,7 +549,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | `send_prompt`, `start_thread` | Yes, with the same `id`. The prompt runs once, and the host returns the first reply. This holds after Globe restarts, because Globe saves the id with the turn |
 | `answer` | Yes. Only the first valid answer counts. A later one gets `request_closed` |
 | `stop` | Yes. It names a turn |
-| `rename`, `set_pinned`, `set_settled`, `set_archived` | Yes. They say what you want. Don't send an old one after someone else changed the thread |
+| `rename`, `set_pinned`, `set_settled` | Yes. They say what you want. Don't send an old one after someone else changed the thread |
 | `resume_queue`, `remove_queued`, `start_fresh` | Yes. They name a prompt or a turn |
 | `pair` | No. A code works once. If the reply is lost, show a new code |
 
@@ -573,7 +574,7 @@ An error has `code` and `message`. Act on `code`. Show `message` if you have not
 | `device_removed` | The key no longer works: removed, unpaired or unused for 30 days | Delete the key and cached threads. Offer to pair |
 | `version_mismatch` | Versions don't overlap | Say which side to update. Don't retry |
 | `not_found` | No such space, thread, request or change, or a queued prompt that has left the queue | Refresh the list |
-| `archived` | The thread is archived | Offer to restore it, if the host lists `organize`. Otherwise say it can be restored on the computer |
+| `archived` | The thread is archived. Only a computer with an earlier version says so | Say it can be restored on the computer |
 | `settings_changed` | `seen` no longer matches | Show the new settings and let the user send again |
 | `request_closed` | Someone answered first, or the agent withdrew it | Say the answer did not count |
 | `turn_ended` | The turn to stop has ended | Nothing to do |
@@ -681,7 +682,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `permissions-changed` | The computer changes the permissions during a reply, and the app can't change them back |
 | `prompt-queued` | A prompt waits, then runs |
 | `paused-queue` | Take a prompt out of a paused queue, then resume it |
-| `organize` | Rename, pin, archive, restore and settle |
+| `organize` | Rename, pin, settle and reopen |
 | `start-fresh` | Go on after a session is lost |
 | `changes` | List what an agent changed, and read three files |
 | `stop` | Stop a turn, then a late Stop |

@@ -66,6 +66,13 @@ impl Startup {
         self.settings.window.as_ref()
     }
 
+    /// Whether agents went on while no window was open. Then a click on what they
+    /// had to say can be what starts Globe.
+    pub fn resumes(&self) -> bool {
+        let host = self.host.as_ref();
+        host.is_some_and(|host| globe_host::taken(&host.data))
+    }
+
     /// Everything in this process.
     pub fn begin(preferences: Option<PathBuf>) -> Self {
         Self::read(preferences, None, None)

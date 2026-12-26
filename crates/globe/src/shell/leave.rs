@@ -85,7 +85,16 @@ pub(super) fn quit(cx: &mut App) {
 /// Quits, and ends the agents of the host too.
 pub(super) fn stop_and_quit(cx: &mut App) {
     quit_unless(cx, |shell, _, _| {
-        shell.host.stop = true;
+        shell.host.keep = false;
+        false
+    });
+}
+
+/// Closes every window because the system asked this process to end. What the
+/// agents do goes on, unless their process is asked too.
+pub(crate) fn close_all(cx: &mut App) {
+    quit_unless(cx, |shell, _, _| {
+        shell.host.keep = true;
         false
     });
 }
@@ -128,27 +137,51 @@ pub(super) fn close(window: &mut Window) {
 
 impl Shell {
     /// Whether closing the window has to wait for the user. The agents of a host
-    /// go on without it, so that asks nothing.
+    /// go on without it, so only text that no host has yet is a reason to ask.
     pub(super) fn stays_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        !self.host.apart() && self.asks_to_quit(window, cx)
+        if (!self.host.apart() || self.engine.holds_unsaved()) && self.asks_to_quit(window, cx) {
+            return true;
+        }
+        self.host.keep = true;
+        false
     }
 
     /// Whether quitting now would end something, or leave it running unseen.
     fn has_work(&self, cx: &App) -> bool {
         Work::of(self.spaces[..self.own_spaces()].iter(), cx).count() > 0
             || self.host.apart()
-                && host::question(
-                    self.engine.working() > 0 || self.host.says == Says::Updating,
-                    self.phone.read(cx).is_on(),
-                    self.connect.read(cx).is_on(),
-                )
-                .is_some()
+                && (self.engine.working() > 0
+                    || self.phone.read(cx).is_on()
+                     || match self.connect.read(cx).is_on() {
+                        Some(on) => on,
+                        None => self.engine.caught_up(),
+                    }
+                    || self.engine.holds_unsaved()
+                    // It isn't linked while it still finishes its turns, so they
+                    // aren't counted.
+                    || self.host.says == Says::Updating
+                    || self.may_be_working())
+    }
+
+    /// Agents were at work as this window opened, and it can't show them yet.
+    fn may_be_working(&self) -> bool {
+        self.host.working > 0 && !self.engine.caught_up()
     }
 
     /// Whether Globe has to stay open until the user has answered.
     pub(super) fn asks_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|q| q.leave == Leave::Quit)
+        {
+            window.activate_window();
+            return true;
+        }
         if !self.has_work(cx) {
-            self.host.stop = true;
+            // Without a link nobody here knows what the agents do. Their process
+            // does, and ends by itself if that is nothing.
+            self.host.keep = !self.engine.caught_up();
             return false;
         }
         self.ask(Leave::Quit, window, cx);
@@ -208,7 +241,7 @@ impl Shell {
         };
         match question.leave {
             Leave::Quit => {
-                self.host.stop = true;
+                self.host.keep = false;
                 cx.quit();
             }
             Leave::Remove(space) => self.remove(space, window, cx),
@@ -220,6 +253,7 @@ impl Shell {
     fn keep_working(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         if self.question.take_if(|q| now - q.asked >= SETTLE).is_some() {
+            self.host.keep = true;
             cx.quit();
         }
     }
@@ -230,7 +264,9 @@ impl Shell {
         let here = &self.spaces[..self.own_spaces()];
         let (title, does, spaces, consequence, answer) = match question.leave {
             Leave::Quit if goes_on => {
-                let working = self.engine.working() > 0 || self.host.says == Says::Updating;
+                let working = self.engine.working() > 0
+                    || self.host.says == Says::Updating
+                    || self.may_be_working();
                 let phone = self.phone.read(cx).is_on();
                 let connect = self.connect.read(cx).is_on();
                 let (title, detail) = host::question(working, phone, connect).unwrap_or((
@@ -268,12 +304,22 @@ impl Shell {
             Says::Updating if goes_on => {
                 "Agents that started before the update may still be working.".to_owned()
             }
-            _ if goes_on && work.count() == 0 => String::new(),
+            _ if goes_on && work.count() == 0 => match self.may_be_working() {
+                true => "Agents worked while Globe was closed, and may still be.".to_owned(),
+                false => String::new(),
+            },
             _ => work.sentence(),
         };
         if work.count() > 0 {
             let them = if work.count() == 1 { "it" } else { "them" };
             happens = format!("{happens} {does} {them}.");
+        }
+        if goes_on && self.engine.holds_unsaved() {
+            let and = if happens.is_empty() { "" } else { " " };
+            happens = format!(
+                "{happens}{and}The text you just typed isn’t saved yet, and is lost if Globe \
+                 closes now."
+            );
         }
         let more = work.names.len().saturating_sub(NAMED);
         let names = work.names.into_iter().take(NAMED);
@@ -291,7 +337,8 @@ impl Shell {
                     }
                     cx.stop_propagation();
                 }))
-                .w(px(420.))
+                // Three answers in one row need more room than two.
+                .w(px(if goes_on { 520. } else { 420. }))
                 .max_w(relative(0.92))
                 .p(px(22.))
                 .flex()
@@ -324,6 +371,7 @@ impl Shell {
                     div()
                         .mt(px(4.))
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         .child(

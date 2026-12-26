@@ -4,7 +4,7 @@ Drag one thread onto another in the same sidebar. The target opens on the left a
 
 Option-Command-Left and -Right (`key cmd-alt-left`, Ctrl+Alt on Linux) move the focus between panes and stop at the ends. The pane with the keyboard has a line in the colour of the space at its top (`pane-in-front`), and only its request names ⌘↩ and ⌘D.
 
-Choose another thread, then click a member to reopen the group in its saved order. Each pane keeps its chat, changes, terminal or files. Clicking a member scrolls it into view in a narrow window. A group appears under Pinned if any member is pinned. Use × to take a member out, or **Close split view** to keep the left thread in view and separate the rest. Settling or archiving a member removes it from the group. Groups of one dissolve.
+Choose another thread, then click a member to reopen the group in its saved order. Each pane keeps its chat, changes, terminal or files. Clicking a member scrolls it into view in a narrow window. A group appears under Pinned if any member is pinned. Use × to take a member out, or **Close split view** to keep the left thread in view and separate the rest. Settling a member removes it from the group. Groups of one dissolve.
 
 The space remembers group membership and pane order by saved thread ID. The draft of a new thread survives a restart. So do unsent text and queued messages in every thread, and the queue is paused. Running processes do not.
 

@@ -46,7 +46,7 @@ pub(crate) fn login(provider: Provider, cancelled: &AtomicBool) -> Account {
         LOGIN_TIMEOUT,
         Limit::Prefix(0),
         Leftovers::Stop,
-        cancelled,
+        |_| cancelled(),
     );
     if cancelled() {
         Account::SignedOut

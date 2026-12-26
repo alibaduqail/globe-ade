@@ -265,7 +265,7 @@ fn a_queued_prompt_runs() {
 fn a_thread_and_its_queue_are_organized() {
     let example = Example::play("organize");
     assert!(example.tested.client.offers("organize"));
-    let refused = |outcome: &Outcome| matches!(outcome, Outcome::Refused(error) if error.code == ErrorCode::Archived);
+    let refused = |outcome: &Outcome| matches!(outcome, Outcome::Refused(error) if error.code == ErrorCode::Failed);
     let outcomes = example.outcomes();
     assert_eq!(outcomes.len(), 6);
     assert_eq!(outcomes.iter().filter(|o| refused(o)).count(), 1);

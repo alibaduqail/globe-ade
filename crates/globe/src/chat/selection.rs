@@ -30,10 +30,7 @@ impl Chat {
     }
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.archived()
-            || self.thread.preparing().is_some()
-            || !matches!(self.page, Page::Chat)
-        {
+        if self.thread.preparing().is_some() || !matches!(self.page, Page::Chat) {
             return;
         }
         let model = self.model(cx);
@@ -119,10 +116,7 @@ impl Chat {
             // The level's name is the first thing to go. The small slider still shows it.
             let rem = window.rem_size();
             let sized = |size: f32| ui::pt(size).to_pixels(rem);
-            let taken = match &permissions {
-                Some(_) => sized(permissions::SMALL) + GAP,
-                None => Pixels::ZERO,
-            };
+            let taken = sized(permissions::SMALL) + GAP;
             let named = level.filter(|_| room.width - taken >= sized(250.));
             let pill = div()
                 .id("choose-model")
@@ -183,13 +177,13 @@ impl Chat {
                         })
                 });
             // The model keeps its room, so the permissions show their icon alone in a narrow pane.
-            let permissions = permissions.map(|button| button(room.width >= sized(420.), window));
+            let permissions = permissions(room.width >= sized(420.), window);
             div()
                 .size_full()
                 .flex()
                 .gap(GAP)
                 .child(pill)
-                .children(permissions)
+                .child(permissions)
         })
     }
 

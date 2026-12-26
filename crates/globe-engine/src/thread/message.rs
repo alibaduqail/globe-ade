@@ -39,7 +39,7 @@ impl Message {
 
     /// What was written since, once the agent has this prompt. The reverse of
     /// [`Self::then`].
-    pub(super) fn since(&self, draft: &Self) -> Option<Self> {
+    pub(crate) fn since(&self, draft: &Self) -> Option<Self> {
         let rest = draft.text.strip_prefix(&self.text)?;
         let text = match rest.is_empty() || self.text.is_empty() {
             true => rest,

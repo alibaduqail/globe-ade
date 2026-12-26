@@ -117,7 +117,6 @@ fn every_example_line_reads_and_writes_back() {
             "rename",
             "resume_queue",
             "send_prompt",
-            "set_archived",
             "set_pinned",
             "set_settled",
             "sign_in",

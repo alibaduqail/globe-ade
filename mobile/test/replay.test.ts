@@ -182,7 +182,7 @@ const scenarios: Record<string, (lines: Line[]) => Promise<void>> = {
       ['Find the theme', true, true, false],
     );
     const refused = results.filter((result) => (result as Json | undefined)?.kind === 'error');
-    assert.deepEqual(refused.map((result) => (result as Json).error.code), ['archived']);
+    assert.deepEqual(refused.map((result) => (result as Json).error.code), ['failed']);
   },
   async changes(lines) {
     const { results, extra } = await run(lines);

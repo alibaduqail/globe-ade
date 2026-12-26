@@ -54,6 +54,7 @@ fn host_process() {
         kind: Kind::Computer,
         idle: Duration::from_millis(500),
         tailscale: "/no-tailscale".into(),
+        shown: None,
     });
 }
 

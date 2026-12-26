@@ -7,6 +7,7 @@
 - **Close the window** while an agent works and it goes on, as long as the computer is awake. The next window shows what happened, and a request that came meanwhile still waits for your answer.
 - **A crash of the window stops no agent.** Open Globe again and go on. Before, every reply that was running was cut off.
 - **Quit still stops everything.** Globe asks first while an agent is at work or phone access is on, and offers to close only the window. **Stop All Agents and Quit** is in the menu.
+- **A notification finds you** when a thread needs you, fails or finishes while no window is open. Click it to open the thread. **Settings → Notifications** turns them off.
 - **Phones stay connected** when you close the window.
 - **After an update,** replies that are running finish before the new version takes over. A note in the sidebar says so and can stop them at once.
 - **A second window** says that Globe is already open, and changes nothing.
@@ -17,6 +18,13 @@
 - **Phones and computers** in Settings lists your devices and lets you remove ones you no longer use.
 - **Other computers** appear with their spaces in the same window. Open their chats, answer requests and read Changes while the work stays on the computer that runs the agent.
 - **globe-server** can keep agents working on a Linux machine with no window.
+
+**Also new:**
+
+- **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
+- **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
+- **Settle is the only way to put a thread away.** Archive is gone, and your archived threads are now under **Settled**. You can settle a draft too, and it keeps its text.
+- **A title bar on Linux** that covers nothing, also where the desktop draws none.
 
 Good to know:
 

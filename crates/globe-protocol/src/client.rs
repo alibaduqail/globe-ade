@@ -98,6 +98,7 @@ pub enum Op {
         thread: ThreadId,
         settled: bool,
     },
+    /// A legacy request. Hosts refuse it and point clients to Settle.
     SetArchived {
         thread: ThreadId,
         archived: bool,

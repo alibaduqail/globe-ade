@@ -27,19 +27,16 @@ impl Shell {
         }
         let chat = thread.read(cx);
         // A thread on another computer can do less.
-        let can_archive = chat.allows(&Action::ToggleArchive);
         let can_reopen = chat.allows(&Action::ToggleSettled);
         let can_rename = chat.allows(&Action::Rename(String::new()));
         let can_pin = chat.allows(&Action::TogglePin);
         let Summary {
-            archived,
             pinned,
-            busy,
             settled,
             can_settle,
             ..
         } = chat.summary();
-        let any = can_archive || !archived && (can_rename || can_reopen || !settled);
+        let any = can_rename || can_reopen || !settled;
         if !any {
             return;
         }
@@ -54,9 +51,6 @@ impl Shell {
                 let _ = shell.update(cx, |shell, cx| act(shell, thread.clone(), window, cx));
             })
         };
-        let archive: Act = |_, thread, window, cx| {
-            thread.update(cx, |chat, cx| chat.toggle_archive(window, cx));
-        };
         let settle: Act = |_, thread, _, cx| {
             thread.update(cx, |chat, cx| chat.toggle_settled(cx));
         };
@@ -68,19 +62,12 @@ impl Shell {
         let view = PopupMenu::build(window, cx, |menu, _, _| {
             // Closing the menu gives the focus back.
             let menu = menu.action_context(focus);
-            if archived {
-                return menu.item(item("Restore", archive));
-            }
             if settled {
                 return menu
                     .when(can_reopen, |menu| {
                         menu.item(item("Reopen", settle).disabled(!can_settle))
                     })
-                    .when(can_rename, |menu| menu.item(item("Rename…", rename)))
-                    .when(can_archive, |menu| {
-                        menu.separator()
-                            .item(item("Archive", archive).disabled(busy))
-                    });
+                    .when(can_rename, |menu| menu.item(item("Rename…", rename)));
             }
             let menu = if grouped {
                 menu.item(item(
@@ -105,12 +92,9 @@ impl Shell {
                     ))
                 })
                 .when(can_rename, |menu| menu.item(item("Rename…", rename)))
-                .when(can_reopen || can_archive, PopupMenu::separator)
+                .when(can_reopen, PopupMenu::separator)
                 .when(can_reopen, |menu| {
                     menu.item(item("Settle", settle).disabled(!can_settle))
-                })
-                .when(can_archive, |menu| {
-                    menu.item(item("Archive", archive).disabled(busy))
                 })
         });
         let closed = cx.subscribe_in(&view, window, |this, view, _: &DismissEvent, _, cx| {

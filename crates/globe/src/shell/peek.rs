@@ -123,7 +123,7 @@ impl Shell {
             this.track_peek(event.position.x < sidebar.width + SLACK, cx);
         });
         let left = cx.listener(|this, _: &MouseExitEvent, _, cx| this.track_peek(false, cx));
-        let viewport = window.viewport_size();
+        let viewport = super::content_size(window);
         layer.child(
             div()
                 .debug_selector(|| "peek".into())

@@ -22,7 +22,7 @@ futures-lite = "2"
 globe-client = { path = "../globe-client" }
 globe-core = { path = "../globe-core" }
 globe-protocol = { path = "../globe-protocol" }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["event", "fs"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3"

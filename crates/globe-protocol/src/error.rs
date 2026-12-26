@@ -22,6 +22,7 @@ pub enum ErrorCode {
         update: Side,
     },
     NotFound,
+    /// Only from a computer with an earlier version.
     Archived,
     SettingsChanged,
     RequestClosed,

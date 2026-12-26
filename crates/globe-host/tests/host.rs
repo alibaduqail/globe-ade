@@ -17,7 +17,10 @@ use globe_engine::{
     models::Model,
     thread::{Action, State},
 };
-use globe_host::phone::{Ask, Link, Pairing, Status};
+use globe_host::{
+    Say,
+    phone::{Ask, Link, Pairing, Status},
+};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -35,6 +38,8 @@ const AGENT: &str = "GLOBE_TEST_HOST_AGENT";
 const IDLE: &str = "GLOBE_TEST_HOST_IDLE_MS";
 const TAILSCALE: &str = "GLOBE_TEST_HOST_TAILSCALE";
 const WINDOW: &str = "GLOBE_TEST_WINDOW_DATA";
+/// Where a host notes what it would show the user.
+const SHOWN: &str = "shown";
 
 /// The host process. Does nothing when run as a test.
 #[test]
@@ -42,9 +47,11 @@ fn host_process() -> ExitCode {
     let Some(data) = env::var_os(DATA) else {
         return ExitCode::SUCCESS;
     };
+    let data = PathBuf::from(data);
     let idle = env::var(IDLE).map_or(600_000, |ms| ms.parse().unwrap());
     globe_host::run(globe_host::Options {
-        data: data.into(),
+        shown: Some(data.join(SHOWN)),
+        data,
         build: BUILD.into(),
         kind: Kind::Computer,
         idle: Duration::from_millis(idle),
@@ -72,10 +79,15 @@ fn window_process() {
 }
 
 #[track_caller]
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_for(what, Duration::from_secs(20), done);
+}
+
+#[track_caller]
+fn until_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !done() {
-        assert!(Instant::now() < deadline, "no {what} after 20 s");
+        assert!(Instant::now() < deadline, "no {what} after {timeout:?}");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -143,7 +155,7 @@ fn agents(folder: &Path) -> Vec<String> {
         Duration::from_secs(10),
         globe_core::process::Limit::Complete(4 << 20),
         globe_core::process::Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .unwrap();
     let script = folder.join("agent");
@@ -270,9 +282,11 @@ fn one_host_has_a_folder_and_only_its_owner_reaches_it() {
     let second = fixture.host();
     assert!(!fixture.ended(second), "a second host took the folder");
     assert!(fixture.running(host));
+    assert!(globe_host::taken(&fixture.data));
 
     fixture.end(true);
     assert!(fixture.ended(host));
+    assert!(!globe_host::taken(&fixture.data));
     assert!(!socket.exists());
     let log = fs::read_to_string(fixture.data.join("host.log")).unwrap();
     assert!(
@@ -616,17 +630,92 @@ fn a_replaced_host_waits_for_no_answer_and_keeps_what_was_queued() {
     next.leave(Left::End { now: true });
 }
 
+fn ask(window: &Engine, ask: globe_host::Ask) {
+    window.ask_host(serde_json::to_value(ask).unwrap());
+}
+
+/// What the host would have shown: a thread's title, and what it says.
+fn shown(data: &Path) -> Vec<String> {
+    let shown = fs::read_to_string(data.join(SHOWN)).unwrap_or_default();
+    let lines = shown.lines().map(|line| line.split_once(" | ").unwrap().1);
+    lines.map(str::to_owned).collect()
+}
+
+/// A thread whose agent asks for permission once `asks` is called.
+fn about_to_ask(window: &Engine, data: &Path) -> ThreadHandle {
+    let thread = window.adopt(Record::new(project(data)), Model::default());
+    let prompt = Action::Submit("Create hello.txt".into());
+    thread.desk(prompt).unwrap();
+    until("the turn", || {
+        !thread.read(|t| t.record().session.turns().is_empty())
+    });
+    thread
+}
+
+fn asks(data: &Path) {
+    fs::write(project(data).join("ask"), "").unwrap();
+}
+
+fn asking_agent() -> String {
+    let asks = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+    replay(asks, &[("can_use_tool", "ask")])
+}
+
+#[test]
+fn with_no_window_the_host_says_that_a_thread_needs_the_user() {
+    let mut fixture = Fixture::new(Some(&asking_agent()));
+    let data = fixture.data.clone();
+    let host = fixture.host();
+    let first = window(&data);
+    ask(&first, globe_host::Ask::Notify(true));
+    about_to_ask(&first, &data);
+    first.leave(Left::Bye);
+    asks(&data);
+    until("the notification", || !shown(&data).is_empty());
+    fixture.end(true);
+    assert!(fixture.ended(host));
+    // Stopping cuts the reply off, which is no news.
+    assert_eq!(shown(&data), ["Create hello.txt | Needs you · project"]);
+}
+
+#[test]
+fn the_host_is_quiet_beside_a_window_and_when_the_user_wants_nothing() {
+    for (wanted, open) in [(true, true), (false, false)] {
+        let mut fixture = Fixture::new(Some(&asking_agent()));
+        let data = fixture.data.clone();
+        fixture.host();
+        let first = window(&data);
+        ask(&first, globe_host::Ask::Notify(wanted));
+        let mut thread = about_to_ask(&first, &data);
+        if !open {
+            first.leave(Left::Bye);
+        }
+        asks(&data);
+        let next = (!open).then(|| window(&data));
+        if let Some(next) = &next {
+            let record = thread.read(|t| t.record().clone());
+            thread = next.adopt(record, Model::default());
+        }
+        until("the request", || thread.read(|t| t.request_id().is_some()));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(shown(&data), [""; 0], "wanted {wanted}, open {open}");
+        next.unwrap_or(first).leave(Left::End { now: true });
+    }
+}
+
 /// The next status of phone access that `wanted` takes.
 #[track_caller]
 fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) -> Status {
     let mut found = None;
-    until("status of phone access", || {
+    // A slow Tailscale call can fail. Allow for the host's 30 s retry and
+    // the time spent in the original check and in publishing the listener.
+    until_for("status of phone access", Duration::from_secs(50), || {
         while let Ok(heard) = feed.try_recv() {
-            if let Feed::Host(value) = heard {
-                let status: Status = serde_json::from_value(value).unwrap();
-                if wanted(&status) {
-                    found = Some(status);
-                }
+            if let Feed::Host(value) = heard
+                && let Say::Phone(status) = serde_json::from_value(value).unwrap()
+                && wanted(&status)
+            {
+                found = Some(status);
             }
         }
         found.is_some()
@@ -653,6 +742,11 @@ impl Phone {
         self.0.send(Message::text(message.to_string())).unwrap();
     }
 
+    fn pair(&mut self, code: &str) {
+        let pair = serde_json::json!({"op": "pair", "protocol": 1, "code": code, "name": "Test"});
+        self.send(1, pair);
+    }
+
     /// Reads up to the next message that `wanted` takes.
     #[track_caller]
     fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
@@ -667,9 +761,25 @@ impl Phone {
     }
 }
 
-/// Turns phone access on from a window that then closes, with a fake Tailscale.
-/// Returns the listener's port and a code to pair with.
-fn phone_on(fixture: &mut Fixture) -> (usize, u16, String) {
+/// Off is what a new user has. A window that never hears it can't offer the
+/// switch.
+#[test]
+fn a_window_hears_that_phone_access_is_off() {
+    let mut fixture = Fixture::new(None);
+    fixture.host();
+    for _ in 0..2 {
+        let window = window(&fixture.data);
+        let feed = window.feed();
+        ask(&window, globe_host::Ask::Phone(Ask::Report));
+        assert_eq!(told(&feed, |_| true), Status::default());
+        window.shutdown();
+    }
+}
+
+/// Turns phone access on and pairs a phone, from a window that then closes with
+/// another code on screen. Tailscale is a fake. Returns the phone, the
+/// listener's port and that code.
+fn phone_on(fixture: &mut Fixture) -> (usize, Phone, u16, String) {
     let data = fixture.data.clone();
     let fake = include_str!("../../globe-remote/tests/fake-tailscale.sh");
     globe_testing::script(&data.join("tailscale"), fake);
@@ -680,30 +790,34 @@ fn phone_on(fixture: &mut Fixture) -> (usize, u16, String) {
     let host = fixture.host();
     let first = window(&data);
     let feed = first.feed();
-    let ask = |ask: Ask| first.ask_host(serde_json::to_value(ask).unwrap());
+    let ask = |what: Ask| ask(&first, globe_host::Ask::Phone(what));
     ask(Ask::Switch(true));
     let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
-    ask(Ask::Pair);
-    let paired = told(&feed, |s| matches!(s.pairing, Pairing::Code { .. }));
-    let Pairing::Code { code, .. } = paired.pairing else {
-        unreachable!();
+    let port = ready.port.unwrap();
+    let code = || {
+        ask(Ask::Pair);
+        let shown = told(&feed, |s| matches!(s.pairing, Pairing::Code { .. }));
+        let Pairing::Code { code, .. } = shown.pairing else {
+            unreachable!();
+        };
+        code
     };
+    let mut phone = Phone::connect(port);
+    phone.pair(&code());
+    phone.until(|m| m["result"]["kind"] == "paired");
+    let another = code();
     first.leave(Left::Bye);
-    (host, ready.port.unwrap(), code)
+    (host, phone, port, another)
 }
 
 #[test]
 fn a_phone_stays_connected_and_gets_its_reply_when_the_window_is_killed() {
     let mut fixture = Fixture::new(None);
-    let (host, port, code) = phone_on(&mut fixture);
+    let (host, mut phone, ..) = phone_on(&mut fixture);
     let data = fixture.data.clone();
     let second = fixture.process("window_process", &[(WINDOW, data.as_os_str())]);
     until("ten half replies", || data.join("window-ready").exists());
 
-    let mut phone = Phone::connect(port);
-    let pair = serde_json::json!({"op": "pair", "protocol": 1, "code": code, "name": "Test"});
-    phone.send(1, pair);
-    phone.until(|m| m["result"]["kind"] == "paired");
     phone.send(2, serde_json::json!({"op": "watch_threads"}));
     let list = phone.until(|m| m["type"] == "list");
     let thread = list["threads"][0]["id"].clone();
@@ -728,10 +842,14 @@ fn a_phone_stays_connected_and_gets_its_reply_when_the_window_is_killed() {
 #[test]
 fn with_phone_access_on_the_host_stays_when_nothing_else_keeps_it() {
     let mut fixture = Fixture::new(None);
-    let (host, port, _) = phone_on(&mut fixture);
+    let (host, _phone, port, code) = phone_on(&mut fixture);
     thread::sleep(Duration::from_millis(700));
     assert!(fixture.running(host));
-    Phone::connect(port);
+    // The window that showed this code is gone, and so is the code.
+    let mut other = Phone::connect(port);
+    other.pair(&code);
+    let answer = other.until(|m| m["type"] == "reply");
+    assert_eq!(answer["error"]["code"], "bad_code", "{answer}");
     fixture.end(true);
     assert!(fixture.ended(host));
 }
@@ -798,7 +916,7 @@ fn memory(pid: u32) -> u64 {
         Duration::from_secs(10),
         globe_core::process::Limit::Complete(4096),
         globe_core::process::Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()

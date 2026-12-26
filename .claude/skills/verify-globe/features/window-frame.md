@@ -1,6 +1,6 @@
 # Window frame
 
-The window has a tinted, translucent sidebar beside a rounded dark content card. It opens on the latest unarchived thread or a new conversation.
+The window has a tinted, translucent sidebar beside a rounded dark content card. It opens on the latest thread that isn’t settled or a new conversation.
 
 ## Sub-features
 

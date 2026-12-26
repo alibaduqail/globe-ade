@@ -99,6 +99,52 @@ fn recorded_tools_expand_and_collapse_independently(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("live-answer").is_some());
 }
 
+/// A new window draws a thread from the disk, where a reply that waits for an
+/// answer looks cut off. Then the engine says how it is.
+#[gpui::test]
+fn a_reply_that_only_looked_cut_off_goes_on(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    let mut session = Session::new();
+    session.import_exchange("First".into(), "Done.".into());
+    session.apply(Event::ProcessStarted);
+    session.apply(Event::Sent(Command::Prompt("Write a file".into())));
+    session.apply(Event::BlockStarted {
+        block,
+        kind: BlockKind::Text,
+    });
+    let mut on_disk = session.clone();
+    on_disk.apply(Event::ProcessExited { code: None });
+    let keys = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |live, _| {
+            let keys = live.sections.iter().map(|section| section.key);
+            (keys.collect::<Vec<_>>(), live.finished_turns)
+        })
+    };
+    sync(&view, &on_disk, cx);
+    let (cut, finished) = keys(cx);
+    assert!(cut.contains(&Key::Notice(1)) && finished == 2);
+
+    sync(&view, &session, cx);
+    let (running, finished) = keys(cx);
+    assert!(!running.contains(&Key::Notice(1)) && finished == 1);
+    session.apply(Event::BlockCompleted {
+        block,
+        content: BlockContent::Text("Here it is.".into()),
+        aborted: false,
+    });
+    session.apply(Event::TurnFinished {
+        outcome: Outcome::Completed,
+    });
+    sync(&view, &session, cx);
+    let answer = view.read_with(cx, |live, _| {
+        live.sections.last().unwrap().body.source_text()
+    });
+    assert_eq!(answer, "Here it is.");
+    let (done, finished) = keys(cx);
+    assert!(!done.contains(&Key::Notice(1)) && finished == 2);
+}
+
 #[gpui::test]
 fn scrolling_up_pauses_follow_and_the_final_block_replaces_the_stream(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
@@ -616,6 +662,39 @@ fn copy(cx: &mut VisualTestContext) -> String {
 }
 
 #[gpui::test]
+fn the_message_menu_copies_the_whole_reply_as_markdown(cx: &mut TestAppContext) {
+    let reply = "**First**\n\nSecond 🍊";
+    let (view, cx) = selectable(reply, cx);
+    let row = view.read_with(cx, |live, _| live.list.bounds_for_item(2).unwrap());
+    let at = row.bottom_left() + point(px(50.), px(-12.));
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(reply)
+    );
+}
+
+#[gpui::test]
+fn a_sent_prompt_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let (_view, cx) = selectable("Answer", cx);
+    let bubble = cx.debug_bounds("live-prompt").unwrap();
+    let from = point(bubble.left() + px(19.), bubble.center().y);
+    let to = point(bubble.right() - px(17.), bubble.center().y);
+    cx.simulate_mouse_move(from, None, Modifiers::default());
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    assert_eq!(copy(cx), "Go");
+}
+
+#[gpui::test]
 fn text_can_be_selected_across_rows(cx: &mut TestAppContext) {
     let (view, cx) = selectable("First words.\n\nMiddle.\n\nLast words.", cx);
     let row =
@@ -1043,6 +1122,8 @@ fn a_click_on_a_link_opens_the_web_or_a_file(cx: &mut TestAppContext) {
     let (view, cx) = selectable("[docs](https://x.dev/a) for you", cx);
     assert_eq!(click_start(&view, MouseButton::Right, cx), None);
     assert_eq!(cx.opened_url(), None);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
     assert_eq!(click_start(&view, MouseButton::Left, cx), None);
     assert_eq!(cx.opened_url().as_deref(), Some("https://x.dev/a"));
 }

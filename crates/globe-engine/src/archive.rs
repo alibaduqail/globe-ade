@@ -212,12 +212,12 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, record.title);
 
-        record.archived = true;
+        record.settled = true;
         drop(worker.archive.save(&record, Vec::new()));
         worker.finish();
         let reopened = History::new(root.path().to_owned());
         let records = reopened.load(&record.project).unwrap();
         assert_eq!(records.len(), 1);
-        assert!(records[0].archived);
+        assert!(records[0].settled);
     }
 }

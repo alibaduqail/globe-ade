@@ -112,7 +112,7 @@ pub(crate) fn listed(listed: &Listed) -> Option<protocol::Thread> {
         state: state(summary.state),
         pinned: summary.pinned,
         settled: summary.settled,
-        archived: summary.archived,
+        archived: false,
         unread: summary.unread,
         needs_attention: summary.needs_attention,
         active_ms: listed.active_ms,
@@ -484,7 +484,6 @@ pub(crate) fn verdict(verdict: Verdict) -> Body {
         },
         Err(rejection) => match rejection {
             Rejection::NotFound => failed(ErrorCode::NotFound),
-            Rejection::Archived => failed(ErrorCode::Archived),
             Rejection::SettingsChanged => failed(ErrorCode::SettingsChanged),
             Rejection::RequestClosed => failed(ErrorCode::RequestClosed),
             Rejection::TurnEnded => failed(ErrorCode::TurnEnded),

@@ -1,5 +1,5 @@
 // The list: what needs the user, what runs, the rest, and the settled and
-// archived ones.
+// settled ones.
 
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
@@ -25,8 +25,7 @@ import {
   type PromptRow,
   type Section,
 } from '../present.ts';
-import { computerFor, computerNames, listLine, startingRows } from '../present-connect.ts';
-import { offers } from '../present-organize.ts';
+import { computerNames, listLine, startingRows } from '../present-connect.ts';
 import type { Space, Thread } from '../protocol.ts';
 import { isRunning, stateLabel } from '../threads.ts';
 import { Button, ChipFace, ConnectionStrip, FindField, SpaceBadge } from '../ui/common.tsx';
@@ -43,7 +42,7 @@ type Props = CompositeScreenProps<
   NativeStackScreenProps<Routes>
 >;
 
-const FOLDED: ReadonlySet<string> = new Set(['Settled', 'Archived']);
+const FOLDED: ReadonlySet<string> = new Set(['Settled']);
 
 export function ThreadsScreen({ navigation, route }: Props) {
   const state = useClient();
@@ -95,9 +94,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const space = new Map(spaces.map((s) => [s.id, s]));
   // A space that was removed filters nothing.
   const chosen = filter && space.has(filter) ? filter : null;
-  const groups = sections(threads, chosen, find ?? '', (thread) =>
-    offers(computerFor(state, thread.id), 'organize'),
-  );
+  const groups = sections(threads, chosen, find ?? '');
   const starting = startingRows(state);
   const nothingYet = !listLive && spaces.length === 0;
   // A search shows what it found, also in a folded group.

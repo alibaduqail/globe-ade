@@ -291,7 +291,6 @@ impl Chat {
     pub(crate) fn can_open_tool(&self, cx: &App) -> bool {
         self.has_folder()
             && self.thread.preparing().is_none()
-            && !self.thread.archived()
             && (matches!(self.page, Page::Chat) || self.reviewing(cx))
             && self.rename.is_none()
     }

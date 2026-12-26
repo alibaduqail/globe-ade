@@ -195,7 +195,7 @@ fn stoppable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut greedy = guard::greedy();
-    capture_watched(cmd, timeout, limit, Leftovers::Keep, |pid| {
+    capture_watched(cmd, timeout, limit, Leftovers::Keep, |pid, _| {
         stop.stopped() || greedy(pid)
     })
     .map_err(|e| match stop.stopped() {

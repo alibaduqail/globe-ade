@@ -137,6 +137,9 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $branch:String!, $qu
   }
 }"#;
 
+mod account;
+pub use account::{Account, account, sign_in};
+
 struct Gh(PathBuf);
 
 impl Gh {
@@ -144,10 +147,10 @@ impl Gh {
         login_shell::wait();
         login_shell::find("gh")
             .map(Self)
-            .ok_or_else(|| "Install the GitHub CLI (gh) and run gh auth login.".into())
+            .ok_or_else(|| "Install GitHub CLI, then open Settings → GitHub to sign in.".into())
     }
 
-    fn api(&self, endpoint: &str, args: &[&str]) -> Result<Value, String> {
+    fn command(&self) -> Command {
         let mut cmd = Command::new(&self.0);
         cmd.current_dir("/")
             .env("PWD", "/")
@@ -155,14 +158,19 @@ impl Gh {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env_remove("GH_REPO")
-            .env_remove("GH_HOST")
-            .args(["api", endpoint, "--hostname", "github.com"])
+            .env_remove("GH_HOST");
+        cmd
+    }
+
+    fn api(&self, endpoint: &str, args: &[&str]) -> Result<Value, String> {
+        let mut cmd = self.command();
+        cmd.args(["api", endpoint, "--hostname", "github.com"])
             .args(args);
         let output = bounded(&mut cmd, "GitHub CLI", Duration::from_secs(30))?;
         if !output.status.success() {
             // Diagnostics can include credentials or a private request body.
             return Err(
-                "GitHub request failed. Check gh auth status, repository access and connectivity."
+                "GitHub request failed. Check Settings → GitHub, repository access and connectivity."
                     .into(),
             );
         }

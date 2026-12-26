@@ -313,9 +313,6 @@ impl Thread {
     /// Readies the folder for something other than a prompt. [`Effect::Ready`]
     /// hands it over, at once or after a worktree step.
     pub fn open_folder(&mut self) -> Result<(), Refusal> {
-        if self.archived() {
-            return Err(Refusal::Archived);
-        }
         if self.preparing.is_some() {
             return Err(Refusal::Busy);
         }
@@ -361,9 +358,6 @@ impl Thread {
         base: Option<String>,
         purpose: Option<Purpose>,
     ) -> Result<(), Refusal> {
-        if self.archived() {
-            return Err(Refusal::Archived);
-        }
         if self.busy() {
             return Err(Refusal::Busy);
         }
@@ -393,9 +387,6 @@ impl Thread {
 
     /// Makes a deleted worktree again on its branch, and sends nothing.
     pub fn recreate_folder(&mut self) -> Result<(), Refusal> {
-        if self.archived() {
-            return Err(Refusal::Archived);
-        }
         if self.busy() {
             return Err(Refusal::Busy);
         }

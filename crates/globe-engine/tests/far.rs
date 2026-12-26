@@ -418,21 +418,18 @@ fn a_thread_is_organized_from_here() {
     let (thread, _look) = pair.started("Hello.");
     until(&thread, "finished", |t| finished(t, 1));
     let there = pair.there();
-    let marks = |t: &ThreadHandle| t.read(|t| (t.summary().pinned, t.settled(), t.archived()));
-    let act = |action: Action, wanted: (bool, bool, bool)| {
+    let marks = |t: &ThreadHandle| t.read(|t| (t.summary().pinned, t.settled()));
+    let act = |action: Action, wanted: (bool, bool)| {
         assert!(thread.allows(&action));
         assert_eq!(thread.desk(action), Ok(Done::Yes));
         until(&thread, "organized", |t| marks(t) == wanted);
         assert_eq!(marks(&there), wanted);
     };
-    act(Action::TogglePin, (true, false, false));
+    act(Action::TogglePin, (true, false));
     assert!(thread.read(|t| t.can_settle()));
-    act(Action::ToggleSettled, (true, true, false));
+    act(Action::ToggleSettled, (true, true));
     assert_eq!(thread.desk(Action::TogglePin), Err(Refusal::Settled));
-    act(Action::ToggleSettled, (true, false, false));
-    act(Action::ToggleArchive, (true, false, true));
-    assert_eq!(thread.desk(Action::TogglePin), Err(Refusal::Archived));
-    act(Action::ToggleArchive, (true, false, false));
+    act(Action::ToggleSettled, (true, false));
     let title = |t: &ThreadHandle| t.read(|t| t.summary().title.to_string());
     let rename = |name: &str| thread.desk(Action::Rename(name.into()));
     assert_eq!(rename(" \n "), Err(Refusal::Empty));
@@ -1315,7 +1312,6 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
         Action::Save,
         Action::SaveIfDirty,
         Action::Rename("Name".into()),
-        Action::ToggleArchive,
         Action::ToggleSettled,
         Action::SettleIfIdle {
             now_ms: u64::MAX,
@@ -1366,7 +1362,7 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
     all
 }
 
-const KINDS: usize = 36;
+const KINDS: usize = 35;
 
 fn kind(action: &Action) -> usize {
     match action {
@@ -1380,32 +1376,31 @@ fn kind(action: &Action) -> usize {
         Action::Save => 7,
         Action::SaveIfDirty => 8,
         Action::Rename(_) => 9,
-        Action::ToggleArchive => 10,
-        Action::ToggleSettled => 11,
-        Action::SettleIfIdle { .. } => 12,
-        Action::Submit(_) => 13,
-        Action::Enqueue(_) => 14,
-        Action::Stop => 15,
-        Action::Answer { .. } => 16,
-        Action::ResumeQueue => 17,
-        Action::HoldQueued(_) => 18,
-        Action::RemoveQueued(_) => 19,
-        Action::SetModel(_) => 20,
-        Action::SetEffort(_) => 21,
-        Action::StartFresh(_) => 22,
-        Action::ChangePermissionsAtTheComputer(_) => 23,
-        Action::OpenFolder => 24,
-        Action::CreateWorktree { .. } => 25,
-        Action::ClearError => 26,
-        Action::Report(_) => 27,
-        Action::FailFolder(_) => 28,
-        Action::OpenTranscript => 29,
-        Action::SetInstructions(_) => 30,
-        Action::Discard(_) => 31,
-        Action::RewriteQueued { .. } => 32,
-        Action::AllowForSessionAtTheComputer { .. } => 33,
-        Action::AskAgain => 34,
-        Action::RecreateFolder => 35,
+        Action::ToggleSettled => 10,
+        Action::SettleIfIdle { .. } => 11,
+        Action::Submit(_) => 12,
+        Action::Enqueue(_) => 13,
+        Action::Stop => 14,
+        Action::Answer { .. } => 15,
+        Action::ResumeQueue => 16,
+        Action::HoldQueued(_) => 17,
+        Action::RemoveQueued(_) => 18,
+        Action::SetModel(_) => 19,
+        Action::SetEffort(_) => 20,
+        Action::StartFresh(_) => 21,
+        Action::ChangePermissionsAtTheComputer(_) => 22,
+        Action::OpenFolder => 23,
+        Action::CreateWorktree { .. } => 24,
+        Action::ClearError => 25,
+        Action::Report(_) => 26,
+        Action::FailFolder(_) => 27,
+        Action::OpenTranscript => 28,
+        Action::SetInstructions(_) => 29,
+        Action::Discard(_) => 30,
+        Action::RewriteQueued { .. } => 31,
+        Action::AllowForSessionAtTheComputer { .. } => 32,
+        Action::AskAgain => 33,
+        Action::RecreateFolder => 34,
     }
 }
 
@@ -1481,7 +1476,7 @@ fn no_action_of(features: &[&str]) {
                     assert!(thread.workspace().is_none() && thread.target().is_none());
                     assert!(!thread.needs_worktree() && !thread.can_branch());
                     assert!(thread.record().worktree().is_none());
-                    assert!(!thread.archived() && !thread.settled());
+                    assert!(!thread.settled());
                     let project = &thread.record().project;
                     assert!(project.starts_with("/dev/null"));
                     assert!(fs::create_dir_all(project).is_err());

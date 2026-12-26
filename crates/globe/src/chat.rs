@@ -68,10 +68,8 @@ impl EventEmitter<Changed> for Chat {}
 pub(crate) struct Settled;
 impl EventEmitter<Settled> for Chat {}
 
-/// The user settled or archived the chat, and nothing has moved yet.
-pub(crate) struct Closing {
-    pub archived: bool,
-}
+/// The user settled the chat, and nothing has moved yet.
+pub(crate) struct Closing;
 impl EventEmitter<Closing> for Chat {}
 
 /// The user moved into this chat's pane.
@@ -123,6 +121,7 @@ pub(crate) struct Chat {
     /// What to open once the thread's folder is ready.
     opening: Option<Opening>,
     tools: Tools,
+    was_settled: bool,
     /// The thread got its worktree before this chat was first on screen.
     moved_unseen: bool,
     environment: Entity<crate::environment::Environment>,
@@ -186,8 +185,10 @@ impl Chat {
             graph,
             computer,
         } = home;
+        let thread = engine.adopt(record, default_model);
+        let was_settled = thread.settled();
         Self {
-            thread: engine.adopt(record, default_model),
+            thread,
             listening: None,
             mentions: Default::default(),
             picker: None,
@@ -195,6 +196,7 @@ impl Chat {
             folders: Default::default(),
             opening: None,
             tools: Tools::default(),
+            was_settled,
             moved_unseen: false,
             environment,
             graph,
@@ -472,15 +474,13 @@ impl Chat {
     }
 
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.thread.archived() || self.rename.is_some() {
-            self.draft_focus(window, cx).focus(window, cx);
-        }
+        self.draft_focus(window, cx).focus(window, cx);
     }
 
     /// Back to the composer from something in it. A tool beside the chat has no
     /// part in that, and the next words must not go to its shell.
     fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tools.docked && self.picker.is_none() && !self.thread.archived() {
+        if self.tools.docked && self.picker.is_none() {
             self.draft(window, cx).focus_handle(cx).focus(window, cx);
         } else {
             self.focus(window, cx);
@@ -526,7 +526,6 @@ impl Chat {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.hold()
-            && !self.thread.archived()
             && let Some(request) = self.replying_to(cx)
         {
             return self.answer(&request, requests::Verdict::Deny, window, cx);
@@ -626,8 +625,10 @@ impl Chat {
         self.hold();
         self.follow_reply(cx);
         if news.changed {
-            if self.thread.archived() {
-                // Another device did it. It ends the same as from this window.
+            let settled = self.thread.settled();
+            let was_settled = std::mem::replace(&mut self.was_settled, settled);
+            if settled && !was_settled {
+                // Another device can settle it too.
                 self.tools = Tools::default();
             }
             cx.emit(Changed);
@@ -764,18 +765,6 @@ impl Chat {
         cx.notify();
     }
 
-    pub fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.desk(Action::ToggleArchive).is_err() {
-            return;
-        }
-        if self.thread.archived() {
-            cx.emit(Closing { archived: true });
-        }
-        self.tools = Tools::default();
-        self.follow_quiet(cx);
-        self.focus(window, cx);
-    }
-
     pub(crate) fn can_settle(&self) -> bool {
         self.thread.read(Thread::can_settle) && self.allows(&Action::ToggleSettled)
     }
@@ -785,7 +774,8 @@ impl Chat {
             return;
         }
         if self.thread.settled() {
-            cx.emit(Closing { archived: false });
+            self.tools = Tools::default();
+            cx.emit(Closing);
         }
         self.follow_quiet(cx);
         if self.thread.settled() {

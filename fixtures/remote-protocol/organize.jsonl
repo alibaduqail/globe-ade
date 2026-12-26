@@ -10,12 +10,12 @@
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000004","op":"set_pinned","thread":"thread-1","pinned":true}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000004","result":{"kind":"done"}}}
 {"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000000000}}}
-{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000005","op":"set_archived","thread":"thread-1","archived":true}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000005","op":"set_settled","thread":"thread-1","settled":true}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000005","result":{"kind":"done"}}}
-{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":false,"archived":true,"unread":false,"needs_attention":false,"active_ms":1798000000000}}}
+{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":true,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000000000}}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000006","op":"set_pinned","thread":"thread-1","pinned":false}}
-{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000006","error":{"code":"archived","message":"This thread is archived. Restore it to continue."}}}
-{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000007","op":"set_archived","thread":"thread-1","archived":false}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000006","error":{"code":"failed","message":"This thread is settled. Reopen it first."}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000007","op":"set_settled","thread":"thread-1","settled":false}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000007","result":{"kind":"done"}}}
 {"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000200000}}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000008","op":"set_settled","thread":"thread-1","settled":true}}

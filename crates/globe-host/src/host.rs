@@ -2,10 +2,12 @@
 //! windows, and know when to stop.
 
 use crate::{
+    Ask, Say,
     connect::{self, Connect},
     crash, far,
     log::Log,
-    phone::{Ask, Phone, Setup, computer_name},
+    notify,
+    phone::{self, Phone, Setup, computer_name},
     server::Server,
     socket::{same_user, socket_path},
 };
@@ -31,6 +33,7 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -60,6 +63,9 @@ pub struct Options {
     /// never reaches the real program.
     #[cfg(feature = "test-support")]
     pub tailscale: PathBuf,
+    /// Takes a line for each notification, which a test never really shows.
+    #[cfg(feature = "test-support")]
+    pub shown: Option<PathBuf>,
 }
 
 /// `globe host <data>`: a host of this build over that data folder.
@@ -85,6 +91,8 @@ fn start(data: PathBuf, kind: Kind) -> ExitCode {
         program: None,
         #[cfg(feature = "test-support")]
         tailscale: "/no-tailscale".into(),
+        #[cfg(feature = "test-support")]
+        shown: None,
     })
 }
 
@@ -104,6 +112,13 @@ pub fn run(options: Options) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Whether a host has this data folder. It asks for no more than to read, so a
+/// full disk doesn't hide one.
+pub fn taken(data: &Path) -> bool {
+    let lock = File::open(data.join("lock"));
+    lock.is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// The lock that says whose threads these are. It is held while the file is open.
@@ -174,9 +189,7 @@ fn serve(options: Options) -> io::Result<()> {
     let connections = setup.connections.clone();
     let window = engine.clone();
     let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
-        if let Ok(status) = serde_json::to_value(status) {
-            window.tell_window_of_host(status);
-        }
+        say(&window, &Say::Phone(status.clone()));
     }));
     let window = engine.clone();
     let setup = connect::Setup {
@@ -196,14 +209,46 @@ fn serve(options: Options) -> io::Result<()> {
         }
     });
     let connect = Arc::new(connect);
-    let asked = (phone.clone(), connect.clone());
+    let asked = phone.clone();
+    let connect_asked = connect.clone();
+    // Off until the first window says what the user chose.
+    let notify = Arc::new(AtomicBool::new(false));
+    let wanted = notify.clone();
+    let showing = Arc::new(AtomicBool::new(false));
+    let shows = showing.clone();
     engine.on_window_ask(move |ask| {
         if let Ok(ask) = serde_json::from_value::<connect::Message<_>>(ask.clone()) {
-            asked.1.ask(ask.connect);
-        } else if let Ok(ask) = serde_json::from_value::<Ask>(ask) {
-            asked.0.ask(ask);
+            connect_asked.ask(ask.connect);
+            return;
+        }
+        match serde_json::from_value(ask) {
+            Ok(Ask::Phone(ask)) => asked.ask(ask),
+            Ok(Ask::Notify(on)) => {
+                wanted.store(on, Ordering::Relaxed);
+                // The user is back. The system can take a while, and the window's next
+                // action comes in on this thread.
+                if showing.swap(false, Ordering::Relaxed) {
+                    thread::spawn(notify::clear);
+                }
+            }
+            Err(_) => {}
         }
     });
+    let clicked = engine.clone();
+    let show = move |news| {
+        let engine = clicked.clone();
+        shows.store(true, Ordering::Relaxed);
+        notify::show(news, move |thread| match engine.has_window() {
+            true => say(&engine, &Say::Open(thread)),
+            false => drop(crate::open(&thread)),
+        });
+    };
+    #[cfg(feature = "test-support")]
+    let show = move |news: notify::Notification| match &options.shown {
+        Some(file) => write_down(file, &news),
+        None => show(news),
+    };
+    notify::follow(engine.clone(), notify.clone(), show)?;
 
     if let Some(server) = server.clone() {
         let connect = connect.clone();
@@ -226,16 +271,36 @@ fn serve(options: Options) -> io::Result<()> {
             server.look();
         }
     };
-    let why = wait(&engine, stays, look, &gone, options.idle);
+    let why = wait(&engine, &phone, stays, look, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
+    // Stopping cuts off every reply, which is no news.
+    notify.store(false, Ordering::Relaxed);
     // Phones first, so that none asks a stopping engine for anything.
     phone.shutdown();
     connect.shutdown();
     engine.shutdown();
     log.line("stopped");
     Ok(())
+}
+
+fn say(window: &Engine, what: &Say) {
+    if let Ok(what) = serde_json::to_value(what) {
+        window.tell_window_of_host(what);
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[allow(clippy::disallowed_methods)] // Only a test has this file.
+fn write_down(file: &Path, news: &notify::Notification) {
+    let file = fs::OpenOptions::new().create(true).append(true).open(file);
+    if let Ok(mut file) = file {
+        let _ = io::Write::write_all(
+            &mut file,
+            format!("{} | {} | {}\n", news.thread, news.title, news.body).as_bytes(),
+        );
+    }
 }
 
 /// Ends the host as **Stop All Agents and Quit** does when the system asks it to
@@ -301,6 +366,7 @@ fn accept(
 /// Returns when the host is done, with the reason.
 fn wait(
     engine: &Engine,
+    phone: &Phone,
     stays: impl Fn() -> bool,
     look: impl Fn(),
     gone: &mpsc::Receiver<Left>,
@@ -312,6 +378,10 @@ fn wait(
         let how = gone.recv_timeout(LOOK);
         look();
         let working = engine.working() > 0;
+        if matches!(how, Ok(Left::Bye | Left::Lost)) && !engine.has_window() {
+            // Nobody sees the code any more.
+            phone.ask(phone::Ask::CancelPairing);
+        }
         match how {
             Ok(Left::End { now: true }) => return "asked to",
             Ok(Left::End { now: false }) => {

@@ -28,7 +28,7 @@ Open **Settings → Import projects** or press **Command+Shift+I** in the worksp
 
 **Select all** only selects projects in the current filter. Check **Other folders** for scratch sessions, generated worktrees, dated Codex chat folders, extra clones, and folders without recognizable project files. Select these individually. A folder you explicitly select stays selected when you switch filters.
 
-**Options** controls chat history, pinned and archived chats, models, branch and worktree references, and project names. Enable **Include existing spaces** to add missing chats to a space. Repeat imports keep existing Globe copies, and the last page counts what came and what couldn't be read. Globe copies text exchanges and available thread metadata. It skips credentials, permissions, attachments, and tool output.
+**Options** controls chat history, pinned and archived chats, models, branch and worktree references, and project names. A chat that was archived in the other app arrives settled. Enable **Include existing spaces** to add missing chats to a space. Repeat imports keep existing Globe copies, and the last page counts what came and what couldn't be read. Globe copies text exchanges and available thread metadata. It skips credentials, permissions, attachments, and tool output.
 
 Open a migrated chat. A resume notice means that sending a message will try the original provider session. **Start fresh** keeps the transcript and switches to a new session. **Insert last exchange** adds editable context to the draft. Verify that switching providers never sends history automatically.
 

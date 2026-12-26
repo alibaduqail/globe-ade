@@ -3,12 +3,13 @@
 //!
 //! A notification shows on a locked screen, so it holds a thread's title, its
 //! project and one fixed word. What was asked or said stays out.
-use super::{Shell, status::Mark};
+use super::Shell;
 use crate::{
     chat::{Chat, Summary},
     press::Press,
     ui,
 };
+use globe_engine::thread::Alert;
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
 
@@ -21,6 +22,28 @@ pub(super) struct Notify {
     listening: bool,
     /// Globe is quitting, which cuts off every reply. That is no news.
     pub closing: bool,
+    /// The thread of a notification that was clicked, until it is listed.
+    wanted: Option<String>,
+}
+
+/// The thread of a notification that was clicked before there was a window.
+struct Clicked(Option<String>);
+
+impl Global for Clicked {}
+
+/// Has the first window open on `thread`. With `resumes`, a click on a
+/// notification may be what started Globe. A Mac says so only to a program that
+/// asks for clicks before it has finished launching. That loads the notification
+/// service, so nobody else asks before the first notification.
+pub(crate) fn expect_click(thread: Option<String>, resumes: bool, cx: &mut App) {
+    if resumes || thread.is_some() {
+        cx.set_global(Clicked(thread));
+    }
+    if resumes {
+        cx.on_system_notification_response(|response, cx| {
+            cx.set_global(Clicked(Some(response.tag.to_string())));
+        });
+    }
 }
 
 impl Notify {
@@ -31,6 +54,7 @@ impl Notify {
             badge: 0,
             listening: false,
             closing: false,
+            wanted: None,
         }
     }
 }
@@ -50,16 +74,6 @@ fn show_badge(_count: usize) {
             tile.setBadgeLabel(label.as_deref());
         }
     }
-}
-
-/// What to say about a thread that changed, if it is worth leaving another app for.
-fn news(before: &Summary, after: &Summary) -> Option<Mark> {
-    if after.needs_attention {
-        return (!before.needs_attention).then_some(Mark::Waiting);
-    }
-    let ended = before.at_work && !after.at_work && after.unread;
-    let told = |mark: &Mark| matches!(mark, Mark::Failed | Mark::CutOff | Mark::Done);
-    Mark::of(after).filter(|mark| ended && told(mark))
 }
 
 impl Shell {
@@ -96,10 +110,10 @@ impl Shell {
         if !self.notify.on || self.notify.closing || window.is_window_active() {
             return;
         }
-        let Some(news) = news(before, after) else {
+        let Some(news) = after.alert(before) else {
             return;
         };
-        let mut spaces = self.spaces.iter();
+        let mut spaces = self.spaces[..self.own_spaces()].iter();
         let Some(space) = spaces.find(|space| space.threads.contains(chat)) else {
             return;
         };
@@ -112,7 +126,7 @@ impl Shell {
         self.notify.shown.insert(id.to_owned());
         self.listen(window, cx);
         cx.show_system_notification(notification);
-        if news == Mark::Waiting {
+        if news == Alert::Waiting {
             window.request_attention();
         }
     }
@@ -131,18 +145,52 @@ impl Shell {
                 window.activate_window();
                 let _ = shell.update(cx, |shell, cx| {
                     shell.notify.shown.remove(response.tag.as_ref());
-                    let mut threads = shell.spaces.iter().flat_map(|space| &space.threads);
-                    let told = threads.find(|chat| chat.read(cx).id() == response.tag.as_ref());
-                    if let Some(thread) = told.cloned() {
-                        shell.open_thread(&thread, window, cx);
-                    }
+                    shell.open_told(response.tag.to_string(), window, cx);
                 });
             });
         });
     }
 
+    /// Opens the thread of a click that came before this window.
+    pub(super) fn open_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.has_global::<Clicked>() {
+            return;
+        }
+        let Clicked(thread) = cx.remove_global();
+        self.listen(window, cx);
+        if let Some(thread) = thread {
+            self.open_told(thread, window, cx);
+        }
+    }
+
+    /// Opens the thread of a notification, at once or when it is listed.
+    pub(super) fn open_told(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.notify.wanted = Some(id);
+        self.open_wanted(window, cx);
+    }
+
+    pub(super) fn open_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = &self.notify.wanted else {
+            return;
+        };
+        let mut threads = self.spaces.iter().flat_map(|space| &space.threads);
+        let told = threads.find(|chat| chat.read(cx).id() == id);
+        if let Some(thread) = told.cloned() {
+            self.notify.wanted = None;
+            self.open_thread(&thread, window, cx);
+        }
+    }
+
+    /// Tells the host what the user chose, for when this window is gone.
+    pub(super) fn share_notify(&self) {
+        if let Ok(ask) = serde_json::to_value(globe_host::Ask::Notify(self.notify.on)) {
+            self.engine.ask_host(ask);
+        }
+    }
+
     fn set_notify(&mut self, on: bool, cx: &mut Context<Self>) {
         self.notify.on = on;
+        self.share_notify();
         if !on {
             for id in self.notify.shown.drain() {
                 cx.dismiss_system_notification(&id).detach();
@@ -179,9 +227,10 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(14.))
-            .py(px(14.))
-            .border_t_1()
-            .border_b_1()
+            .p(px(16.))
+            .bg(ui::RAISED)
+            .rounded(px(10.))
+            .border_1()
             .border_color(ui::BORDER)
             .child(
                 div()
@@ -196,7 +245,8 @@ impl Shell {
                             .child("Tell me when I’m in another app"),
                     )
                     .child(text(
-                        "When a thread needs you, fails or finishes, Globe shows a notification.",
+                        "When a thread needs you, fails or finishes, Globe shows a notification. \
+                         It also does while its window is closed and agents go on.",
                     ))
                     .child(text(more)),
             )

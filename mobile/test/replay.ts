@@ -62,7 +62,6 @@ export async function replay(rig: Rig, lines: Line[]) {
       case 'rename':
       case 'set_pinned':
       case 'set_settled':
-      case 'set_archived':
       case 'start_fresh': {
         const { id: _, thread: on, ...what } = line;
         return client.organize(on, what as Organize);

@@ -723,8 +723,14 @@ impl<'a> Connection<'a> {
             Op::SetSettled { thread, settled } => {
                 engine.organize(change, thread.as_str(), Organize::Settle(settled))
             }
-            Op::SetArchived { thread, archived } => {
-                engine.organize(change, thread.as_str(), Organize::Archive(archived))
+            Op::SetArchived { .. } => {
+                return vec![HostMessage::Reply {
+                    id,
+                    body: Body::Error(protocol::Error {
+                        code: ErrorCode::Failed,
+                        message: "Archiving is no longer supported. Use Settle instead.".into(),
+                    }),
+                }];
             }
             Op::StartFresh { thread, turn } => {
                 let Some(position) = convert::position(&turn) else {
@@ -757,15 +763,7 @@ impl<'a> Connection<'a> {
         let watch = self.shared.engine.watch_threads();
         let catalog = self.shared.engine.models();
         let spaces = watch.spaces.iter();
-        // A desktop using Connect can restore archived threads from its sidebar.
-        // The Tailscale phone list skips the archive on its first load.
-        let archive = matches!(self.shared.way, Way::Connect(_));
-        let threads: Vec<_> = watch
-            .threads
-            .iter()
-            .filter(|listed| archive || !listed.summary.archived)
-            .filter_map(convert::listed)
-            .collect();
+        let threads: Vec<_> = watch.threads.iter().filter_map(convert::listed).collect();
         let sent = threads.iter().map(|t| (t.id.clone(), t.clone())).collect();
         let list = HostMessage::List {
             watch: id.clone(),

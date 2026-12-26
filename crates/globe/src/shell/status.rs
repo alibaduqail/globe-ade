@@ -18,6 +18,8 @@ pub(super) enum Mark {
     Done,
     Running,
     Stopped,
+    /// Messages wait until the user resumes them.
+    Paused,
     /// Goes on by itself at a time the user agreed to.
     Later,
     Draft,
@@ -50,6 +52,7 @@ impl Tally {
                 Mark::Done => "finished",
                 Mark::Running => "running",
                 Mark::Stopped => "stopped",
+                Mark::Paused => "with paused messages",
                 Mark::Later => "to continue later",
                 Mark::Draft => "with unsent text",
             };
@@ -129,7 +132,13 @@ pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App)
     }
     if let Some(note) = &chat.note {
         // It is no sentence beside its neighbours, which have no full stop.
-        parts.push(note.trim_end_matches('.').to_owned());
+        let note = Some(note.trim_end_matches('.').to_owned());
+        // The end can be cut, and only a question is worth more than what waits.
+        let both = match chat.state {
+            State::Waiting => [note, queued(chat)],
+            _ => [queued(chat), note],
+        };
+        parts.extend(both.into_iter().flatten());
         return parts.join(" · ");
     }
     if chat.drafted {
@@ -138,9 +147,7 @@ pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App)
     if chat.unsent {
         parts.push("Unsent text".into());
     }
-    if chat.queued > 0 {
-        parts.push(format!("{} queued", chat.queued));
-    }
+    parts.extend(queued(chat));
     if !(chat.unsent || chat.queued > 0) {
         parts.extend(not_added(chat));
         parts.extend(age(chat.used_ms, now_ms));
@@ -161,6 +168,12 @@ fn waits(chat: &Summary) -> bool {
 
 fn later(chat: &Summary, cx: &App) -> Option<String> {
     crate::usage::continues(chat.goes_on_ms.filter(|_| waits(chat))?, cx)
+}
+
+/// The messages that wait behind a reply, or for the user.
+fn queued(chat: &Summary) -> Option<String> {
+    let word = if chat.paused { "paused" } else { "queued" };
+    (chat.queued > 0).then(|| format!("{} {word}", chat.queued))
 }
 
 /// The work of a thread that the project doesn't have.
@@ -201,13 +214,14 @@ pub(super) fn tip(chat: &Summary, now_ms: u64, cx: &App) -> String {
 }
 
 impl Mark {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Waiting,
         Self::Failed,
         Self::CutOff,
         Self::Done,
         Self::Running,
         Self::Stopped,
+        Self::Paused,
         Self::Later,
         Self::Draft,
     ];
@@ -226,6 +240,7 @@ impl Mark {
             State::Error | State::Failed => Self::Failed,
             State::CutOff => Self::CutOff,
             State::Done if chat.unread => Self::Done,
+            State::Done if chat.queued > 0 && chat.paused => Self::Paused,
             State::Done if chat.unsent => Self::Draft,
             State::Done => return None,
             State::Stopped => Self::Stopped,
@@ -242,6 +257,7 @@ impl Mark {
             Self::CutOff => "Cut off",
             Self::Done => "Finished",
             Self::Stopped => "Stopped",
+            Self::Paused => "Paused",
             Self::Later => "Continues later",
             Self::Draft => "Draft",
         }
@@ -265,7 +281,7 @@ impl Mark {
                 include_bytes!("../../../../assets/status/done.svg"),
                 color(State::Done),
             ),
-            Self::Stopped | Self::Later => (
+            Self::Stopped | Self::Paused | Self::Later => (
                 include_bytes!("../../../../assets/status/stopped.svg"),
                 color(State::Stopped),
             ),
@@ -332,7 +348,9 @@ impl Space {
         let mut tally = Tally::default();
         for thread in &self.threads {
             let mark = thread.read(cx).with_summary(|chat| {
-                let shown = chat.at_work || chat.unread;
+                // Held messages wait for the user as long as they are there.
+                let held = chat.queued > 0 && chat.paused;
+                let shown = chat.at_work || chat.unread || held && chat.open();
                 shown.then(|| Mark::of(&chat)).flatten()
             });
             if let Some(mark) = mark {

@@ -185,6 +185,22 @@ impl Space {
             };
             sections[place as usize].1.push(row);
         }
+        // The one that has waited longest is served first.
+        sections[Section::Waiting as usize]
+            .1
+            .sort_by_cached_key(|row| {
+                let since = |i: &usize| {
+                    let chat = self.threads[*i].read(cx);
+                    chat.with_summary(|chat| {
+                        chat.needs_attention
+                            .then(|| chat.asked_ms.unwrap_or(chat.used_ms))
+                    })
+                };
+                match row {
+                    Row::Thread(i) => since(i),
+                    Row::Group(items) => items.iter().filter_map(since).min(),
+                }
+            });
         sections
     }
 

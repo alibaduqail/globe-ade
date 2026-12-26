@@ -157,7 +157,29 @@ impl Store {
 }
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_to(dir, args, Limit::Complete(LIMIT))
+    let mut tries = TRIES;
+    loop {
+        let output = run_to(dir, args, Limit::Complete(LIMIT))?;
+        let worktrees = args.first() == Some(&OsStr::new("worktree")) && !output.status.success();
+        if !worktrees || !met_half_made(&String::from_utf8_lossy(&output.stderr), &mut tries) {
+            return Ok(output);
+        }
+    }
+}
+
+/// How often to look again at a worktree that another Git is making.
+pub(super) const TRIES: u32 = 20;
+
+/// Whether `git worktree` gave up because another one was being made at that moment,
+/// as when two agents start together: Git creates the file `commondir` and fills it
+/// after that, and every other `git worktree` fails in between. Waits a moment then.
+pub(super) fn met_half_made(why: &str, tries: &mut u32) -> bool {
+    let met = *tries > 0 && why.contains("failed to read ") && why.contains("/commondir");
+    if met {
+        *tries -= 1;
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    met
 }
 
 /// [`git`] over a store of Globe's own, for no longer than this.

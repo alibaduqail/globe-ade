@@ -36,6 +36,7 @@
 ### Safety
 
 - **A crash is fixed.** Globe’s window closed when you opened it while an agent replied and then clicked in that thread. The agent went on.
+- **Two agents that start together** in one project no longer trip over each other. Now and then one of them failed with a message about `commondir`.
 - **Agents no longer write Claude Code's memory without a question.** Later sessions read it, also in a terminal, so a text hidden in a project could have planted something there.
 - **Add to project** lists every file that goes in, and warns about files that usually hold passwords or keys, also if a commit of the thread had one and a later one deleted it. **Merge** and **Push** warn as well. After a conflict, one click writes the request that asks the agent to resolve it.
 - **Add to project** also warns when a thread wrote a file that Git runs by itself, such as a hook in `.husky`, or one that a hook of yours starts, such as `scripts/check.sh` or the scripts in `package.json`. When Globe saves a thread’s work, it runs the hooks as your project has them, and not as the agent changed them.

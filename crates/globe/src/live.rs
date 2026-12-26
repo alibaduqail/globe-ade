@@ -1147,7 +1147,7 @@ impl Live {
                     .child(logo::mark(provider, ui::pt(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
-            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(rgb(0xffbf9f)).child(
+            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(ui::DANGER).child(
                 SelectableText::new(("notice", index), section.body.part(part))
                     .highlights(highlights(&found)),
             ),

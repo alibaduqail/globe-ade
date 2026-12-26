@@ -656,7 +656,7 @@ impl Render for Recall {
             .rounded(px(14.))
             .border_1()
             .border_color(ui::BORDER)
-            .bg(rgb(0x24242d))
+            .bg(ui::FLOATING)
             .shadow_lg()
             .text_color(ui::STRONG)
             .text_size(px(13.))

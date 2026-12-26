@@ -339,8 +339,9 @@ impl Chat {
             notes.push(note(
                 "left-outside",
                 format!(
-                    "This thread starts without the {} that “{title}” changed, because your project doesn’t have them yet.{others}",
-                    count(*files)
+                    "This thread starts without the {} that “{title}” changed, because your project doesn’t have {} yet.{others}",
+                    count(*files),
+                    if *files == 1 { "it" } else { "them" }
                 ),
                 ui::MUTED,
             ));

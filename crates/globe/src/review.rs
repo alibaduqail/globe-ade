@@ -24,6 +24,10 @@ impl EventEmitter<Closed> for Review {}
 pub(crate) struct Renamed;
 impl EventEmitter<Renamed> for Review {}
 
+/// The user has seen enough, and wants it in the project. The chat asks about that.
+pub(crate) struct Adding;
+impl EventEmitter<Adding> for Review {}
+
 /// Lines with what the user has to say about them, for the composer.
 pub(crate) struct Quote(pub String);
 impl EventEmitter<Quote> for Review {}
@@ -55,6 +59,8 @@ pub(crate) struct Review {
     notice: Option<Result<String, String>>,
     notice_scroll: ScrollHandle,
     comments: comments::Comments,
+    /// The project lacks something of this, as the chat knew when it opened the page.
+    pub adds: bool,
     /// The user comes back to this page, until its list is read again.
     back: bool,
 }
@@ -520,6 +526,7 @@ impl Review {
             notice: None,
             notice_scroll: ScrollHandle::new(),
             comments: comments::Comments::default(),
+            adds: false,
             back: false,
         };
         cx.observe_global::<TextSize>(|review, _| review.lines.remeasure())

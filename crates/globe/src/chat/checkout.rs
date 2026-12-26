@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, again::Published, tools::Opening};
-use crate::review::{Closed, Commented, Quote, Renamed, Review};
+use crate::review::{Adding, Closed, Commented, Quote, Renamed, Review};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Message, Thread};
 use gpui::{prelude::*, *};
@@ -160,6 +160,10 @@ impl Chat {
                     this.back_to_chat(w, cx)
                 })
                 .detach();
+                cx.subscribe_in(&review, window, |this, _, _: &Adding, w, cx| {
+                    this.ask_to_bring(w, cx)
+                })
+                .detach();
                 cx.subscribe_in(&review, window, |this, _, event: &Quote, w, cx| {
                     // What the user adds is about all of them, below an empty line.
                     this.quote(&format!("{}\n", event.0), w, cx)
@@ -176,6 +180,8 @@ impl Chat {
                 self.tools.review.insert(review).clone()
             }
         };
+        let adds = self.can_bring();
+        review.update(cx, |review, _| review.adds = adds);
         self.page = Page::Review(review);
         self.hold();
         self.focus(window, cx);

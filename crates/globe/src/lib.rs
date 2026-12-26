@@ -74,7 +74,7 @@ fn initialize(cx: &mut App) {
     ui::look_again();
     // The library's black menus stand out against the rest of Globe.
     gpui_component::Theme::update(cx, |theme| {
-        theme.colors.popover = rgb(0x18171d).into();
+        theme.colors.popover = ui::FLOATING.into();
         // Behind code. Its own grey is warmer than the card.
         theme.colors.muted = ui::RAISED.into();
         // Its own grey for the headings of a table can hardly be read.

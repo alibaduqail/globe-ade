@@ -79,6 +79,9 @@ pub(crate) const ODD: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
 /// them keeps its colour.
 pub(crate) const FOUND: Shade = Shade::Fixed(0xf0ce8440, 0xf0ce8466);
 pub(crate) const FOUND_HERE: Shade = Shade::Fixed(0x9a5b00ff, 0x8a4b00ff);
+/// Whatever floats over a page: menus, pickers, the command bar and tooltips. Lighter than
+/// the page, because light falls on what is nearer.
+pub(crate) const FLOATING: Shade = Shade::Fixed(0x24242dff, 0x24242dff);
 /// What a click opens, in text.
 pub(crate) const LINK: Shade = Shade::Fixed(0x8ebcffff, 0xbcd7ffff);
 /// Words of a language, texts, numbers, types and calls in code. A comment is
@@ -432,6 +435,8 @@ impl RenderOnce for Button {
             false => (30., 12., 8., 13.),
         };
 
+        // A page can give the selected one another ground, which stays under the pointer too.
+        let still = self.selected == Some(true) && self.style.background.is_some();
         let selector = self.id.to_string();
         // A tooltip that only repeats the title would cover the button for nothing.
         let tip = self.off.clone().or(self.tip);
@@ -482,9 +487,9 @@ impl RenderOnce for Button {
             .text_color(ink)
             .bg(rest)
             .when(ready, |s| {
-                s.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(pressed))
+                s.cursor_pointer().when(!still, |s| {
+                    s.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
+                })
             })
             .when(self.kind == Kind::Main, |s| {
                 s.font_weight(FontWeight::SEMIBOLD)
@@ -554,7 +559,7 @@ impl Render for Tip {
             .rounded(px(8.))
             .px(px(10.))
             .py(px(6.))
-            .bg(rgb(0x292731))
+            .bg(FLOATING)
             .border_1()
             .border_color(BORDER)
             .max_w(px(320.))

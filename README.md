@@ -221,7 +221,7 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 ### See threads side by side
 
-Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files or its terminal, click **Split** in the tool.
+Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files or its terminal, click **Split** in the tool. If the window gets too narrow for both, the tool is alone until there is room again.
 
 ### Settle a thread
 
@@ -249,7 +249,7 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 
 ### Add everything at once
 
-Click **Add to project…** above the composer. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
+Click **Add to project…** above the composer, or at the top of **Changes** once you have read them. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
 
 **Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses if something could get lost, and says what: once your project has a newer commit or staged changes, if you edited one of those files or put your own where an old one would come back, or if the work was pushed or another branch started from it. Clear that away and press **Undo** again.
 

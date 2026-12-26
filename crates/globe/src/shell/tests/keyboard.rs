@@ -471,7 +471,7 @@ fn no_tooltip_lies_over_the_menu_of_a_thread(cx: &mut TestAppContext) {
     w.simulate_mouse_move(row, None, gpui::Modifiers::default());
     assert!(rest(w));
     w.simulate_mouse_move(
-        gpui::point(px(900.), px(300.)),
+        gpui::point(px(900.), px(120.)),
         None,
         gpui::Modifiers::default(),
     );

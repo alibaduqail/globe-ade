@@ -873,6 +873,16 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     assert!(w.debug_bounds("bring-text").is_some());
     assert!(w.debug_bounds("bring-confirm").is_none());
     click(w, "bring-cancel");
+    // Whoever has read the changes needn't look for the button in the chat.
+    click(w, "git-changes");
+    wait_for(w, "the changes are listed", |w| {
+        w.debug_bounds("git-add").is_some()
+    });
+    click(w, "git-add");
+    w.run_until_parked();
+    assert!(w.debug_bounds("git-review").is_none());
+    assert!(w.debug_bounds("bring-text").is_some());
+    click(w, "bring-cancel");
     assert_eq!(
         fs::read_to_string(root.join("module")).unwrap(),
         "user changes"

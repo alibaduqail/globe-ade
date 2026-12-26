@@ -27,7 +27,7 @@ impl Chat {
         if !self.can_open_tool(cx) || tool.is_none() || tool == Some(Tool::Terminal) {
             return false;
         }
-        if self.tools.docked {
+        if self.beside() {
             self.focus_draft(window, cx);
         } else {
             self.hide_tool(window, cx);
@@ -37,7 +37,7 @@ impl Chat {
 
     /// Whether the conversation is on screen, with something in it.
     fn reads(&self) -> bool {
-        let covered = self.tools.active.is_some() && !self.tools.docked;
+        let covered = self.tools.active.is_some() && !self.beside();
         matches!(self.page, Page::Chat) && !covered && self.picker.is_none() && !self.unsent()
     }
 
@@ -82,7 +82,7 @@ impl Chat {
             .tool_focus(cx)
             .is_some_and(|focus| focus.contains_focused(window, cx));
         if self.tools.active == Some(Tool::Files)
-            && (in_tool || !self.tools.docked)
+            && (in_tool || !self.beside())
             && matches!(self.page, Page::Chat)
             && let Some(files) = self.tools.files()
         {
@@ -162,7 +162,7 @@ impl Chat {
         if matches!(self.page, Page::Review(_)) {
             self.page = Page::Chat;
         }
-        if !self.tools.docked {
+        if !self.beside() {
             self.tools.active = None;
         }
     }

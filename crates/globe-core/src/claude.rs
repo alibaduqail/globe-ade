@@ -14,7 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runtime::{ACCOUNTS, Own};
+use crate::runtime::{ACCOUNTS, Own, Permissions};
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
@@ -30,18 +30,25 @@ use crate::usage::{Limit, Limits, Spent, Tokens};
 /// comes along: no skill, command, agent, hook, MCP server or `CLAUDE.md`. If the
 /// user allows it, [`instruct`] brings back the text of a project's `CLAUDE.md`,
 /// and only that.
-pub fn args(own: Own) -> Vec<&'static str> {
+///
+/// While an agent plans, which it can also begin by itself, the CLI has its own
+/// reviewer answer for commands. That is what **Auto** means, so the others turn it
+/// off and the user is asked.
+pub fn args(own: Own, permissions: Permissions) -> Vec<&'static str> {
     let mut args = vec!["--print", "--setting-sources", "user"];
+    // Hooks and MCP servers both start programs, for every thread.
     match own {
         Own::Nothing => args.extend(["--safe-mode", "--strict-mcp-config"]),
-        // Both start programs, for every thread.
-        Own::Skills => args.extend([
-            "--strict-mcp-config",
-            "--settings",
-            r#"{"disableAllHooks":true}"#,
-        ]),
+        Own::Skills => args.push("--strict-mcp-config"),
         Own::All => {}
     }
+    let settings = match (own, permissions) {
+        (Own::Skills, Permissions::Auto) => Some(r#"{"disableAllHooks":true}"#),
+        (Own::Skills, _) => Some(r#"{"disableAllHooks":true,"useAutoModeDuringPlan":false}"#),
+        (_, Permissions::Auto) => None,
+        _ => Some(r#"{"useAutoModeDuringPlan":false}"#),
+    };
+    args.extend(settings.into_iter().flat_map(|json| ["--settings", json]));
     args.extend([
         "--input-format",
         "stream-json",
@@ -192,6 +199,37 @@ pub struct Decoder {
     messages: HashMap<String, Vec<StreamedBlock>>,
     /// The main agent's last request: its model, and what it read and wrote.
     request: Option<(String, Usage)>,
+    mode: Mode,
+}
+
+/// What the CLI last said about its permission mode.
+#[derive(Debug, Default)]
+struct Mode {
+    now: String,
+    /// The one that it began to plan in. Empty if it started with a plan.
+    before: String,
+}
+
+impl Mode {
+    fn hear(&mut self, now: Option<String>) {
+        let Some(now) = now.filter(|now| *now != self.now) else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.now, now);
+        if self.plans() {
+            self.before = old;
+        }
+    }
+
+    fn plans(&self) -> bool {
+        self.now == "plan"
+    }
+
+    /// Whether agreeing to the plan may also allow edits. The others allow them
+    /// already, and it would take the CLI out of them.
+    fn may_begin_with_edits(&self) -> bool {
+        ["", "default", "acceptEdits"].contains(&self.before.as_str())
+    }
 }
 
 #[derive(Debug)]
@@ -208,6 +246,7 @@ impl Decoder {
         self.messages.clear();
         self.tasks.clear();
         self.request = None;
+        self.mode = Mode::default();
     }
 
     pub fn new() -> Self {
@@ -232,11 +271,19 @@ impl Decoder {
                 session_id,
                 model,
                 cwd,
-            }) => vec![Event::TurnStarted {
-                session: SessionId::new(session_id),
-                model,
-                cwd,
-            }],
+                permission_mode,
+            }) => {
+                self.mode.hear(permission_mode);
+                vec![Event::TurnStarted {
+                    session: SessionId::new(session_id),
+                    model,
+                    cwd,
+                }]
+            }
+            Wire::System(System::Status { permission_mode }) => {
+                self.mode.hear(permission_mode);
+                Vec::new()
+            }
             Wire::System(System::ApiRetry {
                 attempt,
                 max_retries,
@@ -331,8 +378,7 @@ impl Decoder {
                 }]
             }
             Wire::System(
-                System::Status
-                | System::Informational { .. }
+                System::Informational { .. }
                 | System::ThinkingTokens
                 | System::UiInvalidate
                 | System::TaskStarted { .. }
@@ -438,7 +484,8 @@ impl Decoder {
                         .map(str::to_owned),
                     path: blocked_path,
                 };
-                let grants = offered(&tool_name, &permission_suggestions, stopped_at_path);
+                let mode = &self.mode;
+                let grants = offered(&tool_name, &permission_suggestions, stopped_at_path, mode);
                 vec![Event::RequestOpened {
                     request: RequestId::new(request_id),
                     call: ToolCallId::new(tool_use_id),
@@ -656,12 +703,15 @@ fn suggested(suggestion: &Value) -> Option<Vec<Grant>> {
 /// writes or reads outside what the session may. A rule for the command allows
 /// the command and not the path, so without something that covers the path the
 /// same command would be asked again.
-fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool) -> Vec<Grant> {
+fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool, mode: &Mode) -> Vec<Grant> {
     // The CLI suggests nothing for a plan, and takes the mode it goes on in.
     if tool == PLAN {
-        return vec![Grant::Edits];
+        let edits = mode.may_begin_with_edits().then_some(Grant::Edits);
+        return edits.into_iter().collect();
     }
-    let grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
+    let mut grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
+    // To allow edits ends the planning, and the user has seen no plan yet.
+    grants.retain(|grant| !(mode.plans() && matches!(grant, Grant::Edits)));
     let covers_path = grants.iter().any(|grant| match grant {
         Grant::Edits => true,
         Grant::Tool { tool, .. } => ["Read", "Edit", "Write"].contains(&tool.as_str()),
@@ -1234,8 +1284,13 @@ enum System {
         session_id: String,
         model: String,
         cwd: String,
+        #[serde(default, rename = "permissionMode")]
+        permission_mode: Option<String>,
     },
-    Status,
+    Status {
+        #[serde(default, rename = "permissionMode")]
+        permission_mode: Option<String>,
+    },
     /// Words for the user of a terminal.
     Informational {
         #[serde(default)]

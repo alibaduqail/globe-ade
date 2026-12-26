@@ -181,8 +181,12 @@ pub fn asks(tool: &str, input: &Value, folders: &[&Path]) -> (String, Option<Str
         };
     }
     let verb = match (Work::of(tool), file.is_some()) {
-        (Work::Plan, _) if claude::plan(input).is_some() => {
-            return ("Start with this plan".into(), None);
+        (Work::Plan, _) => {
+            let start = match claude::plan(input) {
+                Some(plan) if !plan.trim().is_empty() => "Start with this plan",
+                _ => "Start without a written plan",
+            };
+            return (start.into(), None);
         }
         (Work::Command, _) => return ("Run this command".into(), None),
         (Work::Web, _) => return ("Use the web for this".into(), None),

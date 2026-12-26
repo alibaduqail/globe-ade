@@ -368,7 +368,12 @@ fn prompt(
     let shown = Settings {
         model: thread.model(catalog),
         effort: thread.level(catalog),
-        permissions: thread.record().permissions,
+        // A client is told Manual for a thread on Plan first, because its protocol has
+        // no word for that. What it sends back leaves the thread's own mode alone.
+        permissions: match thread.record().permissions {
+            Permissions::Plan => Permissions::Manual,
+            permissions => permissions,
+        },
     };
     if *seen != shown {
         return Err(Rejection::SettingsChanged);

@@ -6,9 +6,9 @@ mod common;
 use common::{Line, recording, recording_names, records, replay, transcript};
 use globe_core::claude::{self, Decoder};
 use globe_core::readable;
-use globe_core::runtime::Own;
+use globe_core::runtime::{Own, Permissions};
 use globe_core::session::{
-    Ask, BlockContent, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
+    Ask, BlockContent, Command, Decision, Diagnostics, Event, Grant, ItemContent, Outcome, Session,
     ToolCall, ToolCallId, ToolInput,
 };
 use serde_json::{Value, json};
@@ -587,13 +587,32 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
         (Own::Skills, false, false, false),
         (Own::All, false, true, true),
     ] {
-        let args = claude::args(own);
+        let args = claude::args(own, Permissions::Manual);
         // Nothing of a project's, whatever the choice.
         assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
         assert_eq!(args.contains(&"--safe-mode"), safe, "{own:?}");
         assert_eq!(!args.contains(&"--strict-mcp-config"), servers, "{own:?}");
-        let off = args.contains(&r#"{"disableAllHooks":true}"#) || safe;
+        let off = args.iter().any(|a| a.contains(r#""disableAllHooks":true"#)) || safe;
         assert_eq!(!off, hooks, "{own:?}");
+        // While it plans, only Auto leaves what a command may do to a reviewer.
+        for permissions in [
+            Permissions::Plan,
+            Permissions::Manual,
+            Permissions::Auto,
+            Permissions::Bypass,
+        ] {
+            let args = claude::args(own, permissions);
+            let settings = args.windows(2).filter(|a| a[0] == "--settings");
+            let settings: Vec<serde_json::Value> = settings
+                .map(|a| serde_json::from_str(a[1]).unwrap())
+                .collect();
+            // The CLI takes only the last of several.
+            assert!(settings.len() <= 1);
+            let asks = settings
+                .iter()
+                .any(|s| s["useAutoModeDuringPlan"] == json!(false));
+            assert_eq!(asks, permissions != Permissions::Auto, "{own:?}");
+        }
     }
 }
 
@@ -623,6 +642,50 @@ fn a_hook_that_refuses_a_prompt_says_so_in_the_thread() {
     );
     assert!(told(json!({"kind":"sent"})).is_empty());
     assert!(told(Value::Null).is_empty());
+}
+
+/// What each request offers for the session, after the CLI said these modes.
+fn offers(modes: &[&str], tool: &str) -> Vec<Grant> {
+    let mut decoder = Decoder::new();
+    let mut decode = |line: Value| decoder.decode(claude::parse(&line.to_string()).expect("JSON"));
+    for mode in modes {
+        decode(json!({"type":"system","subtype":"status","permissionMode":mode}));
+    }
+    let suggestions = json!([
+        {"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"touch:*"}]},
+        {"type":"setMode","mode":"acceptEdits"}
+    ]);
+    let events = decode(json!({"type":"control_request","request_id":"r","request":{
+        "subtype":"can_use_tool","tool_name":tool,"tool_use_id":"c","input":{},
+        "permission_suggestions":suggestions}}));
+    match events.into_iter().next().expect("a request") {
+        Event::RequestOpened { ask, .. } => {
+            assert_eq!(ask.plan().is_some(), tool == "ExitPlanMode");
+            let Ask::Permission { grants, .. } = ask else {
+                panic!("a permission");
+            };
+            grants
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn only_agreeing_to_a_plan_ends_the_planning() {
+    let edits = |modes: &[&str], tool| offers(modes, tool).contains(&Grant::Edits);
+    // With leave to edit, the CLI would stop planning before there is a plan.
+    assert!(edits(&["default"], "Bash"));
+    assert!(!edits(&["plan"], "Bash"));
+    assert!(!edits(&["default", "plan"], "Bash"));
+    assert_eq!(offers(&["plan"], "Bash").len(), 1, "the rule stays");
+    assert!(edits(&["plan", "default"], "Bash"));
+    // An agent that planned by itself goes back to its mode, and Auto and Bypass
+    // allow more than edits.
+    assert!(edits(&[], "ExitPlanMode"));
+    assert!(edits(&["plan"], "ExitPlanMode"));
+    assert!(edits(&["default", "plan", "plan"], "ExitPlanMode"));
+    assert!(!edits(&["auto", "plan"], "ExitPlanMode"));
+    assert!(!edits(&["bypassPermissions", "plan"], "ExitPlanMode"));
 }
 
 #[test]

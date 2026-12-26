@@ -229,30 +229,54 @@ fn a_plan_has_buttons_that_say_what_they_begin(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
-    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-    w.simulate_resize(size(px(1000.), px(800.)));
-    let ask = Ask::Permission {
-        tool: "ExitPlanMode".into(),
-        input: json!({"plan":"# Bake\n\n1. Mix\n2. Wait","planFilePath":"/plans/a.md"}),
-        description: None,
-        grants: vec![Grant::Edits],
-        why: Default::default(),
-    };
-    let request = Event::RequestOpened {
-        request: RequestId::new("r"),
-        call: ToolCallId::new("c"),
-        ask,
-    };
-    let events = vec![Event::Sent(Command::Prompt("Bake".into())), request];
-    w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
-    w.run_until_parked();
-    for button in ["allow", "allow-session", "deny", "session-offer"] {
-        assert!(w.debug_bounds(button).is_some(), "{button}");
+    for (tool, input, answers, decline) in [
+        (
+            "ExitPlanMode",
+            json!({"plan":"# Bake\n\n1. Mix\n2. Wait","planFilePath":"/plans/a.md"}),
+            ["Start", "Start and allow edits", "Keep planning"],
+            "Send and keep planning",
+        ),
+        // The agent wrote none, and to agree lets it begin all the same.
+        (
+            "ExitPlanMode",
+            json!({}),
+            ["Start", "Start and allow edits", "Keep planning"],
+            "Send and keep planning",
+        ),
+        (
+            "Bash",
+            json!({"command":"date"}),
+            ["Allow once", "Allow for session", "Deny"],
+            "Deny and queue",
+        ),
+    ] {
+        let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+        w.simulate_resize(size(px(1000.), px(800.)));
+        let ask = Ask::Permission {
+            tool: tool.into(),
+            input,
+            description: None,
+            grants: vec![Grant::Edits],
+            why: Default::default(),
+        };
+        let request = Event::RequestOpened {
+            request: RequestId::new("r"),
+            call: ToolCallId::new("c"),
+            ask,
+        };
+        let events = vec![Event::Sent(Command::Prompt("Bake".into())), request];
+        w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
+        w.run_until_parked();
+        for button in ["allow", "allow-session", "deny", "session-offer"] {
+            assert!(w.debug_bounds(button).is_some(), "{button}");
+        }
+        chat.read_with(w, |chat, _| {
+            let body = &chat.card.as_ref().unwrap().body;
+            let [yes, no] = body.answers();
+            assert_eq!([yes, session_name(body.is_plan()), no], answers);
+            assert_eq!(chat.decline_name(), decline);
+        });
     }
-    chat.read_with(w, |chat, _| {
-        assert_eq!(chat.decline_name(), "Send and keep planning");
-        assert_eq!(session_name(true), "Start and allow edits");
-    });
 }
 
 #[gpui::test]

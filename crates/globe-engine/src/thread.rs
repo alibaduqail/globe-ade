@@ -343,7 +343,7 @@ const _: fn() = || {
 impl Thread {
     /// Costs nothing: no disk, no process. Every saved thread is one of these.
     pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
-        Self {
+        let mut thread = Self {
             repository: record.worktree().is_some(),
             record,
             default_model,
@@ -372,7 +372,9 @@ impl Thread {
             delivered: None,
             log: None,
             tap: None,
-        }
+        };
+        thread.plan_only_with_claude();
+        thread
     }
 
     /// Reads the transcript, unless it is here already.
@@ -1113,7 +1115,7 @@ impl Thread {
                 && let Some(request) = self.record.session.request(request)
                 && request.ask.plan().is_some()
             {
-                self.begin_after_plan();
+                self.begin_after_plan(matches!(decision, Decision::AllowForSession { .. }));
             }
             match &event {
                 Event::Sent(Command::Prompt(text)) => {

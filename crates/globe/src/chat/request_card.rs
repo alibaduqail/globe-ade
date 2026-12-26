@@ -183,6 +183,21 @@ pub(super) fn session_name(plan: bool) -> &'static str {
     }
 }
 
+impl Body {
+    pub(super) fn is_plan(&self) -> bool {
+        matches!(self, Self::Permission { plan: true, .. })
+    }
+
+    /// The button that says yes, and the one that says no.
+    pub(super) fn answers(&self) -> [&'static str; 2] {
+        match self {
+            Self::Question { .. } => ["Answer", "Skip"],
+            Self::Permission { plan: true, .. } => ["Start", "Keep planning"],
+            Self::Permission { .. } => ["Allow once", "Deny"],
+        }
+    }
+}
+
 struct Asked<'a> {
     plan: bool,
     tool: &'a str,

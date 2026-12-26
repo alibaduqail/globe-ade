@@ -303,10 +303,13 @@ pub enum Ask {
 }
 
 impl Ask {
-    /// The plan that the user is asked to agree to, if this is about one.
+    /// The plan that the user is asked to agree to, if this is about one. It is
+    /// empty when the agent wrote none, and to agree still lets it begin.
     pub fn plan(&self) -> Option<&str> {
         match self {
-            Self::Permission { tool, input, .. } if tool == claude::PLAN => claude::plan(input),
+            Self::Permission { tool, input, .. } if tool == claude::PLAN => {
+                Some(claude::plan(input).unwrap_or_default())
+            }
             _ => None,
         }
     }

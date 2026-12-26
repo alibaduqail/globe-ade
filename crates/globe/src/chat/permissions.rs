@@ -42,7 +42,7 @@ fn name(permissions: Permissions) -> &'static str {
 
 fn detail(permissions: Permissions, provider: Provider) -> &'static str {
     match (permissions, provider) {
-        (Permissions::Plan, _) => "Shows you a plan, and changes nothing until you agree",
+        (Permissions::Plan, _) => "Shows you a plan and waits. Asks before commands",
         (Permissions::Manual, Provider::Claude) => "Asks you before edits and most commands",
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",
         (Permissions::Auto, Provider::Claude) => "Claude Code checks risky steps for you",

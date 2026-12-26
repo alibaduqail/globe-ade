@@ -82,7 +82,7 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 The button beside the model says what your next prompt runs with. Every new thread starts on **Manual**.
 
-- **Plan first** has Claude Code look around and write a plan. It changes nothing until you agree. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. To change the plan, type what you want and press Enter. Codex doesn't have this.
+- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual, also before it runs most commands. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
 - **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
 - **Bypass permissions** never asks. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.

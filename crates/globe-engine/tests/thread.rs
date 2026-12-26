@@ -15,6 +15,7 @@ use globe_core::{
     },
 };
 use globe_engine::{
+    accounts::Provider,
     archive::Worker,
     history::{History, Record, Source},
     models::{Catalog, Model},
@@ -962,4 +963,44 @@ fn a_plan_is_changed_until_the_user_agrees_and_then_the_work_begins() {
         assert!(Instant::now() < deadline, "the prompt never went out");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// An agent on Manual can plan by itself. The user has meanwhile chosen Plan first
+/// for what comes next, and gets that plan too.
+#[test]
+fn a_plan_the_agent_made_by_itself_changes_no_choice() {
+    const PLAN: &str = include_str!("../../../fixtures/claude-code/plan.jsonl");
+    let mut owner = Owner::new(&replay(PLAN, &[]));
+    owner.submit("Date the notes. Show me a plan first.");
+    owner.run_until(|thread| thread.request_id().is_some());
+    owner.thread.record_mut().permissions = Permissions::Plan;
+    let id = owner.thread.request_id().unwrap();
+    let choices = Vec::new();
+    let answer = Reply::Allow { choices };
+    owner.thread.answer(&owner.catalog, &id, answer).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| thread.request_id().is_none_or(|next| next != id));
+    assert_eq!(owner.thread.record().permissions, Permissions::Plan);
+}
+
+#[test]
+fn no_thread_on_codex_says_that_it_plans_first() {
+    let codex = || Model {
+        provider: Provider::Codex,
+        ..Model::default()
+    };
+    let mut record = Record::new("/a".into());
+    record.permissions = Permissions::Plan;
+    let on = |thread: &Thread| thread.record().permissions;
+    let opened = Thread::new(record.clone(), None, codex());
+    assert_eq!(on(&opened), Permissions::Manual);
+    let mut thread = Thread::new(record.clone(), None, Model::default());
+    assert_eq!(on(&thread), Permissions::Plan);
+    assert!(thread.set_default(codex()));
+    assert_eq!(on(&thread), Permissions::Manual);
+    // One with a model of its own keeps to that.
+    record.model = Some(Model::default());
+    let mut thread = Thread::new(record, None, Model::default());
+    assert!(thread.set_default(codex()));
+    assert_eq!(on(&thread), Permissions::Plan);
 }

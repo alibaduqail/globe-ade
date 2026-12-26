@@ -155,7 +155,8 @@ impl Chat {
                 .into_any_element(),
         };
         let offers = matches!(card.body, Body::Permission { offers: true, .. });
-        let plan = matches!(card.body, Body::Permission { plan: true, .. });
+        let plan = card.body.is_plan();
+        let [yes, no] = card.body.answers();
         let answered = match &card.body {
             Body::Permission { .. } => None,
             Body::Question { questions, .. } => Some(self.chosen(questions)),
@@ -171,23 +172,18 @@ impl Chat {
         };
         let keys = crate::shell::allow_keys(cx);
         let main = if !partly {
-            button(
-                "allow",
-                match answered {
-                    None if plan => label("Start", &keys),
-                    None => label("Allow once", &keys),
-                    Some(_) => label("Answer", &keys),
-                },
-            )
-            .main()
-            .when(!card.complete(), |allow| {
-                allow.tip("Looking up the files it names")
-            })
-            .when(answered == Some(false), |allow| {
-                allow.off("Choose an answer to each question")
-            })
-            .acts_on(id.clone())
-            .on_click(cx.listener(|this, id, w, cx| this.press_answer(id, Verdict::Once, w, cx)))
+            button("allow", label(yes, &keys))
+                .main()
+                .when(!card.complete(), |allow| {
+                    allow.tip("Looking up the files it names")
+                })
+                .when(answered == Some(false), |allow| {
+                    allow.off("Choose an answer to each question")
+                })
+                .acts_on(id.clone())
+                .on_click(
+                    cx.listener(|this, id, w, cx| this.press_answer(id, Verdict::Once, w, cx)),
+                )
         } else {
             button("read-on", label("Read on", &keys))
                 .main()
@@ -197,14 +193,7 @@ impl Chat {
         };
         let deny = match self.replying_to(cx) {
             Some(_) => label(self.decline_name(), "↵"),
-            None => {
-                let deny = match answered {
-                    Some(_) => "Skip",
-                    None if plan => "Keep planning",
-                    None => "Deny",
-                };
-                label(deny, &crate::shell::deny_keys(cx))
-            }
+            None => label(no, &crate::shell::deny_keys(cx)),
         };
         let session =
             (offers && !(narrow && partly)).then(|| self.session_button(&id, partly, plan, cx));

@@ -74,6 +74,12 @@ impl Queue {
         }
     }
 
+    /// Whether a message was written under these permissions.
+    pub(super) fn holds(&self, permissions: Permissions) -> bool {
+        let mut messages = self.messages.iter();
+        messages.any(|message| message.prompt.permissions() == permissions)
+    }
+
     /// Changes the permissions that every message was written under.
     pub(super) fn go_on(&mut self, change: impl Fn(&mut Permissions)) {
         for message in &mut self.messages {

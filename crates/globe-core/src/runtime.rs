@@ -408,7 +408,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
-    process.args(claude::args(settings.own));
+    process.args(claude::args(settings.own, settings.permissions));
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",

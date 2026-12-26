@@ -20,6 +20,9 @@ pub(super) struct Submission {
     /// The change id of a remote client's prompt, until it is on record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<(String, Delivered)>,
+    /// It is the last prompt, which got no whole answer the first time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
     /// The level the user picked, if any. `effort` is the one that runs.
     chosen: Option<String>,
     #[serde(flatten)]
@@ -44,6 +47,7 @@ impl Submission {
     pub fn new(thread: &Thread, catalog: &Catalog, message: Message) -> Self {
         Self {
             leaving: false,
+            again: false,
             id: None,
             message,
             model: thread.model(catalog),

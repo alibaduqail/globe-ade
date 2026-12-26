@@ -148,7 +148,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 ### Find something that was said
 
-Press **⇧⌘F** and type a few words of it. Globe looks through what you and your agents wrote in every thread, the last used first, and leaves out commands, their output, and messages you haven’t sent. Press Enter to open the thread at that place. Words that nobody wrote next to each other count too, if they are in one message.
+Press **⇧⌘F** and type a few words of it. Globe looks through what you and your agents wrote in every thread, and leaves out commands, their output, and messages you haven’t sent. Threads with exactly your words come first, then those with all of them in one message, then those where they are spread over the name and several messages. You needn’t type accents. Press Enter to open the thread at that place. The next **⇧⌘F** goes on where you were, and typing replaces the words.
 
 ## Work inside a thread
 
@@ -166,6 +166,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 - **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
+- **Continue when a limit starts again:** when a limit of your plan stopped a thread, press **Continue at** with the time. The message waits in the queue and goes out by itself a minute after the limit starts again. The window can be closed, but the computer has to be awake. **Continue now** and **Don’t** are beside it. Quitting Globe, **Stop** and another model, effort or permissions take the time back. If it passes while Globe can’t send, such as during an update, nothing goes out, and the thread says so.
 - **Use an earlier message:** press Up in an empty composer.
 
 Globe saves what you have typed and not sent.
@@ -272,7 +273,7 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 - **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
 - **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
 - **While no window is open, a notification tells you** when a thread needs you, fails or finishes, unless you turned them off. A paired phone shows it too, and so does the next window.
-- With no window and phone access off, the host ends 10 minutes after the last work ended.
+- With no window and phone access off, the host ends 10 minutes after the last work ended. It stays for a thread that continues later.
 - The terminal and the commands of **Run** belong to the window and end with it.
 - The computer has to be awake. Agents don't run while it sleeps.
 - After an update, the old host finishes its turns and takes no new prompts. What waits for your answer or runs in the background is stopped, because the new window can't reach it. Then the new host starts. **Stop them now** ends the turns at once.

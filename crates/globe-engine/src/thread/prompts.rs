@@ -248,7 +248,7 @@ impl Thread {
     /// dropped, and its text stays where it was. So does a checkout that isn't
     /// finished.
     pub fn stop(&mut self) -> Result<(), Refusal> {
-        self.record.queue.paused = true;
+        self.pause_queue();
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
             if let Some(submission) = pending.cancel() {

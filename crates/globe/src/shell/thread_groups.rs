@@ -521,7 +521,7 @@ impl Shell {
         let state = status::state(&chat);
         let title = chat.title.to_string();
         let now = millis(SystemTime::now());
-        let line = status::line(&chat, twins.get(&i), now);
+        let line = status::line(&chat, twins.get(&i), now, cx);
         let waits = chat.needs_attention;
         let waiting = rgb(chat::color(State::Waiting));
         let lifted = self.lifted == Some(id) && cx.has_active_drag();

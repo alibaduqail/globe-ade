@@ -270,6 +270,10 @@ pub struct Record {
     /// called them `queued`.
     #[serde(default, alias = "queued", skip_serializing_if = "Queue::is_empty")]
     pub(crate) queue: Queue,
+    /// When the queue goes on by itself, in milliseconds since 1970, because the
+    /// user said so. A time that passed while Globe was closed counts no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes_on_ms: Option<u64>,
     /// The transcript, which is saved apart from the rest. It is empty until
     /// [`Record::opened`].
     #[serde(skip)]
@@ -315,6 +319,7 @@ impl Record {
             draft: String::new(),
             draft_pictures: Vec::new(),
             queue: Queue::default(),
+            goes_on_ms: None,
             session: Session::new(),
             outline: None,
             model: None,
@@ -533,6 +538,7 @@ impl Record {
             draft,
             draft_pictures,
             queue,
+            goes_on_ms,
             session: _,
             outline: _,
             model,
@@ -564,6 +570,7 @@ impl Record {
             && *fork == other.fork
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
+            && *goes_on_ms == other.goes_on_ms
     }
 
     pub(crate) fn valid_id(&self) -> bool {

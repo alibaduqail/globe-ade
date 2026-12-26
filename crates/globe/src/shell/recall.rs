@@ -70,10 +70,26 @@ struct Line {
 }
 
 struct Hit {
-    source: usize,
+    source: Source,
     lines: Vec<Line>,
     /// How many places there are, also those that are not listed.
     places: usize,
+}
+
+/// A [`Hit`] with the place of its thread among those that were searched.
+struct Found {
+    source: usize,
+    lines: Vec<Line>,
+    places: usize,
+}
+
+/// A row that stays chosen while the results change.
+#[derive(Clone)]
+struct Chosen {
+    target: Target,
+    /// It is the row of the thread, which leads to its first place as the row of that
+    /// place does.
+    named: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -106,8 +122,8 @@ pub(super) struct Recall {
     hits: Vec<Hit>,
     rows: Vec<Row>,
     cursor: usize,
-    /// The user chose the row, so it stays chosen while more threads are read.
-    moved: bool,
+    /// What the user chose, now or in the last search. Without it, the first row is.
+    chosen: Option<Chosen>,
     scroll: UniformListScrollHandle,
     /// More was read while a search ran.
     behind: bool,
@@ -119,13 +135,19 @@ pub(super) struct Recall {
 
 impl EventEmitter<Answer> for Recall {}
 
-/// A line of `text` around the words, and where they are in it.
+/// A line of `text` around the words that it is listed for, and where they are in it.
 fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
     let text = &said.passage.text;
     let markdown = said.passage.markdown;
     let whole = search::places(query, text, markdown).into_iter();
     let whole = whole.map(|place| place.start).next();
-    let longest = query.longest_word();
+    // Other words can be in the name or in another message. A long one is the least
+    // likely to be everywhere.
+    let here = words.iter().filter(|word| said.key.holds(word));
+    let longest = here
+        .max_by_key(|word| word.len())
+        .cloned()
+        .unwrap_or_default();
     let at = whole.or_else(|| {
         let places = search::places(&longest, text, markdown);
         places.first().map(|place| place.start)
@@ -173,36 +195,115 @@ fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
     }
 }
 
-/// The threads whose name or words have every word of the query.
-fn look(names: &[Key], read: &[Words], query: &Key) -> Vec<Hit> {
+/// How well a thread fits, the best first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// The query as it is typed.
+    Whole,
+    /// All its words, in one message or in the name.
+    Together,
+    /// Each word somewhere, in a message or in the name.
+    Spread,
+}
+
+/// The first of these and the last ones, because what was decided comes at the end.
+fn ends(all: &[usize], room: usize) -> impl Iterator<Item = usize> {
+    let first = all.first().copied().filter(|_| room > 0);
+    let last = all.len().saturating_sub(room.saturating_sub(1)).max(1);
+    first.into_iter().chain(all.iter().skip(last).copied())
+}
+
+/// The messages to list for a thread, each with the words that it is there for.
+struct Fitting {
+    fit: Fit,
+    listed: Vec<(usize, Vec<Key>)>,
+    /// How many have the words.
+    places: usize,
+}
+
+fn fit(name: &Key, said: &[Said], query: &Key, words: &[Key]) -> Option<Fitting> {
+    let has = |i: &usize| search::matches(query, &[&said[*i].key]);
+    let has: Vec<usize> = (0..said.len()).filter(has).collect();
+    if !has.is_empty() || search::matches(query, &[name]) {
+        let places = has.len();
+        // Also across the end of a line, or with a word of it in bold.
+        let whole = |i: &usize| {
+            let Said { passage, key } = &said[*i];
+            key.holds(query) || !search::places(query, &passage.text, passage.markdown).is_empty()
+        };
+        let (whole, apart): (Vec<_>, Vec<_>) = has.into_iter().partition(whole);
+        let mut listed: Vec<_> = ends(&whole, PLACES).collect();
+        listed.extend(ends(&apart, PLACES - listed.len()));
+        listed.sort_unstable();
+        let fit = match whole.is_empty() && !name.holds(query) {
+            true => Fit::Together,
+            false => Fit::Whole,
+        };
+        let listed = listed.into_iter().map(|i| (i, words.to_vec()));
+        return Some(Fitting {
+            fit,
+            listed: listed.collect(),
+            places,
+        });
+    }
+    let mut missing: Vec<&Key> = words.iter().filter(|word| !name.holds(word)).collect();
+    let somewhere = |word: &&Key| said.iter().any(|said| said.key.holds(word));
+    if !missing.iter().all(somewhere) {
+        return None;
+    }
+    // The message with the most of the words that are still to be shown, and the last
+    // of those that have as many.
+    let mut listed = Vec::new();
+    while !missing.is_empty() && listed.len() < PLACES {
+        let count = |i: &usize| {
+            missing
+                .iter()
+                .filter(|word| said[*i].key.holds(word))
+                .count()
+        };
+        let best = (0..said.len()).max_by_key(count)?;
+        let (there, rest) = missing
+            .into_iter()
+            .partition(|word| said[best].key.holds(word));
+        missing = rest;
+        let there: Vec<&Key> = there;
+        listed.push((best, there.into_iter().cloned().collect()));
+    }
+    listed.sort_unstable_by_key(|(i, _)| *i);
+    Some(Fitting {
+        fit: Fit::Spread,
+        places: listed.len(),
+        listed,
+    })
+}
+
+/// The threads that have every word of the query. Those that fit as well as each
+/// other stay in the order they come in.
+fn look(names: &[Key], read: &[Words], query: &Key) -> Vec<Found> {
     let words = query.words();
-    let mut hits = Vec::new();
-    for (source, (name, read)) in names.iter().zip(read).enumerate() {
-        let said: &[Said] = match read {
+    let said = |source: usize| -> &[Said] {
+        match &read[source] {
             Words::Read(said) => said,
             Words::Unread | Words::Unreadable => &[],
-        };
-        let has = said
-            .iter()
-            .filter(|said| search::matches(query, &[&said.key]));
-        let has: Vec<&Said> = has.collect();
-        if has.is_empty() && !search::matches(query, &[name]) {
-            continue;
         }
-        hits.push(Hit {
+    };
+    let names = names.iter().enumerate();
+    let mut fits: Vec<_> = names
+        .filter_map(|(source, name)| Some((source, fit(name, said(source), query, &words)?)))
+        .collect();
+    fits.sort_by_key(|(_, fitting)| fitting.fit);
+    fits.truncate(THREADS);
+    let found = fits.into_iter().map(|(source, fitting)| {
+        let listed = fitting.listed.iter();
+        Found {
             source,
-            places: has.len(),
-            lines: has
-                .into_iter()
-                .take(PLACES)
-                .map(|said| line(said, query, &words))
+            lines: listed
+                .map(|(i, aim)| line(&said(source)[*i], query, aim))
                 .collect(),
-        });
-        if hits.len() == THREADS {
-            break;
+            places: fitting.places,
         }
-    }
-    hits
+    });
+    found.collect()
 }
 
 /// Reads what was said in one thread. Slow for a long one.
@@ -222,6 +323,7 @@ impl Recall {
         let field = cx.new(|cx| InputState::new(window, cx).placeholder("Find in all threads"));
         cx.subscribe(&field, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.chosen = None;
                 // Other words don't wait for the search for the last ones.
                 this.looking = None;
                 this.look(cx);
@@ -237,7 +339,7 @@ impl Recall {
             hits: Vec::new(),
             rows: Vec::new(),
             cursor: 0,
-            moved: false,
+            chosen: None,
             scroll: UniformListScrollHandle::new(),
             behind: false,
             looking: None,
@@ -328,31 +430,50 @@ impl Recall {
         }));
     }
 
-    fn found(&mut self, query: Key, hits: Vec<Hit>, cx: &mut Context<Self>) {
-        self.moved &= self.query == query;
-        let chosen = self.target(self.cursor).filter(|_| self.moved);
+    fn found(&mut self, query: Key, found: Vec<Found>, cx: &mut Context<Self>) {
         self.query = query;
-        self.hits = hits;
+        let hits = found.into_iter().map(|found| Hit {
+            source: self.sources[found.source].clone(),
+            lines: found.lines,
+            places: found.places,
+        });
+        self.hits = hits.collect();
         self.rows.clear();
         for (i, hit) in self.hits.iter().enumerate() {
             self.rows.push(Row::Thread(i));
             let lines = 0..hit.lines.len();
             self.rows.extend(lines.map(|line| Row::Line(i, line)));
         }
-        let rows = 0..self.rows.len();
-        let kept = chosen.and_then(|chosen| {
-            let mut rows = rows.clone();
-            rows.find(|&row| self.target(row).as_ref() == Some(&chosen))
-        });
+        let kept = self.chosen.as_ref().and_then(|chosen| self.row_of(chosen));
         // The first place of the first thread, because its name is no place.
-        let first = rows
-            .clone()
-            .find(|&row| matches!(self.rows[row], Row::Line(..)));
-        self.cursor = kept.or(first.filter(|&row| row == 1)).unwrap_or(0);
-        if !self.moved {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let first = usize::from(matches!(self.rows.get(1), Some(Row::Line(..))));
+        self.cursor = kept.unwrap_or(first);
+        match kept {
+            Some(row) => self.scroll.scroll_to_item(row, ScrollStrategy::Nearest),
+            None => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
         }
         cx.notify();
+    }
+
+    /// Where the chosen row is now. While threads are still read, the place in one can
+    /// be missing or be another one, and then its thread is what the user chose.
+    fn row_of(&self, chosen: &Chosen) -> Option<usize> {
+        let rows = |same: &dyn Fn(&Target) -> bool| -> Vec<usize> {
+            let rows = 0..self.rows.len();
+            rows.filter(|row| self.target(*row).as_ref().is_some_and(same))
+                .collect()
+        };
+        let place = |target: &Target| target.at.as_ref().map(|(place, _)| *place);
+        let exact = rows(&|target| *target == chosen.target);
+        if let [first, .., last] | [first @ last] = exact[..] {
+            return Some(if chosen.named { first } else { last });
+        }
+        let thread = rows(&|target| target.thread == chosen.target.thread);
+        let same = |row: &&usize| {
+            let there = self.target(**row);
+            !chosen.named && there.is_some_and(|there| place(&there) == place(&chosen.target))
+        };
+        thread.iter().rev().find(same).or(thread.first()).copied()
     }
 
     fn target(&self, row: usize) -> Option<Target> {
@@ -361,8 +482,23 @@ impl Recall {
             Row::Line(hit, line) => (&self.hits[hit], self.hits[hit].lines.get(line)),
         };
         Some(Target {
-            thread: self.sources[hit.source].chat.entity_id(),
+            thread: hit.source.chat.entity_id(),
             at: line.map(|line| (line.place, line.find.clone())),
+        })
+    }
+
+    /// What the next search starts with.
+    fn end(&self, cx: &App) -> Option<Last> {
+        let words = self.field.read(cx).value();
+        let here = || {
+            let named = matches!(self.rows.get(self.cursor), Some(Row::Thread(_)));
+            let target = self.target(self.cursor)?;
+            Some(Chosen { target, named })
+        };
+        (!words.trim().is_empty()).then(|| Last {
+            words,
+            // It may not be found again yet.
+            chosen: self.chosen.clone().or_else(here),
         })
     }
 
@@ -376,7 +512,9 @@ impl Recall {
             true => self.cursor + 1,
             false => self.cursor.checked_sub(1).unwrap_or(last),
         };
-        self.moved = true;
+        let named = matches!(self.rows[self.cursor], Row::Thread(_));
+        let target = self.target(self.cursor);
+        self.chosen = target.map(|target| Chosen { target, named });
         self.scroll
             .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
         cx.notify();
@@ -401,7 +539,7 @@ impl Recall {
             threads(all)
         );
         if self.hits.len() == THREADS {
-            status = format!("Shows the {THREADS} used last. {status}");
+            status = format!("Shows the first {THREADS}. {status}");
         }
         if unreadable > 0 {
             status = format!("{} couldn’t be read. {status}", threads(unreadable));
@@ -432,7 +570,7 @@ impl Recall {
         let line = match self.rows[row] {
             Row::Thread(hit) => {
                 let hit = &self.hits[hit];
-                let source = &self.sources[hit.source];
+                let source = &hit.source;
                 let more = hit.places.saturating_sub(hit.lines.len());
                 let more = (more > 0).then(|| format!("{more} more · "));
                 let around = format!("{}{}", more.unwrap_or_default(), source.around);
@@ -502,7 +640,7 @@ impl Render for Recall {
             () if self.query.is_empty() => Some("Type a few words of what was said."),
             () if !self.rows.is_empty() => None,
             () if self.left > 0 || self.behind => Some("Nothing yet"),
-            () => Some("Nobody said that in a thread. Try fewer words."),
+            () => Some("No thread has all these words. Try fewer, or other ones."),
         };
         div()
             .id("recall")
@@ -600,6 +738,12 @@ impl Render for Recall {
     }
 }
 
+/// What the last search was for, so that the next one can go on from there.
+pub(super) struct Last {
+    words: SharedString,
+    chosen: Option<Chosen>,
+}
+
 /// The open search, and what had the focus before, with the chat it was in.
 pub(super) struct Open {
     view: Entity<Recall>,
@@ -612,7 +756,7 @@ impl Shell {
         self.recall_for("", window, cx);
     }
 
-    /// Opens the search on these words, or closes it.
+    /// Opens the search on these words, or on the last ones. Closes it if it is open.
     pub(super) fn recall_for(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.recall.is_some() {
             return self.close_recall(window, cx);
@@ -633,10 +777,24 @@ impl Shell {
         })
         .detach();
         let field = view.read(cx).field.clone();
+        let last = self.recalled.take().filter(|_| words.is_empty());
+        let words = match &last {
+            Some(last) => last.words.clone(),
+            None => words.to_owned().into(),
+        };
         if !words.is_empty() {
-            let words = words.to_owned();
-            field.update(cx, |field, cx| field.set_value(words, window, cx));
+            field.update(cx, |field, cx| {
+                let all = 0..words.len();
+                field.set_value(words, window, cx);
+                // Typing replaces what was looked for last time.
+                if last.is_some() {
+                    field.set_selected_range(all, cx);
+                }
+            });
         }
+        view.update(cx, |view, _| {
+            view.chosen = last.and_then(|last| last.chosen)
+        });
         field.focus_handle(cx).focus(window, cx);
         self.recall = Some(Open {
             view,
@@ -680,8 +838,15 @@ impl Shell {
         open.view.update(cx, |view, cx| view.cover(sources, cx));
     }
 
+    /// Takes the search off the screen. The next one goes on from there.
+    pub(super) fn forget_recall(&mut self, cx: &App) -> Option<Open> {
+        let open = self.recall.take()?;
+        self.recalled = open.view.read(cx).end(cx);
+        Some(open)
+    }
+
     pub(super) fn close_recall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(open) = self.recall.take() else {
+        let Some(open) = self.forget_recall(cx) else {
             return;
         };
         // Loading saved threads can replace the chat that had focus.
@@ -700,6 +865,12 @@ impl Shell {
             return;
         };
         self.close_recall(window, cx);
+        // A click opens another row than the one the keys are at.
+        if let Some(last) = &mut self.recalled {
+            let target = target.clone();
+            let named = false;
+            last.chosen = Some(Chosen { target, named });
+        }
         self.open_thread(&thread, window, cx);
         if let Some((place, words)) = &target.at {
             thread.update(cx, |chat, cx| chat.find_at(*place, words, window, cx));
@@ -748,7 +919,7 @@ impl Shell {
         };
         let recall = open.view.read(cx);
         let row = |row: &Row| match *row {
-            Row::Thread(hit) => recall.sources[recall.hits[hit].source].title.to_string(),
+            Row::Thread(hit) => recall.hits[hit].source.title.to_string(),
             Row::Line(hit, line) => {
                 let line = &recall.hits[hit].lines[line];
                 let who = if line.yours { "You" } else { "Agent" };

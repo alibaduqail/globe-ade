@@ -231,6 +231,7 @@ pub struct Shell {
     recall: Option<recall::Open>,
     /// Threads that go on from another one, while their copies are made.
     making: Vec<branch::Making>,
+    recalled: Option<recall::Last>,
     /// The thread that was open before the one that is.
     last: Option<WeakEntity<Chat>>,
     scan: Option<Task<()>>,
@@ -325,6 +326,7 @@ impl Shell {
             commands: None,
             recall: None,
             making: Vec::new(),
+            recalled: None,
             last: None,
             scan: None,
             picker: None,
@@ -379,6 +381,9 @@ impl Shell {
             !asks.unwrap_or(false)
         });
         cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
+            .detach();
+        // The rows name times.
+        cx.observe_global::<crate::usage::Zone>(|_, cx| cx.notify())
             .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
@@ -533,6 +538,12 @@ impl Shell {
         }
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
+        // Closing the window leaves everything to the host. Quitting ends it.
+        if !(self.host.apart() && self.host.keep) {
+            for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+                chat.update(cx, |chat, _| chat.stay());
+            }
+        }
         // A copy that is closed while it is linked closes the host's thread too,
         // so the link goes first.
         if self.host.apart() {
@@ -838,6 +849,9 @@ impl Shell {
         self.slide = None;
         self.profile = None;
         let space = self.spaces.remove(index);
+        for chat in &space.threads {
+            chat.update(cx, |chat, _| chat.stay());
+        }
         space.shutdown(cx);
         if self.active > index {
             self.active -= 1;
@@ -1288,15 +1302,15 @@ impl Shell {
         if !asking {
             root = root
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_settings(w, cx)
                 }))
                 .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::GitHub, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
-                    this.leave_overlays();
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::Shortcuts, w, cx);
                 }))
                 .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
@@ -1312,8 +1326,11 @@ impl Shell {
                     if this.panel.is_some() {
                         this.close_settings(w, cx);
                     }
+                    // What was typed into the command bar needn't be typed again.
+                    let commands = this.commands.as_ref();
+                    let words = commands.map(|commands| commands.words(cx));
                     this.close_commands(w, cx);
-                    this.toggle_recall(w, cx);
+                    this.recall_for(&words.unwrap_or_default(), w, cx);
                 }));
             root = Self::undo_key(root, cx);
         }

@@ -424,8 +424,11 @@ fn a_computer_that_goes_off_during_a_reply_comes_back(cx: &mut TestAppContext) {
     click(cx, "computer-retry");
     until(cx, |cx| line(&shell, cx).is_none() && !busy(&shell, cx));
     assert!(!shows(cx, "computer-line"));
+    // The list says that it is over before the rest of the reply is here.
+    until(cx, |cx| {
+        transcript(&shell, cx).contains("check out a second")
+    });
     let whole = transcript(&shell, cx);
-    assert!(whole.contains("check out a second"), "{whole}");
     assert_eq!(whole.matches("lets you").count(), 1);
     assert_eq!(draft(&shell, cx), "And then?");
 }

@@ -236,12 +236,15 @@ fn a_server_joins_works_and_has_everything_again_after_a_restart() {
     watched.until(&mut app, |w| w.finished(2));
     // Stopped agents leave their queue paused, as in the window.
     assert_eq!(watched.status["queue"]["paused"], true);
+    // A phone that watches a thread which closes has to connect again, maybe
+    // before it hears that the space is gone. This one watches only the list.
+    let mut app = owner.opens_server();
     app.send("watch_threads", Value::Null);
+    app.find(|m| m["type"] == "list");
     assert!(machine.globe(&["remove", "paper-planes"]).worked);
     app.find(|m| m["type"] == "remove_space");
     assert!(project.exists());
     assert!(machine.globe(&["add", "paper-planes"]).worked);
-    // A phone that watched a thread which closes connects again.
     let mut app = owner.opens_server();
     app.send("watch_threads", Value::Null);
     let list = app.find(|m| m["type"] == "list");

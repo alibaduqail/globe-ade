@@ -1168,10 +1168,10 @@ fn hostile(dir: &Path, target: &Target, place: &str) -> std::path::PathBuf {
     git(root, &["-c", file, "submodule", "add", nested, "sub"]);
     fs::write(root.join("filtered"), "a\n").expect("file");
     fs::write(root.join("late"), "a\n").expect("file");
-    let attributes = "* diff=evil\nfiltered filter=a=b.c\nlate filter=late\nlfs filter=lfs\nmoved-* filter=moved\n";
+    let attributes = "* diff=evil\nfiltered filter=a=b.c\nlate filter=late\nlarge filter=large\nmoved-* filter=moved\n";
     fs::write(root.join("moved-from"), "moved\n").expect("file");
     fs::write(root.join(".gitattributes"), attributes).expect("file");
-    fs::write(root.join("lfs"), "a\n").expect("file");
+    fs::write(root.join("large"), "a\n").expect("file");
     git(root, &["add", "."]);
     fs::write(root.join("touched"), "a\n").expect("file");
     git(root, &["add", "touched"]);
@@ -1238,7 +1238,7 @@ fn hostile(dir: &Path, target: &Target, place: &str) -> std::path::PathBuf {
     for (key, value) in [
         ("filter.a=b.c.clean", program("filter-clean")),
         ("filter.a=b.c.required", "true".into()),
-        ("filter.lfs.clean", program("filter-lfs")),
+        ("filter.large.clean", program("filter-large")),
         ("filter.late.process", program("filter-process")),
         ("filter.moved.clean", program("filter-moved")),
         ("hook.x.command", program("hook-setting")),
@@ -1252,7 +1252,7 @@ fn hostile(dir: &Path, target: &Target, place: &str) -> std::path::PathBuf {
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .expect("older");
     // The same size, so that only reading them shows a difference.
-    for name in ["filtered", "late", "lfs", "sub/inner"] {
+    for name in ["filtered", "late", "large", "sub/inner"] {
         fs::write(root.join(name), "b\n").expect("edit");
     }
     // To see that these are one, Globe asks Git for the content of the new one.
@@ -1295,7 +1295,7 @@ fn nothing_runs(place: &str) {
         let found = all.find(|(f, ..)| f.path == Path::new(name) && f.area == area);
         found.expect("listed").1.as_ref()
     };
-    for name in ["filtered", "late", "lfs"] {
+    for name in ["filtered", "late", "large"] {
         let text = diff(name, Area::Working).expect("diff");
         assert!(text.contains("-a\n+b\n"), "{name}: {text}");
     }
@@ -1489,13 +1489,14 @@ fn another_device_sees_a_submodule_that_moved_and_a_repository_with_long_ids() {
     assert!(text.contains("-one\n+two\n"), "{text}");
 }
 
-/// Git LFS is such a filter. The test runs itself again with another home.
+/// Git LFS is such a filter. This one has another name, because a machine can have
+/// that one set up for everybody. The test runs itself again with another home.
 #[test]
 fn a_filter_of_the_user_still_runs_for_another_device() {
     let name = "a_filter_of_the_user_still_runs_for_another_device";
     let Some(home) = std::env::var_os("GLOBE_TEST_HOME") else {
         let home = tempdir().expect("folder");
-        let filter = "[filter \"lfs\"]\n\tclean = \"tr a-z A-Z\"\n\trequired = true\n";
+        let filter = "[filter \"loud\"]\n\tclean = \"tr a-z A-Z\"\n\trequired = true\n";
         fs::write(home.path().join(".gitconfig"), filter).expect("settings");
         let test = std::env::current_exe().expect("this program");
         let status = std::process::Command::new(test)
@@ -1510,7 +1511,7 @@ fn a_filter_of_the_user_still_runs_for_another_device() {
     assert_eq!(std::env::var_os("HOME"), Some(home));
     let (_dir, target) = fixture();
     let root = &target.root;
-    fs::write(root.join(".gitattributes"), "large filter=lfs\n").expect("file");
+    fs::write(root.join(".gitattributes"), "large filter=loud\n").expect("file");
     fs::write(root.join("large"), "one\n").expect("file");
     fs::write(root.join("same"), "one\n").expect("file");
     git(root, &["add", "."]);

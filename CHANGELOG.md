@@ -26,8 +26,9 @@
 - **Nothing is lost without a word.** Globe tries again by itself when a thread couldn’t be saved, asks before it quits until then, and says why it couldn’t. A deleted copy comes back with the edits that were never committed, as they were before your last message, or Globe says why they didn’t. The sidebar also counts threads that the system doesn’t let Globe read, and names a project that it can’t open.
 - **Paste a log of any length.** A long one becomes a file that the agent reads, instead of freezing the window.
 - **Undo after Add to project** puts your project back to how it was, as long as nothing would be lost by that. The thread keeps its changes.
+- **One after the other.** Finished threads with work that your project lacks are under **To review**. After **Add to project**, **Review next** opens the next one.
 - **Work that isn’t in your project yet** is easy to see: the sidebar says how many files of a thread weren’t added, a new thread tells you what it starts without, and Globe no longer settles such a thread by itself.
-- **Keys for many agents.** **⇧⌘A** goes on to threads that failed or finished once none needs you. **⌘B** goes back to the thread you were in, and **⌘W** closes the window while agents go on. A number pressed too early no longer turns into a refused question.
+- **Keys for many agents.** **⇧⌘A** goes on to threads that failed or finished once none needs you, and then to work that isn’t in your project. **⌘B** goes back to the thread you were in, and **⌘W** closes the window while agents go on. A number pressed too early no longer turns into a refused question.
 - **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page.
 - **Open page** shows a changed web page in your browser, before and after you add it to your project.
 - **The keyboard reaches more.** Shortcuts go on working after a button that you pressed goes away, Escape leads back to the message, Enter chooses the marked answer, and the command bar has **Add to project** and **New thread from the last message**. Screen readers hear what was added and why something failed.

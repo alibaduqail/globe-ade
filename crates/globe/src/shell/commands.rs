@@ -85,7 +85,7 @@ impl Shell {
         };
         add("New thread", &keys(&NewThread), Destination::New);
         let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
-        if self.needing(cx) > 0 || news {
+        if self.needing(cx) > 0 || news || self.next_to_review(cx).is_some() {
             let title = "Next thread that needs you";
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }

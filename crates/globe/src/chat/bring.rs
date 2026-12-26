@@ -1,10 +1,14 @@
 //! What a chat says about the folders around it: what a new thread's copy will
 //! lack, and what a thread did that the project doesn't have yet, with one way to
 //! bring that in. Git answers in the background, never while drawing.
-use super::{Chat, again::SettleOthers, going_in::GoingIn};
+use super::{
+    Chat,
+    again::{ReviewNext, SettleOthers},
+    going_in::GoingIn,
+};
 use crate::{
     open,
-    press::Serial,
+    press::{Fixed, Serial},
     ui::{self, button},
 };
 use globe_core::{
@@ -734,8 +738,22 @@ impl Chat {
                             cx.emit(SettleOthers(ids.clone()));
                         }))
                 });
+                let left = self.thread.engine().others_to_review(self.thread.id());
+                let next = (left > 0).then(|| {
+                    button("bring-next", "Review next")
+                        .small()
+                        .main()
+                        .tip("Goes to the next thread whose work isn’t in your project yet")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ReviewNext)))
+                });
+                let more = match left {
+                    0 => String::new(),
+                    1 => " 1 more thread has work to review.".into(),
+                    n => format!(" {n} more threads have work to review."),
+                };
                 bar.child(
-                    says(format!("Added {} to your project.", count(*files)))
+                    says(format!("Added {} to your project.{more}", count(*files)))
                         .text_color(ui::GOOD),
                 )
                 .children(show(page.clone()))
@@ -749,6 +767,7 @@ impl Chat {
                             chat.hand_over(|_| open::Task::Show(project.clone()), cx);
                         })),
                 )
+                .children(next)
                 .child(close("Close"))
             }
             Step::Failed(why, added) => bar

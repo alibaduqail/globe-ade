@@ -208,6 +208,11 @@ impl Summary<'_> {
         !self.settled
     }
 
+    /// Nothing holds it up any more, and the project lacks some of its work.
+    pub fn to_review(&self) -> bool {
+        self.outside > 0 && self.open() && !self.at_work && !self.needs_attention
+    }
+
     pub fn into_owned(self) -> Summary<'static> {
         Summary {
             title: self.title.into_owned().into(),

@@ -6,7 +6,7 @@ Globe is a desktop app for working with Claude Code and Codex. Open a project fo
 
 Each project has its own space with pinned chats, a default model and a map of how its files connect. Swipe sideways in the sidebar to switch projects while agents keep working.
 
-![Globe with four threads for a bakery website: one needs an answer, one is running and two are done. In the open thread, the agent has changed Saturday's closing time, and a button adds the change to the project.](assets/globe-example.png)
+![Globe with four threads for a bakery website: one needs an answer, one is running, one has work to review and one is done. In the open thread, the agent has changed Saturday's closing time, and a button adds the change to the project.](assets/globe-example.png)
 
 *A sample project. Each thread works in its own Git worktree, and the ones that need you come first.*
 
@@ -256,6 +256,8 @@ Click **Add to project…** above the composer, or at the top of **Changes** onc
 A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. That goes by what is in the files, so work that came in with another thread, or with a squash merge on GitHub, counts as added. If your project took the work out again, the thread says that too. Globe doesn't settle such a thread by itself, and a new thread tells you that it starts without that work.
 
 ### Review it line by line
+
+![Changes: the line with the new closing time, and below it a comment that asks whether the footer shows it too. Buttons at the top show everything or only what is new since the last message, and add the work to the project.](assets/globe-changes.jpg)
 
 Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line, choose **Comment** and write what the agent should know or change. The comment stays below its line while you read on, and **Add all 3 to the message** puts them into the chat, each with the file, the number and the line. **⌘↩** in a comment does that at once. A comment follows its line when the agent adds something above it. If the line itself changed, the comment is above the text of its file. Stage what you have read: what the agent changes later then stands alone under **Not staged**, and the page opens there. Comments that you didn't add are in the draft when you open Globe again. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
 

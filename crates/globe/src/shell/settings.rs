@@ -19,6 +19,7 @@ pub(super) enum Panel {
     Spaces,
     Import,
     Subscriptions,
+    Usage,
     GitHub,
     Phone,
     Shortcuts,
@@ -26,11 +27,12 @@ pub(super) enum Panel {
 }
 
 impl Panel {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Appearance,
         Self::Spaces,
         Self::Import,
         Self::Subscriptions,
+        Self::Usage,
         Self::GitHub,
         Self::Phone,
         Self::Notifications,
@@ -43,6 +45,7 @@ impl Panel {
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "Accounts",
+            Self::Usage => "Usage",
             Self::GitHub => "GitHub",
             Self::Phone => "Phone access",
             Self::Shortcuts => "Keyboard shortcuts",
@@ -57,6 +60,7 @@ impl Panel {
             Self::Spaces => ("spaces", glyph::SPACES),
             Self::Import => ("import-projects", glyph::IMPORT),
             Self::Subscriptions => ("subscriptions", glyph::ACCOUNTS),
+            Self::Usage => ("usage-settings", glyph::USAGE),
             Self::GitHub => ("github-settings", glyph::BRANCH),
             Self::Phone => ("phone", glyph::PHONE),
             Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
@@ -186,10 +190,18 @@ impl Shell {
             self.github_account.update(cx, |view, cx| view.check(cx));
         } else if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
+        } else if panel == Panel::Usage {
+            self.refresh_usage(cx);
         } else if panel == Panel::Import {
             self.refresh_projects(cx);
         }
         cx.notify();
+    }
+
+    /// Reads the counts, and asks the CLIs what is left of the user's plans.
+    fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage.update(cx, |view, cx| view.check(cx));
+        crate::models::refresh(cx);
     }
 
     pub(super) fn refresh_projects(&mut self, cx: &mut Context<Self>) {
@@ -359,6 +371,14 @@ impl Shell {
                     }),
                 ));
                 div().w_full().child(self.subscriptions.clone())
+            }
+            Panel::Usage => {
+                actions = actions.child(
+                    button("refresh-usage", "Refresh")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(cx))),
+                );
+                div().w_full().child(self.usage.clone())
             }
             Panel::GitHub => div().w_full().child(self.github_account.clone()),
             Panel::Phone => div().w_full().child(self.phone.clone()),

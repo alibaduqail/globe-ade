@@ -3,6 +3,7 @@
 
 pub(crate) mod items;
 mod requests;
+mod usage;
 
 use std::cell::Cell;
 use std::io::{self, Error};
@@ -18,11 +19,13 @@ use futures_lite::io::AsyncWriteExt;
 use serde_json::{Value, json};
 
 use super::{
-    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Update, emit,
+    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Update, emit, tell,
 };
 use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
 use items::Items;
 use requests::Requests;
+use usage::Meters;
+pub use usage::limits;
 
 /// What [`Permissions`] mean to Codex.
 struct Rules {
@@ -73,6 +76,7 @@ pub(super) async fn exchange(
     let rules = Rules::new(launch.settings.permissions);
     let thread = server.connect(&launch, &rules, output).await?;
     let mut items = Items::new(launch.next_block);
+    let mut meters = Meters::new(&thread, launch.resume.is_some());
     let mut active: Option<Turn> = None;
     let mut serial = 2;
     while let Some(incoming) = server.reader.next(Some(input), exited).await? {
@@ -185,6 +189,28 @@ pub(super) async fn exchange(
                     continue;
                 };
                 let params = &message["params"];
+                match method {
+                    // A backend of the user's own has nothing to do with their plan.
+                    "account/rateLimits/updated" if launch.backend.is_none() => {
+                        let limits = limits(&params["rateLimits"]);
+                        tell(output, Update::Limits(limits)).await?;
+                        continue;
+                    }
+                    "thread/tokenUsage/updated" => {
+                        if let Some(event) = meters.read(params, active.is_some()) {
+                            emit(output, event).await?;
+                        }
+                        continue;
+                    }
+                    "thread/started" => meters.started(&params["thread"]),
+                    // A subagent can go on after the turn that started it.
+                    "turn/completed" if active.is_none() => {
+                        for spent in meters.take() {
+                            tell(output, Update::Spent(spent)).await?;
+                        }
+                    }
+                    _ => {}
+                }
                 let current = active
                     .as_mut()
                     .filter(|_| params["threadId"] == thread.id.as_str());
@@ -220,6 +246,9 @@ pub(super) async fn exchange(
                         }
                         active = None;
                         items.clear();
+                        for spent in meters.take() {
+                            tell(output, Update::Spent(spent)).await?;
+                        }
                         emit(output, Event::TurnFinished { outcome }).await?;
                     }
                     "serverRequest/resolved" => {

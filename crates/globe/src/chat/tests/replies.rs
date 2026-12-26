@@ -306,7 +306,8 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     w.simulate_input("Use hello.md");
     w.simulate_keystrokes("enter");
     run.pass("finish");
-    wait(&chat, w, |c| !c.thread.busy() || run.lines().len() == 3);
+    // Between the reply and the prompt that waited, the thread can look idle.
+    wait(&chat, w, |_| run.lines().len() == 3);
     assert_eq!(run.denial(1).1, REPLY);
     assert_eq!(run.prompt(2), "Then run the tests twice");
     chat.update(w, |c, _| c.shutdown());
@@ -375,7 +376,8 @@ fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut T
     assert!(w.debug_bounds("queue-bar").is_some());
     click(w, "deny");
     run.pass("finish");
-    wait(&chat, w, |c| !c.thread.busy() || run.lines().len() == 3);
+    // Between the reply and the prompt that waited, the thread can look idle.
+    wait(&chat, w, |_| run.lines().len() == 3);
     assert_eq!(run.denial(1), (RequestId::new("replacement"), PLAIN.into()));
     assert_eq!(run.prompt(2), "Use hello.md");
     chat.update(w, |c, _| c.shutdown());

@@ -78,7 +78,8 @@ impl Owner {
                     Effect::Changed
                     | Effect::Opened
                     | Effect::Taken { .. }
-                    | Effect::Declined(_) => {}
+                    | Effect::Declined(_)
+                    | Effect::Limits(..) => {}
                     Effect::Check(_)
                     | Effect::Create(_)
                     | Effect::Look(_)

@@ -6,6 +6,7 @@ use crate::{
     model_picker::ModelPicker,
     models::{Catalog, Model},
     text_size::TextSize,
+    usage::Plans,
 };
 use globe_core::session::RequestId;
 use globe_engine::{
@@ -41,6 +42,7 @@ mod selection;
 use checkout::Page;
 mod tools;
 mod top_bar;
+pub(crate) mod usage;
 mod view;
 pub(crate) use globe_engine::thread::{State, Summary};
 pub(crate) use tools::Tool;
@@ -274,6 +276,7 @@ impl Chat {
             cx.notify();
         })
         .detach();
+        cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();

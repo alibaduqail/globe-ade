@@ -32,7 +32,9 @@ fn kept(chat: &Entity<Chat>, w: &VisualTestContext) -> Vec<Picture> {
 }
 
 /// Waits until the archive has done all it was asked to.
-fn settle(worker: &Worker) {
+fn settle(worker: &Worker, chat: &Entity<Chat>, w: &VisualTestContext) {
+    // Over a link, the engine may not have heard of the last click yet.
+    chat.read_with(w, |chat, _| chat.thread.drain_saves());
     let _ = worker.archive.load("/nowhere".into(), None).recv_blocking();
 }
 
@@ -125,7 +127,7 @@ fn a_picture_can_be_taken_out_again_and_what_is_none_says_so(cx: &mut TestAppCon
     assert_eq!(kept(&chat, w), both);
     click(w, "picture-remove-0");
     w.run_until_parked();
-    settle(&worker);
+    settle(&worker, &chat, w);
     assert_eq!(held(&chat, w), both[1..]);
     assert_eq!(kept(&chat, w), both[1..]);
     assert_eq!(files(&chat, w), 1);
@@ -180,7 +182,7 @@ fn a_failed_prompt_takes_its_picture_along(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("again-bar").is_none());
     // The transcript still shows it, so its file stays.
     click(w, "picture-remove-0");
-    settle(&worker);
+    settle(&worker, &chat, w);
     assert_eq!(files(&chat, w), 1);
     w.update(|window, cx| chat.update(cx, |c, cx| c.clear_draft(window, cx)));
     w.simulate_keystrokes("up");

@@ -29,8 +29,9 @@ use crate::git::Checked;
 use crate::instructions;
 use crate::login_shell;
 use crate::session::{Command, Event, Picture, RequestExpiry, Session, SessionId, Task, TaskId};
+use crate::usage::{Limits, Spent};
 
-pub(crate) mod codex;
+pub mod codex;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -49,6 +50,11 @@ pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub enum Update {
     Event(Event),
     Error(String),
+    /// What one model used in the turn that ends now.
+    Spent(Spent),
+    /// How much of the user's plan is used. It is about the account, not about
+    /// this agent.
+    Limits(Limits),
 }
 
 /// What the agent may do without asking the user.
@@ -452,10 +458,12 @@ impl Drop for Agent {
 }
 
 async fn emit(output: &Sender<Update>, event: Event) -> io::Result<()> {
-    output
-        .send(Update::Event(event))
-        .await
-        .map_err(|_| ErrorKind::BrokenPipe.into())
+    tell(output, Update::Event(event)).await
+}
+
+async fn tell(output: &Sender<Update>, update: Update) -> io::Result<()> {
+    let told = output.send(update).await;
+    told.map_err(|_| ErrorKind::BrokenPipe.into())
 }
 
 async fn write_line(stdin: &mut Async<ChildStdin>, mut line: String) -> io::Result<()> {
@@ -759,6 +767,12 @@ async fn exchange(
         }
         if let Some(stop) = &mut stopping {
             stop.answered |= line.answers() == Some(&stop.id);
+        }
+        if let Some(limits) = line.limits() {
+            tell(output, Update::Limits(limits)).await?;
+        }
+        for spent in line.spent() {
+            tell(output, Update::Spent(spent)).await?;
         }
         for event in decoder.decode(line) {
             match event.request_expiry() {

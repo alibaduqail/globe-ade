@@ -1,11 +1,16 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
 use crate::accounts::{self, Provider};
-use globe_core::{claude, login_shell, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_core::{
+    claude, login_shell,
+    process::stop_group,
+    runtime::{CLAUDE_EFFORTS, codex},
+    usage::Limits,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     process::{ChildStdin, ChildStdout, Stdio},
     sync::mpsc,
@@ -15,8 +20,8 @@ use std::{
 
 /// How long a CLI may take to list its models.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long it may then take to report the effort of each one.
-const LEVELS_TIMEOUT: Duration = Duration::from_secs(40);
+/// How long it may then take to report the effort of each one, and the user's plan.
+const REST_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// A model choice. Without an `id`, it means whatever the provider's CLI is set to use.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,26 +270,34 @@ impl Catalog {
     }
 }
 
-pub type Lists = async_channel::Sender<Vec<Group>>;
+/// What a CLI says without a prompt.
+pub enum Answer {
+    Models(Vec<Group>),
+    /// Every limit of the user's plan. An account without a plan has none.
+    Limits(Limits),
+}
+
+pub type Answers = async_channel::Sender<Answer>;
 
 /// Asks a provider's CLI, so call it off the thread that owns the lists. It publishes the
-/// list as soon as it is known, and again as the levels of its models come in.
-pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<(), &'static str> {
+/// list as soon as it is known, and again as the levels of its models come in. What is used
+/// of the plan comes last, because the CLI asks its service for that.
+pub fn load(provider: Provider, known: Vec<Entry>, publish: &Answers) -> Result<(), &'static str> {
     match provider {
         Provider::Claude => ask(
             provider,
             &[&claude::ARGS[..], &["--no-session-persistence"]].concat(),
             publish,
-            move |stdin, stdout, publish| survey(stdin, stdout, &known, publish),
+            move |stdin, stdout, publish| {
+                let _ = survey(stdin, stdout, &known, publish);
+            },
         ),
         Provider::Codex => ask(
             provider,
             &["app-server", "--listen", "stdio://"],
             publish,
             |stdin, stdout, publish| {
-                if let Ok(groups) = discover(stdin, stdout) {
-                    publish(groups);
-                }
+                let _ = discover(stdin, stdout, publish);
             },
         ),
     }
@@ -293,8 +306,8 @@ pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<()
 fn ask(
     provider: Provider,
     args: &[&str],
-    publish: &Lists,
-    talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Vec<Group>)) + Send + 'static,
+    publish: &Answers,
+    talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Answer)) + Send + 'static,
 ) -> Result<(), &'static str> {
     login_shell::wait();
     let program = provider.program().ok_or(NOT_INSTALLED)?;
@@ -311,33 +324,32 @@ fn ask(
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        talk(stdin, BufReader::new(stdout), &|groups| {
-            let _ = tx.send(groups);
+        talk(stdin, BufReader::new(stdout), &|answer| {
+            let _ = tx.send(answer);
         });
     });
     let mut result = Err(failed);
     let mut deadline = Instant::now() + LIST_TIMEOUT;
-    while let Ok(groups) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    while let Ok(answer) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         if result.is_err() {
             result = Ok(());
-            deadline = Instant::now() + LEVELS_TIMEOUT;
+            deadline = Instant::now() + REST_TIMEOUT;
         }
-        let _ = publish.try_send(groups);
+        let _ = publish.try_send(answer);
     }
     let _ = stop_group(&mut child);
     result
 }
 
-/// Lists Claude's models, then asks for the effort of each one it has not reported before.
+/// Lists Claude's models, then asks for the effort of each one it has not reported before,
+/// and for the user's plan.
 fn survey(
     mut stdin: impl Write,
     mut stdout: impl BufRead,
     known: &[Entry],
-    publish: &dyn Fn(Vec<Group>),
-) {
-    let Ok(list) = claude::list_models(&mut stdin, &mut stdout) else {
-        return;
-    };
+    publish: &dyn Fn(Answer),
+) -> io::Result<()> {
+    let list = claude::list_models(&mut stdin, &mut stdout)?;
     let mut group = claude_group(list);
     for entry in &mut group.entries {
         if entry.level.is_none()
@@ -348,7 +360,7 @@ fn survey(
             entry.level = before.level.clone();
         }
     }
-    publish(vec![group.clone()]);
+    publish(Answer::Models(vec![group.clone()]));
 
     let mut unknown: Vec<usize> = (0..group.entries.len())
         .filter(|&i| group.entries[i].level.is_none() && !group.entries[i].efforts.is_empty())
@@ -356,12 +368,14 @@ fn survey(
     unknown.sort_by_key(|&i| group.entries[i].older);
     for i in unknown {
         let entry = &mut group.entries[i];
-        let Ok(level) = claude::model_effort(&mut stdin, &mut stdout, &entry.id) else {
-            return;
-        };
+        let level = claude::model_effort(&mut stdin, &mut stdout, &entry.id)?;
         entry.level = level.filter(|level| entry.efforts.contains(level));
-        publish(vec![group.clone()]);
+        publish(Answer::Models(vec![group.clone()]));
     }
+    if let Some(limits) = claude::plan_limits(stdin, stdout)? {
+        publish(Answer::Limits(limits));
+    }
+    Ok(())
 }
 
 fn one_line(text: &str) -> String {
@@ -400,36 +414,54 @@ fn claude_group(list: claude::ModelList) -> Group {
     group
 }
 
-fn discover(mut stdin: impl Write, mut stdout: impl BufRead) -> Result<Vec<Group>, ()> {
+/// Why Codex didn't answer a question.
+enum Failed {
+    /// It said no, with this code.
+    Refused(i64),
+    /// What came was no answer.
+    Silent,
+}
+
+/// JSON-RPC's code for a question that makes no sense, here for this account.
+const INVALID_REQUEST: i64 = -32600;
+
+/// Lists the models of Codex, then asks for the user's plan.
+fn discover(
+    mut stdin: impl Write,
+    mut stdout: impl BufRead,
+    publish: &dyn Fn(Answer),
+) -> Result<(), Failed> {
     let mut id = 0;
-    let mut rpc = |method: &str, params: Value| -> Result<Value, ()> {
+    let mut rpc = |method: &str, params: Value| -> Result<Value, Failed> {
         id += 1;
         writeln!(
             stdin,
             "{}",
             json!({"id":id,"method":method,"params":params})
         )
-        .map_err(|_| ())?;
-        stdin.flush().map_err(|_| ())?;
+        .map_err(|_| Failed::Silent)?;
+        stdin.flush().map_err(|_| Failed::Silent)?;
         loop {
             let mut line = String::new();
             if stdout
                 .by_ref()
                 .take(2 * 1024 * 1024)
                 .read_line(&mut line)
-                .map_err(|_| ())?
+                .map_err(|_| Failed::Silent)?
                 == 0
                 || !line.ends_with('\n')
             {
-                return Err(());
+                return Err(Failed::Silent);
             }
-            let mut reply: Value = serde_json::from_str(&line).map_err(|_| ())?;
+            let mut reply: Value = serde_json::from_str(&line).map_err(|_| Failed::Silent)?;
             if reply["id"] == id {
                 if method == "initialize" {
                     writeln!(stdin, "{}", json!({"method":"initialized","params":{}}))
-                        .map_err(|_| ())?;
+                        .map_err(|_| Failed::Silent)?;
                 }
-                return reply.get_mut("result").map(Value::take).ok_or(());
+                let code = reply["error"]["code"].as_i64();
+                let refused = Failed::Refused(code.unwrap_or_default());
+                return reply.get_mut("result").map(Value::take).ok_or(refused);
             }
         }
     };
@@ -472,9 +504,9 @@ fn discover(mut stdin: impl Write, mut stdout: impl BufRead) -> Result<Vec<Group
             let response = match rpc("model/list", params) {
                 Ok(r) => r,
                 Err(_) if group.backend.is_some() => break,
-                Err(_) => return Err(()),
+                Err(failed) => return Err(failed),
             };
-            for item in response["data"].as_array().ok_or(())? {
+            for item in response["data"].as_array().ok_or(Failed::Silent)? {
                 let Some(value) = item["model"].as_str() else {
                     continue;
                 };
@@ -522,7 +554,24 @@ fn discover(mut stdin: impl Write, mut stdout: impl BufRead) -> Result<Vec<Group
         // Codex applies the configured model to every backend.
         group.configure(configured.clone().or(recommended));
     }
-    Ok(groups)
+    publish(Answer::Models(groups));
+    match rpc("account/rateLimits/read", Value::Null) {
+        Ok(plan) => publish(Answer::Limits(codex_limits(&plan))),
+        // The account has no plan. Any other error says nothing about it.
+        Err(Failed::Refused(INVALID_REQUEST)) => publish(Answer::Limits(Limits::default())),
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// Every limit of the plan. An older Codex names only the main one.
+fn codex_limits(plan: &Value) -> Limits {
+    let mut limits = codex::limits(&plan["rateLimits"]);
+    let named = plan["rateLimitsByLimitId"].as_object();
+    for limit in named.into_iter().flat_map(|named| named.values()) {
+        limits.merge(codex::limits(limit));
+    }
+    limits
 }
 
 #[cfg(any(test, feature = "test-support"))]

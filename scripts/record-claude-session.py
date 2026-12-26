@@ -33,6 +33,7 @@ with a settings folder of their own.
 import base64
 import datetime
 import json
+import math
 import os
 import queue
 import re
@@ -634,10 +635,30 @@ def models(session):
         )
 
 
+def plan_usage(session):
+    # Without `skip_behaviors`, the CLI first reads every transcript on the computer.
+    for request_id, request in (
+        ("models", {"subtype": "initialize"}),
+        ("usage", {"subtype": "get_usage", "skip_behaviors": True}),
+    ):
+        session.send(
+            {"type": "control_request", "request_id": request_id, "request": request}
+        )
+        session.wait(
+            lambda m: m.get("type") == "control_response"
+            and m["response"].get("request_id") == request_id,
+            f"the answer about {request_id}",
+            30,
+        )
+    session.say("Reply with only the word: ok.")
+    session.wait_result()
+
+
 # name -> list of (output file, script, extra arguments). A later entry may
 # use the session id of the first through the "{session}" placeholder.
 SCENARIOS = {
     "models": [("models", models, ("--no-session-persistence",))],
+    "plan-usage": [("plan-usage", plan_usage, ("--no-session-persistence",))],
     "text": [("text", text, ())],
     "tool": [("tool", tool, ())],
     "permission-allow": [("permission-allow", permission_allow, ASK_HOST)],
@@ -794,6 +815,17 @@ LEAKS = (
 )
 
 
+def made_up(i, limit):
+    """One limit of a plan with figures that are nobody's."""
+    kept = {key: limit.get(key) for key in ("kind", "group", "severity", "scope", "scope_key")}
+    used = 12.4 + 20 * i
+    return kept | {
+        "percent": math.ceil(used),
+        "percent_precise": round(used, 1),
+        "resets_at": "2030-01-01T00:00:00+00:00",
+    }
+
+
 class Scrubber:
     """Removes what is personal from a recording, the same way every time."""
 
@@ -862,12 +894,21 @@ class Scrubber:
             elif "applied" in answer:
                 applied = answer["applied"]
                 answer = {"applied": {key: applied.get(key) for key in ("model", "effort")}}
+            elif "rate_limits" in answer:
+                limits = (answer["rate_limits"] or {}).get("limits") or []
+                answer = {"rate_limits": {"limits": [made_up(*limit) for limit in enumerate(limits)]}}
             if "response" in msg["response"]:
                 msg = {**msg, "response": {**msg["response"], "response": answer}}
         if msg.get("type") == "rate_limit_event":
             info = msg.get("rate_limit_info", {})
             # A real account's figures are nobody's business. These are made up.
             kept = {"status": info.get("status"), "rateLimitType": info.get("rateLimitType")}
+            if windows := info.get("unifiedWindows"):
+                kept["resetsAt"] = int(RESET)
+                kept["unifiedWindows"] = {
+                    name: {"utilization": 0.12 + 0.2 * i, "resetsAt": int(RESET), "status": "allowed"}
+                    for i, name in enumerate(windows)
+                }
             if self.offline:
                 kept = info
             msg = {**msg, "rate_limit_info": kept}

@@ -4,6 +4,7 @@ use crate::{
         Changed, Chat, Closing, Focused, Settled, Summary,
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
+        usage::OpenUsage,
     },
     glyph,
     history::{Listing, Record, millis},
@@ -339,6 +340,10 @@ impl Shell {
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenAccounts, window, cx| {
             shell.open_settings(window, cx);
             shell.select_panel(super::Panel::Subscriptions, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &OpenUsage, window, cx| {
+            shell.open_panel(super::Panel::Usage, window, cx);
         })
         .detach();
         cx.subscribe(&chat, |shell, chat, Instruct(answer), cx| {

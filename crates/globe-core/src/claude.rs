@@ -3,9 +3,10 @@
 //!
 //! [`parse`] reads one line from stdout, and a [`Decoder`] turns it into
 //! session events. [`encode`] writes a [`Command`] as a line for stdin.
-//! [`list_models`] and [`model_effort`] ask a process what it offers.
+//! [`list_models`], [`model_effort`] and [`plan_limits`] ask a process what it
+//! offers and what is left of the user's plan.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -18,6 +19,7 @@ use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
 };
+use crate::usage::{Limit, Limits, Spent, Tokens};
 
 /// How every Claude Code of ours starts, also one that only lists models.
 ///
@@ -70,6 +72,32 @@ impl Incoming {
             if response.request_id == INSTRUCT && response.subtype.as_deref() == Some("error"))
     }
 
+    /// The limits of the user's plan, if this says how much of them is used.
+    pub(crate) fn limits(&self) -> Option<Limits> {
+        match &self.0 {
+            Parsed::Known(Wire::RateLimitEvent { rate_limit_info }) => rate_limit_info.limits(),
+            _ => None,
+        }
+    }
+
+    /// What each model used in the turn that this ends, subagents included.
+    pub(crate) fn spent(&self) -> Vec<Spent> {
+        let Parsed::Known(Wire::Result(result)) = &self.0 else {
+            return Vec::new();
+        };
+        let models = result.model_usage_since_last_result.iter();
+        let spent = models.map(|(model, used)| Spent {
+            model: used.canonical_model.as_ref().unwrap_or(model).clone(),
+            tokens: Tokens {
+                input: used.input_tokens,
+                output: used.output_tokens,
+                cache_read: used.cache_read_input_tokens,
+                cache_write: used.cache_creation_input_tokens,
+            },
+        });
+        spent.filter(|spent| !spent.tokens.is_zero()).collect()
+    }
+
     /// The answer to a request that this module does not know, without which the
     /// agent would wait for ever.
     pub(crate) fn refusal(&self) -> Option<String> {
@@ -120,7 +148,7 @@ pub fn parse(line: &str) -> Result<Incoming, NotJson> {
 }
 
 /// Names a line this module does not know by its discriminating fields, such
-/// as `system/compact_boundary`.
+/// as `system/files_persisted`.
 fn kind_of(value: &Value) -> String {
     const PATHS: [&str; 7] = [
         "/type",
@@ -152,6 +180,8 @@ pub struct Decoder {
     /// Blocks that streamed, by the API message they belong to, in the order
     /// they started.
     messages: HashMap<String, Vec<StreamedBlock>>,
+    /// The main agent's last request: its model, and what it read and wrote.
+    request: Option<(String, Usage)>,
 }
 
 #[derive(Debug)]
@@ -167,6 +197,7 @@ impl Decoder {
     pub fn restart(&mut self) {
         self.messages.clear();
         self.tasks.clear();
+        self.request = None;
     }
 
     pub fn new() -> Self {
@@ -249,6 +280,16 @@ impl Decoder {
                     // The user stopping it is no failure.
                     is_error: status == "failed",
                 }]
+            }
+            Wire::System(System::CompactBoundary { compact_metadata }) => {
+                let model = self.request.take().map(|(model, _)| model);
+                let filled = model.zip(compact_metadata.post_tokens);
+                let filled = filled.map(|(model, used)| Event::ContextUsed {
+                    model,
+                    used,
+                    window: None,
+                });
+                filled.into_iter().collect()
             }
             Wire::System(
                 System::Status
@@ -365,7 +406,8 @@ impl Decoder {
             Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
                 request: RequestId::new(request_id),
             }],
-            Wire::ControlResponse { .. } | Wire::RateLimitEvent => Vec::new(),
+            // See `Incoming::limits`, which reads the second.
+            Wire::ControlResponse { .. } | Wire::RateLimitEvent { .. } => Vec::new(),
             Wire::Result(result) => {
                 let lost =
                     result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
@@ -373,11 +415,17 @@ impl Decoder {
                     .origin
                     .as_ref()
                     .is_some_and(|o| o.kind == "task-notification");
+                // Only now does it say how much the model can hold.
+                let filled = self.request.as_ref().and_then(|(model, usage)| {
+                    let window = result.window(model)?;
+                    Some(usage.context(model, Some(window)))
+                });
                 let finished = Event::TurnFinished {
                     outcome: result.outcome(),
                 };
                 lost.then_some(Event::ResumeFailed)
                     .into_iter()
+                    .chain(filled)
                     .chain(own.then_some(Event::TurnUnprompted))
                     .chain([finished])
                     .collect()
@@ -419,10 +467,18 @@ impl Decoder {
                     text,
                 })
             }
-            StreamEvent::MessageStart
-            | StreamEvent::MessageDelta
-            | StreamEvent::MessageStop
-            | StreamEvent::ContentBlockStop => None,
+            StreamEvent::MessageStart { message } => {
+                let known = !message.model.is_empty();
+                self.request = known.then_some((message.model, message.usage));
+                None
+            }
+            // It comes once, as the request ends, and repeats some of the counts.
+            StreamEvent::MessageDelta { usage } => {
+                let (model, so_far) = self.request.as_mut()?;
+                so_far.update(usage);
+                Some(so_far.context(model, None))
+            }
+            StreamEvent::MessageStop | StreamEvent::ContentBlockStop => None,
         }
     }
 
@@ -870,6 +926,42 @@ pub fn model_effort(
     Ok(settings.applied.and_then(|applied| applied.effort))
 }
 
+/// Asks how much of the user's plan is used, which costs nothing. There are no
+/// limits without a plan, and no answer from a CLI that couldn't find out.
+pub fn plan_limits(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Result<Option<Limits>> {
+    // Otherwise it first reads every transcript on the computer, for minutes.
+    let usage = HostRequest::GetUsage {
+        skip_behaviors: true,
+    };
+    let answer = query(&mut stdin, &mut stdout, "usage", usage)?;
+    if answer.rate_limits_available == Some(false) {
+        return Ok(Some(Limits::default()));
+    }
+    let listed = answer.rate_limits["limits"].as_array();
+    let limits = |listed: &Vec<Value>| Limits(listed.iter().filter_map(plan_limit).collect());
+    Ok(listed.map(limits))
+}
+
+/// One limit, under the key that a line during a turn has for it.
+fn plan_limit(limit: &Value) -> Option<Limit> {
+    let precise = limit["percent_precise"].as_f64();
+    let used = precise.or(limit["percent"].as_f64())?;
+    let resets = limit["resets_at"].as_str();
+    let resets = resets.and_then(|at| at.parse::<jiff::Timestamp>().ok());
+    let resets = resets.map(|at| at.as_second());
+    match limit["kind"].as_str()? {
+        "session" => named_limit("five_hour", used, resets),
+        "weekly_all" => named_limit("seven_day", used, resets),
+        "weekly_scoped" => {
+            let model = limit["scope"]["model"]["display_name"].as_str()?;
+            let key = format!("seven_day_{}", model.to_lowercase());
+            Some(Limit::new(&key, WEEKLY.into(), used, resets).of_model(model))
+        }
+        // One that this build doesn't know still counts.
+        kind => Some(Limit::new(kind, OTHER.into(), used, resets)),
+    }
+}
+
 /// Sends one request and waits for its answer. Skips anything else.
 fn query(
     stdin: &mut impl Write,
@@ -935,6 +1027,9 @@ struct AnswerFields {
     #[serde(default)]
     models: Vec<Value>,
     applied: Option<Applied>,
+    #[serde(default)]
+    rate_limits: Value,
+    rate_limits_available: Option<bool>,
     #[serde(skip)]
     refused: bool,
 }
@@ -960,6 +1055,17 @@ struct OfferedModel {
 }
 
 // What the CLI writes.
+
+/// Reads what only counts something. In a shape that Globe doesn't know it counts
+/// nothing, and the line still says the rest, such as that the turn is over.
+fn counted<'de, T, D>(data: D) -> Result<T, D::Error>
+where
+    T: Default + serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(data)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -996,7 +1102,10 @@ enum Wire {
     ControlResponse {
         response: Answered,
     },
-    RateLimitEvent,
+    RateLimitEvent {
+        #[serde(default, deserialize_with = "counted")]
+        rate_limit_info: RateLimit,
+    },
     Result(TurnResult),
 }
 
@@ -1033,6 +1142,11 @@ enum System {
     },
     TaskProgress,
     TaskUpdated,
+    /// A summary took the place of what was said before.
+    CompactBoundary {
+        #[serde(default, deserialize_with = "counted")]
+        compact_metadata: Compacted,
+    },
     TaskNotification {
         task_id: String,
         tool_use_id: Option<String>,
@@ -1040,6 +1154,11 @@ enum System {
         #[serde(default)]
         summary: String,
     },
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Compacted {
+    post_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1064,8 +1183,14 @@ impl ListedTask {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StreamEvent {
-    MessageStart,
-    MessageDelta,
+    MessageStart {
+        #[serde(default, deserialize_with = "counted")]
+        message: StartedMessage,
+    },
+    MessageDelta {
+        #[serde(default, deserialize_with = "counted")]
+        usage: Usage,
+    },
     MessageStop,
     ContentBlockStart {
         index: u64,
@@ -1076,6 +1201,112 @@ enum StreamEvent {
         delta: Delta,
     },
     ContentBlockStop,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StartedMessage {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    usage: Usage,
+}
+
+/// The tokens of one request. A count is missing where it says nothing new.
+#[derive(Debug, Default, Deserialize)]
+struct Usage {
+    input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn counts(&mut self) -> [&mut Option<u64>; 4] {
+        [
+            &mut self.input_tokens,
+            &mut self.cache_creation_input_tokens,
+            &mut self.cache_read_input_tokens,
+            &mut self.output_tokens,
+        ]
+    }
+
+    fn update(&mut self, mut newer: Self) {
+        for (count, newer) in self.counts().into_iter().zip(newer.counts()) {
+            *count = newer.or(*count);
+        }
+    }
+
+    /// The next request holds all that this one read, and its answer.
+    fn context(&self, model: &str, window: Option<u64>) -> Event {
+        let counts = [
+            self.input_tokens,
+            self.cache_creation_input_tokens,
+            self.cache_read_input_tokens,
+            self.output_tokens,
+        ];
+        let counts = counts.into_iter().flatten();
+        Event::ContextUsed {
+            model: model.to_owned(),
+            used: counts.fold(0, u64::saturating_add),
+            window,
+        }
+    }
+}
+
+/// How much of the plan is used, in a line that comes during a turn.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimit {
+    status: Option<String>,
+    rate_limit_type: Option<String>,
+    resets_at: Option<i64>,
+    #[serde(default)]
+    unified_windows: BTreeMap<String, Window>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Window {
+    /// Of one.
+    utilization: Option<f64>,
+    resets_at: Option<i64>,
+}
+
+const WEEKLY: &str = "Weekly limit";
+const OTHER: &str = "Another limit";
+
+/// A limit by the key that Claude has for it, if this build knows it.
+fn named_limit(key: &str, used: f64, resets: Option<i64>) -> Option<Limit> {
+    let weekly = || Limit::new(key, WEEKLY.into(), used, resets);
+    Some(match key {
+        "five_hour" => Limit::new(key, "5-hour limit".into(), used, resets),
+        "seven_day" => weekly(),
+        "seven_day_opus" => weekly().of_model("Opus"),
+        "seven_day_sonnet" => weekly().of_model("Sonnet"),
+        _ => return None,
+    })
+}
+
+impl RateLimit {
+    fn limits(&self) -> Option<Limits> {
+        let windows = self.unified_windows.iter();
+        let mut limits = Limits(
+            windows
+                .filter_map(|(key, window)| {
+                    named_limit(key, window.utilization? * 100., window.resets_at)
+                })
+                .collect(),
+        );
+        // What stopped the turn counts as used up, whatever its share says.
+        if self.status.as_deref() == Some("rejected")
+            && let Some(key) = &self.rate_limit_type
+        {
+            let other = || Limit::new(key, OTHER.into(), 100., self.resets_at);
+            let reached = named_limit(key, 100., self.resets_at).unwrap_or_else(other);
+            limits.merge(Limits(vec![reached]));
+        }
+        (!limits.0.is_empty()).then_some(limits)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1253,6 +1484,26 @@ struct TurnResult {
     startup_failure_reason: Option<String>,
     /// What started the turn, if it was no prompt of the host.
     origin: Option<Origin>,
+    /// By model. The other counts in this line also hold the turns before, those
+    /// of an earlier process included.
+    #[serde(default, deserialize_with = "counted")]
+    model_usage_since_last_result: BTreeMap<String, ModelUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    context_window: Option<u64>,
+    /// The model as a reply names it. The other name can hold a variant.
+    canonical_model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1261,6 +1512,15 @@ struct Origin {
 }
 
 impl TurnResult {
+    /// The most that a request to this model can hold.
+    fn window(&self, model: &str) -> Option<u64> {
+        let mut models = self.model_usage_since_last_result.iter();
+        let same = |name: &str, used: &ModelUsage| {
+            name == model || used.canonical_model.as_deref() == Some(model)
+        };
+        models.find_map(|(name, used)| used.context_window.filter(|_| same(name, used)))
+    }
+
     fn outcome(self) -> Outcome {
         match self.terminal_reason.as_deref() {
             Some("aborted_streaming" | "aborted_tools") => Outcome::Interrupted,
@@ -1403,6 +1663,9 @@ enum HostRequest {
         append_system_prompt: Option<String>,
     },
     GetSettings,
+    GetUsage {
+        skip_behaviors: bool,
+    },
     SetModel {
         model: String,
     },

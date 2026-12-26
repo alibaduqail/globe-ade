@@ -151,6 +151,8 @@ impl Engine {
         };
         let (port, writer) = Wire::new(&stream, BACKLOG)?;
         let port = Arc::new(port);
+        // Counted first, because a thread's lock is never taken under this one.
+        let working = self.working();
         let refusal = if theirs != build {
             let engine = build.into();
             Some(LinkError::Build { engine })
@@ -159,6 +161,12 @@ impl Engine {
             match &*served {
                 Some(other) if !other.ended() => Some(LinkError::Taken),
                 _ => {
+                    // While nobody else can write to it, so that this comes first.
+                    port.push(Down::Welcome {
+                        run: self.0.run.clone(),
+                        working,
+                        crashed: self.0.crashed.swap(false, Ordering::Relaxed),
+                    });
                     *served = Some(port.clone());
                     None
                 }
@@ -170,11 +178,6 @@ impl Engine {
             let _ = writer.join();
             return Err(why);
         }
-        port.push(Down::Welcome {
-            run: self.0.run.clone(),
-            working: self.working(),
-            crashed: self.0.crashed.swap(false, Ordering::Relaxed),
-        });
         // A bug in what a line leads to must still let go of the window, or no
         // other one could link.
         let ended = catch_unwind(AssertUnwindSafe(|| {
@@ -355,15 +358,19 @@ impl Engine {
 
     /// Tells the window something of that process's, if one is linked.
     pub fn tell_window_of_host(&self, value: serde_json::Value) {
-        if let Some(port) = lock(&self.0.served).clone() {
-            port.push(Down::Host(value));
-        }
+        self.tell_linked(|| Down::Host(value));
     }
 
     /// Tells the window of a thread another client started.
     pub(super) fn offer(&self, handle: &ThreadHandle) {
-        if let Some(port) = lock(&self.0.served).clone() {
-            port.push(Down::Created(Sent::of(&handle.record())));
+        self.tell_linked(|| Down::Created(Sent::of(&handle.record())));
+    }
+
+    /// Sends a line to the window that is linked to this engine, if one is.
+    pub(super) fn tell_linked(&self, line: impl FnOnce() -> Down) {
+        let port = lock(&self.0.served).clone();
+        if let Some(port) = port {
+            port.push(line());
         }
     }
 

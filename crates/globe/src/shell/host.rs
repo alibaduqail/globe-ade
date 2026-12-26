@@ -789,7 +789,9 @@ mod tests {
         until(cx, |cx| {
             cx.read(|cx| shell.read(cx).host.says == Says::Gone)
         });
-        assert!(!served.engine.has_window());
+        // The engine hears of the last cut in its own time.
+        until(cx, |_| !served.engine.has_window());
+        assert_eq!(cx.read(|cx| shell.read(cx).host.links), 3);
         cx.update(|window, cx| shell.update(cx, |shell, cx| shell.try_again(window, cx)));
         until(cx, |_| served.engine.has_window());
     }

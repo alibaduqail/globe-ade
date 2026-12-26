@@ -276,10 +276,11 @@ fn the_names_of_events_on_disk_never_change() {
             Event::Stopped => "Stopped",
             Event::Attached { .. } => "Attached",
             Event::Retrying(_) => "Retrying",
+            Event::ContextUsed { .. } => "ContextUsed",
         };
         kinds.insert(kind);
     }
-    assert_eq!(kinds.len(), 20, "a line for every event: {kinds:?}");
+    assert_eq!(kinds.len(), 21, "a line for every event: {kinds:?}");
 }
 
 #[test]

@@ -396,8 +396,10 @@ fn request(
 
 fn permissions(permissions: Permissions) -> protocol::Permissions {
     match permissions {
-        // The app has no word for a plan, and asks the same questions.
-        Permissions::Plan | Permissions::Manual => protocol::Permissions::Manual,
+        // The app has no word for the other two. It gets the same questions, or fewer.
+        Permissions::Plan | Permissions::Manual | Permissions::Edits => {
+            protocol::Permissions::Manual
+        }
         Permissions::Auto => protocol::Permissions::Auto,
         Permissions::Bypass => protocol::Permissions::Bypass,
     }

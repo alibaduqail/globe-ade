@@ -67,11 +67,35 @@ fn new_threads_start_on_what_the_space_says(cx: &mut TestAppContext) {
     assert_eq!(threads(cx), [Permissions::Auto, Permissions::Plan]);
     choose(cx, &["profile-Plan"]);
 
-    // Codex can't plan first, and with Claude Code all of them go back to it.
-    choose(cx, &["profile-model", "model-gpt-6.3-astra"]);
-    assert_eq!(threads(cx), [Permissions::Manual; 2]);
-    choose(cx, &["profile-model", "model-opus"]);
-    assert_eq!(threads(cx), [Permissions::Plan; 2]);
+    // Codex has neither of these, and with Claude Code all threads go back to it.
+    let newest = |cx: &VisualTestContext| threads(cx)[0];
+    for (button, chosen) in [
+        ("profile-Plan", Permissions::Plan),
+        ("profile-Edits", Permissions::Edits),
+    ] {
+        choose(cx, &[button]);
+        assert_eq!(threads(cx), [chosen, Permissions::Plan]);
+        choose(cx, &["profile-model", "model-gpt-6.3-astra"]);
+        assert_eq!(threads(cx), [Permissions::Manual; 2]);
+        choose(cx, &["profile-model", "model-opus"]);
+        assert_eq!(threads(cx), [chosen, Permissions::Plan]);
+    }
+
+    // The same for a thread that alone is on Codex. It goes on following the space.
+    choose(cx, &["profile-Auto"]);
+    click(cx, "choose-model");
+    click(cx, "model-gpt-6.3-astra");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(newest(cx), Permissions::Auto);
+    choose(cx, &["profile-Plan"]);
+    assert_eq!(newest(cx), Permissions::Manual);
+    choose(cx, &["profile-Auto"]);
+    assert_eq!(newest(cx), Permissions::Auto);
+    choose(cx, &["profile-Plan"]);
+    click(cx, "choose-model");
+    click(cx, "model-opus");
+    assert_eq!(newest(cx), Permissions::Plan);
 }
 
 #[gpui::test]

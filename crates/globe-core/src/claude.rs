@@ -79,7 +79,7 @@ pub fn args(own: Own, permissions: Permissions) -> Vec<String> {
 fn memory_rule(own: Own, permissions: Permissions) -> Option<&'static str> {
     match (own, permissions) {
         (Own::Nothing, _) => Some("deny"),
-        (_, Permissions::Plan | Permissions::Manual) => Some("ask"),
+        (_, Permissions::Plan | Permissions::Manual | Permissions::Edits) => Some("ask"),
         (_, Permissions::Auto | Permissions::Bypass) => None,
     }
 }

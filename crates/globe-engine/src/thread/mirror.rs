@@ -9,7 +9,7 @@ use crate::{
     models::Model,
 };
 use globe_core::{
-    runtime::Settings,
+    runtime::{Permissions, Settings},
     session::{Command, Event, Grant, Passing},
 };
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub(crate) struct Live {
     notice: Option<String>,
     save_error: Option<String>,
     lost: bool,
-    plan_lost: bool,
+    lost_to_codex: Option<Permissions>,
     taken_time: Option<u64>,
     asked_ms: Option<u64>,
     default_model: Model,
@@ -82,7 +82,7 @@ impl Thread {
             tap: _,
             kept: _,
             counted_at: _,
-            plan_lost,
+            lost_to_codex,
             taken_time,
             asked_ms,
         } = self;
@@ -107,7 +107,7 @@ impl Thread {
             notice: notice.clone(),
             save_error: save_error.clone(),
             lost: *lost,
-            plan_lost: *plan_lost,
+            lost_to_codex: *lost_to_codex,
             taken_time: *taken_time,
             asked_ms: *asked_ms,
             default_model: default_model.clone(),
@@ -140,7 +140,7 @@ impl Thread {
         self.notice = live.notice;
         self.save_error = live.save_error;
         self.lost = live.lost;
-        self.plan_lost = live.plan_lost;
+        self.lost_to_codex = live.lost_to_codex;
         self.taken_time = live.taken_time;
         self.asked_ms = live.asked_ms;
         self.default_model = live.default_model;

@@ -47,7 +47,7 @@ impl Rules {
         };
         match permissions {
             // Globe offers no plan for Codex, and this asks about the most.
-            Permissions::Plan | Permissions::Manual => sandboxed("user"),
+            Permissions::Plan | Permissions::Manual | Permissions::Edits => sandboxed("user"),
             Permissions::Auto => sandboxed("auto_review"),
             Permissions::Bypass => Self {
                 sandbox: "danger-full-access",

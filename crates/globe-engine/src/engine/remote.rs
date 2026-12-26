@@ -368,10 +368,11 @@ fn prompt(
     let shown = Settings {
         model: thread.model(catalog),
         effort: thread.level(catalog),
-        // A client is told Manual for a thread on Plan first, because its protocol has
-        // no word for that. What it sends back leaves the thread's own mode alone.
+        // A client is told Manual for a thread on Plan first or Allow edits, because its
+        // protocol has no word for those. What it sends back leaves the thread's own mode
+        // alone.
         permissions: match thread.record().permissions {
-            Permissions::Plan => Permissions::Manual,
+            permissions if permissions.only_claude() => Permissions::Manual,
             permissions => permissions,
         },
     };
@@ -391,6 +392,9 @@ fn prompt(
         set.map_err(|_| Rejection::SettingsChanged)?;
     }
     if settings.model != shown.model {
+        // What the client saw is what it chose. Back on Claude Code, the thread must not
+        // return to a mode that the client was never told of.
+        thread.forget_lost_permissions();
         thread.set_model(catalog, settings.model.clone());
     }
     if thread.level(catalog) != catalog.level(&settings.model, settings.effort.as_deref()) {

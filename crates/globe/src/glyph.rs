@@ -134,6 +134,9 @@ pub(crate) const PLAN: Glyph =
     line!("M2.8 4.2l1 1 1.7-2M8 4.4h5.4M2.8 8.2l1 1 1.7-2M8 8.4h5.4M3.4 12.4h1.4M8 12.4h3.6");
 pub(crate) const ASKS: Glyph =
     line!("M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7z");
+pub(crate) const EDITS: Glyph = line!(
+    "M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7zM5.9 10l.5-1.9 2.9-2.9 1.4 1.4-2.9 2.9z"
+);
 pub(crate) const REVIEWS: Glyph =
     line!("M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7zM5.8 7.9l1.6 1.6 2.9-3.1");
 pub(crate) const NEVER_ASKS: Glyph = line!(

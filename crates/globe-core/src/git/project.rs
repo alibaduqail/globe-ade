@@ -4,8 +4,8 @@ use super::{
     Area, Change, Changes, Merged, Stop, Target, changes,
     changes::status,
     command::{STAND_IN, git, run, text},
-    commit, merge, stage,
-    worktree::{Checkout, in_the_way, name_files, would_overwrite},
+    commit, stage,
+    worktree::{Checkout, in_the_way, merge_beside, name_files, would_overwrite},
 };
 use std::{
     collections::BTreeSet,
@@ -130,15 +130,25 @@ impl Standing {
     }
 }
 
+/// What came of [`bring_home`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Brought {
+    /// Nothing if the project went on from there at once.
+    pub merged: Option<Merged>,
+    /// Files that weren't open when the commit began, so a hook wrote them.
+    pub left: Vec<PathBuf>,
+}
+
 /// Puts all of a thread's work into the user's folder: what isn't committed yet
 /// in one commit, and then a merge. `reviewed` is what the user was asked about,
 /// and nothing newer goes along. Until the merge, the user's folder isn't touched.
+/// What a hook of the project writes meanwhile stays in the thread's copy.
 pub fn bring_home(
     target: &Target,
     reviewed: &Changes,
     message: &str,
     stop: &Stop,
-) -> Result<Option<Merged>, String> {
+) -> Result<Brought, String> {
     if let Some(why) = standing(&target.project)?.refuses(target, reviewed) {
         return Err(why);
     }
@@ -192,7 +202,12 @@ pub fn bring_home(
     let last = || text(&target.root, &["log", "-1", "--format=%s"].map(OsStr::new));
     let on_it = now.commits == 1 && (commits || last()? == message);
     let said = (!on_it).then_some(message);
-    merge(target, &now, said, stop)
+    let left = now.files.iter().filter(|f| f.area != Area::Committed);
+    let left: BTreeSet<_> = left.map(|file| file.path.clone()).collect();
+    Ok(Brought {
+        merged: merge_beside(target, &now, said, stop)?,
+        left: left.into_iter().collect(),
+    })
 }
 
 pub fn standing(project: &Path) -> Result<Standing, String> {

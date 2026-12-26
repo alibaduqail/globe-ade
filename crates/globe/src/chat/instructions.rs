@@ -44,9 +44,15 @@ impl Chat {
             .to_owned();
         if !self.unsent() {
             text += match self.thread.choice().provider {
-                Provider::Claude => " Your answer counts from the next message.",
-                Provider::Codex => " With Codex, your answer counts for new threads.",
+                Provider::Claude => {
+                    " The agent hasn’t had them so far. Your answer counts from the next message."
+                }
+                Provider::Codex => {
+                    " The agent hasn’t had them so far. With Codex, your answer counts for new threads."
+                }
             };
+        } else {
+            text += " Until you answer, it works without them.";
         }
         let answer = |id, label, answer: bool| {
             button(id, label)

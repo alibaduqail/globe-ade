@@ -342,7 +342,7 @@ impl Listed {
             .gap(px(8.))
             .child(
                 div()
-                    .w(ui::pt(72.))
+                    .w(ui::pt(104.))
                     .flex_shrink_0()
                     .text_color(ui::MUTED)
                     .child(self.what),

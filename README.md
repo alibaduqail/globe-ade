@@ -65,7 +65,7 @@ The `target` folder grows with every build, to 50 GB after some weeks. Run `scri
 2. **Choose a project.** Open the folder of your project, or let **New project…** make one. You can also import chats from Claude Code, Codex and T3 Code. **Skip for now** starts in `~/GlobeProjects/Untitled`.
 3. **Ask something.** Click **New thread** and type, "What does this project do, and which file should I read first?" Press Enter to send.
 
-While the agent works, a small globe of your project turns to the files it opens. Click the graph button at the top of the sidebar for the whole map. Turn it, and point at a file to see what it is linked to.
+While the agent works, a small globe of your project turns to the files it opens. Click the graph button at the top of the sidebar for the whole map. Turn it, point at a file to see what it is linked to, and click the file to open it.
 
 ![The project map: the bakery website's files as linked dots on a globe, with a key below it](assets/globe-map.jpg)
 
@@ -96,7 +96,7 @@ The request shows the command, or the file and the lines it changes, and every o
 
 - **Allow once** works when you have seen the end of the request. Until then the button says **Read on**. **⌘↩** does the same as the button, and **⌘D** denies.
 - **Deny with a reason:** type what to do instead and press Enter. Codex can't take a reason, so Globe sends the text as your next message.
-- **Allow for session** appears when the agent offers it, and the card says what it covers. It ends with the agent's process, for example when you quit Globe, settle the thread or change its permissions. **Ask again** above the composer ends it earlier. Globe saves none of it.
+- **Allow for session** appears when the agent offers it, and the card says what it covers. It ends with the agent's process, for example when you quit Globe, settle the thread or change its permissions. A line above the composer says so meanwhile, **Show** there lists what is allowed, and **Ask again** ends it earlier. Globe saves none of it.
 - **Answer a question** with the keys 1 to 9, or with ↑ ↓ and Space.
 
 **Stop**, or **⌘.**, ends a reply. It doesn't undo what the agent already did.
@@ -221,7 +221,7 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 ### See threads side by side
 
-Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files or its terminal, click **Split** in the tool. If the window gets too narrow for both, the tool is alone until there is room again.
+Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. In a narrow window you see one thread at a time, and **Next thread** leads to the other. To keep a chat beside its files or its terminal, click **Split** in the tool. If the window gets too narrow for both, the tool is alone until there is room again.
 
 ### Settle a thread
 
@@ -251,7 +251,7 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 
 Click **Add to project…** above the composer, or at the top of **Changes** once you have read them. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
 
-**Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses if something could get lost, and says what: once your project has a newer commit or staged changes, if you edited one of those files or put your own where an old one would come back, or if the work was pushed or another branch started from it. Clear that away and press **Undo** again.
+**Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It is there until you close the message or the window. It refuses if something could get lost, and says what: once your project has a newer commit or staged changes, if you edited one of those files or put your own where an old one would come back, or if the work was pushed or another branch started from it. Clear that away and press **Undo** again.
 
 A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. That goes by what is in the files, so work that came in with another thread, or with a squash merge on GitHub, counts as added. If your project took the work out again, the thread says that too. Globe doesn't settle such a thread by itself, and a new thread tells you that it starts without that work.
 
@@ -259,7 +259,7 @@ A thread whose work isn't in your project says so in the sidebar, such as **2 fi
 
 Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line, choose **Comment** and write what the agent should know or change. The comment stays below its line while you read on, and **Add all 3 to the message** puts them into the chat, each with the file, the number and the line. **⌘↩** in a comment does that at once. A comment follows its line when the agent adds something above it. If the line itself changed, the comment is above the text of its file. Stage what you have read: what the agent changes later then stands alone under **Not staged**, and the page opens there. Comments that you didn't add are in the draft when you open Globe again. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
 
-After you sent work back, **Since your last message** at the top shows only what the agent changed after that, also if it was committed meanwhile. **Everything** goes back to the whole work, where you stage, commit and merge. Both are there from the second message on, for a thread with a copy of its own, unless Globe couldn't keep the files before that message.
+After you sent work back, **Since your last message** at the top shows only what the agent changed after that, also if it was committed meanwhile. If you stopped the reply before, or the last one changed nothing, it begins at an earlier message and names that one. What the thread took in from your project’s branch meanwhile is there too. **Everything** goes back to the whole work, where you stage, commit and merge. There are no such buttons while all of the work is that new, in a thread without a copy of its own, or if Globe couldn't keep the files before that message.
 
 A thread that works right in your project folder, as an imported chat does, has **Changes** too. There it lists everything that isn't committed, your own edits included, and leaves merging and pushing to you.
 

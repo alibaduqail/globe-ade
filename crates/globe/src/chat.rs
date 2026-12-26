@@ -150,6 +150,8 @@ pub(crate) struct Chat {
     rewriting: Option<queue::Rewriting>,
     /// What the user has to say about lines in Changes, and hasn't added to the message.
     comments: crate::review::Commented,
+    /// The list of what the agent may do without asking is open.
+    shows_allowed: bool,
     /// The pane has no room for a tool beside the conversation.
     narrow: bool,
     /// What Globe put into the composer by itself, until the user types there.
@@ -210,6 +212,7 @@ impl Chat {
             recalled: None,
             rewriting: None,
             comments: crate::review::Commented::default(),
+            shows_allowed: false,
             narrow: false,
             filled: None,
             rename: None,
@@ -473,6 +476,10 @@ impl Chat {
     pub fn shutdown(&mut self) {
         self.keep_rewriting();
         self.keep_comments();
+        // The page holds files that go away with it.
+        if matches!(self.page, Page::Review(_)) {
+            self.page = Page::Chat;
+        }
         self.tools = Tools::default();
         self.listening = None;
         self.thread.close();

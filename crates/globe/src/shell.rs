@@ -4,7 +4,7 @@
 use crate::{
     chat::Chat,
     glyph::{self, Glyph},
-    graph::Graph,
+    graph::{Graph, OpenFile},
     icon::Icon,
     models::{Catalog, Model},
     motion::{self, Motion, reduce_motion},
@@ -621,6 +621,14 @@ impl Shell {
         })
         .detach();
         let graph = cx.new(|_| Graph::new(project.theme));
+        cx.subscribe_in(&graph, window, |shell, _, OpenFile(path), window, cx| {
+            shell.show(Page::Chat, window, cx);
+            let chat = shell.focused_chat(window, cx);
+            chat.update(cx, |chat, cx| {
+                chat.open_file(path.clone(), None, window, cx)
+            });
+        })
+        .detach();
         let chat = self.chat(
             project.new_thread(),
             &project,

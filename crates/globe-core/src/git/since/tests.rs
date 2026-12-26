@@ -96,6 +96,16 @@ fn only_what_changed_since_then_is_there_wherever_it_is_now() {
     assert_eq!(shown(&files), ["M same +1 -1"]);
     drop(files);
 
+    // Git ignores it from now on, and nobody deleted it.
+    fs::write(thread.root.join(".gitignore"), "log\n").unwrap();
+    write("log", "x\n");
+    run(&thread.root, &["add", "-f", "log"]);
+    let then = keep(&thread, &stores, "thread", true, &stop).unwrap();
+    run(&thread.root, &["rm", "-q", "--cached", "log"]);
+    let files = since(&thread, &then, &stores, &stop).unwrap();
+    assert!(files.is_empty(), "{files:?}");
+    drop(files);
+
     // The files of then are gone, and that is said.
     write("same", "a\n");
     let then = keep(&thread, &stores, "thread", true, &stop).unwrap();

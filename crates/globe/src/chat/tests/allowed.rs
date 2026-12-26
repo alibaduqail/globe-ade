@@ -116,7 +116,16 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
     assert_eq!(grants, [rule]);
     let sent = fs::read_to_string(folder.path().join("answers")).unwrap();
     assert!(!sent.contains("localSettings"), "{sent}");
-    assert!(cx.debug_bounds("allowed").is_some());
+    // One line says so, and a click says exactly what.
+    let height = |cx: &mut VisualTestContext| cx.debug_bounds("allowed").unwrap().size.height;
+    let line = height(cx);
+    assert!(line < px(40.), "{line:?}");
+    click(cx, "allowed-show");
+    cx.run_until_parked();
+    assert!(height(cx) > line + px(10.));
+    click(cx, "allowed-show");
+    cx.run_until_parked();
+    assert_eq!(height(cx), line);
 
     // A request with nothing to offer has no third choice.
     ask(&chat, cx, "plain");

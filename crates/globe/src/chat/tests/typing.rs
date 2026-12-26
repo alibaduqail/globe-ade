@@ -598,3 +598,29 @@ fn pasted_and_dropped_files_go_in_as_paths_and_pictures_beside_them(cx: &mut Tes
     assert_eq!(draft(&chat, w), expected);
     assert_eq!(pictures(w), 2);
 }
+
+/// Whoever clicks into a reply while reading has not put the message aside.
+#[gpui::test]
+fn typing_after_a_click_on_a_reply_goes_into_the_message(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let mut record = Record::new(tmp.path().into());
+    record
+        .session
+        .import_exchange("A question".into(), "An answer in some words".into());
+    let (chat, w) = open(cx, record, &worker);
+    w.simulate_input("Well");
+    let answer = w.debug_bounds("live-answer").unwrap();
+    w.simulate_click(
+        answer.origin + point(px(40.), px(10.)),
+        Modifiers::default(),
+    );
+    w.run_until_parked();
+    w.simulate_keystrokes("a n d");
+    w.run_until_parked();
+    assert_eq!(draft(&chat, w), "Welland");
+    // From then on the keyboard is there, and a shortcut stays one.
+    w.simulate_input(" so");
+    assert_eq!(draft(&chat, w), "Welland so");
+}

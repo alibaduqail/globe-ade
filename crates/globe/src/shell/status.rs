@@ -221,7 +221,8 @@ fn later(chat: &Summary, cx: &App) -> Option<String> {
 
 /// The messages that wait behind a reply, or for the user.
 fn queued(chat: &Summary) -> Option<String> {
-    let word = match (chat.paused, chat.busy || chat.at_work) {
+    let goes = chat.busy || chat.at_work || chat.goes_on_ms.is_some();
+    let word = match (chat.paused, goes) {
         (true, _) => "paused",
         (false, true) => "queued",
         // Only an open edit holds a message back then.

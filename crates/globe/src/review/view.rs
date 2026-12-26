@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, MoveDown, MoveUp, Textarea},
     scroll::ScrollableElement,
 };
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 /// The height of every row of the list, also of a heading.
 const ROW: f32 = 42.;
@@ -121,15 +121,13 @@ impl Review {
 
     fn can_add(&self) -> bool {
         let snapshot = self.snapshot.as_ref();
-        self.adds
-            && copy(&self.place).is_some()
-            && (self.recent || snapshot.is_some_and(|s| s.changes.unmerged().next().is_some()))
+        self.adds && copy(&self.place).is_some() && snapshot.is_some_and(|s| s.unmerged)
     }
 
     /// All of the work, or the answer to what was said last.
     fn views(&self, cx: &Context<Self>) -> Option<Div> {
         self.earlier.as_ref()?;
-        let view = |id: &'static str, title: &'static str, recent: bool| {
+        let view = |id: &'static str, title: String, recent: bool| {
             self.act(
                 button(id, title)
                     .small()
@@ -141,12 +139,19 @@ impl Review {
             )
         };
         let note = "To stage, commit or merge, go back to Everything.";
+        let since = self.since().replacen('s', "S", 1);
+        let older = self
+            .earlier
+            .as_ref()
+            .is_some_and(|then| then.said.is_some());
         let row = bar()
             .h(ui::pt(38.))
             .gap(px(4.))
             .border_b_1()
-            .child(view("git-everything", "Everything", false))
-            .child(view("git-since", "Since your last message", true));
+            .child(view("git-everything", "Everything".into(), false))
+            .child(view("git-since", since, true).when(older, |view| {
+                view.tip("The replies after that message were stopped, or changed nothing")
+            }));
         Some(match self.recent {
             true => row.child(label(note).pl(px(6.)).text_color(ui::MUTED)),
             false => row,
@@ -164,7 +169,10 @@ impl Review {
         let files = self.snapshot.as_ref().map(|s| &s.changes.files);
         let files = files.filter(|files| !files.is_empty());
         bar()
-            .h(ui::HEADER)
+            .min_h(ui::HEADER)
+            // In a narrow pane the buttons take a line of their own.
+            .flex_wrap()
+            .py(px(6.))
             .border_b_1()
             .on_mouse_down(MouseButton::Left, |e, w, _| {
                 if e.click_count == 2 {
@@ -183,7 +191,12 @@ impl Review {
                 ),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(branch).text_ellipsis_middle().text_color(ui::MUTED))
+            .child(
+                label(branch)
+                    .min_w(px(60.))
+                    .text_ellipsis_middle()
+                    .text_color(ui::MUTED),
+            )
             .children(files.map(|files| {
                 div()
                     .debug_selector(|| "git-total".into())
@@ -192,7 +205,10 @@ impl Review {
                     .items_baseline()
                     .gap(px(8.))
                     .text_color(ui::MUTED)
-                    .child(count(files.len()))
+                    // One can be in two parts of the list.
+                    .child(count(
+                        files.iter().map(|f| &f.path).collect::<HashSet<_>>().len(),
+                    ))
                     .child(counts(total(files), cx))
             }))
             .child(match &self.phase {
@@ -282,7 +298,10 @@ impl Review {
                         Part::Conflict => ui::DANGER,
                         _ => ui::STRONG,
                     })
-                    .child(part.title()),
+                    .child(match part {
+                        Part::Since => self.since().replacen('s', "S", 1),
+                        _ => part.title().to_owned(),
+                    }),
             )
             .child(div().text_color(ui::MUTED).child(many))
             .child(div().flex_1())
@@ -479,9 +498,9 @@ impl Review {
                 .justify_center()
                 .text_color(ui::MUTED)
                 .child(match copy(&self.place) {
-                    Some(_) if self.recent => "Nothing has changed since your last message.",
-                    Some(_) => "Nothing has changed in this thread’s folder.",
-                    None => "Everything in your project is committed.",
+                    Some(_) if self.recent => format!("Nothing has changed {}.", self.since()),
+                    Some(_) => "Nothing has changed in this thread’s folder.".into(),
+                    None => "Everything in your project is committed.".into(),
                 });
         }
         let body = body
@@ -776,6 +795,7 @@ impl Review {
             text,
             words,
             odd,
+            code,
         } = line;
         let number = |number: &Option<u32>| {
             div()
@@ -793,7 +813,21 @@ impl Review {
             let marks = marks.iter();
             marks.map(|r| r.start + shift..r.end + shift).collect()
         };
-        let shown = side.text(from_left(text), &shifted(words), &shifted(odd), &[]);
+        let code = code.iter();
+        let code = code.map(|(at, ink)| {
+            let style = match side {
+                Side::Same => ink.style(),
+                Side::Added | Side::Removed => ink.on_a_change(),
+            };
+            (at.start + shift..at.end + shift, style)
+        });
+        let shown = side.text(
+            from_left(text),
+            &shifted(words),
+            &shifted(odd),
+            code.collect(),
+            &[],
+        );
         let spot = snapshot.file().and_then(|file| Spot::of(file, line));
         let said = spot.as_ref().map(|spot| self.comments_at(spot, cx));
         let row = row

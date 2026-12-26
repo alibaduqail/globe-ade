@@ -26,7 +26,7 @@ use crate::{
     work::{self, Part},
 };
 use chunks::{Body, Rows};
-pub(crate) use colours::{Coloured, install as colour_code};
+pub(crate) use colours::{Coloured, Ink, Side as CodeSide, install as colour_code};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use find::Find;
 pub(crate) use find::{Look, Passage, Place, said};

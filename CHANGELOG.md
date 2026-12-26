@@ -21,7 +21,8 @@
 - **A thread whose copy was deleted** gets a new one from the project as it is now, and not from where the thread began.
 - **Add to project** also warns when a thread wrote a file that Git runs by itself, such as a hook in `.husky`, or one that a hook of yours starts, such as `scripts/check.sh` or the scripts in `package.json`. When Globe saves a thread’s work, it runs the hooks as your project has them, and not as the agent changed them.
 - **Comment on the changes.** Point at a line, choose **Comment**, and go on reading. All comments go into one message for the agent, each with its line. This takes the place of **Quote in chat**.
-- **Read only what is new.** After you sent work back, **Since your last message** in **Changes** shows what the agent changed after that, and not the whole work again.
+- **Code in Changes has the colours of its language,** as it has in a reply. The words that an edit changed keep the plain colour on their own ground.
+- **Read only what is new.** After you sent work back, **Since your last message** in **Changes** shows what the agent changed after that, and not the whole work again. It begins earlier if you stopped a reply or only asked something since.
 - **Changes also works in your project folder,** where every imported chat and every thread without a copy works. It lists what isn’t committed there, your own edits included.
 - **The thread that has waited longest for you comes first** in the sidebar, and each thread says how many messages are queued behind its reply, or paused until you resume them.
 - **Nothing is lost without a word.** Globe tries again by itself when a thread couldn’t be saved, asks before it quits until then, and says why it couldn’t. A deleted copy comes back with the edits that were never committed, as they were after the last reply, or Globe says why they didn’t. The sidebar also counts threads that the system doesn’t let Globe read, and names a project that it can’t open.
@@ -51,6 +52,10 @@
 - **Settle is the only way to put a thread away.** Archive is gone, and your archived threads are now under **Settled**. You can settle a draft too, and it keeps its text.
 - **Add to project… is in Changes too,** so whoever has read them doesn’t have to go back for the button.
 - **A calmer look.** A new thread has its composer in the middle of the page. Each space shows its colours at the bottom of the sidebar, notes no longer push **New thread** down, and a thread that continues later has a clock. A terminal beside a chat no longer loses its right edge in a narrow window, and with large text nothing is printed over the branch.
+- **Type from anywhere.** After a click into a reply, what you type goes into the message.
+- **Small windows** keep the chat in sight: two threads in a split view take turns when there is no room for both, and what an agent may do without asking is one line above the composer.
+- **Click a file in the project graph** to open it.
+- **The question about `CLAUDE.md`** says that the agent works without it until you answer.
 - **A title bar on Linux** that covers nothing, also where the desktop draws none.
 
 Good to know:

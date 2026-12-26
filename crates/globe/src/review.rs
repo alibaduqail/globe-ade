@@ -4,9 +4,10 @@ use crate::{
     text_size::{self, TextSize},
 };
 use globe_core::{
-    git::{self, Area, Change, Changes, Kept, Lines, Preview, Stop, Target, Workspace},
+    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
 };
+use globe_engine::thread::LookBack;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use std::{collections::HashMap, path::Path, path::PathBuf, sync::Arc};
@@ -61,8 +62,8 @@ pub(crate) struct Review {
     comments: comments::Comments,
     /// The project lacks something of this, as the chat knew when it opened the page.
     pub adds: bool,
-    /// How the files were before the last message, if the chat knows, and where that is.
-    pub earlier: Option<(Kept, PathBuf)>,
+    /// How the files were before the last message, or an earlier one, if the chat knows.
+    pub earlier: Option<LookBack>,
     /// The page shows only what changed since then.
     recent: bool,
     /// The user comes back to this page, until its list is read again.
@@ -122,7 +123,7 @@ impl Part {
             Self::Unstaged => "Not staged",
             Self::Staged => "Staged",
             Self::Committed => "Committed",
-            Self::Since => "Since your last message",
+            Self::Since => "Since then",
         }
     }
 }
@@ -136,6 +137,8 @@ enum Row {
 
 struct Snapshot {
     changes: Arc<Changes>,
+    /// Something of all the work isn't merged, also where only a part is shown.
+    unmerged: bool,
     /// The repository around the project, if that is only a folder in it. The list has
     /// all of it, because a commit takes all that is staged.
     around: Option<String>,
@@ -161,7 +164,7 @@ impl Body {
         match git::diff(place, file) {
             Ok(Preview { change, patch }) => {
                 let body = match patch {
-                    Ok(text) => Self::Patch(Patch::new(&text)),
+                    Ok(text) => Self::Patch(Patch::new(&change.path, &text)),
                     Err(why) => Self::Note(why),
                 };
                 (Some(change), body)
@@ -238,14 +241,15 @@ impl Snapshot {
         worked: bool,
         before: Option<&Changes>,
         follow: &Follow,
-        earlier: Option<&(Kept, PathBuf)>,
+        earlier: Option<&LookBack>,
     ) -> Result<Self, String> {
         let mut changes = match (job.touches(), before) {
             (Some(files), Some(before)) => git::recheck(place, before, files)?,
             _ => git::changes(place)?,
         };
-        if let (Workspace::Worktree(target), Some((kept, stores))) = (place, earlier) {
-            changes.files = git::since(target, kept, stores, &Stop::default())?;
+        let unmerged = changes.unmerged().next().is_some();
+        if let (Workspace::Worktree(target), Some(then)) = (place, earlier) {
+            changes.files = git::since(target, &then.kept, &then.stores, &Stop::default())?;
         }
         let known = |file: &Change| {
             let mut before = before.iter().flat_map(|before| &before.files);
@@ -272,6 +276,7 @@ impl Snapshot {
         let around = around.and_then(|root| Some(root.file_name()?.to_string_lossy().into()));
         Ok(Self {
             around,
+            unmerged,
             changes: Arc::new(changes),
             index,
             body,
@@ -552,8 +557,18 @@ impl Review {
     /// since then comes first.
     pub fn reopen(&mut self, place: Workspace, window: &mut Window, cx: &mut Context<Self>) {
         self.place = place;
-        self.back = true;
+        // Whoever is writing a comment goes on with that.
+        self.back = self.comments.field().is_none();
         self.start(Job::Refresh, window, cx);
+    }
+
+    /// "since your last message", or since an earlier one by its first words.
+    fn since(&self) -> String {
+        let said = self.earlier.as_ref().and_then(|then| then.said.as_deref());
+        said.map_or_else(
+            || "since your last message".into(),
+            |said| format!("since “{said}”"),
+        )
     }
 
     /// Shows only what changed since the last message, or everything.
@@ -565,8 +580,14 @@ impl Review {
         }
     }
 
-    pub fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    /// The comment that is being written, or the list. There, letters stage and commit.
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        let file = self.snapshot.as_ref().and_then(Snapshot::file);
+        let writing = self.comments.field().filter(|_| {
+            let files = self.snapshot.iter().flat_map(|s| &s.changes.files);
+            self.comments.in_view(file, files)
+        });
+        writing.map_or_else(|| self.focus.clone(), |field| field.focus_handle(cx))
     }
 
     pub fn busy(&self) -> bool {
@@ -813,7 +834,9 @@ impl Review {
                 self.lines.scroll_to(top);
             }
         }
-        self.snapshot = Some(snapshot);
+        // What it compared is deleted with it, which can be thousands of files.
+        let old = self.snapshot.replace(snapshot);
+        cx.background_spawn(async move { drop(old) }).detach();
         self.settle_comments();
         self.arrange(cx);
         self.reveal();

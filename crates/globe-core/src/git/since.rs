@@ -96,5 +96,10 @@ pub fn since(
         now: now.tree(),
         _folder: folder,
     });
-    between(&target.root, &since)
+    let mut files = between(&target.root, &since)?;
+    // Git ignores it by now, and it is still there.
+    files.retain(|file| {
+        file.kind != 'D' || fs::symlink_metadata(target.root.join(&file.path)).is_err()
+    });
+    Ok(files)
 }

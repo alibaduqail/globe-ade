@@ -285,6 +285,11 @@ impl Chat {
 
     fn set_narrow(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.narrow = narrow;
+        // The tool would cover them, and they keep the keyboard.
+        if narrow && (self.rename.is_some() || self.picker.is_some()) {
+            self.show_conversation();
+            cx.notify();
+        }
         if !self.tools.docked || self.tools.active.is_none() {
             return;
         }
@@ -406,10 +411,15 @@ impl Chat {
             .border_b_1()
             .border_color(ui::BORDER);
         if self.tools.active.is_some() {
+            // The chat is there already, so there is no way back to it.
+            let (title, name) = match self.beside() {
+                true => ("Close", "Close this tool"),
+                false => ("‹ Chat", "Back to chat"),
+            };
             bar = bar.child(
-                button("tool-back", "‹ Chat")
+                button("tool-back", title)
                     .small()
-                    .name("Back to chat")
+                    .name(name)
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.hide_tool(w, cx))),
             );
@@ -431,11 +441,16 @@ impl Chat {
                     .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx))),
             );
         }
-        if self.tools.active.is_some() && !self.narrow {
+        if self.tools.active.is_some() {
             let title = if self.tools.docked { "Expand" } else { "Split" };
             bar = bar.child(div().flex_1()).child(
                 button("tool-split", title)
                     .small()
+                    .when(self.narrow, |split| {
+                        split.off(
+                            "There is no room for both. Make the window wider, or hide the sidebar",
+                        )
+                    })
                     .acts_on(title)
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.tools.docked = !this.tools.docked;

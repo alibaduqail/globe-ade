@@ -420,6 +420,8 @@ impl Thread {
         self.taken_time = None;
         self.limited_until = Some((self.choice().clone(), at_ms));
         self.record.goes_on_ms = Some(at_ms);
+        // The user has seen how it ended, or they would not have said this.
+        self.record.unread = false;
         self.effects.push(Effect::Wait(at_ms));
         self.save();
         self.changed();

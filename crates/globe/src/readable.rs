@@ -57,12 +57,13 @@ impl Side {
     }
 
     /// The text of lines on this side, with the words that differ from the other
-    /// one and the characters that were written out.
+    /// one, the characters that were written out and the colours of the code.
     pub fn text(
         self,
         text: SharedString,
         words: &[Range<usize>],
         odd: &[Range<usize>],
+        code: Vec<(Range<usize>, HighlightStyle)>,
         found: &[Found],
     ) -> StyledText {
         let behind = match self {
@@ -81,7 +82,8 @@ impl Side {
         };
         let words = words.iter().map(|range| (range.clone(), behind));
         let odd = odd.iter().map(|range| (range.clone(), odd_style));
-        let marks = combine_highlights(words, odd);
+        // The text of an odd character is on a light ground, so it goes last.
+        let marks = combine_highlights(combine_highlights(code, words), odd);
         StyledText::new(text).with_highlights(combine_highlights(marks, highlights(found)))
     }
 }
@@ -238,7 +240,7 @@ impl Piece {
             .text_size(ui::pt(12.));
         let row = div().flex().flex_shrink_0().w_full();
         if let Some(side) = Side::of(self.tone) {
-            let text = side.text(self.text.clone(), &self.words, &[], found);
+            let text = side.text(self.text.clone(), &self.words, &[], Vec::new(), found);
             let signs = signs(side, text.layout().clone(), self.goes_on);
             return row
                 .relative()

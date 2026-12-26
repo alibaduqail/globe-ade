@@ -70,7 +70,8 @@ pub struct Entry {
 }
 
 const NOT_INSTALLED: &str = "Not installed. Open Settings → Accounts.";
-const NOT_LOADED: &str = "Couldn’t load models. Type an ID above.";
+const NOT_LOADED: &str =
+    "Couldn’t load models. Check the sign-in in Settings → Accounts, or type an ID above.";
 
 /// A name for `&'static str` that keeps serde from borrowing it from the input.
 type Reason = &'static str;

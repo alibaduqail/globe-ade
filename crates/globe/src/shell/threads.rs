@@ -744,7 +744,9 @@ impl Shell {
         let space = &self.spaces[self.active];
         let looking = window.is_window_active() && self.welcome.is_none();
         if looking && self.panel.is_none() && space.page == Page::Chat {
-            for i in space.panes(cx) {
+            let mut panes = space.panes(cx);
+            panes.retain(|i| !space.shows_one() || *i == space.selected);
+            for i in panes {
                 space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
             }
         }

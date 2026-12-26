@@ -96,6 +96,11 @@ impl Shell {
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
         let pages = [
+            (
+                Panel::Appearance,
+                "Colors, theme, text size and motion".to_owned(),
+            ),
+            (Panel::GitHub, "Settings".to_owned()),
             (Panel::Spaces, "Settings".to_owned()),
             (Panel::Import, keys(&ImportProjects)),
             (Panel::Subscriptions, "Settings".to_owned()),

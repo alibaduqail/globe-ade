@@ -24,7 +24,7 @@ pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
 pub use hooks::Started;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
-pub use project::{Standing, bring_home, init, installed, standing};
+pub use project::{Brought, Standing, bring_home, init, installed, standing};
 pub use since::since;
 pub use worktree::{
     Again, Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate,

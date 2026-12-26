@@ -6,7 +6,7 @@ The row at the bottom shows as many spaces as fit, in their saved order: the act
 
 **Settings → Spaces** removes a space. It goes at once if it is idle, with **Undo** for ten seconds, and asks if an agent works there. Add the folder again: chats, name, colors and commands come back. Selectors are `undo-bar`, `undo`, `question`, `question-go` and `question-stay`. Run `cargo test --locked -p globe --lib -- shell::tests::leave shell::tests::safety`.
 
-Open **Settings → Appearance** to change the two colors and dither. The graph button in the title bar opens and closes the project graph. In the graph, two-finger scrolling rotates the globe, and a flick starts a coast. Repeated flicks in one direction build up speed. Click, or rest two fingers, to brake. The key is under the globe. Files without links are squares. Swipe in the sidebar to switch spaces.
+Open **Settings → Appearance** to change the two colors and dither. The graph button in the title bar opens and closes the project graph. A click on a file opens it in Files, and turning the globe opens none. In the graph, two-finger scrolling rotates the globe, and a flick starts a coast. Repeated flicks in one direction build up speed. Click, or rest two fingers, to brake. The key is under the globe. Files without links are squares. Swipe in the sidebar to switch spaces.
 
 ## Saved spaces that can't be read
 

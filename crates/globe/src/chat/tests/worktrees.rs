@@ -1169,13 +1169,17 @@ fn a_thread_with_a_pull_request_goes_on_there(cx: &mut TestAppContext) {
     fs::write(copy.join("release"), "").unwrap();
     wait(&chat, w, |c| !c.thread.busy());
     wait_for(w, "the bar", |w| w.debug_bounds("bring-ask").is_some());
+    // The pull request has all of it, so nothing here is left to add or to push.
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "Work"]);
+    let head = git(&copy, &["rev-parse", "HEAD"]);
 
     let note = |stage: Stage, checks: Checks, w: &mut gpui::VisualTestContext| {
         let pull = PullRequest {
             number: 7,
             stage,
             checks,
-            head: "abc".into(),
+            head: head.clone(),
         };
         chat.read_with(w, |chat, _| {
             let _ = chat.thread.desk(Action::NotePull(Some(pull)));
@@ -1183,6 +1187,9 @@ fn a_thread_with_a_pull_request_goes_on_there(cx: &mut TestAppContext) {
         w.run_until_parked();
         let to_review = chat.read_with(w, |chat, _| chat.summary().to_review());
         let shown = ["bring-ask", "bring-pull", "bring-fix", "bring-settle"];
+        // Changes and the command bar go by the same.
+        let can = chat.read_with(w, |chat, _| chat.can_bring());
+        assert_eq!(can, w.debug_bounds("bring-ask").is_some());
         (shown.map(|id| w.debug_bounds(id).is_some()), to_review)
     };
     let [add, open_it, fix, settle] = [0, 1, 2, 3].map(|on| std::array::from_fn(|i| i == on));

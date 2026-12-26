@@ -84,7 +84,7 @@ pub(crate) fn resets(limit: &Limit, now: Timestamp, cx: &App) -> Option<String> 
     (at > now).then(|| moment(at, now, zone))
 }
 
-/// As someone would say it today: "3:40 PM", "Thursday, 8:00 AM" or "January 5".
+/// As someone would say it today: "3:40 PM", "Thu, 8:00 AM" or "January 5".
 fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone));
     let days = now
@@ -94,7 +94,7 @@ fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
     let format = match days {
         0 => "%-I:%M %p",
         // A week from now has the name of today.
-        1..7 => "%A, %-I:%M %p",
+        1..7 => "%a, %-I:%M %p",
         _ => "%B %-d",
     };
     at.strftime(format).to_string()
@@ -116,13 +116,18 @@ pub(crate) fn short(count: u64) -> String {
     format!("{}{unit}", text.trim_end_matches(".0"))
 }
 
-/// A bar that fills up, and changes its colour as it gets close to the end.
-pub(crate) fn meter(used: u8, near: u8) -> Div {
-    let colour = match used {
+/// The colour of something that is this full, in percent.
+pub(crate) fn ink(used: u8, near: u8) -> ui::Shade {
+    match used {
         used if used >= CLOSE.max(near) => ui::DANGER,
         used if used >= near => ui::WARNING,
         _ => ui::MUTED,
-    };
+    }
+}
+
+/// A bar that fills up, and changes its colour as it gets close to the end.
+pub(crate) fn meter(used: u8, near: u8) -> Div {
+    let colour = ink(used, near);
     let filled = f32::from(used.min(100)) / 100.;
     div()
         .rounded_full()
@@ -200,8 +205,8 @@ pub(crate) mod tests {
         let now = at("2026-12-25T23:30:00Z");
         for (then, text) in [
             ("2026-12-25T23:45:00Z", "11:45 PM"),
-            ("2026-12-26T07:20:00Z", "Saturday, 7:20 AM"),
-            ("2026-12-31T13:00:00Z", "Thursday, 1:00 PM"),
+            ("2026-12-26T07:20:00Z", "Sat, 7:20 AM"),
+            ("2026-12-31T13:00:00Z", "Thu, 1:00 PM"),
             ("2027-01-01T13:00:00Z", "January 1"),
         ] {
             assert_eq!(moment(at(then), now, TimeZone::UTC), text, "{then}");

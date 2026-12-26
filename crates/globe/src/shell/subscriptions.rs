@@ -4,7 +4,7 @@ use crate::{
     accounts::{self, Provider, Status},
     glyph, logo,
     models::{self, Catalog},
-    press::{Fixed, Press},
+    press::Fixed,
     ui::{self, button},
 };
 use globe_core::runtime::Own;
@@ -32,6 +32,8 @@ pub(super) struct Subscriptions {
     /// Whether the page is the one in Settings. The welcome has only what someone
     /// needs to begin.
     pub(super) in_settings: bool,
+    /// The command that was copied a moment ago.
+    copied: Option<(&'static str, Task<()>)>,
     /// Every check asked for, since tests don't run the CLIs.
     #[cfg(test)]
     pub(super) asked: Vec<Provider>,
@@ -273,7 +275,7 @@ impl Subscriptions {
     }
 
     /// What to paste into Terminal to get this agent.
-    fn install_command(provider: Provider, cx: &mut Context<Self>) -> Div {
+    fn install_command(provider: Provider, copied: bool, cx: &mut Context<Self>) -> Div {
         let name = provider.name();
         let command = installer(provider);
         div()
@@ -298,13 +300,27 @@ impl Subscriptions {
                     .child(command),
             )
             .child(
-                button(format!("copy-install-{name}"), "Copy")
-                    .name(format!("Copy the command that installs {name}"))
-                    .small()
-                    .acts_on(command)
-                    .on_click(|command, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string((*command).into()));
-                    }),
+                button(
+                    format!("copy-install-{name}"),
+                    if copied { "Copied" } else { "Copy" },
+                )
+                .name(format!("Copy the command that installs {name}"))
+                .small()
+                .acts_on(command)
+                .on_click(cx.listener(|view, command: &&'static str, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string((*command).into()));
+                    // Long enough to be read.
+                    let rest = cx.background_executor().timer(Duration::from_secs(2));
+                    let back = cx.spawn(async move |view, cx| {
+                        rest.await;
+                        let _ = view.update(cx, |view, cx| {
+                            view.copied = None;
+                            cx.notify();
+                        });
+                    });
+                    view.copied = Some((*command, back));
+                    cx.notify();
+                })),
             )
     }
 
@@ -478,7 +494,7 @@ impl Subscriptions {
                 ))
             })
             .child(
-                "Counts from the next message of each thread. A project’s own skills, commands, \
+                "Takes effect with the next message in each thread. A project’s own skills, commands, \
                  hooks and servers stay off, because anyone can have written them. Its CLAUDE.md \
                  counts once you say so in that project. Codex always starts the MCP servers in \
                  your own config.",
@@ -562,12 +578,14 @@ impl Render for Subscriptions {
                     .child(description),
             )
             .children(sources.map(|(provider, state)| {
+                let copied = self.copied.as_ref();
+                let copied = copied.is_some_and(|(command, _)| *command == installer(provider));
                 div()
                     .child(Self::provider_row(provider, state, !none, cx))
                     .when(none, |s| {
                         s.border_b_1()
                             .border_color(ui::BORDER)
-                            .child(Self::install_command(provider, cx))
+                            .child(Self::install_command(provider, copied, cx))
                     })
             }))
             .children(fallback)

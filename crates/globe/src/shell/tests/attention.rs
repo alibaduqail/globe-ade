@@ -289,6 +289,23 @@ fn one_key_goes_through_every_thread_that_needs_the_user(cx: &mut TestAppContext
     w.simulate_keystrokes("enter");
     w.run_until_parked();
     assert_eq!(open(&shell, w), "Saturday");
+
+    // Once nothing waits, the same key goes through the news: what failed, and
+    // then what finished.
+    for title in ["Saturday", "Maps"] {
+        feed(&thread(&shell, w, title), w, vec![withdrawn()]);
+    }
+    let failed = thread(&shell, w, "Tides");
+    let errors = vec!["No".to_owned()];
+    reply(&failed, w, Outcome::Failed { errors });
+    assert_eq!(next(w), "Tides");
+    assert_eq!(next(w), "Logo");
+    assert_eq!(next(w), "Logo", "nothing is left");
+    // And another goes back to where the user was, and here again.
+    w.simulate_keystrokes("secondary-b");
+    assert_eq!(open(&shell, w), "Tides");
+    w.simulate_keystrokes("secondary-b");
+    assert_eq!(open(&shell, w), "Logo");
 }
 
 #[gpui::test]

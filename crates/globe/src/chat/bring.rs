@@ -11,7 +11,7 @@ use globe_core::{
     git::{self, Area, Change, Changes, Standing, Stop},
     instructions,
 };
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -22,6 +22,8 @@ pub(super) struct Folders {
     standing: Option<Standing>,
     /// The files in which the project instructs agents.
     pub(super) instructions: Vec<&'static str>,
+    /// Whether the project is on GitHub, once that is known.
+    github: Option<bool>,
     /// What the thread's copy has and the project doesn't.
     work: Option<Arc<Changes>>,
     looking: Option<Task<()>>,
@@ -37,8 +39,8 @@ enum Step {
     Idle,
     Asking(Question),
     Working(Stop),
-    /// So many files are in the project now.
-    Done(usize),
+    /// So many files are in the project now, and a page among them.
+    Done(usize, Option<PathBuf>),
     Failed(String),
 }
 
@@ -63,6 +65,18 @@ fn files(work: &Changes) -> BTreeSet<&PathBuf> {
 /// Whether the project and the thread changed the same lines, as Git's merge says.
 fn conflicts(why: &str) -> bool {
     why.contains(" and this thread conflict in ")
+}
+
+/// The page that a change is best looked at with: the one that a server would
+/// show for the folder nearest to the top, or else the first.
+fn page(work: &Changes) -> Option<PathBuf> {
+    let pages = files(work).into_iter().filter(|path| {
+        let gone = |file: &&git::Change| file.kind == 'D' && file.path == **path;
+        open::kind(path) == Some(open::Kind::Page) && !work.files.iter().any(|f| gone(&f))
+    });
+    let main = |path: &PathBuf| path.file_stem().is_some_and(|name| name == "index");
+    let page = pages.min_by_key(|path| (!main(path), path.components().count()));
+    page.cloned()
 }
 
 fn count(files: usize) -> String {
@@ -107,12 +121,13 @@ impl Chat {
             let found = cx.background_spawn(async move {
                 let standing = (fresh && repository).then(|| git::standing(&project));
                 let instructions = instructions::files(&project);
+                let github = repository && git::github::hosts(&project);
                 let work = target
                     .filter(|_| !fresh)
                     .map(|target| git::changes(&target));
-                (standing, instructions, work)
+                (standing, instructions, work, github)
             });
-            let (standing, instructions, work) = found.await;
+            let (standing, instructions, work, github) = found.await;
             let _ = this.update(cx, |chat, cx| {
                 // A folder that Git can't read says so once it is used.
                 let standing = standing.and_then(Result::ok);
@@ -121,14 +136,22 @@ impl Chat {
                 if folders.standing != standing
                     || folders.instructions != instructions
                     || folders.work != work
+                    || folders.github != Some(github)
                 {
                     folders.standing = standing;
                     folders.instructions = instructions;
                     folders.work = work;
+                    folders.github = Some(github);
                     cx.notify();
                 }
             });
         }));
+    }
+
+    /// Whether a button for GitHub leads anywhere. A project without Git leads to
+    /// the account, and one that is hosted elsewhere to nothing.
+    pub(super) fn github_can_help(&self) -> bool {
+        !self.supports_github() || self.folders.github != Some(false)
     }
 
     /// The branch that a new thread starts from, unless another one is chosen.
@@ -290,7 +313,7 @@ impl Chat {
             return;
         }
         let work = question.work.clone();
-        let count = files(&work).len();
+        let (count, page) = (files(&work).len(), page(&work));
         let stop = Stop::default();
         self.set_step(Step::Working(stop.clone()), cx);
         self.focus(window, cx);
@@ -300,7 +323,7 @@ impl Chat {
                 .await;
             let _ = this.update(cx, |chat, cx| {
                 let step = match result {
-                    Ok(()) => Step::Done(count),
+                    Ok(()) => Step::Done(count, page),
                     Err(why) => Step::Failed(why),
                 };
                 chat.set_step(step, cx);
@@ -322,6 +345,24 @@ impl Chat {
             window,
             cx,
         );
+    }
+
+    /// Shows a page of the thread's copy in the browser.
+    fn open_page(&mut self, page: PathBuf, cx: &mut Context<Self>) {
+        let Some(target) = self.thread.read(Thread::target) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let checked = cx.background_spawn(async move { open::check(&target.root, &page) });
+            let checked = checked.await;
+            let _ = this.update(cx, |chat, cx| {
+                if let Err(error) = checked.and_then(|task| open::start(task, cx)) {
+                    let _ = chat.thread.desk(Action::Report(error));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn drop_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -363,9 +404,23 @@ impl Chat {
                 .acts_on(serial)
                 .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx)))
         };
+        // Who made something to look at wants to see it, and not its code.
+        let show = |page: Option<PathBuf>| {
+            page.map(|page| {
+                let name = page.file_name().unwrap_or_default().to_string_lossy();
+                button("bring-page", "Open page")
+                    .small()
+                    .tip(format!("Shows {name} in your browser"))
+                    .acts_on(page)
+                    .on_click(cx.listener(|this, page: &PathBuf, _, cx| {
+                        this.open_page(page.clone(), cx);
+                    }))
+            })
+        };
         Some(match &self.folders.step {
             Step::Idle => {
-                let changed = files(self.folders.work.as_ref()?).len();
+                let work = self.folders.work.as_ref()?;
+                let changed = files(work).len();
                 if changed == 0 {
                     return None;
                 }
@@ -373,6 +428,7 @@ impl Chat {
                     "{} changed in this thread’s copy. Your project doesn’t have this yet.",
                     count(changed)
                 )))
+                .children(show(page(work)))
                 .child(review())
                 .child(
                     button("bring-ask", "Add to project…")
@@ -400,12 +456,13 @@ impl Chat {
                         })),
                 )
             }
-            Step::Done(changed) => {
+            Step::Done(changed, page) => {
                 let project = self.thread.read(|thread| thread.record().project.clone());
                 bar.child(
                     says(format!("Added {} to your project.", count(*changed)))
                         .text_color(ui::GOOD),
                 )
+                .children(show(page.clone()))
                 .child(
                     button("bring-show", open::SHOW)
                         .small()

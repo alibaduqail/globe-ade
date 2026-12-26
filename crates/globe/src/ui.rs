@@ -233,6 +233,8 @@ pub(crate) struct Button {
     kind: Kind,
     small: bool,
     selected: Option<bool>,
+    /// It is a switch, and whether it is on.
+    switched: Option<bool>,
     icon: Option<Glyph>,
     children: Vec<AnyElement>,
     click: Option<Click>,
@@ -257,6 +259,7 @@ pub(crate) fn button(id: impl Into<ElementId>, title: impl Into<SharedString>) -
         kind: Kind::Plain,
         small: false,
         selected: None,
+        switched: None,
         icon: None,
         children: Vec::new(),
         click: None,
@@ -376,6 +379,16 @@ impl RenderOnce for Button {
         let ready = self.off.is_none();
         let (rest, hover, pressed) = match self.kind {
             _ if !ready => (Shade::Fixed(0xffffff0a, 0xffffff14), HOVER, HOVER),
+            _ if self.switched == Some(false) => (
+                Shade::Fixed(0xffffff2e, 0xffffff60),
+                Shade::Fixed(0xffffff45, 0xffffff78),
+                Shade::Fixed(0xffffff20, 0xffffff48),
+            ),
+            _ if self.switched == Some(true) => (
+                ACCENT,
+                Shade::Space(1., 0xffffff58),
+                Shade::Space(1., 0x00000028),
+            ),
             _ if self.selected == Some(true) => {
                 // Stronger than a row, because the buttons beside it have a ground too.
                 let on = Shade::Space(0.25, 0);
@@ -409,6 +422,7 @@ impl RenderOnce for Button {
             Kind::Plain | Kind::Quiet => STRONG,
         };
         let (height, side, radius, size) = match self.small {
+            _ if self.switched.is_some() => (24., 3., 12., 13.),
             true => (25., 8., 7., 12.),
             false => (30., 12., 8., 13.),
         };
@@ -425,7 +439,11 @@ impl RenderOnce for Button {
         let mut body = div()
             .id(id)
             .debug_selector(move || selector)
-            .role(Role::Button)
+            .role(match self.switched {
+                Some(_) => Role::Switch,
+                None => Role::Button,
+            })
+            .when_some(self.switched, |s, on| s.aria_toggled(on.into()))
             .aria_label(self.name.unwrap_or_else(|| self.title.clone()))
             .when_some(self.off, |s, why| s.aria_description(why))
             .when_some(self.selected, |s, selected| s.aria_selected(selected))
@@ -484,27 +502,20 @@ impl RenderOnce for Button {
     }
 }
 
-/// Turns one thing on or off. Say what it acts on, and write its name beside it.
-pub(crate) fn switch(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
-    let (ground, knob) = match on {
-        true => (ACCENT, ON_ACCENT),
-        false => (Shade::Fixed(0xffffff2e, 0xffffff60), STRONG),
+/// Turns one thing on or off. Write its name beside it.
+pub(crate) fn switch(id: &'static str, name: &'static str, on: bool) -> Button {
+    let mut switch = button(id, name);
+    switch.switched = Some(on);
+    let knob = if on { ON_ACCENT } else { STRONG };
+    let switch = match on {
+        true => switch.justify_end(),
+        false => switch.justify_start(),
     };
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .role(Role::Switch)
-        .aria_label(name)
-        .aria_toggled(on.into())
-        .flex_shrink_0()
-        .flex()
+    // It stays this size when the text grows.
+    switch
         .w(px(40.))
         .h(px(24.))
-        .p(px(3.))
-        .rounded_full()
-        .bg(ground)
-        .when(on, |s| s.justify_end())
-        .cursor_pointer()
+        .px(px(2.))
         .child(div().size(px(18.)).rounded_full().bg(knob))
 }
 

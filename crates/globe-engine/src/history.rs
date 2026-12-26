@@ -69,11 +69,37 @@ fn past_openers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
     rest
 }
 
+/// Words that lead on to the next one, so no name can end with them.
+#[rustfmt::skip]
+const LEADING_ON: [&str; 22] = [
+    "a", "an", "and", "as", "at", "but", "by", "for", "from", "if", "in", "into", "is", "of",
+    "on", "or", "so", "that", "the", "to", "with", "without",
+];
+
+/// Ends a name that is cut from a longer text: at the end of a part of the
+/// sentence, if most of the words are before it, or else at a word that can end it.
+fn end_well(name: &mut String) {
+    let ends = |c: char| matches!(c, ',' | ';' | ':' | '.' | '!' | '?');
+    // A file such as `hours.ts` has one of them inside its name.
+    let mut parts = name.match_indices(' ').map(|(at, _)| at).rev();
+    let part = parts.find(|&at| name[..at].ends_with(ends) && at * 2 >= name.len());
+    if let Some(at) = part {
+        name.truncate(at);
+    }
+    while let Some((before, last)) = name.rsplit_once(' ')
+        && LEADING_ON.contains(&last.to_lowercase().as_str())
+    {
+        name.truncate(before.len());
+    }
+    let whole = name.trim_end_matches(ends).len();
+    name.truncate(whole);
+}
+
 /// Names a thread after the first words of its prompt that say something.
 fn summary(prompt: &str) -> String {
     let words: Vec<_> = prompt.split_whitespace().take(32).collect();
     let rest = past_openers(&words);
-    let mut name = String::new();
+    let (mut name, mut taken) = (String::new(), 0);
     for word in rest.iter().take(12) {
         let length = name.chars().count() + 1 + word.chars().count();
         if !name.is_empty() && length > LONGEST_NAME {
@@ -83,6 +109,10 @@ fn summary(prompt: &str) -> String {
             name.push(' ');
         }
         name.extend(word.chars().take(LONGEST_NAME));
+        taken += 1;
+    }
+    if taken < rest.len() {
+        end_well(&mut name);
     }
     let capital = |word: &&str| word.starts_with(char::is_uppercase);
     match name.chars().next() {
@@ -516,7 +546,24 @@ mod tests {
         let long =
             "Rename every configuration parameter throughout the documentation, then translate";
         let name = summary(long);
-        assert_eq!(name, "Rename every configuration parameter throughout the");
+        assert_eq!(name, "Rename every configuration parameter throughout");
+        for (prompt, name) in [
+            (
+                "Make a small website for my pottery course, with the dates and the prices of each evening",
+                "Make a small website for my pottery course",
+            ),
+            (
+                "Change the closing time in src/hours.ts and then make sure that the page and the server agree",
+                "Change the closing time in src/hours.ts and then make sure",
+            ),
+            // Too little is left before the comma.
+            (
+                "Tomorrow, when the shop is closed, move all of the orders from the old table to the new",
+                "Tomorrow, when the shop is closed",
+            ),
+        ] {
+            assert_eq!(summary(prompt), name);
+        }
         assert_eq!(summary(&"é".repeat(200)).chars().count(), 64);
     }
 }

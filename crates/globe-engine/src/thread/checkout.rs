@@ -271,6 +271,11 @@ impl Thread {
         Refusal::Failed(message)
     }
 
+    /// The user may look elsewhere by the time a prompt turns out not to go.
+    fn unread_if_sent(&mut self, purpose: &Option<Purpose>) {
+        self.record.unread |= matches!(purpose, Some(Purpose::Prompt(_)));
+    }
+
     /// The only way a thread changes folder. Its agent keeps the folder it
     /// started in, and so does whatever its owner opened there.
     fn move_to(&mut self, tree: Worktree) {
@@ -398,6 +403,7 @@ impl Thread {
             // The user knows that they stopped it.
             (Err(_), _) if stop.stopped() => {}
             (Err(error), _) => {
+                self.unread_if_sent(&purpose);
                 self.fail_folder(error);
             }
             (Ok(_), None) => {}
@@ -446,7 +452,8 @@ impl Thread {
                 // A failure shows in `error`.
                 let _ = self.submit_in(catalog, cwd, submission);
             }
-            (Err(error), _) => {
+            (Err(error), purpose) => {
+                self.unread_if_sent(&purpose);
                 if !self.busy() {
                     self.end_agent();
                 }

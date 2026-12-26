@@ -397,7 +397,7 @@ impl Recall {
             .filter(|words| matches!(words, Words::Unreadable))
             .count();
         let mut status = format!(
-            "What you and your agents wrote in {}, without the steps in between",
+            "Searches messages and replies in {}, not commands or their output",
             threads(all)
         );
         if self.hits.len() == THREADS {

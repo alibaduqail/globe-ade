@@ -187,7 +187,7 @@ impl UsageView {
                 .flex()
                 .items_center()
                 .gap(px(14.))
-                .child(div().w(px(190.)).truncate().child(limit.name.clone()))
+                .child(name("limit", limit.name.clone()))
                 .child(meter(used, NEAR).flex_1().min_w(px(60.)).h(px(8.)))
                 .child(
                     div()
@@ -209,7 +209,7 @@ impl UsageView {
             let card = column(10.).child(named(provider, provider.name()));
             match limits {
                 [] => card.child(div().text_color(ui::MUTED).child(format!(
-                    "{} hasn’t reported a plan. An API key has none.",
+                    "{} reports no limits. It does once you are signed in with a plan, and an API key has none.",
                     provider.name()
                 ))),
                 limits => card.children(limits.iter().map(row)),
@@ -266,8 +266,7 @@ impl UsageView {
             (
                 "Read again",
                 report.total.cache_read,
-                "What came from the cache. Each step of an agent reads the conversation again, \
-                 and providers charge far less for that. The chart and the lists leave it out",
+                "What came from the cache. Each step of an agent reads the conversation again",
             ),
         ];
         let figures = figures.into_iter().map(|(name, count, tip)| {
@@ -304,6 +303,10 @@ impl UsageView {
             .iter()
             .map(|(project, count)| (folder(project, &report.projects), None, *count));
         body.child(div().flex().gap(px(10.)).children(figures))
+            .child(muted(
+                "Read again comes from the providers’ cache and costs far less, so it isn’t in the chart and the lists.",
+            ))
+            .child(heading("Written and read by day"))
             .child(chart(&report.days))
             .child(list("By model", models.collect()))
             .child(list("By project", projects.collect()))
@@ -491,6 +494,19 @@ fn chart(days: &[Day]) -> Div {
         )
 }
 
+/// The start of a row, with all of a long name beside the pointer.
+fn name(list: &'static str, name: String) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("{list}-{name}")))
+        .w(px(190.))
+        .truncate()
+        // A shorter one is all there.
+        .when(name.chars().count() > 20, |el| {
+            el.tooltip(Tip::view(name.clone()))
+        })
+        .child(name)
+}
+
 /// The most used first, each with a bar beside its number.
 fn list(title: &'static str, mut rows: Vec<(String, Option<Provider>, u64)>) -> Div {
     let most = rows.first().map_or(1, |(_, _, count)| (*count).max(1));
@@ -504,14 +520,14 @@ fn list(title: &'static str, mut rows: Vec<(String, Option<Provider>, u64)>) -> 
     }
     column(8.)
         .child(heading(title))
-        .children(rows.into_iter().map(|(name, provider, count)| {
+        .children(rows.into_iter().map(|(what, provider, count)| {
             let part = (count as f64 / most as f64).min(1.) as f32;
             let bar = provider.map_or(ui::FAINT, colour);
             div()
                 .flex()
                 .items_center()
                 .gap(px(14.))
-                .child(div().w(px(190.)).truncate().child(name))
+                .child(name(title, what))
                 .child(
                     div().flex_1().h(px(8.)).child(
                         div()

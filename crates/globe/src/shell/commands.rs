@@ -21,6 +21,8 @@ enum Destination {
     New,
     Waiting,
     Recall,
+    /// A project from nothing.
+    Make,
     Add,
     Settings,
     Panel(Panel),
@@ -71,13 +73,15 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
-        if self.needing(cx) > 0 {
+        let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
+        if self.needing(cx) > 0 || news {
             let title = "Next thread that needs you";
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }
         let everywhere = keys(&FindEverywhere);
         add("Find in all threads", &everywhere, Destination::Recall);
-        add("Add project", "Action", Destination::Add);
+        add("New project", "Action", Destination::Make);
+        add("Open folder as project", "Action", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
         let pages = [
@@ -85,12 +89,19 @@ impl Shell {
             (Panel::Import, keys(&ImportProjects)),
             (Panel::Subscriptions, "Action · Settings".to_owned()),
             (Panel::Phone, "Action · Settings".to_owned()),
+            (Panel::Usage, "Action · Settings".to_owned()),
             (Panel::Notifications, "Action · Settings".to_owned()),
             (Panel::Shortcuts, keys(&ShowShortcuts)),
         ];
         for (panel, detail) in pages {
             add(panel.title(), &detail, Destination::Panel(panel));
         }
+        let skills = "Action · Your own Claude Code setup";
+        add(
+            "Skills and commands",
+            skills,
+            Destination::Panel(Panel::Subscriptions),
+        );
         add("Welcome to Globe", "Action", Destination::Welcome);
         add("Project graph", "Action", Destination::Graph);
         add(
@@ -152,7 +163,8 @@ impl Shell {
             add("Choose model", "Action", Destination::Model);
         }
         if current.can_change_permissions(cx) {
-            add("Choose permissions", "Action", Destination::Permissions);
+            let modes = "Action · Plan first, Manual, Auto or Bypass";
+            add("Choose permissions", modes, Destination::Permissions);
         }
         if current.can_open_tool(cx) {
             add("Add pictures or files", "Action", Destination::Pictures);
@@ -262,6 +274,10 @@ impl Shell {
         match action {
             Some(Destination::New) => self.new_thread(w, cx),
             Some(Destination::Recall) => self.toggle_recall(w, cx),
+            Some(Destination::Make) => {
+                self.slide = None;
+                self.welcome_step(super::welcome::Step::New, w, cx);
+            }
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),

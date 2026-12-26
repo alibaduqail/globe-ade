@@ -6,7 +6,6 @@
 use super::Shell;
 use crate::{
     chat::{Chat, Summary},
-    press::Press,
     ui,
 };
 use globe_engine::thread::Alert;

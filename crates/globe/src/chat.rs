@@ -1,4 +1,5 @@
 use crate::{
+    accounts::Provider,
     environment::Note,
     graph::Graph,
     history::Record,
@@ -51,6 +52,8 @@ pub(crate) use tools::Tool;
 use tools::{Opening, Tools};
 
 const PLACEHOLDER: &str = "Ask the agent, or type @ to add a file";
+/// Claude Code has commands as well.
+const WITH_COMMANDS: &str = "Ask the agent. Type @ to add a file, or / for a command";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
@@ -340,6 +343,7 @@ impl Chat {
     fn placeholder(&self) -> &'static str {
         match self.thread.request_id() {
             Some(_) => "Or say what to do instead…",
+            None if self.thread.choice().provider == Provider::Claude => WITH_COMMANDS,
             None => PLACEHOLDER,
         }
     }

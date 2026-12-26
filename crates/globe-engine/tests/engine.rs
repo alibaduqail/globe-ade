@@ -10,6 +10,7 @@ use globe_core::{
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
+    accounts::Provider,
     archive::Worker,
     engine::{
         Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
@@ -817,6 +818,26 @@ fn a_client_cannot_change_the_mode_of_a_thread_that_has_started() {
         client.until(answered(2));
         assert!(launched(&host).iter().all(|launch| *launch == flag(mode)));
     }
+}
+
+#[test]
+fn a_thread_on_codex_cannot_be_set_to_plan_first() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    let choose = || {
+        let plan = Action::ChangePermissionsAtTheComputer(Permissions::Plan);
+        thread.desk(plan).unwrap();
+        thread.record().permissions
+    };
+    thread
+        .desk(Action::SetModel(Model {
+            provider: Provider::Codex,
+            ..Model::default()
+        }))
+        .unwrap();
+    assert_eq!(choose(), Permissions::Manual);
+    thread.desk(Action::SetModel(Model::default())).unwrap();
+    assert_eq!(choose(), Permissions::Plan);
 }
 
 /// A phone has no word for a plan, so it is told Manual. What it sends goes to an

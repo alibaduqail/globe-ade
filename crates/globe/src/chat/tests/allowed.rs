@@ -247,7 +247,7 @@ fn a_plan_has_buttons_that_say_what_they_begin(cx: &mut TestAppContext) {
             "Bash",
             json!({"command":"date"}),
             ["Allow once", "Allow for session", "Deny"],
-            "Deny and queue",
+            "Deny and send",
         ),
     ] {
         let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);

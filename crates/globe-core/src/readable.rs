@@ -333,7 +333,7 @@ impl Work {
                 "Has a plan:",
                 "You agreed to the plan",
                 "Had a plan:",
-                "You asked for another plan than",
+                "Didn’t start on the plan",
             ],
             Self::Web | Self::Agent | Self::Other => return None,
         };

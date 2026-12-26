@@ -1439,6 +1439,20 @@ fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() 
     assert_eq!(thread.agent(), None);
 }
 
+/// A thread of the engine can be at work a moment longer than the window, and must not
+/// wake it any more.
+#[test]
+fn an_engine_that_shut_down_says_nothing_to_its_window() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let (feed, wake) = (host.engine.feed(), thread.wake());
+    submit(&thread, "What is a git worktree?");
+    replied(&thread, 1);
+    assert!(!feed.is_closed() && !wake.is_closed());
+    host.engine.shutdown();
+    assert!(feed.is_closed() && wake.is_closed());
+}
+
 /// How often the agent has run in the folder of a thread.
 fn runs(thread: &ThreadHandle) -> usize {
     let folder = thread.read(|t| t.working_directory());

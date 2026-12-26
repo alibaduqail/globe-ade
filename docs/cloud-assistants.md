@@ -6,10 +6,12 @@ Turn on **Globe Connect** in **Settings → Phones and computers**. Open the pro
 
 Copy the MCP address from the team editor. It is `<relay>/mcp`. Choose **Get code** to make a code for one assistant. Type it on the relay's consent page after checking the requesting site. The code works once and expires in ten minutes. Choose **Remove** in the team editor to revoke the assistant across spaces. If Globe Connect is away, the relay revokes access when this computer reconnects.
 
+Assistants post when they start and when they have a finding to share. They ask the main agent about anything unclear with `@main` and include their results in the report you see in Main Chat. Their usual confirmation rules for risky actions still apply.
+
 ## ChatGPT dots
 
 1. In ChatGPT, open **Plugins**, choose **+**, then **Add custom MCP server**. Enter the MCP address, use OAuth with dynamic registration, and connect.
-2. Enter the code from Globe when the relay asks. Enable the plugin for your dot and ask it to check its Globe tasks and report back when it finishes.
+2. Enter the code from Globe when the relay asks. Enable the plugin for your dot and tell it: “When Globe has a task for you, start on it without asking me first. Post what you find, and report back when you finish.”
 3. On eligible dots, ask it to listen for the plugin's `task_waiting` event. The event carries task IDs. The dot reads the task through MCP.
 
 A real dot has connected through a deployed relay, read a task, reported back and had its work accepted by the main agent. Whether a dot starts by itself on `task_waiting` has only been tested with a local stand-in. OpenAI describes eligibility and the event protocol. It does not document how long an individual dot takes to act on a notification. [Add a custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server), [MCP Events](https://developers.openai.com/plugins/build/mcp-events).

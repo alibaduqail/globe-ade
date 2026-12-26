@@ -401,10 +401,10 @@ impl Details {
                 "In background".into(),
             ))
         })
-        .when(self.declined, |row| {
+        // The words for a plan that was turned down say so by themselves.
+        .when(self.declined && self.work != Some(Work::Plan), |row| {
             let said = match self.work {
                 Some(Work::Question) => "Skipped",
-                Some(Work::Plan) => "Not yet",
                 _ => "Declined",
             };
             row.child(outcome("live-declined", ui::WARNING, said.into()))

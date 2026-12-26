@@ -28,6 +28,7 @@ mod open;
 mod palette;
 mod pictures;
 mod placement;
+mod plan;
 mod press;
 mod readable;
 mod review;

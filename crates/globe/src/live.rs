@@ -18,7 +18,7 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
-    pictures,
+    pictures, plan,
     press::Fixed,
     readable::{Found, Piece, found_ground, highlights, with_words},
     text_size,
@@ -521,11 +521,28 @@ impl Section {
                             .as_ref()
                             .map(|r| Body::plain(&printed(&r.output)));
                     }
-                    details.input = pieces(asked.unwrap_or_else(|| blocks(input, folders)));
+                    let shown = asked.unwrap_or_else(|| blocks(input, folders));
+                    details.input = match details.work {
+                        Some(Work::Plan) => plan_pieces(shown),
+                        _ => pieces(shown),
+                    };
                 }
             }
         }
     }
+}
+
+/// The lines of a plan, and whatever else the agent sent with it.
+fn plan_pieces(blocks: Vec<Block>) -> Vec<Piece> {
+    let pieces = blocks.into_iter().flat_map(|block| match &block.name {
+        // Only the plan itself has no name.
+        None => plan::lines(&block.text)
+            .into_iter()
+            .map(Piece::of_plan)
+            .collect(),
+        Some(_) => pieces(vec![block]),
+    });
+    pieces.collect()
 }
 
 /// Blocks cut into pieces that are each short enough to draw alone.
@@ -1157,7 +1174,11 @@ impl Live {
                             )
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
-                        ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
+                        match &piece.plan {
+                            // A search counts the signs too, so it marks the plan as written.
+                            Some(line) if found.is_empty() => ("Input", line.view(window, cx), 1.),
+                            _ => ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.),
+                        }
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();

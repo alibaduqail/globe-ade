@@ -1,8 +1,8 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, tools::Opening};
-use crate::review::{Closed, Quote, Renamed, Review};
+use crate::review::{Closed, Commented, Quote, Renamed, Review};
 use globe_core::git::{self, Repository};
-use globe_engine::thread::{Action, Done, Thread};
+use globe_engine::thread::{Action, Done, Message, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use std::path::PathBuf;
@@ -161,7 +161,12 @@ impl Chat {
                 })
                 .detach();
                 cx.subscribe_in(&review, window, |this, _, event: &Quote, w, cx| {
-                    this.quote(&event.0, w, cx)
+                    // What the user adds is about all of them, below an empty line.
+                    this.quote(&format!("{}\n", event.0), w, cx)
+                })
+                .detach();
+                cx.subscribe(&review, |this, _, all: &Commented, _| {
+                    this.comments = all.clone();
                 })
                 .detach();
                 cx.subscribe(&review, |this, _, _: &Renamed, _| {
@@ -177,7 +182,37 @@ impl Chat {
         cx.notify();
     }
 
-    /// Puts a line of the changes into the message, on lines of its own.
+    /// The comments in Changes go with that page. The next Globe finds them in the draft.
+    pub(crate) fn keep_comments(&mut self) {
+        let comments = std::mem::take(&mut self.comments).text;
+        if !comments.is_empty() {
+            let record = self.thread.record();
+            let text = match record.draft.trim_end() {
+                "" => comments,
+                draft => format!("{draft}\n\n{comments}"),
+            };
+            let pictures = record.draft_pictures.clone();
+            let _ = self
+                .thread
+                .desk(Action::KeepDraft(Message { text, pictures }));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn say_about_changes(&mut self, text: &str) {
+        self.comments = Commented {
+            count: 1,
+            text: text.into(),
+        };
+    }
+
+    /// How many comments in Changes the agent hasn't got yet.
+    pub(super) fn comments_left(&self) -> Option<String> {
+        let count = self.comments.count;
+        (count > 0).then(|| crate::review::comments::comments(count))
+    }
+
+    /// Puts what was said about the changes into the message, on lines of its own.
     pub(super) fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.draft(window, cx).update(cx, |draft, cx| {
             let value = draft.value();

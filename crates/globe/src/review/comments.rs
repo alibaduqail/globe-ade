@@ -1,0 +1,483 @@
+//! What the user has to say about lines of a change. All of it goes into one message.
+use super::{
+    Body, Commented, Quote, Review, name,
+    patch::{self, Line},
+};
+use crate::{
+    files::count,
+    press::{Fixed, Serial, Subject},
+    ui::{self, button},
+};
+use globe_core::git::{Area, Change};
+use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use std::{
+    hash::{Hash, Hasher},
+    path::PathBuf,
+};
+
+/// A line as the user saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Spot {
+    path: PathBuf,
+    /// A file that is staged and was changed again is in the list twice.
+    area: Area,
+    number: u32,
+    /// The number is from before the change, because the line is gone.
+    before: bool,
+    text: SharedString,
+}
+
+impl Hash for Spot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            path,
+            area,
+            number,
+            before,
+            text,
+        } = self;
+        (path, area, number, before, &**text).hash(state);
+    }
+}
+
+impl Subject for Spot {}
+
+impl Spot {
+    pub fn of(file: &Change, line: &Line) -> Option<Self> {
+        let (number, before) = match (line.new, line.old) {
+            (Some(new), _) => (new, false),
+            (None, old) => (old?, true),
+        };
+        let path = match &file.from {
+            Some(from) if before => from,
+            _ => &file.path,
+        };
+        Some(Self {
+            path: path.clone(),
+            area: file.area,
+            number,
+            before,
+            text: line.text.clone(),
+        })
+    }
+
+    fn is_in(&self, file: &Change) -> bool {
+        self.path == file.path || file.from.as_ref() == Some(&self.path)
+    }
+
+    /// The line with its file and number, for a message to the agent.
+    fn quote(&self, gone: bool) -> String {
+        let text = self.text.trim_end();
+        let end = text.floor_char_boundary(300);
+        let more = if end < text.len() { "…" } else { "" };
+        let when = match (gone, self.before) {
+            (true, _) => " (this line has changed since)",
+            (false, true) => " (before the change)",
+            (false, false) => "",
+        };
+        let place = format!("{}:{}{when}\n", name(&self.path), self.number);
+        match text {
+            "" => place,
+            _ => format!("{place}> {}{more}\n", &text[..end]),
+        }
+    }
+}
+
+struct Comment {
+    id: usize,
+    spot: Spot,
+    /// No line of the file is like this any more.
+    gone: bool,
+    words: String,
+}
+
+/// The field that is open below a line.
+struct Writing {
+    spot: Spot,
+    gone: bool,
+    /// The comment that these words are for, if it is an old one.
+    id: Option<usize>,
+    field: Entity<TextareaState>,
+}
+
+#[derive(Default)]
+pub(super) struct Comments {
+    list: Vec<Comment>,
+    next: usize,
+    writing: Option<Writing>,
+}
+
+impl Comments {
+    /// All of them, in the order in which they were written, as they go to the agent.
+    fn said(&self, cx: &App) -> Vec<String> {
+        let writing = self.writing.as_ref();
+        let field = |open: &Writing| open.field.read(cx).value().to_string();
+        let now = |comment: &Comment| {
+            let open = writing.filter(|writing| writing.id == Some(comment.id));
+            open.map_or_else(|| comment.words.clone(), field)
+        };
+        let list = self.list.iter().map(|c| (&c.spot, c.gone, now(c)));
+        let new = writing.filter(|writing| writing.id.is_none());
+        let all = list.chain(new.map(|open| (&open.spot, open.gone, field(open))));
+        let all = all.filter(|(.., words)| !words.trim().is_empty());
+        all.map(|(spot, gone, words)| format!("{}{}", spot.quote(gone), words.trim()))
+            .collect()
+    }
+
+    /// Each comment goes with its line, which another edit can have moved. `files` are
+    /// all that changed, and `lines` those of `file`, which is on screen.
+    fn settle(&mut self, files: &[Change], file: &Change, lines: &[Spot]) {
+        let writing = self.writing.as_mut();
+        let writing = writing.map(|open| (&mut open.spot, &mut open.gone));
+        let list = self.list.iter_mut().map(|c| (&mut c.spot, &mut c.gone));
+        for (spot, gone) in list.chain(writing) {
+            let own = |file: &Change| spot.is_in(file) && file.area == spot.area;
+            // The other half of the file has it, if there is one.
+            if !spot.is_in(file) || !own(file) && files.iter().any(own) {
+                continue;
+            }
+            let same = |line: &&Spot| line.before == spot.before && line.text == spot.text;
+            let same = lines.iter().filter(same);
+            let near = same.min_by_key(|line| line.number.abs_diff(spot.number));
+            *gone = near.is_none();
+            match near {
+                Some(near) => *spot = near.clone(),
+                None => spot.area = file.area,
+            }
+        }
+    }
+
+    pub fn writes(&self, window: &Window, cx: &App) -> bool {
+        let writing = self.writing.as_ref();
+        writing.is_some_and(|open| open.field.focus_handle(cx).is_focused(window))
+    }
+}
+
+/// "1 comment" or "2 comments".
+pub(crate) fn comments(number: usize) -> String {
+    match number {
+        1 => "1 comment".into(),
+        n => format!("{} comments", count(n)),
+    }
+}
+
+impl Review {
+    /// Opens a field below the line, with what was said about it before.
+    pub(super) fn comment_on(&mut self, spot: &Spot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.keep_comment(cx);
+        let old = self.comments.list.iter().find(|old| old.spot == *spot);
+        let id = old.map(|old| old.id);
+        let gone = old.is_some_and(|old| old.gone);
+        let words = old.map(|old| old.words.clone()).unwrap_or_default();
+        let field = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder("What should the agent know about this line?")
+                .default_value(words.clone())
+        });
+        let end = words.len();
+        field.update(cx, |field, cx| field.set_selected_range(end..end, cx));
+        cx.subscribe_in(
+            &field,
+            window,
+            |this, _, event: &InputEvent, w, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.end_comment(w, cx);
+                }
+                InputEvent::Change => this.commented(cx),
+                _ => {}
+            },
+        )
+        .detach();
+        field.focus_handle(cx).focus(window, cx);
+        self.comments.writing = Some(Writing {
+            spot: spot.clone(),
+            gone,
+            id,
+            field,
+        });
+        cx.notify();
+    }
+
+    /// Closes the field. Its words stay, and a comment without any is none.
+    pub(super) fn keep_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(Writing {
+            spot,
+            gone,
+            id,
+            field,
+        }) = self.comments.writing.take()
+        else {
+            return;
+        };
+        let words = field.read(cx).value().trim().to_owned();
+        let list = &mut self.comments.list;
+        match list.iter_mut().find(|old| Some(old.id) == id) {
+            Some(old) if !words.is_empty() => old.words = words,
+            Some(_) => list.retain(|old| Some(old.id) != id),
+            None if words.is_empty() => {}
+            None => {
+                self.comments.next += 1;
+                let id = self.comments.next;
+                list.push(Comment {
+                    id,
+                    spot,
+                    gone,
+                    words,
+                });
+            }
+        }
+        self.commented(cx);
+    }
+
+    /// Tells the chat, which outlives this page.
+    fn commented(&self, cx: &mut Context<Self>) {
+        let said = self.comments.said(cx);
+        cx.emit(Commented {
+            count: said.len(),
+            text: said.join("\n\n"),
+        });
+        cx.notify();
+    }
+
+    /// The same, and the keys are for the list again. Returns whether a field was open.
+    pub(super) fn end_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let open = self.comments.writing.is_some();
+        self.keep_comment(cx);
+        if open {
+            self.focus.focus(window, cx);
+        }
+        open
+    }
+
+    fn remove_comment(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.comments.list.retain(|comment| comment.id != id);
+        self.commented(cx);
+    }
+
+    /// Puts all of them into the message.
+    pub(super) fn send_comments(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.keep_comment(cx);
+        let said = self.comments.said(cx).join("\n\n");
+        self.comments.list.clear();
+        self.commented(cx);
+        if !said.is_empty() {
+            cx.emit(Quote(said));
+        }
+    }
+
+    /// Finds the lines of the comments again, after the text on screen was read.
+    pub(super) fn settle_comments(&mut self) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let (Some(file), Body::Patch(patch)) = (snapshot.file(), &snapshot.body) else {
+            return;
+        };
+        let lines = patch.rows.iter().filter_map(|row| match row {
+            patch::Row::Line(line) => Spot::of(file, line),
+            _ => None,
+        });
+        let lines: Vec<_> = lines.collect();
+        self.comments.settle(&snapshot.changes.files, file, &lines);
+    }
+
+    /// The cards of these comments, and the field in place of the one that is open.
+    fn cards(
+        &self,
+        here: impl Fn(&Spot, bool) -> bool,
+        note: impl Fn(&Spot) -> Option<String>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let writing = self.comments.writing.as_ref();
+        let writing = writing.filter(|open| here(&open.spot, open.gone));
+        let edited = writing.and_then(|open| open.id);
+        let list = self.comments.list.iter();
+        let list = list.filter(|c| Some(c.id) != edited && here(&c.spot, c.gone));
+        let cards = list.map(|c| self.comment_card(c, note(&c.spot), cx));
+        let field = writing.map(|open| self.comment_field(open, note(&open.spot), cx));
+        cards.chain(field).collect()
+    }
+
+    /// What was said about this line, and the field if it is open here.
+    pub(super) fn comments_at(&self, spot: &Spot, cx: &Context<Self>) -> Vec<AnyElement> {
+        self.cards(|other, gone| !gone && other == spot, |_| None, cx)
+    }
+
+    /// Comments on this file whose line isn't there any more. They are above its text.
+    pub(super) fn comments_left_over(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let file = self.snapshot.as_ref().and_then(|snapshot| snapshot.file());
+        let Some(file) = file else {
+            return Vec::new();
+        };
+        let here = |spot: &Spot, gone: bool| gone && spot.is_in(file) && spot.area == file.area;
+        let note = |spot: &Spot| {
+            let text = spot.text.trim();
+            Some(format!("Line {} has changed since: {text}", spot.number))
+        };
+        self.cards(here, note, cx)
+    }
+
+    /// Comments on files that aren't in the list any more. The bar below has them.
+    fn comments_elsewhere(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let files = &snapshot.changes.files;
+        let here = |spot: &Spot, _: bool| !files.iter().any(|file| spot.is_in(file));
+        let note = |spot: &Spot| {
+            let (file, text) = (name(&spot.path), spot.text.trim());
+            Some(format!("{file} isn’t changed any more: {text}"))
+        };
+        self.cards(here, note, cx)
+    }
+
+    fn comment_card(
+        &self,
+        comment: &Comment,
+        note: Option<String>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (id, spot) = (comment.id, comment.spot.clone());
+        below()
+            .debug_selector(move || format!("git-comment-{id}"))
+            .children(note.map(noted))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    // Its first line is level with the buttons.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .py(ui::pt(3.))
+                            .child(comment.words.clone()),
+                    )
+                    .child(
+                        button(("git-comment-edit", id), "Edit")
+                            .small()
+                            .quiet()
+                            .acts_on(spot)
+                            .on_click(cx.listener(|this, spot: &Spot, w, cx| {
+                                this.comment_on(spot, w, cx);
+                            })),
+                    )
+                    .child(
+                        button(("git-comment-remove", id), "Remove")
+                            .small()
+                            .quiet()
+                            .acts_on(Serial(id))
+                            .on_click(cx.listener(|this, &Serial(id), _, cx| {
+                                this.remove_comment(id, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn comment_field(
+        &self,
+        writing: &Writing,
+        note: Option<String>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let empty = writing.field.read(cx).value().trim().is_empty();
+        below()
+            .children(note.map(noted))
+            .child(
+                div()
+                    .debug_selector(|| "git-comment-field".into())
+                    .rounded(px(6.))
+                    .bg(ui::SUNKEN)
+                    .child(
+                        Textarea::new(&writing.field)
+                            .appearance(false)
+                            .bordered(false)
+                            .aria_label(format!("Comment on line {}", writing.spot.number))
+                            .w_full()
+                            .text_size(ui::pt(13.)),
+                    ),
+            )
+            .child(
+                div().flex().justify_end().gap(px(8.)).child(
+                    button("git-comment-done", if empty { "Close" } else { "Done" })
+                        .small()
+                        .tip("Keeps the comment here  Enter")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.end_comment(w, cx);
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// How many there are, and the way to the message.
+    pub(super) fn comments_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        let all = self.comments.said(cx).len();
+        let elsewhere = self.comments_elsewhere(cx);
+        if all == 0 && elsewhere.is_empty() {
+            return None;
+        }
+        let title = match all {
+            0 | 1 => "Add it to the message".to_owned(),
+            2 => "Add both to the message".to_owned(),
+            all => format!("Add all {all} to the message"),
+        };
+        let bar = div()
+            .debug_selector(|| "git-comments".into())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(ui::MUTED)
+                    .child(format!("{} for the agent", comments(all))),
+            )
+            .child(
+                button("git-comments-add", title)
+                    .small()
+                    .tip("Goes back to the chat, where you can write more before you send it")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, _, cx| this.send_comments(cx))),
+            );
+        Some(div().flex().flex_col().children(elsewhere).child(bar))
+    }
+}
+
+fn noted(note: String) -> Div {
+    div().text_color(ui::MUTED).child(note)
+}
+
+/// The room below a line, in line with its text.
+fn below() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .mx(px(13.))
+        .my(px(4.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .bg(ui::RAISED)
+        .border_1()
+        .border_color(ui::BORDER)
+        .font_family(".SystemUIFont")
+        .text_size(ui::pt(13.))
+        .line_height(ui::pt(19.))
+        .text_color(ui::TEXT)
+}

@@ -23,7 +23,7 @@ Keys: ↑ ↓ or J K choose a file, S stages or unstages, Space scrolls, C goes 
 
 - Stage and unstage files, one at a time or all. Edit a file after its diff was shown, then press S: it is refused. A filter appears above 12 files, and **Stage these** takes only the ones shown.
 - Enter a message and select **Commit** with the number of staged files beside it, such as **Commit 3 files**.
-- Point at a line and choose **Quote in chat**. The path, the line number and the line go into the draft.
+- Point at a line and choose **Comment** (`git-comment-on-0` for the first line). Enter and Escape close the field (`git-comment-field`) and keep the words, on a card below the line (`git-comment-1` for the first comment) with **Edit** and **Remove**. `git-comments` counts them. **Add all … to the message** (`git-comments-add`), or ⌘Enter in a field, puts the path, the number, the line and the words of each into the draft. Have the agent change such a line: the card moves above the text.
 - A conflict comes first and can't be staged while it has markers.
 - **Discard…** restores a tracked edit or deletion from the index after confirmation. Check that a newer edit invalidates the confirmation. A new file has **Delete…** instead.
 - **Merge…** requires a clean thread and a clean original checkout on the selected base branch. Exercise both fast-forward and divergent histories. A conflict or a hook that refuses should leave the original checkout intact.
@@ -51,4 +51,4 @@ The reason appears in red above the commit box. It keeps line breaks, opens at i
 | `cargo test --locked -p globe --lib chat::tests::worktrees` | Recorded CLI output, working directories, prompt cancellation, branch selection, history, and missing worktrees |
 | `cargo test --locked -p globe --lib review::` | Native view controls, diffs, confirmations and both window sizes |
 
-Setup selectors include `git-setup`, `git-branch-name`, `git-base-0`, `git-create`, `git-cancel-setup` and `git-recreate`. The current branch appears first. Review uses `git-changes`, `git-file-0`, `git-diff`, `git-line-0`, `git-quote`, `git-filter`, `git-stage`, `git-unstage`, `git-stage-all`, `git-unstage-all`, `git-stop`, `git-discard`, `git-commit-message`, `git-commit`, `git-merge`, `git-push`, `git-confirm`, `git-cancel`, `git-refresh` and `git-back`.
+Setup selectors include `git-setup`, `git-branch-name`, `git-base-0`, `git-create`, `git-cancel-setup` and `git-recreate`. The current branch appears first. Review uses `git-changes`, `git-file-0`, `git-diff`, `git-line-0`, `git-comment-on-0`, `git-filter`, `git-stage`, `git-unstage`, `git-stage-all`, `git-unstage-all`, `git-stop`, `git-discard`, `git-commit-message`, `git-commit`, `git-merge`, `git-push`, `git-confirm`, `git-cancel`, `git-refresh` and `git-back`.

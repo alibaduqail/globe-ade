@@ -1,5 +1,7 @@
 use super::{
-    Body, Closed, Job, LINE, Part, Phase, Quote, Review, Row, Snapshot, copy, count, name,
+    Body, Closed, Job, LINE, Part, Phase, Review, Row, Snapshot,
+    comments::Spot,
+    copy, count, name,
     patch::{self, Line},
     total,
 };
@@ -480,7 +482,18 @@ impl Review {
                 diff.child(says(text).text_color(ui::MUTED))
             }
             Body::Patch(_) => {
-                let line = cx.processor(|this, index, _, cx| this.line(index, cx));
+                let line = cx.processor(|this, index, _, cx| {
+                    let line = this.line(index, cx);
+                    let left = if index == 0 {
+                        this.comments_left_over(cx)
+                    } else {
+                        Vec::new()
+                    };
+                    match left.is_empty() {
+                        true => line,
+                        false => div().w_full().children(left).child(line).into_any_element(),
+                    }
+                });
                 let lines = list(self.lines.clone(), line);
                 diff.child(
                     div()
@@ -661,27 +674,6 @@ impl Review {
     }
 }
 
-/// A line with its file and number, for a message to the agent.
-fn quote(file: &Change, line: &Line) -> Option<String> {
-    let (number, when) = match (line.new, line.old) {
-        (Some(new), _) => (new, ""),
-        (None, Some(old)) => (old, " (before the change)"),
-        (None, None) => return None,
-    };
-    let path = match &file.from {
-        Some(from) if line.new.is_none() => from,
-        _ => &file.path,
-    };
-    let text = line.text.trim_end();
-    let end = text.floor_char_boundary(300);
-    let more = if end < text.len() { "…" } else { "" };
-    let place = format!("{}:{number}{when}\n", name(path));
-    Some(match text {
-        "" => place,
-        _ => format!("{place}> {}{more}\n", &text[..end]),
-    })
-}
-
 /// Text with Arabic or Hebrew in it, held to run from the left like the names
 /// and the code around it. Otherwise `عربي.ts` would read as `ts.عربي`.
 fn from_left(text: &SharedString) -> SharedString {
@@ -757,7 +749,10 @@ impl Review {
             marks.map(|r| r.start + shift..r.end + shift).collect()
         };
         let shown = side.text(from_left(text), &shifted(words), &shifted(odd), &[]);
-        row.relative()
+        let spot = snapshot.file().and_then(|file| Spot::of(file, line));
+        let said = spot.as_ref().map(|spot| self.comments_at(spot, cx));
+        let row = row
+            .relative()
             .group("git-line")
             .pr(px(13.))
             .bg(side.ground())
@@ -774,35 +769,34 @@ impl Review {
                     .when(signed, |s| s.child(side.sign())),
             )
             .child(div().flex_1().min_w_0().child(shown))
-            .children(
-                snapshot
-                    .file()
-                    .and_then(|file| quote(file, line))
-                    .map(|quote| {
-                        // Only the line under the pointer has it, so Tab doesn't stop at each.
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right(px(18.))
-                            .invisible()
-                            .group_hover("git-line", |s| s.visible())
-                            .child(
-                                button(("git-quote", index), "Quote in chat")
-                                    .small()
-                                    // No higher than the line, or the next one covers it.
-                                    .h(ui::pt(LINE))
-                                    .bg(ui::RAISED)
-                                    .font_family(".SystemUIFont")
-                                    .tip("Adds this line to your message")
-                                    .acts_on(quote)
-                                    .on_click(cx.listener(|this, quote: &String, _, cx| {
-                                        if !this.busy() {
-                                            cx.emit(Quote(quote.clone()));
-                                        }
-                                    })),
-                            )
-                    }),
-            )
+            .children(spot.map(|spot| {
+                // Only the line under the pointer has it, so Tab doesn't stop at each.
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(px(18.))
+                    .invisible()
+                    .group_hover("git-line", |s| s.visible())
+                    .child(
+                        button(("git-comment-on", index), "Comment")
+                            .small()
+                            // No higher than the line, or the next one covers it.
+                            .h(ui::pt(LINE))
+                            .bg(ui::RAISED)
+                            .font_family(".SystemUIFont")
+                            .tip("Tell the agent something about this line")
+                            .acts_on(spot)
+                            .on_click(cx.listener(|this, spot: &Spot, w, cx| {
+                                this.comment_on(spot, w, cx);
+                            })),
+                    )
+            }));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(said.into_iter().flatten())
             .into_any_element()
     }
 }
@@ -849,6 +843,10 @@ impl Render for Review {
                             .child(message.to_owned()),
                     ),
             );
+        }
+        if let Some(bar) = self.comments_bar(cx) {
+            let line = div().flex_shrink_0().border_t_1().border_color(ui::BORDER);
+            card = card.child(ui::reading(line.py(px(8.)).child(bar)));
         }
         if let Some(snapshot) = &self.snapshot {
             card = card.child(ui::reading(self.footer(snapshot, cx)));

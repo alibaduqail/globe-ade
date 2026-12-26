@@ -11,6 +11,7 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use std::{collections::HashMap, path::Path, path::PathBuf, sync::Arc};
 
+pub(crate) mod comments;
 mod keyboard;
 mod patch;
 mod view;
@@ -23,9 +24,17 @@ impl EventEmitter<Closed> for Review {}
 pub(crate) struct Renamed;
 impl EventEmitter<Renamed> for Review {}
 
-/// A line that the user wants to say something about, for the composer.
+/// Lines with what the user has to say about them, for the composer.
 pub(crate) struct Quote(pub String);
 impl EventEmitter<Quote> for Review {}
+
+/// All that would be in a [`Quote`] now, after each change to it.
+#[derive(Clone, Default)]
+pub(crate) struct Commented {
+    pub count: usize,
+    pub text: String,
+}
+impl EventEmitter<Commented> for Review {}
 
 pub(crate) struct Review {
     place: Workspace,
@@ -45,6 +54,9 @@ pub(crate) struct Review {
     revision: usize,
     notice: Option<Result<String, String>>,
     notice_scroll: ScrollHandle,
+    comments: comments::Comments,
+    /// The user comes back to this page, until its list is read again.
+    back: bool,
 }
 
 enum Phase {
@@ -169,6 +181,8 @@ struct Follow {
     /// next one that needs the user is selected.
     leaves: bool,
     words: Vec<String>,
+    /// What changed in the meantime comes before the selected file.
+    back: bool,
 }
 
 impl Follow {
@@ -216,7 +230,14 @@ impl Snapshot {
             (Some(files), Some(before)) => git::recheck(place, before, files)?,
             _ => git::changes(place)?,
         };
-        let index = follow.find(&changes.files, follow.leaves && worked);
+        let known = |file: &Change| {
+            let mut before = before.iter().flat_map(|before| &before.files);
+            before.any(|old| old == file)
+        };
+        let news = |file: &Change| file.area == Area::Working && !known(file);
+        let news = follow.back.then(|| changes.files.iter().position(news));
+        let index = news.flatten();
+        let index = index.or_else(|| follow.find(&changes.files, follow.leaves && worked));
         let selected = index.and_then(|index| changes.files.get_mut(index));
         let body = match selected {
             Some(file) => {
@@ -501,6 +522,8 @@ impl Review {
             revision: 0,
             notice: None,
             notice_scroll: ScrollHandle::new(),
+            comments: comments::Comments::default(),
+            back: false,
         };
         cx.observe_global::<TextSize>(|review, _| review.lines.remeasure())
             .detach();
@@ -508,9 +531,11 @@ impl Review {
         review
     }
 
-    /// Shows the page again, with the message and the place that were left.
+    /// Shows the page again, with the message and the place that were left. What is new
+    /// since then comes first.
     pub fn reopen(&mut self, place: Workspace, window: &mut Window, cx: &mut Context<Self>) {
         self.place = place;
+        self.back = true;
         self.start(Job::Refresh, window, cx);
     }
 
@@ -612,6 +637,8 @@ impl Review {
         };
         snapshot.index = Some(index);
         snapshot.body = Body::Reading;
+        // Its field goes with the line, and the words stay.
+        self.keep_comment(cx);
         self.lines.reset(0);
         self.revision += 1;
         self.reveal();
@@ -630,6 +657,7 @@ impl Review {
                     review.lines.reset_with_uniform_height(body.rows(), line);
                     snapshot.body = body;
                 }
+                review.settle_comments();
                 cx.notify();
             });
         }));
@@ -643,6 +671,7 @@ impl Review {
         let Some((snapshot, file)) = snapshot.and_then(|s| Some((s, s.file()?))) else {
             return Follow {
                 words,
+                back: self.back,
                 ..Follow::default()
             };
         };
@@ -655,6 +684,7 @@ impl Review {
                 near: rest.map(|i| place(&files[i])).collect(),
                 leaves: file.area == Area::Staged,
                 words,
+                back: self.back,
             };
         }
         let same = shown.filter(|i| files[*i].area == file.area);
@@ -667,6 +697,7 @@ impl Review {
             near: near.map(|i| place(&files[i])).collect(),
             leaves: job.touches().is_some_and(|files| files.contains(file)),
             words,
+            back: self.back,
         }
     }
 
@@ -675,6 +706,7 @@ impl Review {
         self.reading = None;
         let place = self.place.clone();
         let follow = self.follow(&job, cx);
+        self.back = false;
         let before = self.snapshot.as_ref().map(|s| s.changes.clone());
         let stop = Stop::default();
         self.notice = None;
@@ -747,6 +779,7 @@ impl Review {
             }
         }
         self.snapshot = Some(snapshot);
+        self.settle_comments();
         self.arrange(cx);
         self.reveal();
         if conflict {

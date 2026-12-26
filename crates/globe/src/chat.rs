@@ -148,6 +148,8 @@ pub(crate) struct Chat {
     recalled: Option<usize>,
     /// The queued message that is being rewritten.
     rewriting: Option<queue::Rewriting>,
+    /// What the user has to say about lines in Changes, and hasn't added to the message.
+    comments: crate::review::Commented,
     rename: Option<Entity<InputState>>,
     keys: answer_keys::AnswerKeys,
     /// The keys go to another pane of the split view.
@@ -203,6 +205,7 @@ impl Chat {
             stopped: None,
             recalled: None,
             rewriting: None,
+            comments: crate::review::Commented::default(),
             rename: None,
             keys: Default::default(),
             behind: false,
@@ -461,6 +464,7 @@ impl Chat {
 
     pub fn shutdown(&mut self) {
         self.keep_rewriting();
+        self.keep_comments();
         self.tools = Tools::default();
         self.listening = None;
         self.thread.close();

@@ -723,7 +723,8 @@ impl Live {
                 if turn.pictures.is_empty() || !prompt.trim().is_empty() {
                     let section = self.section(&mut next, Key::Prompt(i));
                     if section.body.len() == 0 {
-                        section.body = Body::plain(prompt);
+                        // Comments on lines end with an empty one, to write below.
+                        section.body = Body::plain(prompt.trim_end());
                         section.pictures.clone_from(&turn.pictures);
                     }
                 }

@@ -593,7 +593,10 @@ impl Shell {
         // so the link goes first.
         if self.host.apart() {
             for chat in self.spaces.iter().flat_map(|space| &space.threads) {
-                chat.update(cx, |chat, _| chat.leave_queue());
+                chat.update(cx, |chat, _| {
+                    chat.leave_queue();
+                    chat.keep_comments();
+                });
             }
             self.host.leave(&self.engine);
         } else {

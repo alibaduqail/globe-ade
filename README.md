@@ -115,6 +115,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 - Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
 - Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command.
+- Claude Code and Codex ask their own services how much of your plan is used, when Globe starts and when you open the list of models or **Settings → Usage**.
 - A phone gets your threads only after you [pair it](#use-globe-from-your-phone).
 
 Globe has no server and collects nothing. It keeps your chats on your computer, readable only by your account but not encrypted.
@@ -166,6 +167,12 @@ Globe saves what you have typed and not sent.
 The button under the composer names the model and how hard it works. Click it to choose another version, search, or type a model ID. The slider beside the list sets the effort. A change applies to the next prompt.
 
 You can switch between Claude Code and Codex in a thread. The new agent starts without the earlier messages. **Insert last exchange** puts the last one into your draft, and nothing goes out until you send it.
+
+### See how much is used
+
+- **Context** under the composer says how full the thread is. An agent shortens a long conversation by itself, and can lose details then. A new thread starts empty.
+- **A limit of your plan** shows beside it once 75% is used, with the time it starts again when you point at it.
+- **Settings → Usage** has the limits that Claude Code and Codex report, and the tokens your threads used by day, model and project, subagents included. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
 
 ### Read a reply
 

@@ -62,9 +62,12 @@ fn next(updates: &Receiver<Update>) -> Update {
 }
 
 fn event(updates: &Receiver<Update>) -> Event {
-    match next(updates) {
-        Update::Event(event) => event,
-        Update::Error(error) => panic!("{error}"),
+    loop {
+        match next(updates) {
+            Update::Event(event) => return event,
+            Update::Error(error) => panic!("{error}"),
+            Update::Spent(_) | Update::Limits(_) => {}
+        }
     }
 }
 
@@ -222,6 +225,7 @@ fn an_agent_that_declines_the_instructions_ends_and_says_so() {
         match next(&updates) {
             Update::Error(error) => break error,
             Update::Event(event) => assert_ne!(event, Event::ProcessExited { code: Some(0) }),
+            Update::Spent(_) | Update::Limits(_) => {}
         }
     };
     assert!(
@@ -733,7 +737,7 @@ fn a_worker_that_panics_ends_the_cli_and_says_so() {
             match next(&updates) {
                 Update::Error(_) => told = true,
                 Update::Event(Event::ProcessExited { code }) => break assert_eq!(code, None),
-                Update::Event(_) => {}
+                _ => {}
             }
         }
         assert!(told, "the user hears why");
@@ -766,4 +770,56 @@ fn a_leftover_ends_only_while_its_id_is_still_its_own() {
     assert!(!end_leftover(child.id(), &born));
     later.kill().expect("stop the other");
     later.wait().expect("wait");
+}
+
+#[test]
+fn a_turn_tells_its_counts_and_the_plan_beside_its_events() {
+    for (scenario, limits, spent) in [
+        (
+            "plan-usage",
+            vec![vec![("5-hour limit", 12), ("Weekly limit", 32)]],
+            1,
+        ),
+        ("usage-limit", vec![vec![("5-hour limit", 100)]], 0),
+        // What a resumed session used before was counted then.
+        ("session-edits-2", vec![], 1),
+    ] {
+        let dir = tempdir().expect("project");
+        let lines = recording(scenario).into_iter();
+        let mut script = String::new();
+        for line in lines {
+            if let Line::Out(text) = line {
+                script.push_str(&format!("echo '{}'\n", text.replace('\'', "'\\''")));
+            }
+        }
+        let (_runtime, updates) = start_claude(
+            executable(dir.path(), &script),
+            checked(dir.path()),
+            &Session::new(),
+            None,
+            Settings::default(),
+            Box::new(|_| ()),
+        );
+        let (mut told, mut counted, mut over) = (Vec::new(), Vec::new(), false);
+        while let Ok(update) = updates.recv_blocking() {
+            match update {
+                Update::Limits(limits) => told.push(limits.0),
+                Update::Spent(spent) => {
+                    assert!(!over, "{scenario}: counted after the turn");
+                    counted.push(spent.tokens);
+                }
+                Update::Event(Event::TurnFinished { .. }) => over = true,
+                _ => {}
+            }
+        }
+        let told: Vec<Vec<_>> = told
+            .iter()
+            .map(|limits| limits.iter().map(|l| (&*l.name, l.used)).collect())
+            .collect();
+        assert_eq!(told, limits, "{scenario}");
+        assert_eq!(counted.len(), spent, "{scenario}");
+        if scenario == "session-edits-2" {
+            assert_eq!((counted[0].output, counted[0].cache_read), (232, 43_196));
+        }
+    }
 }

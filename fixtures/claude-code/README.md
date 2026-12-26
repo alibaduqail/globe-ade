@@ -46,6 +46,7 @@ One JSON object per line:
 | `resume-1.jsonl`, `resume-2.jsonl` | Two processes. The second starts with `--resume <session id>` and remembers the first. |
 | `resume-missing.jsonl` | A process started with `--resume` and a session id that does not exist. |
 | `models.jsonl` | The host asks which models the account can use, switches to one and asks what it would run at. It sends no prompt, so no session starts. Recorded on 2026-12-22 from version 2.1.356. |
+| `plan-usage.jsonl` | The host asks how much of the user's plan is used, then sends a prompt. The figures are made up. Recorded on 2026-12-26 from version 2.1.358. |
 | `session-rule-1.jsonl`, `session-rule-2.jsonl` | The host allows a command for the session with what the CLI suggests. The same command is not asked again, and a different one is. A redirect is asked again. The resumed process asks for the first command again. Recorded on 2026-12-24 from version 2.1.358. |
 | `session-edits-1.jsonl`, `session-edits-2.jsonl` | The host allows a `Write` for the session. The next `Write` and an `rm` are not asked. The resumed process asks for a `Write` again. Recorded on 2026-12-24 from version 2.1.358. |
 
@@ -181,6 +182,16 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - Without `--safe-mode`, starting a process this way ran the user's `SessionStart` hooks.
 - `initialize` also takes `appendSystemPrompt`. In 2.1.358 with `--safe-mode`, that text was at the end of the system prompt of each request, and the host can write the first prompt without waiting for the answer. No recording shows it, because it is only in what the CLI sends to the API. `hostile_repository.rs` checks it.
 
+### Tokens, context and the plan
+
+- `message_start` and `message_delta` carry the `usage` of one model request. The input is split over `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. Their sum and `output_tokens` are what the next request starts with. A `message_delta` can leave out the input.
+- `result` has `model_usage_since_last_result`, by model and with the subagents. It is the only count of one turn. `modelUsage`, `usage` and `total_cost_usd` also hold earlier turns, and after `--resume` those of the earlier process.
+- `contextWindow` in it is the most that a request to this model can hold. No earlier line says so.
+- `rate_limit_event` comes during a turn on a subscription. `unifiedWindows` has the share used of each limit, of one, and `resetsAt` in seconds since 1970. Recordings made before 2026-12-26 leave them out.
+- The host can ask with `subtype: "get_usage"`, after `initialize` and without a prompt. `rate_limits.limits` in the answer lists every limit, in percent. It is missing for an API key.
+- `system` `compact_boundary` says that a summary took the place of the conversation, with its size in `compact_metadata.post_tokens`. No recording has one.
+- With `skip_behaviors: true`, the answer came in 0.3 seconds. Without it, the CLI first reads every transcript on the computer, and no answer came within 45 seconds.
+
 ### A prompt sent during a turn
 
 - A second prompt written while a reply is streaming does not join the open turn. The first reply finishes and gets its `result`. Then the second prompt runs as its own turn, with its own `init` and a `result` with `result_index: 1`.
@@ -256,7 +267,7 @@ These files are committed, so the recorder removes what is personal before writi
 - Every timestamp is moved so the scenario starts at 2026-01-01T00:00:00Z. Gaps between timestamps are kept.
 - In `init`, the lists `plugins`, `skills`, `slash_commands` and `terminal_slash_commands` are emptied, and `messaging_socket_path` is replaced.
 - In the answers in `models.jsonl`, only `models`, `applied.model` and `applied.effort` are kept. The originals also hold the account and its settings.
-- In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`. Without an account it is kept whole, because its figures are made up.
+- In `rate_limit_event`, `rate_limit_info` keeps only `status`, `rateLimitType` and `unifiedWindows` with made-up figures. The answer to `get_usage` keeps only its limits, with made-up figures too. Without an account it is kept whole, because its figures are made up.
 - The ids of background tasks and their runs are renumbered too, and their times in milliseconds are moved. The user's number in the path of a task's output is 0.
 - A thinking block's `signature` holds the model's thinking in encrypted form. It is replaced with the word `scrubbed`.
 - In `result`, `credential_expires_at` is replaced with a fixed date.

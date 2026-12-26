@@ -40,6 +40,7 @@ mod terminal;
 mod text_size;
 mod theme;
 mod ui;
+mod usage;
 mod work;
 
 use globe_engine::{archive, history, saved_file};

@@ -2,6 +2,7 @@ use crate::{
     history::{History, Listing, Record},
     roster::{self, Roster},
     store::{Opened, Row, Unopened},
+    usage::{self, Entry, Ledger},
 };
 use async_channel::{Receiver, Sender, TryRecvError};
 use globe_core::{runtime::Started, session::Session};
@@ -16,6 +17,8 @@ enum Job {
     /// The events are the ones since the last save.
     Save(Box<Record>, Vec<Row>, Reply<()>),
     Delete(PathBuf),
+    Spent(Entry),
+    Usage(Reply<Ledger>),
 }
 
 #[derive(Clone)]
@@ -55,6 +58,7 @@ impl Worker {
     fn open(root: PathBuf, crashed: bool, roster: Option<Roster>, reads_only: bool) -> Self {
         let (tx, rx) = async_channel::unbounded();
         let history = History::new(root.clone());
+        let folder = root.clone();
         let handle = thread::spawn(move || {
             loop {
                 let job = match rx.try_recv() {
@@ -88,6 +92,14 @@ impl Worker {
                         if let Err(error) = std::fs::remove_file(&file) {
                             eprintln!("Couldn’t delete {}: {error}", file.display());
                         }
+                    }
+                    Job::Spent(entry) => {
+                        if let Err(error) = usage::append(&folder, &entry) {
+                            eprintln!("Couldn’t count a turn in {}: {error}", folder.display());
+                        }
+                    }
+                    Job::Usage(reply) => {
+                        let _ = reply.try_send(usage::read(&folder).map_err(|e| e.to_string()));
                     }
                 }
             }
@@ -181,6 +193,21 @@ impl Archive {
         if !self.reads_only {
             let _ = self.queue.try_send(Job::Delete(file));
         }
+    }
+
+    /// Counts what a turn used, for good. Nobody waits for it, and a disk that is
+    /// full costs only the count.
+    pub(crate) fn spent(&self, entry: Entry) {
+        if !self.reads_only {
+            let _ = self.queue.try_send(Job::Spent(entry));
+        }
+    }
+
+    /// Reads what every turn has used.
+    pub fn usage(&self) -> Receiver<Result<Ledger, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.queue.try_send(Job::Usage(tx));
+        rx
     }
 
     /// Without every event since the last save, this writes the whole transcript.

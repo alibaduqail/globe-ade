@@ -119,11 +119,14 @@ impl Replay {
     }
 }
 
-/// Whether the runtime writes such a line by itself, as when an interrupt leaves
-/// a command running or a request can't be answered. No event says so.
+/// Whether Globe writes such a line by itself, as when an interrupt leaves a
+/// command running, a request can't be answered or it asks for the plan. No event
+/// says so.
 pub fn by_itself(line: &str) -> bool {
     let line: Value = serde_json::from_str(line).expect("a recorded line is JSON");
-    line["request"]["subtype"] == "stop_task" || line["response"]["subtype"] == "error"
+    let asks = ["stop_task", "initialize", "get_usage"];
+    asks.iter().any(|kind| line["request"]["subtype"] == *kind)
+        || line["response"]["subtype"] == "error"
 }
 
 /// Stdout lines go through `parse` and a `Decoder`, stdin lines become

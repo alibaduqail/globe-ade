@@ -406,8 +406,10 @@ Worktree(branch, base?, start, subdir)               checkout at worktrees/<Reco
                                                      branch is the one last seen (D33), start the commit it began at
 Agents, one line each(process id, start time)     running/<UUIDv4>.agents, one per running host, locked while it runs
 
-Session(next_seq, info?: SessionInfo, process, turns: [Turn], diagnostics)      file: snapshot.json. Of open requests, only the ids are stored.
+Session(next_seq, info?: SessionInfo, process, turns: [Turn], context?, diagnostics)      file: snapshot.json. Of open requests, only the ids are stored.
 Row(seq, event: Event)                              one event since the snapshot       file: events.jsonl
+Entry(at_ms, project, thread, provider, model, input, output, cache_read, cache_write)
+                                                    what one model used in one turn  file: usage.jsonl
 Turn(prompt?, state: Queued | Running | Finished(outcome), reason?, items: [Item])
 Item(block: BlockId, state: Streaming | Completed | Aborted, content: Text | Thinking | ToolCall)
 ToolCall(call: ToolCallId, name, input: Partial | Complete, result?: ToolResult, declined, unanswered, answers, work: [Item])
@@ -433,6 +435,7 @@ Cursor(thread -> Record.id, last_seen: seq)                      which posts an 
 | Open a thread | the first time it is shown, or a phone asks for it | Read the snapshot and replay the log | Same |
 | Save while streaming | each checkpoint, and about every 1.5 s while text keeps arriving | Append the new events, and write a snapshot when the log outgrows the last one | Same |
 | Resume a provider session | the first prompt after a process starts | `Record::resume` takes the last `Source` from the same provider | Same |
+| Add up tokens by day, model and project | each time Settings → Usage opens | Read all of `usage.jsonl` in the background, about 250 bytes for each model of a turn | Same |
 | Match a provider session id during an import | each import | Scan the project's records | Same, through `origin.native_ids` in `meta.json` |
 | Search text across threads | none yet | Not supported | A derived index, if F11 ships (§6) |
 | **Target:** open a board channel | each visit | Not built | Read the last 50 posts, then older pages on scroll |
@@ -480,6 +483,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 - **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
 - **Paired phones:** `devices.json` and `host-id`, mode 0600, written with `saved_file::prepare` and an fsync of the file and its folder. A `devices.json` that can't be read is renamed to `devices.unreadable-<ms>.json`, and nobody gets in until they pair again. The time of last use is written at most once an hour.
 - **Phone access:** `phone-access.json` beside `spaces.json` holds whether it is on and which ports a Tailscale handler of Globe's may send to. A missing or unreadable file means off. The listener's files are in `phone/` beside it.
+- **Tokens:** `usage.jsonl` in the data dir, append-only, mode 0600. The archive worker adds a line for each model of a turn as the turn ends. It holds counts, the project's path and the thread's id, and no text. Nothing rewrites it, so removing a thread changes no total. A line that can't be read stays, and the page says how many there are. A turn whose agent is killed before its result is not counted.
 - **Secondary indexes:** none. The directory per project is the index for "the threads of a project".
 - **Full-text search:** none. If F11 ships, build an SQLite FTS5 index from the thread files, store it apart from them, and make it rebuildable by deleting it. That is the condition for adding `rusqlite`, and the index would be derived data only.
 - **Vector search:** N/A. Globe has no semantic features.
@@ -683,6 +687,8 @@ Globe writes each session to one store, so there are no dual writes. The provide
 ## 13. Privacy, security & ethics  `[Ch 14]`
 
 - **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. It stays on the local disk, unencrypted. A paired phone gets copies of transcripts, with each tool input and output cut at 4 KiB.
+- **Data minimization:** Globe stores no account data. How much of a plan is used stays in memory. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
+- **Retention & deletion:** **Now**, a user can archive a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
 - **Data minimization:** Globe stores no account data. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
 - **Retention & deletion:** **Now**, a user can settle a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
 - **Deleting a board post, target:** this removes the post from the board log and nothing else. The delete dialog says that copies may remain in the threads of agents that posted, read or were woken by the post, and with the providers that received it.
@@ -746,6 +752,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D42 | 2026-12-26 | **Requested:** show how full a thread's context is and how much of the user's plan is used, and keep a history of tokens. **Built:** context size is an event of the session. Tokens go to a file of their own. Limits of the plan stay in memory. | Keep the tokens in each thread. Show costs in money. Ask the services directly. | A history has to outlive its threads (F10). Both CLIs already say all of it, so Globe needs no sign-in of its own. Money means little on a plan, and the kinds of tokens are enough to work it out later. | Counting starts with this version. The size of Claude's context is known only after the first reply. Claude Code's question about the plan is not documented, so an update can break it, and then the limits come with the next reply. |
 | D41 | 2026-12-25 | **Requested:** settling is the only way to put a thread away. What was archived is settled. **Built:** drafts can be settled too. | Keep Archive for what should stay closed. Delete the archived threads. | Both folded a thread at the bottom of the list, and nobody could say when to use which. | Nothing refuses a prompt any more, so a message to an old thread reopens it. A phone lists what was archived among the settled threads. |
 | D40 | 2026-12-26 | **Requested:** the host notifies while no window is open, by the same rule as a window (`Summary::alert`) | Open the window. Tell only paired phones. | An agent that waits costs time until someone notices, and nothing else is on screen then. The host calls the system itself, with crates that GPUI already brings. | On a Mac this works only in the app bundle, and a click reaches a new window only if it asks for clicks before it has finished launching. On Linux a notification stays after the thread is read. |
 | D39 | 2026-12-25 | **Requested:** the agents and phone access run in `globe host`, which outlives the window. Quit means stop, and closing only closes. This is the host of D13. | Keep one process. Keep phone access in the window. | A window crash or close costs no agent, and phones stay connected. | A process that can be running with nothing on screen. A host crash still interrupts every turn. |

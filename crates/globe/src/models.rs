@@ -3,7 +3,10 @@
 use crate::accounts::Provider;
 pub(crate) use globe_engine::models as engine;
 pub(crate) use globe_engine::models::{Entry, Group, Model, State};
-use globe_engine::{engine::Engine, models::load};
+use globe_engine::{
+    engine::Engine,
+    models::{Answer, load},
+};
 use gpui::{App, AppContext, BorrowAppContext, Global};
 use std::{
     collections::HashSet,
@@ -56,7 +59,8 @@ pub(crate) fn initialize(cx: &mut App) {
     });
 }
 
-/// Asks both CLIs again in the background. The current lists stay in use until they answer.
+/// Asks both CLIs again in the background, also how much of the user's plan is used. The
+/// current lists stay in use until they answer.
 pub(crate) fn refresh(cx: &mut App) {
     #[cfg(test)]
     {
@@ -73,13 +77,14 @@ pub(crate) fn refresh(cx: &mut App) {
         let known = catalog.groups().iter().filter(|g| g.provider == provider);
         let known = known.flat_map(|g| g.entries.clone()).collect();
         cx.spawn(async move |cx| {
-            let (publish, lists) = async_channel::unbounded();
+            let (publish, answers) = async_channel::unbounded();
             let work = cx.background_spawn(async move { load(provider, known, &publish) });
-            while let Ok(groups) = lists.recv().await {
-                cx.update(|cx| {
-                    cx.update_global(|catalog: &mut Catalog, _| {
+            while let Ok(answer) = answers.recv().await {
+                cx.update(|cx| match answer {
+                    Answer::Models(groups) => cx.update_global(|catalog: &mut Catalog, _| {
                         catalog.accept(provider, Ok(groups))
-                    })
+                    }),
+                    Answer::Limits(limits) => crate::usage::listed(provider, limits, cx),
                 });
             }
             let failed = work.await.err();

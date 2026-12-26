@@ -33,3 +33,4 @@
 {"Retrying":{"reason":"It is overloaded.","attempt":null}}
 "Stopped"
 {"Attached":{"pictures":[{"file":"p.png","width":2,"height":1}]}}
+{"ContextUsed":{"model":"claude-opus-5-6","used":68000,"window":200000}}

@@ -1,0 +1,196 @@
+//! What a provider counts: the tokens of a turn, how full a session's context
+//! is, and how much of the user's plan is gone. None of it holds any text.
+
+use serde::{Deserialize, Serialize};
+use std::ops::AddAssign;
+
+/// Tokens that a model read and wrote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    /// Read, and neither taken from the cache nor put there.
+    #[serde(default)]
+    pub input: u64,
+    /// Written, with what the model thought.
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    /// Read for the first time and kept, so that the next request finds it.
+    #[serde(default)]
+    pub cache_write: u64,
+}
+
+impl Tokens {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl AddAssign for Tokens {
+    fn add_assign(&mut self, more: Self) {
+        self.input = self.input.saturating_add(more.input);
+        self.output = self.output.saturating_add(more.output);
+        self.cache_read = self.cache_read.saturating_add(more.cache_read);
+        self.cache_write = self.cache_write.saturating_add(more.cache_write);
+    }
+}
+
+/// What one model used in one turn, with its subagents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spent {
+    pub model: String,
+    pub tokens: Tokens,
+}
+
+/// How much of what a model can take in at once a session fills.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Context {
+    pub model: String,
+    /// What the last request held, with its answer.
+    pub used: u64,
+    /// The most a request can hold. Claude Code says so only as a turn ends.
+    pub window: Option<u64>,
+}
+
+impl Context {
+    /// Whether it was measured for this model. A list can name a variant, such as
+    /// one with a longer context, in brackets that a reply leaves out.
+    pub fn is_of(&self, model: &str) -> bool {
+        let plain = |model: &str| model.split('[').next().unwrap_or_default().to_owned();
+        plain(&self.model) == plain(model)
+    }
+
+    /// In percent, once both numbers are known.
+    pub fn percent(&self) -> Option<u8> {
+        let window = self.window.filter(|window| *window > 0)?;
+        Some((self.used.saturating_mul(100) / window).min(100) as u8)
+    }
+}
+
+/// One limit of a plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    /// Tells it from the provider's other limits.
+    pub key: String,
+    /// As in "5-hour limit".
+    pub name: String,
+    /// In percent, 100 once nothing is left.
+    pub used: u8,
+    /// When it starts again, in seconds since 1970.
+    pub resets: Option<i64>,
+    /// The only model that it counts, by a part of its name.
+    pub model: Option<String>,
+}
+
+impl Limit {
+    pub(crate) fn new(key: &str, name: String, used: f64, resets: Option<i64>) -> Self {
+        Self {
+            key: key.to_owned(),
+            name,
+            // Rounded up to 100, it would say that nothing is left. A float that is out
+            // of range or no number becomes the nearest end.
+            used: match used >= 100. {
+                true => 100,
+                false => used.round().clamp(0., 99.) as u8,
+            },
+            resets,
+            model: None,
+        }
+    }
+
+    /// Names the only model that this counts.
+    pub(crate) fn of_model(mut self, model: &str) -> Self {
+        self.name = format!("{} for {model}", self.name);
+        self.model = Some(model.to_owned());
+        self
+    }
+
+    /// Whether a prompt to this model counts toward it.
+    pub fn covers(&self, model: &str) -> bool {
+        let model = model.to_lowercase();
+        let only = self.model.as_ref();
+        only.is_none_or(|only| model.contains(&only.to_lowercase()))
+    }
+
+    /// Whether it has started again since this was said, so that `used` is over.
+    pub fn over(&self, now: i64) -> bool {
+        self.resets.is_some_and(|at| at <= now)
+    }
+}
+
+/// The limits of a plan, as far as the provider has said.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits(pub Vec<Limit>);
+
+impl Limits {
+    /// Takes what is newer. A provider may name only the limits that changed, and
+    /// leave out what is as it was. So a limit keeps its name and its model.
+    pub fn merge(&mut self, newer: Self) {
+        for limit in newer.0 {
+            match self.0.iter_mut().find(|known| known.key == limit.key) {
+                Some(known) => {
+                    known.used = limit.used;
+                    known.resets = limit.resets.or(known.resets);
+                }
+                None => self.0.push(limit),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, Limit, Limits};
+
+    #[test]
+    fn newer_limits_replace_the_ones_they_name_and_keep_the_rest() {
+        let limit = |key: &str, used| Limit::new(key, key.into(), used, Some(10));
+        let mut limits = Limits(vec![limit("a", 5.7), limit("b", 41.3)]);
+        limits.merge(Limits(vec![limit("b", 50.), limit("c", 1.)]));
+        let used: Vec<_> = limits.0.iter().map(|l| (&*l.key, l.used)).collect();
+        assert_eq!(used, [("a", 6), ("b", 50), ("c", 1)]);
+    }
+
+    #[test]
+    fn a_limit_of_one_model_stays_so_when_an_update_says_less() {
+        let spark = Limit::new("s", "Weekly limit".into(), 80., Some(10)).of_model("Spark");
+        let mut limits = Limits(vec![spark]);
+        limits.merge(Limits(vec![Limit::new(
+            "s",
+            "Plan limit".into(),
+            90.,
+            None,
+        )]));
+        let [limit] = &limits.0[..] else {
+            panic!("{limits:?}");
+        };
+        assert_eq!(
+            (&*limit.name, limit.used, limit.resets),
+            ("Weekly limit for Spark", 90, Some(10))
+        );
+        assert!(limit.covers("gpt-6-spark") && !limit.covers("gpt-6.3-astra"));
+    }
+
+    #[test]
+    fn a_limit_stays_within_its_scale_and_ends_when_it_starts_again() {
+        for (said, used) in [(-3., 0), (41.3, 41), (99.6, 99), (412., 100), (f64::NAN, 0)] {
+            assert_eq!(Limit::new("a", "A".into(), said, None).used, used, "{said}");
+        }
+        let limit = Limit::new("a", "A".into(), 90., Some(10));
+        assert_eq!((limit.over(9), limit.over(10)), (false, true));
+        assert!(!Limit::new("a", "A".into(), 90., None).over(10));
+    }
+
+    #[test]
+    fn a_context_has_no_share_until_its_size_is_known() {
+        let context = |used, window| Context {
+            model: "m".into(),
+            used,
+            window,
+        };
+        assert_eq!(context(50, None).percent(), None);
+        assert_eq!(context(50, Some(0)).percent(), None);
+        assert_eq!(context(50, Some(200)).percent(), Some(25));
+        assert_eq!(context(u64::MAX, Some(200)).percent(), Some(100));
+    }
+}

@@ -407,8 +407,8 @@ fn a_slash_at_the_start_lists_the_commands_of_the_user(cx: &mut TestAppContext) 
                 let mut group = catalog.groups()[0].clone();
                 assert_eq!(group.provider, Provider::Claude);
                 group.commands = commands;
-                catalog.accept(Provider::Claude, Ok(vec![group]));
                 catalog.set_own(own);
+                catalog.accept(Provider::Claude, Ok(vec![group]));
             });
         });
         w.run_until_parked();
@@ -447,6 +447,47 @@ fn a_slash_at_the_start_lists_the_commands_of_the_user(cx: &mut TestAppContext) 
     assert!(w.debug_bounds("mention-0").is_some());
     w.simulate_keystrokes("enter");
     assert_eq!(draft(&chat, w), "/bakery:open @bakery.md ");
+    clear(w);
+
+    // Words that only say what a command is for don't choose it. Enter would
+    // otherwise put another command in place of the one that was typed.
+    let selected = |w: &VisualTestContext| {
+        chat.read_with(w, |chat, _| {
+            let menu = &chat.mentions;
+            menu.takes.then(|| menu.found[menu.selected].name())
+        })
+    };
+    for (typed, takes) in [
+        ("/shop", None),
+        // It is all there, so Enter sends it.
+        ("/clean", None),
+        ("/clea", Some("/clean")),
+        ("／clea", Some("/clean")),
+    ] {
+        w.simulate_input(typed);
+        w.run_until_parked();
+        assert!(w.debug_bounds("mention-0").is_some(), "{typed}");
+        assert_eq!(selected(w).as_deref(), takes, "{typed}");
+        clear(w);
+    }
+    // The arrow keys still reach a suggestion.
+    w.simulate_input("/shop");
+    w.simulate_keystrokes("down enter");
+    assert_eq!(draft(&chat, w), "/bakery:open ");
+    clear(w);
+
+    // A menu that is open hears of the switch, and of another list.
+    w.simulate_input("/clea");
+    w.run_until_parked();
+    list(w, Own::Nothing, Vec::new());
+    assert!(w.debug_bounds("mention-0").is_none());
+    list(w, Own::Skills, vec![command("cleanse", "Rinse")]);
+    assert_eq!(selected(w).as_deref(), Some("/cleanse"));
+    // Files that take the place of commands are looked for.
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("@bak");
+    w.run_until_parked();
+    assert_eq!(selected(w).as_deref(), Some("bakery.md"));
     clear(w);
     w.simulate_input("either /b");
     w.run_until_parked();

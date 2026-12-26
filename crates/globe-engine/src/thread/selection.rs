@@ -4,7 +4,7 @@ use crate::{
     accounts::Provider,
     models::{Catalog, Model},
 };
-use globe_core::{session::ItemContent, usage::Context};
+use globe_core::{claude, session::ItemContent, usage::Context};
 
 impl Thread {
     /// The saved choice, which may leave the model to the provider. See [`Self::model`].
@@ -126,7 +126,12 @@ impl Thread {
         if self.busy() || (source.session.is_some() && source.model.same_provider(self.choice())) {
             return None;
         }
-        let last = self.record.session.turns().get(index)?;
+        // A summary was for the session that is left behind.
+        let turns = self.record.session.turns().get(..=index)?;
+        let last = turns
+            .iter()
+            .rfind(|turn| !turn.prompt.as_deref().is_some_and(claude::shortens))
+            .or(turns.last())?;
         let mut context = String::from("Context from the previous conversation:\n");
         if let Some(prompt) = &last.prompt {
             context.push_str("Request: ");

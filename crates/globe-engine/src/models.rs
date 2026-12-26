@@ -152,9 +152,13 @@ impl Catalog {
     }
 
     /// Counts from the next prompt of each thread. The lists are to be read again
-    /// for the commands.
+    /// for the commands, and until then there are only the ones that are always there.
     pub fn set_own(&mut self, own: Own) {
-        self.own = own;
+        if std::mem::replace(&mut self.own, own) != own {
+            for group in &mut self.groups {
+                group.commands.retain(|command| command.builtin);
+            }
+        }
     }
 
     /// What a message to this provider can start with, after a `/`.
@@ -417,11 +421,15 @@ fn one_line(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
+/// Nobody reads more of it in a list, and some skills have pages of it.
+const DESCRIPTION: usize = 300;
+
 fn claude_group(list: claude::ModelList) -> Group {
     let mut group = Group::new(Provider::Claude, State::Ready);
     group.commands = list.commands;
     for command in &mut group.commands {
-        command.description = one_line(&command.description);
+        let start: String = command.description.chars().take(DESCRIPTION).collect();
+        command.description = one_line(&start);
         command.hint = one_line(&command.hint);
     }
     for model in list.models {

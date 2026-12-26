@@ -106,7 +106,7 @@ Files in a project can come from anyone, so Globe doesn't let them change how an
 - **Your own settings count.** Globe uses the settings of Claude Code and Codex in your home folder.
 - **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
 - **A project's instructions count once you say so.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get the text of the file, and of the Markdown and text files it names with `@`. Nothing in the project runs because of it. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
-- **Your own Claude Code setup is off until you turn it on.** **Settings → Accounts** has one switch for your skills, commands, agents, plugins and your own `CLAUDE.md`, and one for your hooks and MCP servers, which are programs. A project’s own ones stay off.
+- **Your own Claude Code setup is off until you turn it on.** **Settings → Accounts** has one switch for your skills, commands, agents, plugins, your own `CLAUDE.md` and what Claude Code remembers of each project. The other is for your hooks and MCP servers, which are programs. Of the servers, only those that you added with `--scope user` count. A project’s own ones stay off. Switching off also ends the agents that had them, once they have nothing to finish.
 - **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
@@ -114,6 +114,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ### What leaves your computer
 
 - Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
+- With your own Claude Code setup on, your `CLAUDE.md`, the names and descriptions of your skills, and what Claude Code remembers of the project go to Anthropic with your messages.
 - Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command.
 - Claude Code and Codex ask their own services how much of your plan is used, when Globe starts and when you open the list of models or **Settings → Usage**.
 - A phone gets your threads only after you [pair it](#use-globe-from-your-phone).

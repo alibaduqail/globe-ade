@@ -595,3 +595,31 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
         assert_eq!(!off, hooks, "{own:?}");
     }
 }
+
+/// The turn ends as if nothing were wrong, so this is all the user would see.
+#[test]
+fn a_hook_that_refuses_a_prompt_says_so_in_the_thread() {
+    let mut decoder = Decoder::new();
+    let mut told = |outcome: Value| {
+        let line = json!({"type":"system","subtype":"informational","level":"warning",
+            "content":"UserPromptSubmit operation blocked by hook","prompt_submit_outcome":outcome});
+        let events = decoder.decode(claude::parse(&line.to_string()).unwrap());
+        events
+            .into_iter()
+            .map(|event| match event {
+                Event::BlockCompleted {
+                    content: BlockContent::Text(text),
+                    ..
+                } => text,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let refused = json!({"kind":"blocked_by_hook","prompt_kept":false,"reason":"No bread today"});
+    assert_eq!(
+        told(refused),
+        ["*One of your hooks refused this message:* No bread today"]
+    );
+    assert!(told(json!({"kind":"sent"})).is_empty());
+    assert!(told(Value::Null).is_empty());
+}

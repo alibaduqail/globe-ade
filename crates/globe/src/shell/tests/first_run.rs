@@ -13,7 +13,7 @@ use globe_core::{
     session::{Command, Event},
 };
 use globe_engine::thread::Thread;
-use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext, BorrowAppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use std::path::{Path, PathBuf};
 
 /// Opens Globe with one saved space in `folder`, next to its settings.
@@ -445,6 +445,14 @@ fn the_users_own_setup_is_off_until_chosen_and_stays_as_chosen(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(own(cx), Own::All);
     assert_eq!(shell.read_with(cx, |shell, _| shell.own), Own::All);
+    // The next start brings it back.
+    let file = data.path().join("spaces.json");
+    assert_eq!(Settings::load(&file).unwrap().own, Own::All);
+    cx.update(|_, cx| cx.update_global(|c: &mut Catalog, _| c.set_own(Own::Nothing)));
+    let next =
+        cx.update(|window, cx| cx.new(|cx| Shell::new(Startup::begin(Some(file)), window, cx)));
+    assert_eq!(own(cx), Own::All);
+    drop(next);
     // Without the first, there is nothing to add the second to.
     click(cx, "own-skills");
     cx.run_until_parked();

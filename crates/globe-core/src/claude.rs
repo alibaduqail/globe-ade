@@ -313,8 +313,26 @@ impl Decoder {
                 };
                 filled.into_iter().chain([note]).collect()
             }
+            Wire::System(System::Informational {
+                prompt_submit_outcome: Some(outcome),
+            }) if outcome.kind == "blocked_by_hook" => {
+                let block = BlockId::new(self.next_block);
+                self.next_block += 1;
+                let reason = outcome.reason.unwrap_or_default();
+                // Nothing else says why there is no reply.
+                let words = match reason.trim() {
+                    "" => "*One of your hooks refused this message.*".to_owned(),
+                    reason => format!("*One of your hooks refused this message:* {reason}"),
+                };
+                vec![Event::BlockCompleted {
+                    block,
+                    content: BlockContent::Text(words),
+                    aborted: false,
+                }]
+            }
             Wire::System(
                 System::Status
+                | System::Informational { .. }
                 | System::ThinkingTokens
                 | System::UiInvalidate
                 | System::TaskStarted { .. }
@@ -885,9 +903,15 @@ pub struct ListedCommand {
     pub builtin: bool,
 }
 
-/// The only command of Claude Code itself that Globe offers. The others change
+/// The only command of Claude Code itself that Globe offers. Most others change
 /// what Globe has a place for, such as the model, or belong to a terminal.
 const SHORTEN: &str = "compact";
+
+/// Whether a prompt only asks for a summary of the conversation.
+pub fn shortens(prompt: &str) -> bool {
+    let command = prompt.trim_start().strip_prefix('/');
+    command.and_then(|text| text.split_whitespace().next()) == Some(SHORTEN)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelList {
@@ -1168,6 +1192,15 @@ struct Answered {
     subtype: Option<String>,
 }
 
+/// What became of a prompt before the model had it.
+#[derive(Debug, Deserialize)]
+struct Submitted {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 enum System {
@@ -1177,6 +1210,11 @@ enum System {
         cwd: String,
     },
     Status,
+    /// Words for the user of a terminal.
+    Informational {
+        #[serde(default)]
+        prompt_submit_outcome: Option<Submitted>,
+    },
     ThinkingTokens,
     UiInvalidate,
     ApiRetry {

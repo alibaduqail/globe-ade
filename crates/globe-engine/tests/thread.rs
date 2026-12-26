@@ -10,11 +10,13 @@ use common::{RESULT, replay};
 use globe_core::{
     claude,
     runtime::{Own, Update},
-    session::{Command, Decision, Event, ItemContent, Outcome, Picture, Task, TurnState},
+    session::{
+        BlockContent, Command, Decision, Event, ItemContent, Outcome, Picture, Task, TurnState,
+    },
 };
 use globe_engine::{
     archive::Worker,
-    history::{History, Record},
+    history::{History, Record, Source},
     models::{Catalog, Model},
     thread::{Effect, Message, Refusal, Reply, State, Thread},
 };
@@ -843,4 +845,57 @@ fn a_new_choice_about_the_users_setup_counts_from_the_next_prompt() {
     owner.submit("two");
     owner.run_until(|thread| !thread.busy());
     assert_eq!(safe(&owner), [true, false]);
+}
+
+/// Hooks run without a question, so what was written without them waits.
+#[test]
+fn a_queued_prompt_does_not_go_out_with_more_of_the_users_setup() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("one");
+    owner.run_until(|thread| !thread.record().session.turns().is_empty());
+    owner.thread.enqueue(&owner.catalog, "two").unwrap();
+    owner.catalog.set_own(Own::All);
+    assert!(!owner.thread.next_matches(&owner.catalog));
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(turns(&owner.thread), 1);
+    assert!(owner.thread.queue().paused());
+    owner.catalog.set_own(Own::Nothing);
+    assert!(owner.thread.can_resume(&owner.catalog));
+}
+
+/// The summary was for a session that another provider never had.
+#[test]
+fn a_handoff_tells_what_was_said_before_a_summary() {
+    let mut record = Record::new("/a".into());
+    for (block, (prompt, reply)) in [("Which flour?", "Rye"), ("/compact", "A summary")]
+        .into_iter()
+        .enumerate()
+    {
+        let events = [
+            Event::Sent(Command::Prompt(prompt.into())),
+            Event::BlockCompleted {
+                block: serde_json::from_value(block.into()).unwrap(),
+                content: BlockContent::Text(reply.into()),
+                aborted: false,
+            },
+            Event::TurnFinished {
+                outcome: Outcome::Completed,
+            },
+        ];
+        for event in events {
+            record.session.apply(event);
+        }
+        let source = Source {
+            model: Model::default(),
+            resolved: "claude-opus-5-6".into(),
+            session: None,
+        };
+        record.sources.insert(block, source);
+    }
+    let told = Thread::new(record, None, Model::default())
+        .handoff()
+        .unwrap();
+    assert!(told.contains("Which flour?") && told.contains("Rye"));
+    assert!(!told.contains("compact"), "{told}");
 }

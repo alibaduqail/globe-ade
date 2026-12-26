@@ -458,8 +458,9 @@ impl Subscriptions {
                 "Skills and commands",
                 skills,
                 if skills { Own::Nothing } else { Own::Skills },
-                "Your skills, custom commands, agents and plugins, and your own CLAUDE.md. \
-                 Type / in a message to pick one. A skill can name tools that it uses without asking.",
+                "Your skills, custom commands, agents and plugins, your own CLAUDE.md, and what \
+                 Claude Code remembers of each project. Type / in a message to pick a skill. A \
+                 skill can name tools that it uses without asking.",
             ))
             .when(skills, |setup| {
                 let all = own == Own::All;
@@ -468,8 +469,9 @@ impl Subscriptions {
                     "Hooks and MCP servers",
                     all,
                     if all { Own::Skills } else { Own::All },
-                    "They are programs. Your servers start again for each thread, and your hooks run \
-                     without asking.",
+                    "They are programs. Your hooks run without asking, and your servers start again \
+                     for each thread. Only servers that you added for all projects count, with \
+                     claude mcp add --scope user.",
                 ))
             })
             .child(

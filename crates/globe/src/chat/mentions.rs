@@ -38,9 +38,13 @@ pub(super) struct Mentions {
     query: Key,
     /// The best matches, from the text as it last changed. A frame only draws them.
     pub(super) found: Vec<Found>,
-    /// It lists commands, and more of them can be turned on.
+    /// It lists commands and not files.
+    commands: bool,
+    /// More commands can be turned on.
     more: bool,
-    selected: usize,
+    /// Enter takes the selected row. Without it, the message goes out as it is.
+    pub(super) takes: bool,
+    pub(super) selected: usize,
     scroll: ScrollHandle,
     visible: bool,
     /// Where the `@` is that Escape closed the list for.
@@ -116,6 +120,7 @@ impl Mentions {
         });
         let mut ranked: Vec<_> = ranked.collect();
         ranked.sort_unstable();
+        self.takes = true;
         let best = ranked.into_iter().take(MOST);
         let path = |i: usize| Found::Place(self.places[i].path.clone());
         self.found = best.map(|(_, i)| path(i)).collect();
@@ -133,6 +138,12 @@ impl Mentions {
         });
         let mut ranked: Vec<_> = ranked.collect();
         ranked.sort_unstable();
+        // A command that only has the words in what it is for is a suggestion, and one
+        // that is written out needs nothing more.
+        let written = |i: usize| Key::new(&commands[i].name) == self.query;
+        self.takes = ranked
+            .first()
+            .is_some_and(|&(rank, i)| rank < 3 && !written(i));
         let best = ranked.into_iter().take(MOST);
         let command = |i: usize| Found::Command(commands[i].clone());
         self.found = best.map(|(_, i)| command(i)).collect();
@@ -159,14 +170,14 @@ impl Chat {
         let value = input.value();
         let end = input.cursor();
         let before = value.get(..end)?;
-        if let Some(query) = before.strip_prefix('/') {
+        // Japanese keyboards type the wide ones.
+        if let Some(query) = before.strip_prefix(['/', '／']) {
             // What follows the command is a message like any other.
             if !query.contains(char::is_whitespace) {
                 let claude = self.thread.choice().provider == Provider::Claude;
                 return claude.then(|| Token::Command(0..end, query.to_owned()));
             }
         }
-        // Japanese keyboards type the wide one.
         let (start, sign) = before.rmatch_indices(['@', '＠']).next()?;
         if before[..start]
             .chars()
@@ -194,6 +205,9 @@ impl Chat {
                 return;
             }
         };
+        if self.mentions.commands {
+            self.mentions = Mentions::default();
+        }
         if self.mentions.closed == Some(range.start) {
             return;
         }
@@ -216,9 +230,21 @@ impl Chat {
         }));
     }
 
+    /// The commands or the model are others now, also under an open menu.
+    pub(super) fn commands_changed(&mut self, cx: &mut Context<Self>) {
+        match self.mention_token(cx) {
+            Some(Token::Command(_, query)) => self.list_commands(&query, cx),
+            _ if self.mentions.commands => self.mentions = Mentions::default(),
+            _ => {}
+        }
+    }
+
     fn list_commands(&mut self, query: &str, cx: &mut Context<Self>) {
         if self.mentions.closed == Some(0) {
             return;
+        }
+        if !self.mentions.commands {
+            self.mentions = Mentions::default();
         }
         let model = self.model(cx);
         let catalog = cx.global::<Catalog>();
@@ -226,7 +252,7 @@ impl Chat {
         menu.query = Key::new(query);
         menu.find_commands(catalog.commands(&model));
         menu.more = catalog.own() == Own::Nothing;
-        menu.listed = true;
+        (menu.listed, menu.commands) = (true, true);
         // A message can also start with a path.
         menu.visible = !menu.found.is_empty() || (menu.more && query.is_empty());
     }
@@ -281,7 +307,13 @@ impl Chat {
         cx.stop_propagation();
         let menu = &mut self.mentions;
         let n = menu.found.len();
-        menu.selected = (menu.selected + if forward { 1 } else { n - 1 }) % n;
+        menu.selected = match menu.takes {
+            true => (menu.selected + if forward { 1 } else { n - 1 }) % n,
+            // Nothing was selected yet.
+            false if forward => 0,
+            false => n - 1,
+        };
+        menu.takes = true;
         menu.scroll.scroll_to_item(menu.selected);
         cx.notify();
     }
@@ -315,7 +347,11 @@ impl Chat {
         }));
         if menu.listed() {
             root = root
-                .capture_action(cx.listener(|this, _: &Enter, w, cx| this.take_mention(w, cx)))
+                .when(menu.takes, |root| {
+                    root.capture_action(
+                        cx.listener(|this, _: &Enter, w, cx| this.take_mention(w, cx)),
+                    )
+                })
                 .capture_action(
                     cx.listener(|this, _: &IndentInline, w, cx| this.take_mention(w, cx)),
                 )
@@ -325,7 +361,7 @@ impl Chat {
                 );
         }
         let rows = menu.found.iter().enumerate();
-        let commands = matches!(menu.found.first(), Some(Found::Command(_))) || menu.more;
+        let commands = menu.commands;
         let rows = rows.map(|(i, found)| self.mention_row(i, found, cx));
         let list = div()
             .id("mentions")
@@ -380,7 +416,7 @@ impl Chat {
     }
 
     fn mention_row(&self, i: usize, found: &Found, cx: &mut Context<Self>) -> Stateful<Div> {
-        let selected = i == self.mentions.selected;
+        let selected = i == self.mentions.selected && self.mentions.takes;
         let (title, beside, paths) = match found {
             Found::Place(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();

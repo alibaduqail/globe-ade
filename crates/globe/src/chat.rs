@@ -270,6 +270,7 @@ impl Chat {
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
             crate::models::share(chat.thread.engine(), cx);
+            chat.commands_changed(cx);
             if let Some(shown) = &chat.shown {
                 shown.live.update(cx, |_, cx| cx.notify());
             }

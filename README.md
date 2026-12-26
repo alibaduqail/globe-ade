@@ -185,7 +185,7 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 
 - **Context** under the composer says how full the thread is. An agent shortens a long conversation by itself, and can lose details then. A new thread starts empty.
 - **A limit of your plan** shows beside it once 75% is used, with the time it starts again when you point at it.
-- **Settings → Usage** has the limits that Claude Code and Codex report, and what your threads used of them, subagents included: in the five hours of the limit that runs now, or in the last 7, 30 or 90 days. It lists threads, projects and models by their share. Click a thread to open it. A share weighs tokens about as providers charge for them, so a long conversation that is read again with each step counts for what it costs. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
+- **Settings → Usage** has the limits that Claude Code and Codex report, and what your threads used of them, subagents included: in the five hours of the limit that runs now, or in the last 7, 30 or 90 days. It lists threads, projects and models by their share. Click a thread to open it. A share is a part of what Globe's replies used, not of the whole limit. It weighs what a model reads and writes about as providers charge for them, so a long conversation that is read again with each step counts too. It weighs every model the same. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
 
 ### Read a reply
 

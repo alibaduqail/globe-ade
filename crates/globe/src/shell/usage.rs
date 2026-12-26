@@ -4,7 +4,6 @@ use crate::{
     accounts::Provider,
     archive::Archive,
     models::{Catalog, Model},
-    press::Press,
     ui::{self, Shade, Tip, button},
     usage::{self, NEAR, meter, short},
 };
@@ -44,12 +43,13 @@ fn fresh(tokens: &Tokens) -> u64 {
 }
 
 /// What the tokens weigh against each other: about what providers charge for them,
-/// against one that a model reads for the first time. In tenths, so that they add up
-/// without a rounding.
+/// against one that a model reads for the first time. Claude Code keeps what it wrote
+/// to the cache for an hour, which costs twice as much. In tenths, so that they add up
+/// without a rounding. Models differ in price too, but no CLI says by how much.
 fn weight(tokens: &Tokens) -> u64 {
     let parts = [
         (tokens.input, 10),
-        (tokens.cache_write, 12),
+        (tokens.cache_write, 20),
         (tokens.cache_read, 1),
         (tokens.output, 50),
     ];
@@ -117,6 +117,19 @@ impl Sum {
         self.weight = self.weight.saturating_add(weight(&tokens));
         self.tokens += tokens;
     }
+
+    fn take(&mut self, other: &Self) {
+        self.weight = self.weight.saturating_add(other.weight);
+        self.tokens += other.tokens;
+    }
+}
+
+/// A thread, as the counts know it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Thread {
+    provider: Provider,
+    id: String,
+    project: PathBuf,
 }
 
 /// What a range adds up to.
@@ -127,26 +140,27 @@ struct Report {
     /// The most used first.
     models: Vec<((Provider, String), Sum)>,
     projects: Vec<(PathBuf, Sum)>,
-    /// By their id.
-    threads: Vec<((Provider, String), Sum)>,
+    threads: Vec<(Thread, Sum)>,
 }
 
-fn ranked<K: Ord + std::hash::Hash>(sums: HashMap<K, Sum>) -> Vec<(K, Sum)> {
+fn ranked<K: Ord>(sums: impl IntoIterator<Item = (K, Sum)>) -> Vec<(K, Sum)> {
     let mut list: Vec<_> = sums.into_iter().filter(|(_, sum)| sum.weight > 0).collect();
     list.sort_by(|(a, more), (b, less)| less.weight.cmp(&more.weight).then_with(|| a.cmp(b)));
     list
 }
 
 impl Report {
-    /// Adds up everything from the first part on. A reply counts when it ended.
-    fn new(entries: &[Entry], parts: Vec<Part>) -> Self {
+    /// Adds up everything from the first part on, or what one provider had of it. A
+    /// reply counts when it ended.
+    fn new(entries: &[Entry], parts: Vec<Part>, only: Option<Provider>) -> Self {
         let mut report = Self {
             parts,
             ..Self::default()
         };
         let (mut models, mut projects) = (HashMap::new(), HashMap::new());
         let mut threads = HashMap::new();
-        for entry in entries {
+        let counts = |entry: &&Entry| only.is_none_or(|only| only == entry.provider);
+        for entry in entries.iter().filter(counts) {
             let at = i64::try_from(entry.at_ms).ok();
             let Some(at) = at.and_then(|at| Timestamp::from_millisecond(at).ok()) else {
                 continue;
@@ -160,12 +174,17 @@ impl Report {
                     *used = used.saturating_add(fresh(&entry.tokens));
                 }
             }
-            let of = |name: &String| (entry.provider, name.clone());
+            let thread = Thread {
+                provider: entry.provider,
+                id: entry.thread.clone(),
+                project: entry.project.clone(),
+            };
+            let model = (entry.provider, entry.model.clone());
             let sums: [&mut Sum; 4] = [
                 &mut report.total,
-                models.entry(of(&entry.model)).or_default(),
+                models.entry(model).or_default(),
                 projects.entry(entry.project.clone()).or_default(),
-                threads.entry(of(&entry.thread)).or_default(),
+                threads.entry(thread).or_default(),
             ];
             for sum in sums {
                 sum.add(entry.tokens);
@@ -194,6 +213,14 @@ impl Range {
                 Ok(resets) => hours(resets, zone),
                 Err(_) => Vec::new(),
             },
+        }
+    }
+
+    /// The provider whose limit it is.
+    fn provider(self) -> Option<Provider> {
+        match self {
+            Self::Limit(provider, _) => Some(provider),
+            Self::Days(_) => None,
         }
     }
 
@@ -234,7 +261,7 @@ enum State {
 pub(super) struct OpenThread(pub String);
 impl EventEmitter<OpenThread> for UsageView {}
 
-type Titles = Rc<dyn Fn(&str, &App) -> Option<SharedString>>;
+type Titles = Rc<dyn Fn(&App) -> HashMap<String, String>>;
 
 pub(super) struct UsageView {
     archive: Option<Archive>,
@@ -244,14 +271,24 @@ pub(super) struct UsageView {
     reading: Option<Task<()>>,
     /// The page reads the counts again after this.
     soon: Option<Task<()>>,
-    /// The name of a thread by its id, if it is still there.
+    /// The names of the threads in the sidebar, by their ids.
     pub titles: Option<Titles>,
 }
 
 impl UsageView {
     pub fn new(archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
-        cx.observe_global::<usage::Plans>(|_, cx| cx.notify())
-            .detach();
+        cx.observe_global::<usage::Plans>(|view, cx| {
+            // A limit started again, or is heard of for the first time.
+            if let State::Read { reports, .. } = &view.state {
+                let now = limits(cx).into_iter().map(|(range, _)| range);
+                let then = reports.iter().map(|(range, _)| *range);
+                if !now.eq(then.filter(|range| range.provider().is_some())) {
+                    view.check(cx);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             archive,
             state: State::Reading,
@@ -285,18 +322,19 @@ impl UsageView {
     /// The range on screen, with what it adds up to. A limit that is close comes
     /// first, because it is what brings people here.
     fn shown<'a>(&self, reports: &'a [(Range, Report)], cx: &App) -> Option<&'a (Range, Report)> {
-        let chosen = self.range.and_then(|range| {
+        let find = |range: Range| {
             let same = |(there, _): &&(Range, Report)| match (range, *there) {
-                // It can have started again since it was chosen.
+                // It can have started again since then.
                 (Range::Limit(a, _), Range::Limit(b, _)) => a == b,
                 (a, b) => a == b,
             };
             reports.iter().find(same)
-        });
+        };
+        let chosen = self.range.and_then(find);
         let pressing = || {
             let near = limits(cx).into_iter().filter(|(_, used)| *used >= NEAR);
             let (range, _) = near.max_by_key(|(_, used)| *used)?;
-            reports.iter().find(|(there, _)| *there == range)
+            find(range)
         };
         let month = || reports.iter().find(|(range, _)| *range == Range::Days(30));
         chosen.or_else(pressing).or_else(month)
@@ -318,7 +356,8 @@ impl UsageView {
                     .into_iter()
                     .map(|range| {
                         let parts = range.parts(now, &zone);
-                        (range, Report::new(&ledger.entries, parts))
+                        let report = Report::new(&ledger.entries, parts, range.provider());
+                        (range, report)
                     })
                     .collect(),
                 ledger.entries.is_empty(),
@@ -472,39 +511,34 @@ impl UsageView {
         });
         let catalog = cx.global::<Catalog>();
         let all = report.total.weight;
-        let models = report.models.iter().map(|((provider, model), sum)| {
+        let models = rows(&report.models, all, |(provider, model), sum| {
             let choice = Model {
                 provider: *provider,
                 ..Model::default()
             };
             Row::new(catalog.author(&choice, model), Some(*provider), sum, all)
         });
-        let projects = report
-            .projects
-            .iter()
-            .map(|(project, sum)| Row::new(folder(project, &report.projects), None, sum, all));
-        let titles = self.titles.clone();
-        let threads = report.threads.iter().map(|((provider, id), sum)| {
-            let title = titles.as_ref().and_then(|titles| titles(id, cx));
-            let thread = title.is_some().then(|| id.clone());
-            // Its space can be closed too, and the counts stay for good.
-            let title = title.map_or_else(|| "Not in Globe any more".into(), |t| t.to_string());
-            Row {
-                thread,
-                ..Row::new(title, Some(*provider), sum, all)
-            }
+        let projects = rows(&report.projects, all, |project, sum| {
+            Row::new(folder(project, &report.projects), None, sum, all)
         });
-        let (models, projects, threads) = (models.collect(), projects.collect(), threads.collect());
-        let by = match shown {
-            Range::Limit(..) => "Written and read by hour",
-            Range::Days(_) => "Written and read by day",
+        let titles = self.titles.as_ref().map(|titles| titles(cx));
+        let threads = threads(report, &titles.unwrap_or_default());
+        let (by, of) = match shown {
+            Range::Limit(..) => (
+                "Written and read by hour",
+                "Shares are of what Globe’s replies used, not of the whole limit. A reply counts once it ends, and other apps aren’t in it.",
+            ),
+            Range::Days(_) => (
+                "Written and read by day",
+                "Shares are of what Globe’s replies used. A reply counts once it ends.",
+            ),
         };
         body.child(div().flex().gap(px(10.)).children(figures))
             .child(heading(by))
             .child(chart(&report.parts))
-            .child(muted(
-                "The shares weigh tokens about as providers charge for them: one written counts as five that were read, and ten that came from the cache count as one. The chart leaves out what came from the cache.",
-            ))
+            .child(muted(format!(
+                "{of} One token written counts as five that were read, and ten from the cache count as one. Every model counts the same, though a large one uses up more of a limit than a small one. The chart leaves out what came from the cache."
+            )))
             .child(list("By thread", threads, cx))
             .child(list("By project", projects, cx))
             .child(list("By model", models, cx))
@@ -741,62 +775,114 @@ fn percent(share: f64) -> String {
     }
 }
 
-/// The most used first, each with a bar beside its share.
-fn list(title: &'static str, mut rows: Vec<Row>, cx: &mut Context<UsageView>) -> Div {
-    let most = rows
-        .first()
-        .map_or(1., |row| row.share.max(f64::MIN_POSITIVE));
+/// The first few of a list, and one row for all the others.
+fn rows<K>(ranked: &[(K, Sum)], all: u64, row: impl Fn(&K, &Sum) -> Row) -> Vec<Row> {
     // One more would only be named "1 more".
-    if rows.len() > ROWS + 1 {
-        let rest = rows.split_off(ROWS);
-        let name = format!("{} more", rest.len());
-        rows.push(Row {
-            tip: name.clone(),
-            name,
-            provider: None,
-            share: rest.iter().map(|row| row.share).sum(),
-            thread: None,
-        });
+    let shown = match ranked.len() {
+        few if few <= ROWS + 1 => few,
+        _ => ROWS,
+    };
+    let (first, rest) = ranked.split_at(shown);
+    let mut rows: Vec<_> = first.iter().map(|(key, sum)| row(key, sum)).collect();
+    if !rest.is_empty() {
+        let mut sum = Sum::default();
+        rest.iter().for_each(|(_, more)| sum.take(more));
+        rows.push(Row::new(format!("{} more", rest.len()), None, &sum, all));
     }
+    rows
+}
+
+/// The threads of a report. Those that nobody could open now share one row.
+fn threads(report: &Report, titles: &HashMap<String, String>) -> Vec<Row> {
+    let all = report.total.weight;
+    let known = |thread: &Thread| titles.get(&thread.id);
+    let (there, gone): (Vec<_>, Vec<_>) = report
+        .threads
+        .iter()
+        .partition(|(thread, _)| known(thread).is_some());
+    let mut others = Sum::default();
+    gone.iter().for_each(|(_, sum)| others.take(sum));
+    let there = there
+        .into_iter()
+        .map(|(thread, sum)| (Some(thread), sum.clone()));
+    let ranked = ranked(there.chain([(None, others)]));
+    rows(&ranked, all, |thread, sum| {
+        let Some((thread, title)) = thread.and_then(|thread| Some((thread, known(thread)?))) else {
+            let count = match gone.len() {
+                1 => "1 other thread".to_owned(),
+                count => format!("{count} other threads"),
+            };
+            let mut row = Row::new(count, None, sum, all);
+            row.tip += "\nTheir projects are closed, or they were removed";
+            return row;
+        };
+        let project = folder(&thread.project, &report.projects);
+        let same = |(other, _): &&(Option<&Thread>, Sum)| {
+            other.is_some_and(|other| other.id != thread.id && known(other) == Some(title))
+        };
+        let name = match ranked.iter().any(|entry| same(&entry)) {
+            true => format!("{title} · {project}"),
+            false => title.clone(),
+        };
+        let mut row = Row::new(name, Some(thread.provider), sum, all);
+        row.tip += &format!("\nIn {project}");
+        row.thread = Some(thread.id.clone());
+        row
+    })
+}
+
+/// The most used first, each with a bar beside its share.
+fn list(title: &'static str, rows: Vec<Row>, cx: &mut Context<UsageView>) -> Div {
+    let most = rows
+        .iter()
+        .map(|row| row.share)
+        .fold(f64::MIN_POSITIVE, f64::max);
     let rows = rows.into_iter().enumerate().map(|(at, row)| {
         let part = (row.share / most).min(1.) as f32;
         let bar = row.provider.map_or(ui::FAINT, colour);
         let says = format!("{}, {}", row.name, percent(row.share));
-        let line = div()
-            .id(SharedString::from(format!("{title}-{at}")))
-            .debug_selector(move || format!("usage-{title}-{at}"))
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .tooltip(Tip::view(row.tip))
-            .child(div().w(px(190.)).truncate().child(row.name))
-            .child(
-                div().flex_1().h(px(8.)).child(
-                    div()
-                        .h_full()
-                        .w(relative(part))
-                        .min_w(px(2.))
-                        .rounded_r(px(3.))
-                        .bg(bar),
-                ),
-            )
-            .child(
+        let line = [
+            div()
+                .w(px(190.))
+                .truncate()
+                .font_weight(FontWeight::NORMAL)
+                .child(row.name),
+            div().flex_1().h(px(8.)).child(
                 div()
-                    .w(px(60.))
-                    .text_right()
-                    .text_color(ui::STRONG)
-                    .child(percent(row.share)),
-            );
+                    .h_full()
+                    .w(relative(part))
+                    .min_w(px(2.))
+                    .rounded_r(px(3.))
+                    .bg(bar),
+            ),
+            div()
+                .w(px(60.))
+                .text_right()
+                .text_color(ui::STRONG)
+                .child(percent(row.share)),
+        ];
         match row.thread {
-            Some(id) => line
-                .role(Role::Button)
-                .aria_label(format!("Open {says}"))
-                .cursor_pointer()
-                .hover(|line| line.text_color(ui::STRONG))
+            // So that Tab reaches it, and the ground stands out around the text.
+            Some(id) => button(("usage-thread", at), format!("Open {says}"))
+                .quiet()
+                .tip(row.tip)
+                .mx(px(-8.))
+                .px(px(8.))
+                .gap(px(14.))
+                .children(line)
                 .acts_on(id)
                 .on_click(cx.listener(|_, id: &String, _, cx| cx.emit(OpenThread(id.clone()))))
                 .into_any_element(),
-            None => line.aria_label(says).into_any_element(),
+            None => div()
+                .id(SharedString::from(format!("{title}-{at}")))
+                .role(Role::ListItem)
+                .aria_label(says)
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .tooltip(Tip::view(row.tip))
+                .children(line)
+                .into_any_element(),
         }
     });
     column(8.).child(heading(title)).children(rows)

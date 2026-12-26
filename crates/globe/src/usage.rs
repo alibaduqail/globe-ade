@@ -63,6 +63,9 @@ fn change(provider: Provider, change: impl FnOnce(&mut Limits), cx: &mut App) {
     locate(cx);
 }
 
+/// How long to wait at most before the clock is looked at again.
+const LOOK: Duration = Duration::from_secs(20);
+
 /// The wait for the next limit to start again.
 struct NextReset(#[expect(dead_code, reason = "dropping it ends the wait")] Task<()>);
 
@@ -81,11 +84,17 @@ fn await_reset(cx: &mut App) {
         .filter(|at| *at > now.as_second())
         .min();
     let Some(next) = next else { return };
-    // A little later, so that it is over when that is asked.
-    let left = u64::try_from(next.saturating_sub(now.as_second())).unwrap_or_default();
-    let wait = Duration::from_secs(left.saturating_add(1));
     let wait = cx.spawn(async move |cx| {
-        cx.background_executor().timer(wait).await;
+        // A timer can stand still while the computer sleeps, so this looks at the clock.
+        loop {
+            let left = next.saturating_sub(self::now().as_second());
+            let Ok(left) = u64::try_from(left) else {
+                break;
+            };
+            // A little later, so that it is over when that is asked.
+            let wait = Duration::from_secs(left.saturating_add(1)).min(LOOK);
+            cx.background_executor().timer(wait).await;
+        }
         cx.update(|cx| {
             // Who follows the limits hears of it, although none was reported.
             let known = cx.global::<Plans>().known.clone();
@@ -241,6 +250,18 @@ pub(crate) mod tests {
             name: "Weekly limit".into(),
             used,
             resets: Some(4_102_444_800),
+            model: None,
+        };
+        heard(Provider::Claude, Limits(vec![limit]), cx);
+    }
+
+    /// Claude says when its limit of five hours starts again.
+    pub(crate) fn hear_five_hours(resets: i64, cx: &mut App) {
+        let limit = Limit {
+            key: "five_hour".into(),
+            name: "5-hour limit".into(),
+            used: 40,
+            resets: Some(resets),
             model: None,
         };
         heard(Provider::Claude, Limits(vec![limit]), cx);

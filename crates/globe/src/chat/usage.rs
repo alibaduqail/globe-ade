@@ -92,7 +92,11 @@ impl Chat {
             Some(at) => format!("{provider}: {text}. Resets {at}"),
             None => format!("{provider}: {text}"),
         };
-        if limit.model.is_some() && *used == 100 {
+        let general = |limit: &Limit| limit.model.is_none() && !limit.over(now.as_second());
+        let all_stop = limits
+            .iter()
+            .any(|limit| general(limit) && limit.used == 100);
+        if limit.model.is_some() && *used == 100 && !all_stop {
             tip += ". Your other models still work";
         }
         Some(

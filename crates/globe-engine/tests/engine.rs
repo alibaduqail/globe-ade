@@ -1738,6 +1738,28 @@ fn a_prompt_that_a_limit_stopped_goes_out_again_at_the_time_the_user_chose() {
     submit_held(&thread);
 }
 
+/// The failed prompt is only on disk until somebody opens the thread.
+#[test]
+fn a_saved_thread_that_a_limit_stopped_can_be_told_to_go_on() {
+    let mut host = Host::new(&limited());
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    submit(&thread, "And then?");
+    until(&thread, |t| t.state() == State::Failed);
+    assert_eq!(waiting(&thread).0, ["And then?"]);
+    let id = thread.id().to_owned();
+    drop(thread);
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(thread.read(|t| !t.record().opened()));
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(60));
+    thread.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
+    until(&thread, |t| t.goes_on_ms() == Some(at_ms));
+    let both = ["What is a git worktree?", "And then?"].map(str::to_owned);
+    assert_eq!(waiting(&thread), (both.to_vec(), true));
+    assert!(host.engine.goes_on_later());
+}
+
 fn submit_held(thread: &ThreadHandle) {
     let held = thread.desk(Action::Submit("Another".into()));
     assert_eq!(held, Err(Refusal::Held));

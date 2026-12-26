@@ -1,4 +1,4 @@
-use super::{Range, Report, State, days, folder, hours, percent, top, weight};
+use super::{ROWS, Range, Report, State, days, folder, hours, percent, threads, top, weight};
 use crate::{
     accounts::Provider,
     shell::{
@@ -6,12 +6,15 @@ use crate::{
         status,
         tests::{click, setup},
     },
-    usage::tests::hear,
+    usage::{
+        listed,
+        tests::{hear, hear_five_hours},
+    },
 };
 use globe_core::{
     runtime::Update,
     session::{Command, Event, Outcome, SessionId},
-    usage::Tokens,
+    usage::{Limits, Tokens},
 };
 use globe_engine::usage::Entry;
 use gpui::{TestAppContext, VisualTestContext};
@@ -48,7 +51,7 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
     ];
     let now = "2026-12-25T20:00:00Z".parse().unwrap();
     let west = TimeZone::fixed(jiff::tz::offset(-8));
-    let report = Report::new(&entries, days(7, now, &west));
+    let report = Report::new(&entries, days(7, now, &west), None);
 
     let shown: Vec<_> = report.parts.iter().map(|p| (&*p.short, p.used)).collect();
     assert_eq!(shown.len(), 7);
@@ -68,7 +71,7 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
         .map(|(p, sum)| (p.to_str().unwrap(), sum));
     let projects: Vec<_> = projects.map(|(p, sum)| (p, sum.tokens.output)).collect();
     assert_eq!(projects, [("/notes", 114), ("/bakery", 14)]);
-    let more = Report::new(&entries, days(30, now, &west));
+    let more = Report::new(&entries, days(30, now, &west), None);
     assert_eq!(more.projects[0].1.tokens.output, 914);
 }
 
@@ -84,18 +87,72 @@ fn a_limit_of_five_hours_has_what_was_used_since_it_began() {
     ];
     entries[2].thread = "other".into();
     let resets = "2026-12-25T20:30:00Z".parse().unwrap();
-    let report = Report::new(&entries, hours(resets, &TimeZone::UTC));
+    // What another provider was asked meanwhile is no part of it.
+    let parts = hours(resets, &TimeZone::UTC);
+    let report = Report::new(&entries, parts, Some(Claude));
     let used: Vec<_> = report.parts.iter().map(|part| part.used).collect();
-    assert_eq!(used, [[10, 0], [20, 0], [0, 30], [0, 0], [0, 0]]);
+    assert_eq!(used, [[10, 0], [20, 0], [0, 0], [0, 0], [0, 0]]);
     assert_eq!(report.parts[1].name, "4:30 PM to 5:30 PM");
-    let threads = report
-        .threads
-        .iter()
-        .map(|((_, id), sum)| (&**id, sum.tokens.output));
-    assert_eq!(
-        threads.collect::<Vec<_>>(),
-        [("t", 27), ("other", 17), ("t", 7)]
-    );
+    let used = report.threads.iter();
+    let used = used.map(|(thread, sum)| (&*thread.id, sum.tokens.output));
+    assert_eq!(used.collect::<Vec<_>>(), [("other", 17), ("t", 7)]);
+}
+
+#[test]
+fn threads_can_be_told_apart_and_the_ones_that_are_gone_share_a_row() {
+    let now: Timestamp = "2026-12-25T20:00:00Z".parse().unwrap();
+    let mut entries = Vec::new();
+    for (id, project, output) in [
+        ("a", "/bakery", 900),
+        ("b", "/notes", 800),
+        ("c", "/bakery", 700),
+        ("gone", "/old", 500),
+        ("lost", "/old", 450),
+    ] {
+        let at = "2026-12-25T12:00:00Z";
+        let mut entry = entry(at, Provider::Claude, "opus", project, output);
+        entry.thread = id.into();
+        entries.push(entry);
+    }
+    let titles = [
+        ("a", "Fix the page"),
+        ("b", "Fix the page"),
+        ("c", "Prices"),
+    ];
+    let titles = titles.map(|(id, title)| (id.to_owned(), title.to_owned()));
+    let titles = titles.into_iter().collect();
+    let report = Report::new(&entries, days(7, now, &TimeZone::UTC), None);
+    let shown = threads(&report, &titles);
+    let names: Vec<_> = shown.iter().map(|row| &*row.name).collect();
+    // Together, the two are more than any other.
+    let expected = [
+        "2 other threads",
+        "Fix the page · bakery",
+        "Fix the page · notes",
+        "Prices",
+    ];
+    assert_eq!(names, expected);
+    let opens: Vec<_> = shown.iter().map(|row| row.thread.as_deref()).collect();
+    assert_eq!(opens, [None, Some("a"), Some("b"), Some("c")]);
+    assert!(shown[3].tip.contains("In bakery"), "{}", shown[3].tip);
+    let all: f64 = shown.iter().map(|row| row.share).sum();
+    assert!((all - 1.).abs() < 1e-9);
+
+    // A long list ends with what is left of it.
+    for n in 0..20 {
+        let mut entry = entries[0].clone();
+        entry.thread = format!("t{n}");
+        entries.push(entry);
+    }
+    let titles = (0..20)
+        .map(|n| (format!("t{n}"), format!("Thread {n}")))
+        .collect();
+    let report = Report::new(&entries, days(7, now, &TimeZone::UTC), None);
+    let shown = threads(&report, &titles);
+    assert_eq!(shown.len(), ROWS + 1);
+    assert_eq!(shown[ROWS].name, "15 more");
+    let all: f64 = shown.iter().map(|row| row.share).sum();
+    assert!((all - 1.).abs() < 1e-9);
 }
 
 /// A long thread reads its whole conversation again with each step.
@@ -172,7 +229,7 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
         let range = Range::Days(count);
         (
             range,
-            Report::new(&entries, range.parts(now, &TimeZone::UTC)),
+            Report::new(&entries, range.parts(now, &TimeZone::UTC), None),
         )
     });
     cx.update(|_, cx| {
@@ -192,6 +249,55 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(cx.debug_bounds("usage-day-6").is_some());
     assert!(cx.debug_bounds("usage-day-7").is_none());
+
+    // A row leads to its thread, and leaves Settings.
+    let first = shell.read_with(cx, |shell, _| shell.spaces[0].threads[0].clone());
+    let id = first.read_with(cx, |chat, _| chat.id().to_owned());
+    let mut entry = entries[0].clone();
+    entry.thread = id;
+    let range = Range::Days(30);
+    let report = Report::new(&[entry], range.parts(now, &TimeZone::UTC), None);
+    cx.update(|_, cx| {
+        let view = shell.read(cx).usage.clone();
+        view.update(cx, |view, cx| {
+            view.range = None;
+            view.state = State::Read {
+                reports: vec![(range, report)],
+                never: false,
+                unreadable: 0,
+            };
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "usage-thread-0");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer").is_some());
+    assert!(shell.read_with(cx, |shell, _| shell.panel.is_none()));
+}
+
+/// The five hours of a limit are known only once somebody says when they end.
+#[gpui::test]
+fn the_page_follows_a_limit_that_starts_again(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    click(cx, "settings");
+    cx.run_until_parked();
+    click(cx, "usage-settings");
+    cx.run_until_parked();
+    let ranges = |cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, cx| match &shell.usage.read(cx).state {
+            State::Read { reports, .. } => reports.iter().map(|(range, _)| *range).collect(),
+            _ => Vec::new(),
+        })
+    };
+    assert_eq!(ranges(cx).len(), 3);
+    let now = Timestamp::now().as_second();
+    for resets in [now + 60, now + 5 * 60 * 60] {
+        cx.update(|_, cx| hear_five_hours(resets, cx));
+        cx.run_until_parked();
+        assert_eq!(ranges(cx).len(), 4);
+        assert_eq!(ranges(cx)[0], Range::Limit(Provider::Claude, resets));
+    }
 }
 
 #[gpui::test]
@@ -291,12 +397,35 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
     );
     click(cx, "new-thread");
     let second = stop(cx, "Usage limit reached");
+    assert!(cx.debug_bounds("limit-note").is_some());
+    // The limit is over, and nothing else happened. Then it is reached again.
+    cx.update(|_, cx| listed(Provider::Claude, Limits::default(), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("limit-note").is_none());
+    cx.update(|_, cx| hear(100, cx));
+    cx.run_until_parked();
+    // Somebody is about to say something else there.
+    cx.simulate_input("Or rather");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("limit-note").is_none());
+    cx.simulate_keystrokes("secondary-a backspace");
+    cx.run_until_parked();
     click(cx, "continue-all");
     cx.run_until_parked();
     assert!(cx.debug_bounds("limit-note").is_none());
-    let waits = [first, other, second]
-        .map(|chat| chat.read_with(cx, |chat, _| chat.summary().goes_on_ms.is_some()));
-    assert_eq!(waits, [true, false, true]);
+    let waits = |cx: &VisualTestContext| {
+        [&first, &other, &second]
+            .map(|chat| chat.read_with(cx, |chat, _| chat.summary().goes_on_ms.is_some()))
+    };
+    assert_eq!(waits(cx), [true, false, true]);
+    // Whoever takes that back in each thread isn't asked again.
+    for chat in [&first, &second] {
+        chat.update(cx, |chat, _| chat.stay());
+    }
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [false; 3]);
+    assert!(cx.debug_bounds("limit-note").is_none());
 }
 
 #[gpui::test]

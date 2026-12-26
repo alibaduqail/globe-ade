@@ -130,14 +130,24 @@ impl Limit {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits(pub Vec<Limit>);
 
+/// The time that a limit starts again can differ by a few seconds from one report to the
+/// next.
+const SAME: i64 = 60;
+
 impl Limits {
     /// Takes what is newer. A provider may name only the limits that changed, and
     /// leave out what is as it was. So a limit keeps its name and its model.
+    ///
+    /// A limit that is used up stays so until it starts again. Another thread's reply can
+    /// end later and report what it heard before that.
     pub fn merge(&mut self, newer: Self) {
         for limit in newer.0 {
             match self.0.iter_mut().find(|known| known.key == limit.key) {
                 Some(known) => {
-                    known.used = limit.used;
+                    let again = |at: i64| known.resets.is_none_or(|then| at > then + SAME);
+                    if known.used < 100 || limit.resets.is_some_and(again) {
+                        known.used = limit.used;
+                    }
                     known.resets = limit.resets.or(known.resets);
                 }
                 None => self.0.push(limit),
@@ -157,6 +167,22 @@ mod tests {
         limits.merge(Limits(vec![limit("b", 50.), limit("c", 1.)]));
         let used: Vec<_> = limits.0.iter().map(|l| (&*l.key, l.used)).collect();
         assert_eq!(used, [("a", 6), ("b", 50), ("c", 1)]);
+    }
+
+    #[test]
+    fn a_limit_that_is_used_up_stays_so_until_it_starts_again() {
+        let limit = |used, resets| Limits(vec![Limit::new("a", "a".into(), used, resets)]);
+        let mut limits = limit(100., Some(1000));
+        for late in [
+            limit(84., Some(1000)),
+            limit(84., Some(1003)),
+            limit(84., None),
+        ] {
+            limits.merge(late);
+            assert_eq!(limits.0[0].used, 100);
+        }
+        limits.merge(limit(2., Some(1000 + 5 * 60 * 60)));
+        assert_eq!(limits.0[0].used, 2);
     }
 
     #[test]

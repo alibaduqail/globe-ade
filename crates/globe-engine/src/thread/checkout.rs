@@ -20,6 +20,9 @@ pub(super) enum Purpose {
 pub(super) enum Preparation {
     /// Reading the transcript that a prompt goes on from.
     Opening(Option<Submission>),
+    /// Reading the transcript, because the last prompt in it goes out again at this
+    /// time. See [`Thread::go_on_at`].
+    OpeningFor(u64),
     /// Writing down a queued or a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
     Creating(Option<Purpose>, Stop),
@@ -52,7 +55,7 @@ enum Words {
 impl Preparation {
     pub fn step(&self) -> Step {
         let words = match self {
-            Self::Opening(_) => Words::Opening,
+            Self::Opening(_) | Self::OpeningFor(_) => Words::Opening,
             Self::Recording(_) => Words::Sending,
             Self::Creating(_, stop) if stop.stopped() => Words::Stopping,
             Self::Creating(..) | Self::Saving(_) => Words::Copying,
@@ -86,6 +89,7 @@ impl Preparation {
             | Self::Creating(purpose, _)
             | Self::Saving(purpose)
             | Self::Checking(purpose, _) => matches!(purpose, Some(Purpose::Prompt(_))),
+            Self::OpeningFor(_) => false,
             Self::Elsewhere(step) => step.has_prompt,
         }
     }
@@ -101,6 +105,7 @@ impl Preparation {
             Self::Recording(purpose) | Self::Saving(purpose) => {
                 *purpose = None;
             }
+            Self::OpeningFor(_) => *self = Self::Opening(None),
             Self::Elsewhere(_) => {}
         }
         None

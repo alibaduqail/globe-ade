@@ -39,6 +39,20 @@ pub fn replay(fixture: &str, mut holds: &[(&str, &str)]) -> String {
 
 const TEXT: &str = include_str!("../../../../fixtures/claude-code/text.jsonl");
 
+const LIMIT: &str = include_str!("../../../../fixtures/claude-code/usage-limit.jsonl");
+
+/// An agent that the plan's limit stops at its first prompt. After that it answers.
+pub fn limited() -> String {
+    let plain = |fixture| {
+        let script = replay(fixture, &[]);
+        script.replacen("#!/bin/sh\nset -eu\n", "", 1)
+    };
+    let (limit, answer) = (plain(LIMIT), plain(TEXT));
+    format!(
+        "#!/bin/sh\nset -eu\nif [ ! -e stopped ]; then\ntouch stopped\n{limit}\nelse\n{answer}\nfi\n"
+    )
+}
+
 /// The reply's first part ends here. A turn waits there for `go`.
 pub const HALF: &str = "check out a";
 

@@ -89,16 +89,34 @@ impl Chat {
         cx.notify();
     }
 
+    /// Whether the choice that the arrows went to is chosen already.
+    fn marked_is_chosen(&self) -> bool {
+        let marked = || {
+            let (_, questions, _) = self.open_questions()?;
+            let question = questions.get(self.at.question)?;
+            let option = question.options.get(self.at.choice?)?;
+            let chosen = self.choices.get(self.at.question)?;
+            Some(chosen.contains(&option.label))
+        };
+        marked().unwrap_or_default()
+    }
+
     /// The question that takes the keys, if one does now.
     fn asks_keys(
         &self,
         window: &Window,
         cx: &App,
     ) -> Option<(RequestId, Rc<[Question]>, ScrollHandle)> {
-        let open = self.open_questions()?;
-        let composing = self.draft_field()?.focus_handle(cx).is_focused(window);
-        let empty = self.draft_value(cx).is_empty();
-        (composing && empty && self.picker.is_none() && self.settled(&open.0, cx)).then_some(open)
+        let open = self.open_questions().filter(|_| self.may_ask(window, cx))?;
+        self.settled(&open.0, cx).then_some(open)
+    }
+
+    /// Whether the keys that choose belong to an open question. With text in the
+    /// composer they write.
+    fn may_ask(&self, window: &Window, cx: &App) -> bool {
+        let composing = self.draft_field();
+        let composing = composing.is_some_and(|draft| draft.focus_handle(cx).is_focused(window));
+        composing && self.draft_value(cx).is_empty() && self.picker.is_none()
     }
 
     /// Hears the keys that choose, before the composer does.
@@ -109,10 +127,16 @@ impl Chat {
                 return;
             }
             let digit = key.key.parse::<usize>().ok().filter(|n| *n > 0);
-            if digit.is_none() && key.key != "space" {
+            let marks = this.at.choice.is_some() && !this.marked_is_chosen();
+            if digit.is_none() && key.key != "space" && !(key.key == "enter" && marks) {
                 return;
             }
             let Some((request, _, _)) = this.asks_keys(window, cx) else {
+                // Too early to count. Typed into the composer, it would turn the
+                // next Enter into a refusal.
+                if this.open_questions().is_some() && this.may_ask(window, cx) {
+                    cx.stop_propagation();
+                }
                 return;
             };
             let choice = match digit {

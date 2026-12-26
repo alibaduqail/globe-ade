@@ -933,6 +933,7 @@ mod keyboard;
 mod leave;
 mod lifecycle;
 mod reading;
+mod recall;
 mod safety;
 mod sidebar;
 mod split;
@@ -1231,6 +1232,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         chats[0]
             .resume(&saved.projects[0].profile.model)
             .unwrap()
+            .session
             .as_str(),
         id
     );

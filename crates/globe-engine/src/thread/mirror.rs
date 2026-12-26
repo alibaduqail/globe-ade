@@ -29,8 +29,11 @@ pub(crate) struct Live {
     gone: Option<String>,
     no_commit: bool,
     notice: Option<String>,
-    save_error: bool,
+    save_error: Option<String>,
     lost: bool,
+    plan_lost: bool,
+    taken_time: Option<u64>,
+    asked_ms: Option<u64>,
     default_model: Model,
     instructions: Option<bool>,
 }
@@ -78,6 +81,11 @@ impl Thread {
             lost,
             tap: _,
             far: _,
+            kept: _,
+            counted_at: _,
+            plan_lost,
+            taken_time,
+            asked_ms,
         } = self;
         Live {
             queue: record.queue.course(),
@@ -98,8 +106,11 @@ impl Thread {
             gone: gone.clone(),
             no_commit: *no_commit,
             notice: notice.clone(),
-            save_error: *save_error,
+            save_error: save_error.clone(),
             lost: *lost,
+            plan_lost: *plan_lost,
+            taken_time: *taken_time,
+            asked_ms: *asked_ms,
             default_model: default_model.clone(),
             instructions: *instructions,
         }
@@ -130,6 +141,9 @@ impl Thread {
         self.notice = live.notice;
         self.save_error = live.save_error;
         self.lost = live.lost;
+        self.plan_lost = live.plan_lost;
+        self.taken_time = live.taken_time;
+        self.asked_ms = live.asked_ms;
         self.default_model = live.default_model;
         self.instructions = live.instructions;
     }

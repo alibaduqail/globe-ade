@@ -1177,6 +1177,10 @@ mod tests {
                 dir.path().join(lines.to_string()).exists()
                     && cx.debug_bounds("run-setup").is_some()
             });
+            // The panel shows new output once a frame, so the last of it can come a
+            // frame after the end.
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
             assert_eq!(cx.debug_bounds("run-dropped").is_some(), dropped);
         }
     }

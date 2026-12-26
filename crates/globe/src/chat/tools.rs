@@ -288,6 +288,11 @@ impl Chat {
         self.computer.is_none()
     }
 
+    /// Whether Changes has something to look at.
+    pub(crate) fn reviewable(&self) -> bool {
+        self.thread.read(Thread::reviewable)
+    }
+
     pub(crate) fn can_open_tool(&self, cx: &App) -> bool {
         self.has_folder()
             && self.thread.preparing().is_none()

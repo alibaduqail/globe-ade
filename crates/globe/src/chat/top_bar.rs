@@ -221,22 +221,27 @@ impl Chat {
         )
         .children(self.commands_button(cx))
         .children(self.changes_button(cx))
-        .when(tools && self.has_folder(), |bar| {
-            bar.child(
-                button("github-shortcut", "GitHub")
-                    .acts_on(match self.supports_github() {
-                        true => PULL_REQUEST,
-                        false => "account",
-                    })
-                    .on_click(cx.listener(|this, page: &&str, window, cx| {
-                        if *page == PULL_REQUEST {
-                            this.open_tool(Tool::GitHub, window, cx);
-                        } else {
-                            window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx);
-                        }
-                    })),
-            )
-            .child(self.tool_icon(
+        .when(
+            tools && self.has_folder() && self.github_can_help(),
+            |bar| {
+                bar.child(
+                    button("github-shortcut", "GitHub")
+                        .acts_on(match self.supports_github() {
+                            true => PULL_REQUEST,
+                            false => "account",
+                        })
+                        .on_click(cx.listener(|this, page: &&str, window, cx| {
+                            if *page == PULL_REQUEST {
+                                this.open_tool(Tool::GitHub, window, cx);
+                            } else {
+                                window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx);
+                            }
+                        })),
+                )
+            },
+        )
+        .when(tools, |bar| {
+            bar.child(self.tool_icon(
                 "files",
                 "Files",
                 "Files".into(),
@@ -320,7 +325,7 @@ impl Chat {
             || self.has_folder()
                 && self
                     .thread
-                    .read(|thread| thread.record().worktree().is_some() && !thread.busy());
+                    .read(|thread| thread.reviewable() && !thread.busy());
         shown.then(|| {
             button("git-changes", "Changes")
                 .small()

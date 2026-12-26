@@ -50,6 +50,7 @@ impl Thread {
         let new = self.default_model != default;
         if new {
             self.default_model = default;
+            self.plan_only_with_claude();
         }
         new
     }
@@ -71,6 +72,7 @@ impl Thread {
         if model != old {
             self.record.queue.paused = true;
         }
+        self.plan_only_with_claude();
         self.selected();
     }
 
@@ -113,6 +115,7 @@ impl Thread {
         if let Some(source) = self.record.sources.get_mut(&index) {
             source.session = None;
         }
+        self.record.fork = None;
         self.agent = None;
         self.clear_error();
         self.lost = false;
@@ -122,8 +125,9 @@ impl Thread {
 
     /// The last exchange, as text for a session that will not have heard it.
     pub fn handoff(&self) -> Option<String> {
-        let (&index, source) = self.record.sources.last_key_value()?;
-        if self.busy() || (source.session.is_some() && source.model.same_provider(self.choice())) {
+        let (&index, _) = self.record.sources.last_key_value()?;
+        let goes_on = self.record.resume(self.choice()).is_some();
+        if self.busy() || goes_on && !self.record.forgets() {
             return None;
         }
         // A summary was for the session that is left behind.

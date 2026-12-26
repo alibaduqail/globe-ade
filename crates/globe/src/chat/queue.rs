@@ -2,9 +2,10 @@
 //! rewritten in its place.
 use super::Chat;
 use crate::{
-    press::Serial,
+    press::{Fixed, Serial},
     ui::{self, button},
 };
+use globe_core::runtime::Permissions;
 use globe_engine::thread::{Action, Message, Thread, counted};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
@@ -148,6 +149,23 @@ impl Chat {
         }
     }
 
+    /// The message that is being rewritten went out without the new words, because its
+    /// time came. They go to the composer.
+    pub(super) fn left_while_rewriting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let queue = self.thread.queue();
+        let gone = |rewriting: &mut Rewriting| queue.message(rewriting.number).is_none();
+        if let Some(Rewriting { text, .. }) = self.rewriting.take_if(gone) {
+            let last = self.thread.read(|thread| {
+                let last = thread.record().session.turns().last();
+                last.and_then(|turn| turn.prompt.clone())
+            });
+            if last.as_ref() != Some(&text) {
+                self.append_draft(&text, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     /// The engine died with the queue in its hands, and the next one gives the
     /// messages new numbers. New words for one of them go to the composer.
     pub(crate) fn link_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -175,18 +193,41 @@ impl Chat {
     pub(super) fn queue_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let queue = self.thread.queue();
         let waits = !queue.is_empty();
-        let label = if queue.sending() {
-            "Sending"
-        } else if queue.paused() {
-            "Paused"
-        } else {
-            "Queued"
+        let later = self.goes_on(cx);
+        let label = match &later {
+            Some(later) => later,
+            None if queue.sending() => "Sending",
+            None if queue.paused() => "Paused",
+            None => "Queued",
+        };
+        // Beside the reply that failed, the button has a place already.
+        let go_on = match self.offers_again(cx) {
+            Some(_) => None,
+            None => self.later_button(false, cx),
         };
         let catalog = self.catalog(cx);
-        let other = |thread: &Thread| !thread.queue().sending() && !thread.next_matches(catalog);
-        let why = self.thread.read(other).then_some(
-            "The model, effort or permissions changed. Edit and save the message to use the new ones.",
-        );
+        let other = |thread: &Thread| !thread.queue().sending() && !thread.all_match(catalog);
+        let other = self.computer.is_none() && self.thread.read(other);
+        let asks = |thread: &Thread| {
+            matches!(
+                thread.record().permissions,
+                Permissions::Manual | Permissions::Plan
+            )
+        };
+        let why = if other {
+            Some("The model, effort or permissions changed since these were written.".into())
+        } else if later.is_some() && self.thread.read(asks) {
+            Some("The agent stops at its first question until you answer.".into())
+        } else if self.computer.is_some() && queue.paused() {
+            self.thread.read(|thread| {
+                let summary = thread.summary();
+                (summary.state == globe_engine::thread::State::Failed)
+                    .then(|| summary.note.map(|note| note.into_owned()))
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let title = div()
             .flex()
             .items_center()
@@ -200,22 +241,50 @@ impl Chat {
                     .child(format!("{label} · {}", queue.len())),
             )
             .child(div().min_w_0().flex_1().children(why))
+            .when(other, |title| {
+                title.child(
+                    button("queue-adopt", "Use what is selected now")
+                        .small()
+                        .tip("Sends all of these with the model, effort and permissions beside the message")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.change_time(Action::UseSelection, w, cx);
+                        })),
+                )
+            })
             .when_some(
                 self.first_queued().filter(|_| self.can_resume_queue(cx)),
-                |title, first| {
-                    title.child(
-                        button("queue-resume", "Resume")
-                            .small()
-                            .tip("Send these when the agent is free")
-                            .acts_on(Serial(first))
-                            .on_click(cx.listener(|this, &Serial(first), w, cx| {
-                                if this.first_queued() == Some(first) {
-                                    this.resume_queue(w, cx);
-                                }
-                            })),
+                |title, first| title.children(go_on).child(
+                    button(
+                        "queue-resume",
+                        if later.is_some() {
+                            "Continue now"
+                        } else {
+                            "Resume"
+                        },
                     )
-                },
-            );
+                    .small()
+                    .tip("Send these when the agent is free")
+                    .acts_on(Serial(first))
+                    .on_click(cx.listener(|this, &Serial(first), w, cx| {
+                        if this.first_queued() == Some(first) {
+                            this.resume_queue(w, cx);
+                        }
+                    })),
+                ),
+            )
+            .when(later.is_some() && self.allows(&Action::Stay), |title| {
+                title.child(
+                    button("queue-stay", "Don’t")
+                        .small()
+                        .name("Don’t continue by itself")
+                        .tip("Keep these here until you resume")
+                        .acts_on(Fixed)
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.change_time(Action::Stay, w, cx)),
+                        ),
+                )
+            });
         let rows = queue
             .previews()
             .enumerate()

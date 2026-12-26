@@ -377,6 +377,28 @@ fn the_allow_key_answers_a_question_once_every_part_has_a_choice(cx: &mut TestAp
     assert!(sent.contains(r#""Tabs or spaces?":"Spaces""#), "{sent}");
 }
 
+/// Somebody who goes through waiting threads quickly answers before the card counts
+/// as seen. The key would go into the composer, and Enter would then skip the
+/// question with it.
+#[gpui::test]
+fn a_number_that_comes_too_early_is_not_written_into_the_message(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[question()]);
+    cx.simulate_keystrokes("2 space");
+    let typed = |cx: &mut VisualTestContext| {
+        let chat = selected(&shell, cx);
+        chat.read_with(cx, |chat, cx| chat.typed(cx))
+    };
+    assert_eq!(typed(cx), "");
+    pass(cx, SETTLED);
+    cx.simulate_keystrokes("2");
+    assert_eq!(typed(cx), "");
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+    let sent = fs::read_to_string(agent.dir.path().join("received")).unwrap();
+    assert!(sent.contains(r#""Tabs or spaces?":"Spaces""#), "{sent}");
+}
+
 /// Both presses of a double click, as the system reports them.
 fn double_click(cx: &mut VisualTestContext, name: &'static str, pause: Duration) {
     let position = cx.debug_bounds(name).unwrap().center();
@@ -514,14 +536,10 @@ fn a_question_is_answered_with_the_number_keys_and_the_arrows(cx: &mut TestAppCo
     ]);
     asked["input"]["questions"] = more;
     let agent = send(&shell, cx, &[asked]);
-    // Too soon, the key belongs to the composer.
-    cx.simulate_keystrokes("2");
-    assert_eq!(agent.draft(cx), "2");
-    cx.simulate_keystrokes("backspace");
     pass(cx, SETTLED);
     // The second choice of the first question, then two of the next.
     cx.simulate_keystrokes("2 1");
-    cx.simulate_keystrokes("down down down space");
+    cx.simulate_keystrokes("down down down enter");
     assert_eq!(agent.draft(cx), "");
     allow(cx);
     told(&agent, cx, &["r1 allow"]);

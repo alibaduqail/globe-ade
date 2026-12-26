@@ -1,4 +1,4 @@
-use super::{Mark, Tally, age};
+use super::{Mark, Tally, age, ends};
 
 #[test]
 fn a_space_says_what_is_most_urgent_and_counts_the_rest() {
@@ -46,4 +46,45 @@ fn an_age_is_a_few_words() {
     // A clock that was set back, and a thread that was never used.
     assert_eq!(age(now + HOUR, now).as_deref(), Some("In the last hour"));
     assert_eq!(age(0, now), None);
+}
+
+/// The sidebar shows about 24 letters of a title.
+#[test]
+fn titles_that_begin_the_same_show_how_they_end() {
+    let ends = |titles: &[&'static str]| {
+        let mut ends = ends(titles.iter().copied());
+        ends.sort_unstable();
+        ends
+    };
+    let first = "Fix the Saturday closing time in hours";
+    let second = "Fix the Saturday closing time in hours and put it in style";
+    let third = "Fix the Saturday closing time in hours (2)";
+    assert_eq!(
+        ends(&[first, second, third, "Fix the oven"]),
+        [
+            (third, "(2)".to_owned()),
+            (second, "… and put it in style".to_owned()),
+        ]
+    );
+    let (hours, house) = (
+        "Rewrite the page about the hours",
+        "Rewrite the page about the house",
+    );
+    assert_eq!(
+        ends(&[hours, house]),
+        [(hours, "… hours".to_owned()), (house, "… house".to_owned())]
+    );
+    let hour = "Set the page of each opening hour";
+    let hours = "Set the page of each opening hours";
+    let hourly = "Set the page of each opening hourly pay";
+    assert_eq!(
+        ends(&[hours, hourly, hour]),
+        [
+            (hour, "… hour".to_owned()),
+            (hourly, "… hourly pay".to_owned()),
+            (hours, "… hours".to_owned()),
+        ]
+    );
+    assert_eq!(ends(&[first]), []);
+    assert_eq!(ends(&["Short", "Shorter"]), []);
 }

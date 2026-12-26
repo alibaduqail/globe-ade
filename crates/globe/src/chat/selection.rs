@@ -1,4 +1,4 @@
-use super::{Chat, Model, ModelPicker, Page, Picker, permissions, scratch::OpenAccounts};
+use super::{Chat, Model, ModelPicker, Page, Picker, scratch::OpenAccounts};
 use crate::{
     effort::{self, Gauge},
     logo,
@@ -117,8 +117,7 @@ impl Chat {
             // The level's name is the first thing to go. The small slider still shows it.
             let rem = window.rem_size();
             let sized = |size: f32| ui::pt(size).to_pixels(rem);
-            let taken = sized(permissions::SMALL) + GAP;
-            let named = level.filter(|_| room.width - taken >= sized(250.));
+            let named = level.filter(|_| room.width >= sized(420.));
             let pill = div()
                 .id("choose-model")
                 .debug_selector(|| "choose-model".into())
@@ -177,8 +176,9 @@ impl Chat {
                             chat.update(cx, |chat, cx| chat.open_picker(w, cx));
                         })
                 });
-            // The model keeps its room, so the permissions show their icon alone in a narrow pane.
-            let permissions = permissions(room.width >= sized(420.), window);
+            // Whether an agent asks is worth a word for longer. The model keeps its room, so
+            // in a narrow pane the icon is alone.
+            let permissions = permissions(room.width >= sized(290.), window);
             div()
                 .size_full()
                 .flex()
@@ -239,15 +239,18 @@ impl Chat {
             let offered = self.allows(&Action::StartFresh(turn));
             return offered.then(|| self.fresh_bar(WITHOUT_SESSION.into(), turn, cx));
         }
-        let (index, last, lost, imported) = self.thread.read(|thread| {
+        let choice = self.thread.choice();
+        let (index, last, lost, imported, goes_on, forgets) = self.thread.read(|thread| {
             let record = thread.record();
+            let goes_on = record.resume(&choice).is_some();
             let (&index, last) = record.sources.last_key_value()?;
             let origin = record.origin.as_ref();
             let imported = origin.is_some_and(|origin| index < origin.turns);
-            (!thread.at_work()).then(|| (index, last.clone(), thread.session_lost(), imported))
+            let lost = thread.session_lost();
+            let forgets = goes_on && record.forgets();
+            (!thread.at_work()).then(|| (index, last.clone(), lost, imported, goes_on, forgets))
         })?;
-        let choice = self.thread.choice();
-        if last.session.is_some() && last.model.same_provider(&choice) {
+        if goes_on && !forgets {
             if !lost && !imported {
                 return None;
             }
@@ -269,12 +272,10 @@ impl Chat {
                 .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
                 .flex_shrink_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(format!("Fresh {} session", choice.provider.name())),
-                )
+                .child(div().min_w_0().flex_1().child(match forgets {
+                    true => "The agent doesn’t know the last reply, because it didn’t end".into(),
+                    false => format!("Fresh {} session", choice.provider.name()),
+                }))
                 .child(
                     button("handoff", "Insert last exchange")
                         .small()

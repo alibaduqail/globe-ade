@@ -246,6 +246,10 @@ fn one_switch_turns_all_of_it_off(cx: &mut TestAppContext) {
     click(w, "notify-switch");
     assert!(Settings::load(&file).unwrap().notify);
     assert_eq!(shell.read_with(w, |s, _| s.notify.badge), 1);
+    // The switch below it has nothing to do with this one.
+    click(w, "awake-switch");
+    let saved = Settings::load(&file).unwrap();
+    assert!(saved.notify && !saved.stay_awake);
 }
 
 #[gpui::test]
@@ -289,6 +293,23 @@ fn one_key_goes_through_every_thread_that_needs_the_user(cx: &mut TestAppContext
     w.simulate_keystrokes("enter");
     w.run_until_parked();
     assert_eq!(open(&shell, w), "Saturday");
+
+    // Once nothing waits, the same key goes through the news: what failed, and
+    // then what finished.
+    for title in ["Saturday", "Maps"] {
+        feed(&thread(&shell, w, title), w, vec![withdrawn()]);
+    }
+    let failed = thread(&shell, w, "Tides");
+    let errors = vec!["No".to_owned()];
+    reply(&failed, w, Outcome::Failed { errors });
+    assert_eq!(next(w), "Tides");
+    assert_eq!(next(w), "Logo");
+    assert_eq!(next(w), "Logo", "nothing is left");
+    // And another goes back to where the user was, and here again.
+    w.simulate_keystrokes("secondary-b");
+    assert_eq!(open(&shell, w), "Tides");
+    w.simulate_keystrokes("secondary-b");
+    assert_eq!(open(&shell, w), "Logo");
 }
 
 #[gpui::test]
@@ -323,7 +344,7 @@ fn lines(shell: &Entity<Shell>, w: &VisualTestContext) -> Vec<String> {
         let now = millis(SystemTime::now());
         let threads = space.threads.iter().enumerate();
         let line = |(i, chat): (usize, &Entity<Chat>)| {
-            super::super::status::line(&chat.read(cx).summary(), twins.get(&i), now)
+            super::super::status::line(&chat.read(cx).summary(), twins.get(&i), now, cx)
         };
         threads.map(line).collect()
     })

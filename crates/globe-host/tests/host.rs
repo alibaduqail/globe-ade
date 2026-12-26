@@ -8,12 +8,12 @@
 mod common;
 
 use async_tungstenite::tungstenite::{self, Message, WebSocket};
-use common::{HALF, replay, talker};
+use common::{HALF, limited, replay, talker};
 use globe_connect::list::Kind;
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Feed, Left, Space, ThreadHandle, greet},
-    history::{History, Record},
+    history::{History, Record, millis},
     models::Model,
     thread::{Action, State},
 };
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const BUILD: &str = "test";
@@ -278,6 +278,8 @@ fn one_host_has_a_folder_and_only_its_owner_reaches_it() {
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&socket), 0o600);
     assert_eq!(mode(socket.parent().unwrap()), 0o700);
+    // The copies of projects in it have the modes that Git gives them.
+    assert_eq!(mode(&fixture.data), 0o700);
 
     let second = fixture.host();
     assert!(!fixture.ended(second), "a second host took the folder");
@@ -517,6 +519,31 @@ fn a_window_that_closes_over_working_agents_leaves_them_until_they_are_stopped()
     again.leave(Left::End { now: true });
     assert!(fixture.ended(host));
     assert_eq!(agents(&fixture.data), [""; 0]);
+}
+
+/// The user went to bed. A limit stopped the thread, and starts again at night.
+#[test]
+fn a_thread_that_continues_later_does_so_without_a_window() {
+    let mut fixture = Fixture::new(Some(&limited()));
+    let host = fixture.host_with(200);
+    let first = window(&fixture.data);
+    let thread = first.adopt(Record::new(project(&fixture.data)), Model::default());
+    thread.desk(Action::Submit("Go".into())).unwrap();
+    until("the limit", || thread.read(|t| t.state() == State::Failed));
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(2));
+    let later = Action::GoOnAt { at_ms, again: true };
+    thread.desk(later).unwrap();
+    first.leave(Left::Bye);
+    thread::sleep(Duration::from_millis(1000));
+    assert!(fixture.running(host), "nobody is there to send it");
+    let replied = || {
+        let record = saved(&fixture.data).remove(0);
+        let turns = record.session.turns();
+        turns.len() == 2 && format!("{:?}", turns[1]).contains("cloning the repo again")
+    };
+    until("a reply", replied);
+    // Then it has nothing to do.
+    assert!(fixture.ended(host));
 }
 
 #[test]

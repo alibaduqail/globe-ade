@@ -36,7 +36,8 @@ impl Shell {
             can_settle,
             ..
         } = chat.summary();
-        let any = can_rename || can_reopen || !settled;
+        let parent = chat.begun_from().is_some();
+        let any = parent || can_rename || can_reopen || !settled;
         if !any {
             return;
         }
@@ -83,6 +84,15 @@ impl Shell {
                     })
                     .disabled(!can_split),
                 )
+            };
+            let menu = match parent {
+                true => menu.item(item(
+                    "Open the thread this began from",
+                    |shell, thread, window, cx| {
+                        shell.open_parent(&thread, window, cx);
+                    },
+                )),
+                false => menu,
             };
             menu.when(can_pin || can_rename, PopupMenu::separator)
                 .when(can_pin, |menu| {

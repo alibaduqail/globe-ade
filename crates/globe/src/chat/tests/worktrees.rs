@@ -275,6 +275,30 @@ fn changes_can_be_left_and_keeps_the_message_and_the_place(cx: &mut TestAppConte
     });
 }
 
+/// As every imported chat does.
+#[gpui::test]
+fn a_thread_in_the_project_folder_shows_what_changed_there(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let mut record = Record::new(root.clone());
+    let (_, w) = open(cx, record.clone(), &worker);
+    assert!(w.debug_bounds("git-changes").is_none(), "nothing was sent");
+    record
+        .session
+        .import_exchange("Previous question".into(), "Previous answer".into());
+    let (chat, w) = open(cx, record, &worker);
+    click(w, "git-changes");
+    wait_for(w, "Changes", |w| w.debug_bounds("git-file-0").is_some());
+    let place = chat.read_with(w, |chat, cx| {
+        chat.tools.review.as_ref().unwrap().read(cx).place(cx).0
+    });
+    assert_eq!(place, "Not staged module");
+    assert!(w.debug_bounds("git-merge").is_none());
+}
+
 #[gpui::test]
 fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
@@ -512,9 +536,17 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     });
     click(w, "terminal");
     wait(&chat, w, |chat| !chat.thread.busy());
-    click(w, "terminal-end");
+    end_terminal(w);
     assert!(w.debug_bounds("tool-back").is_none());
     assert_eq!(chat.read_with(w, |chat, _| chat.working_directory()), cwd);
+}
+
+/// A shell that is still starting runs programs, and Globe asks before it ends those.
+fn end_terminal(w: &mut gpui::VisualTestContext) {
+    click(w, "terminal-end");
+    if w.debug_bounds("terminal-end-anyway").is_some() {
+        click(w, "terminal-end-anyway");
+    }
 }
 
 fn run_and_exit(w: &mut gpui::VisualTestContext, command: &str) {
@@ -579,7 +611,7 @@ fn a_deleted_worktree_can_be_made_again(cx: &mut TestAppContext) {
     let (chat, w) = open(cx, Record::new(root), &worker);
     click(w, "terminal");
     wait(&chat, w, |chat| !chat.thread.busy());
-    click(w, "terminal-end");
+    end_terminal(w);
     let cwd = chat.read_with(w, |chat, _| chat.working_directory());
     fs::remove_dir_all(&cwd).unwrap();
     assert!(w.debug_bounds("git-recreate").is_none());
@@ -666,6 +698,7 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
             model: Default::default(),
             session: Some(SessionId::new(id)),
             resolved: "sonnet".into(),
+            ..Source::default()
         },
     );
     let claude = agent(temp.path());
@@ -731,6 +764,7 @@ fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppCo
                 "00000000-1111-4222-8333-444444444444",
             )),
             resolved: "sonnet".into(),
+            ..Source::default()
         },
     );
     let (chat, w) = open(cx, record, &worker);
@@ -866,8 +900,39 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     );
 
     git(&root, &["restore", "module"]);
+    // A test run left a key behind, which nobody would see among other files.
+    let copy = chat.read_with(w, |chat, _| chat.working_directory());
+    let key = copy.join(".env.local");
+    fs::write(&key, "TOKEN=1").unwrap();
     click(w, "bring-ask");
     w.run_until_parked();
+    assert!(w.debug_bounds("bring-files").is_some());
+    assert!(w.debug_bounds("bring-secrets").is_some());
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-confirm").is_some(), "Enter adds none");
+    click(w, "bring-cancel");
+    fs::remove_file(&key).unwrap();
+
+    // Nor does it run a script that nobody read.
+    git(&root, &["config", "core.hooksPath", ".husky"]);
+    let hook = copy.join(".husky/pre-commit");
+    fs::create_dir(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\n").unwrap();
+    click(w, "bring-ask");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-runs").is_some());
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-confirm").is_some(), "Enter adds none");
+    click(w, "bring-cancel");
+    fs::remove_dir_all(hook.parent().unwrap()).unwrap();
+    git(&root, &["config", "--unset", "core.hooksPath"]);
+
+    click(w, "bring-ask");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-secrets").is_none());
+    assert!(w.debug_bounds("bring-runs").is_none());
     // The question asks what changed, and the thread's name is a first answer.
     w.simulate_keystrokes("secondary-a");
     w.simulate_input("Say more");
@@ -878,9 +943,67 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     assert!(page.contains("a new line"));
     assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Say more");
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    let outside = |w: &gpui::VisualTestContext| chat.read_with(w, |chat, _| chat.summary().outside);
+    assert_eq!(outside(w), 0);
+
+    // It isn't what they wanted, but they have edited it since. The way back stays.
+    fs::write(root.join("module"), "edited").unwrap();
+    click(w, "bring-undo");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_some());
+    git(&root, &["restore", "module"]);
+    // The project goes back, and the thread keeps it.
+    click(w, "bring-undo");
+    w.run_until_parked();
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Base");
+    let page = fs::read_to_string(root.join("module")).unwrap();
+    assert!(!page.contains("a new line"), "{page}");
+    assert_eq!(outside(w), 1);
+    click(w, "bring-ask");
+    w.run_until_parked();
+    click(w, "bring-confirm");
+    w.run_until_parked();
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Say more");
     click(w, "bring-close");
     w.run_until_parked();
     assert!(w.debug_bounds("bring-bar").is_none(), "nothing is left");
+    assert_eq!(outside(w), 0);
+}
+
+#[gpui::test]
+fn a_conflict_offers_to_ask_the_agent(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    git(&root, &["restore", "module"]);
+    git(&root, &["config", "user.name", "Mira"]);
+    git(&root, &["config", "user.email", "mira@example.invalid"]);
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+    chat.update(w, |chat, _| {
+        chat.thread.use_program(agent(temp.path()));
+    });
+    w.simulate_input("a new line");
+    click(w, "send");
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
+    // Another thread was faster.
+    fs::write(root.join("module"), "from another thread").unwrap();
+    git(&root, &["commit", "-qam", "Faster"]);
+    let before = git(&root, &["rev-parse", "HEAD"]);
+    click(w, "bring-ask");
+    w.run_until_parked();
+    click(w, "bring-confirm");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_some());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
+    click(w, "bring-resolve");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-failed").is_none());
+    let draft = chat.read_with(w, |chat, cx| chat.typed(cx));
+    assert!(draft.starts_with("Merge main into this branch"), "{draft}");
 }
 
 #[gpui::test]
@@ -944,9 +1067,12 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     let root = project(temp.path());
     let worker = Worker::start(temp.path().join("support"));
     let (chat, w) = open(cx, Record::new(root), &worker);
+    // Beside the project, because a new file in the copy is work to keep.
+    let go = temp.path().join("go");
+    let setup = format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display());
     chat.update(w, |chat, cx| {
         chat.environment.update(cx, |space, _| {
-            space.setup = "while [ ! -e go ]; do sleep 0.01; done".into();
+            space.setup = setup;
             space.setup_worktrees = true;
         });
         move_to_worktree(chat);
@@ -956,8 +1082,7 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     };
     wait(&chat, w, |chat| chat.summary().commands);
     assert!(!settles(w), "Setup still runs");
-    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
-    fs::write(cwd.join("go"), "").unwrap();
+    fs::write(go, "").unwrap();
     wait(&chat, w, |chat| !chat.summary().commands);
     pick(w, "run");
     // The folder is checked first, and until then the composer has the keyboard.

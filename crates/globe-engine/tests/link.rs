@@ -6,7 +6,7 @@
 mod common;
 
 use async_channel::Receiver;
-use common::{HALF, offering, replay, talker};
+use common::{HALF, limited, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
     session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
@@ -18,7 +18,7 @@ use globe_engine::{
     engine::{
         Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
     },
-    history::{History, Record},
+    history::{History, Record, millis},
     models::{Catalog, Model},
     thread::{Action, Done, Message, Refusal, Reply, State, Thread},
 };
@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
@@ -804,6 +804,32 @@ fn a_grant_for_the_session_is_given_and_ended_over_a_link() {
     assert_eq!(copy.read(Thread::still_running_on), None);
 }
 
+/// The window changes some things in its copy before the engine has heard of them.
+#[test]
+fn a_time_that_the_user_took_back_stays_gone_in_the_window() {
+    let host = Host::new(Some(&limited()));
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("What is a git worktree?".into()))
+        .unwrap();
+    until(&copy, |t| t.state() == State::Failed);
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(60));
+    copy.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
+    until(&copy, |t| t.goes_on_ms().is_some());
+    copy.desk(Action::SetEffort("high".into())).unwrap();
+    until(&copy, |t| t.goes_on_ms().is_none());
+    copy.desk(Action::UseSelection).unwrap();
+    until(&copy, |t| t.goes_on_ms().is_some());
+    copy.desk(Action::Stay).unwrap();
+    for held in [true, false, true, false] {
+        copy.desk(Action::Hold(held)).unwrap();
+        assert_eq!(copy.read(|t| t.goes_on_ms()), None);
+        copy.drain_saves();
+    }
+    same(&copy, &owner);
+    assert_eq!(owner.read(|t| t.goes_on_ms()), None);
+}
+
 /// The engine keeps a queued prompt back while the window rewrites it. A window
 /// that dies meanwhile leaves the old words, which nobody wants sent any more.
 #[test]
@@ -1278,6 +1304,8 @@ fn every_action_does_the_same_to_a_copy() {
         };
         let model = Model::default();
         step(Action::LookForRepository, now);
+        step(Action::NoteOutside(3), now);
+        step(Action::NoteOutside(0), now);
         step(Action::Remember, now);
         step(Action::SetDefault(model.clone()), now);
         step(Action::SetInstructions(Some(true)), now);
@@ -1320,6 +1348,12 @@ fn every_action_does_the_same_to_a_copy() {
         until(&copy, |t| !t.busy());
         settle(&copy, &owner);
         step(Action::MarkRead, now);
+        // Far enough that nothing goes on here.
+        let at_ms = u64::MAX;
+        for again in [false, true] {
+            step(Action::GoOnAt { at_ms, again }, now);
+            step(Action::Stay, now);
+        }
         host.release("go");
         step(Action::ResumeQueue, &|t| !t.busy() && t.queue().is_empty());
         step(Action::MarkRead, now);

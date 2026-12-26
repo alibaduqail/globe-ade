@@ -191,6 +191,8 @@ Start on `manual`. Ask the user to confirm once more before `bypass`. The space'
 | `auto` | Auto | The provider's own reviewer answers |
 | `bypass` | Bypass permissions | Nothing is asked, even outside the project folder |
 
+The computer has one more choice, **Plan first**, which shows as `manual` here. The agent then sends its plan as a request, and to allow it lets the work begin. A prompt with `manual` goes to such a thread and leaves its choice alone.
+
 ### send_prompt
 
 `settings` is what the prompt runs with. `seen` is what the thread showed when the user pressed send. If the thread's settings are no longer equal to `seen`, the host replies `settings_changed` and sends nothing to the agent. `effort` can be left out.
@@ -242,7 +244,7 @@ Answer questions. `choices` has one list of option labels for each question, in 
 
 ### stop
 
-`turn` is the running turn that the user sees. If it has ended, the reply is `turn_ended` and nothing else happens. A late Stop can't end the next turn. Stop also pauses the queue, so that nothing waiting starts on its own. It goes on with `resume_queue`.
+`turn` is the running turn that the user sees. If it has ended, the reply is `turn_ended` and nothing else happens. A late Stop can't end the next turn. Stop also pauses the queue, so that nothing waiting starts on its own. It also takes back a time at which the queue was to go on. It goes on with `resume_queue`.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000021","op":"stop","thread":"thread-1","turn":"2"}
@@ -480,7 +482,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | --- | --- |
 | `state` | The thread's state, as in the list, with `step` while preparing |
 | `error` | Text to show, if something went wrong |
-| `queue` | Waiting `prompts`, each with `text` and an optional count of its `pictures`, and `paused`. The queue waits for the user to resume it on the computer or with `resume_queue`. |
+| `queue` | Waiting `prompts`, each with `text` and an optional count of its `pictures`, and `paused`. The queue waits for the user to resume it on the computer or with `resume_queue`.  or for a time the user gave it on the computer. |
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
@@ -553,7 +555,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | `resume_queue`, `remove_queued`, `start_fresh` | Yes. They name a prompt or a turn |
 | `pair` | No. A code works once. If the reply is lost, show a new code |
 
-A queued prompt is saved with its thread. After a restart the queue comes back paused, `outcome` still returns `queued`, and the prompt keeps its `entry`. The same `id` never joins the queue twice. If the user removed the prompt before the restart, or Globe stopped before it could save it, `outcome` returns `outcome_unknown` and no turn has its `prompt_id`. Show it as not sent and offer to send it again.
+A queued prompt is saved with its thread. After a restart the queue comes back paused or waits for a time the user gave it, `outcome` still returns `queued`, and the prompt keeps its `entry`. The same `id` never joins the queue twice. If the user removed the prompt before the restart, or Globe stopped before it could save it, `outcome` returns `outcome_unknown` and no turn has its `prompt_id`. Show it as not sent and offer to send it again.
 
 The host keeps the results of the `organize` operations only while it runs. After a restart, `outcome` replies `outcome_unknown`. Look at the thread then: the list and `status` show what is true.
 

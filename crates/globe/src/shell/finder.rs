@@ -187,7 +187,15 @@ impl Shell {
                     .border_t_1()
                     .border_color(rgba(0xffffff1c))
                     .child(
-                        entry("open-folder", "Add project…")
+                        entry("new-project", "New project…")
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_finder(window, cx);
+                                this.welcome_step(super::welcome::Step::New, window, cx);
+                            })),
+                    )
+                    .child(
+                        entry("open-folder", "Open folder…")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_finder(window, cx);

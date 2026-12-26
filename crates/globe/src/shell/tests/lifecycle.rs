@@ -547,6 +547,28 @@ fn a_week_without_activity_settles_a_thread(cx: &mut TestAppContext) {
     assert!(pinned.read_with(w, |chat, _| chat.summary().settled));
 }
 
+/// An empty thread is there until the list is read. It is on what the space says too,
+/// and that is nothing the user did.
+#[gpui::test]
+fn a_space_that_plans_first_opens_on_a_saved_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    saved.history().save(&saved.record("Last", DAY)).unwrap();
+    let (shell, w) = window(cx);
+    shell.update(w, |shell, _| {
+        let mut project = shell.spaces[0].project.clone();
+        project.root = saved.root();
+        project.profile.permissions = globe_core::runtime::Permissions::Plan;
+        shell.removed.push(project);
+    });
+    saved.open(&shell, w);
+    let open = selected(&shell, w);
+    assert_eq!(
+        open.read_with(w, |chat, _| chat.summary().title.into_owned()),
+        "Last"
+    );
+}
+
 #[gpui::test]
 fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -791,4 +813,73 @@ fn a_thread_another_client_starts_appears_in_the_sidebar(cx: &mut TestAppContext
         // What was on screen stays there, with its composer untouched.
         assert_eq!(space.selected, 1);
     });
+}
+
+#[gpui::test]
+fn the_menu_of_a_prompt_writes_it_again_or_begins_a_new_thread_there(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut record = saved.record("Fix the login", DAY);
+    for event in exchange("And the logout") {
+        record.session.apply(event);
+    }
+    saved.history().save(&record).unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    // Over a link, the transcript comes a moment later.
+    super::safety::wait_for(w, "live-prompt");
+    let old = selected(&shell, w);
+    let draft = |chat: &Entity<Chat>, w: &VisualTestContext| {
+        chat.read_with(w, |chat, cx| chat.draft_text(cx).unwrap())
+    };
+    let menu = |w: &mut VisualTestContext, keys: &str| {
+        let prompt = w.debug_bounds("live-prompt").unwrap().center();
+        w.simulate_mouse_down(prompt, MouseButton::Right, Modifiers::default());
+        w.simulate_mouse_up(prompt, MouseButton::Right, Modifiers::default());
+        w.run_until_parked();
+        w.simulate_keystrokes(keys);
+        w.run_until_parked();
+    };
+    // Copy message, Use again, New thread from here.
+    menu(w, "down down enter");
+    assert_eq!(draft(&old, w), "And the logout");
+    w.simulate_keystrokes(CLEAR);
+    menu(w, "down down down enter");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while thread_count(&shell, w) < 2 {
+        assert!(Instant::now() < deadline, "no new thread");
+        std::thread::sleep(Duration::from_millis(5));
+        w.run_until_parked();
+    }
+    let new = selected(&shell, w);
+    assert_ne!(new, old);
+    assert_eq!(draft(&new, w), "And the logout");
+    assert_eq!(draft(&old, w), "");
+    let all = titles(&shell, w, |_| true);
+    assert_eq!(all, ["And the logout", "Fix the login"]);
+    let turns = |chat: &Entity<Chat>, w: &VisualTestContext| {
+        shell.read_with(w, |s, cx| {
+            let thread = s.engine.thread(chat.read(cx).id()).unwrap();
+            thread.read(|t| t.record().session.turns().len())
+        })
+    };
+    assert_eq!((turns(&old, w), turns(&new, w)), (2, 1));
+    // The words are the ones to change.
+    w.simulate_input(" too");
+    assert_eq!(draft(&new, w), "And the logout too");
+
+    // Both know where it came from.
+    assert!(w.debug_bounds("begun-bar").is_some());
+    click(w, "open-parent");
+    w.run_until_parked();
+    assert_eq!(selected(&shell, w), old);
+    assert!(w.debug_bounds("begun-bar").is_none());
+    // Once one of them is in the project, the others go together, and come back so.
+    let id = new.read_with(w, |chat, _| chat.id().to_owned());
+    shell.update(w, |shell, cx| shell.settle_all(&[id], cx));
+    w.run_until_parked();
+    assert!(new.read_with(w, |chat, _| chat.summary().settled));
+    click(w, "undo");
+    w.run_until_parked();
+    assert!(!new.read_with(w, |chat, _| chat.summary().settled));
 }

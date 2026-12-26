@@ -302,6 +302,19 @@ pub enum Ask {
     },
 }
 
+impl Ask {
+    /// The plan that the user is asked to agree to, if this is about one. It is
+    /// empty when the agent wrote none, and to agree still lets it begin.
+    pub fn plan(&self) -> Option<&str> {
+        match self {
+            Self::Permission { tool, input, .. } if tool == claude::PLAN => {
+                Some(claude::plan(input).unwrap_or_default())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Why the agent has to ask, as far as it says.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Why {
@@ -721,6 +734,24 @@ pub struct Session {
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What was said before a turn, for a thread that goes on from there. Nothing
+    /// runs in it, and its blocks keep their numbers.
+    pub fn before(&self, turn: usize) -> Self {
+        let mut turns = Turns {
+            list: self.turns.list.iter().take(turn).cloned().collect(),
+            first_open: 0,
+            last_block: self.turns.last_block,
+        };
+        turns.skip_finished();
+        Self {
+            next_seq: self.next_seq,
+            info: self.info.clone(),
+            process: Process::Exited { code: None },
+            turns,
+            ..Self::default()
+        }
     }
 
     pub fn apply(&mut self, event: Event) -> Seq {
@@ -1226,7 +1257,8 @@ fn streamed_matches(streamed: &ItemContent, completed: &BlockContent) -> bool {
             c.call == *call
                 && c.name == *name
                 && (text.is_empty()
-                    || serde_json::from_str::<Value>(text).is_ok_and(|v| v == *input))
+                    || serde_json::from_str::<Value>(text)
+                        .is_ok_and(|v| v == *input || v == claude::as_streamed(name, input)))
         }
         _ => false,
     }

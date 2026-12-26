@@ -181,8 +181,7 @@ impl Chat {
                     },
                     None => model,
                 },
-                session: None,
-                resolved: String::new(),
+                ..Source::default()
             };
             let folder = self.working_directory();
             let update = Update {
@@ -260,7 +259,8 @@ impl Chat {
         if self.thread.read(Thread::folder_gone) {
             body = body.child(self.recreate_button(cx));
         }
-        if self.thread.read(Thread::save_error) {
+        let unsaved = |thread: &Thread| thread.save_error().map(str::to_owned);
+        if let Some(why) = self.thread.read(unsaved) {
             body = body.child(
                 div()
                     .flex()
@@ -268,7 +268,7 @@ impl Chat {
                     .gap(px(10.))
                     .text_size(ui::pt(13.))
                     .text_color(ui::DANGER)
-                    .child("Couldn’t save thread.")
+                    .child(div().min_w_0().flex_1().child(why))
                     .child(
                         button("retry", "Retry")
                             .acts_on(Fixed)
@@ -295,8 +295,9 @@ impl Chat {
         }
         body = body
             .children(self.background_bar(cx))
-            .children(self.bring_bar(cx))
+            .children(self.bring_bar(window, cx))
             .children(self.instructions_bar(cx))
+            .children(self.begun_bar(cx))
             .children(self.handoff_bar(cx))
             .children(self.again_bar(cx))
             .child(self.composer(window, cx));

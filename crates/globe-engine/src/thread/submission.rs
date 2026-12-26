@@ -24,6 +24,9 @@ pub(super) struct Submission {
     /// Files from before it was kept get one as they are read.
     #[serde(default = "new_name")]
     pub name: String,
+    /// It is the last prompt, which got no whole answer the first time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
     /// The level the user picked, if any. `effort` is the one that runs.
     chosen: Option<String>,
     #[serde(flatten)]
@@ -52,6 +55,7 @@ impl Submission {
     pub fn new(thread: &Thread, catalog: &Catalog, message: Message) -> Self {
         Self {
             leaving: false,
+            again: false,
             id: None,
             name: new_name(),
             message,
@@ -83,6 +87,15 @@ impl Submission {
             && (self.chosen == thread.record.effort || self.effort == thread.level(catalog))
             && self.permissions == thread.record.permissions
             && (self.own == catalog.own() || self.model.provider == Provider::Codex)
+    }
+
+    pub(super) fn permissions(&self) -> Permissions {
+        self.permissions
+    }
+
+    /// Changes the permissions along with those of the thread.
+    pub(super) fn go_on(&mut self, change: impl Fn(&mut Permissions)) {
+        change(&mut self.permissions);
     }
 
     pub(super) fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {

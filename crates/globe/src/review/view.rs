@@ -1,5 +1,5 @@
 use super::{
-    Body, Closed, Files, Job, LINE, Part, Phase, Quote, Review, Row, Snapshot, Source, count,
+    Body, Closed, Files, Job, LINE, Part, Phase, Quote, Review, Row, Snapshot, Source, copy, count,
     files::File,
     name,
     patch::{self, Line},
@@ -11,7 +11,7 @@ use crate::{
     text_size,
     ui::{self, Button, button},
 };
-use globe_core::git::{Area, Change, Changes, Lines, Target};
+use globe_core::git::{Area, Change, Changes, Lines, Workspace};
 use gpui::{prelude::*, *};
 use gpui_component::{
     input::{Input, MoveDown, MoveUp, Textarea},
@@ -132,7 +132,9 @@ impl Review {
     /// What the changes are of.
     fn title(&self, cx: &App) -> String {
         match &self.source {
-            Source::Here(target) => target.tree.branch.clone(),
+            Source::Here(place) => {
+                copy(place).map_or_else(String::new, |copy| copy.tree.branch.clone())
+            }
             Source::There(thread, computer) => {
                 let name = &computer.read(cx).name;
                 let branch = thread.read(|thread| thread.summary().branch.map(String::from));
@@ -493,7 +495,12 @@ impl Review {
                 .items_center()
                 .justify_center()
                 .text_color(ui::MUTED)
-                .child("Nothing has changed in this thread’s folder.");
+                .child(match &self.source {
+                    Source::Here(Workspace::Project(_)) => {
+                        "Everything in your project is committed."
+                    }
+                    _ => "Nothing has changed in this thread’s folder.",
+                });
         }
         let body = body
             .when(narrow, |s| s.flex_col())
@@ -563,8 +570,8 @@ impl Review {
 
     fn footer(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Option<Div> {
         match (&self.source, &snapshot.files) {
-            (Source::Here(target), Files::Here(changes)) => {
-                Some(self.commit_footer(target, changes, snapshot, cx))
+            (Source::Here(place), Files::Here(changes)) => {
+                Some(self.commit_footer(place, changes, snapshot, cx))
             }
             (_, Files::There(list)) if list.total > list.files.len() as u64 => Some(
                 bar()
@@ -584,7 +591,7 @@ impl Review {
 
     fn commit_footer(
         &self,
-        target: &Target,
+        place: &Workspace,
         changes: &Arc<Changes>,
         snapshot: &Snapshot,
         cx: &Context<Self>,
@@ -641,12 +648,23 @@ impl Review {
         let staged = staged.count();
         let conflicts = snapshot.in_conflict().count();
         let commits = changes.commits;
-        let base = target.tree.base.as_deref();
-        let summary = format!(
-            "{commits} {}  ·  {}",
-            if commits == 1 { "commit" } else { "commits" },
-            base.map_or_else(|| "No base branch".into(), |b| format!("Base  {b}"))
-        );
+        let copy = copy(place);
+        let base = copy.and_then(|copy| copy.tree.base.as_deref());
+        let summary = match copy {
+            None => match &snapshot.around {
+                Some(name) => {
+                    format!(
+                        "All of {name}, the repository around this project, with your own edits"
+                    )
+                }
+                None => "Your project folder, with your own edits in it".to_owned(),
+            },
+            Some(_) => format!(
+                "{commits} {}  ·  {}",
+                if commits == 1 { "commit" } else { "commits" },
+                base.map_or_else(|| "No base branch".into(), |b| format!("Base  {b}"))
+            ),
+        };
         let nothing = if changes.branch.is_none() {
             Some("This folder isn’t on a branch right now")
         } else {
@@ -704,33 +722,38 @@ impl Review {
                         )
                     })
                     .child(label(summary).text_color(ui::MUTED))
-                    .child(self.command(
-                        button(
-                            "git-merge",
-                            if changes.merged { "Merged" } else { "Merge…" },
-                        ),
-                        if changes.merged {
-                            Some("The base branch has every commit of this one")
-                        } else if base.is_none() {
-                            Some("This branch has no base branch to merge into")
-                        } else if conflicts > 0 {
-                            Some("Resolve the conflict first")
-                        } else {
-                            nothing
-                        },
-                        Job::Merge(changes.clone()),
-                        cx,
-                    ))
-                    .child(self.command(
-                        button("git-push", "Push…"),
-                        if changes.has_origin {
-                            nothing
-                        } else {
-                            Some("This project has no remote repository named origin")
-                        },
-                        Job::Push(changes.clone()),
-                        cx,
-                    )),
+                    // What happens to the user's own branch is up to them.
+                    .children(copy.map(|_| {
+                        self.command(
+                            button(
+                                "git-merge",
+                                if changes.merged { "Merged" } else { "Merge…" },
+                            ),
+                            if changes.merged {
+                                Some("The base branch has every commit of this one")
+                            } else if base.is_none() {
+                                Some("This branch has no base branch to merge into")
+                            } else if conflicts > 0 {
+                                Some("Resolve the conflict first")
+                            } else {
+                                nothing
+                            },
+                            Job::Merge(changes.clone()),
+                            cx,
+                        )
+                    }))
+                    .children(copy.map(|_| {
+                        self.command(
+                            button("git-push", "Push…"),
+                            if changes.has_origin {
+                                nothing
+                            } else {
+                                Some("This project has no remote repository named origin")
+                            },
+                            Job::Push(changes.clone()),
+                            cx,
+                        )
+                    })),
             )
     }
 }

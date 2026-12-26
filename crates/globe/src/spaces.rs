@@ -1,8 +1,8 @@
 use crate::{
-    icon::Icon, models::Model, motion::Motion, placement::Placement, saved_file,
-    text_size::TextSize, theme::Theme,
+    accounts::Provider, history::Record, icon::Icon, models::Model, motion::Motion,
+    placement::Placement, saved_file, text_size::TextSize, theme::Theme,
 };
-use globe_core::runtime::Own;
+use globe_core::runtime::{Own, Permissions};
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,7 +19,30 @@ pub struct Profile {
     pub name: String,
     pub symbol: String,
     pub model: Model,
+    /// What a new thread may do without asking.
+    #[serde(skip_serializing_if = "is_manual")]
+    pub permissions: Permissions,
     pub environment: crate::environment::Environment,
+}
+
+impl Profile {
+    /// What a new thread runs with. That is [`Profile::permissions`] where the model can
+    /// do it, and never what each thread asks for itself.
+    pub fn starts_on(&self) -> Permissions {
+        starts_on(self.permissions, self.model.provider)
+    }
+}
+
+pub fn starts_on(chosen: Permissions, provider: Provider) -> Permissions {
+    match chosen {
+        Permissions::Bypass => Permissions::Manual,
+        Permissions::Plan if provider == Provider::Codex => Permissions::Manual,
+        chosen => chosen,
+    }
+}
+
+fn is_manual(permissions: &Permissions) -> bool {
+    *permissions == Permissions::Manual
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +65,14 @@ pub struct Project {
 }
 
 impl Project {
+    /// An empty thread here, on what the space starts its threads on.
+    pub fn new_thread(&self) -> Record {
+        let mut record = Record::new(self.root.clone());
+        record.permissions = self.profile.starts_on();
+        record.started_on = record.permissions;
+        record
+    }
+
     pub fn name(&self) -> String {
         match self.profile.name.trim() {
             "" => self.folder_name(),
@@ -98,6 +129,9 @@ pub struct Settings {
     /// Whether to tell the user about threads while they are in another app.
     #[serde(default = "yes")]
     pub notify: bool,
+    /// Whether to keep the computer awake while agents work.
+    #[serde(default = "yes")]
+    pub stay_awake: bool,
     #[serde(default)]
     pub text_size: TextSize,
     #[serde(default)]
@@ -127,6 +161,7 @@ impl Default for Settings {
             window: None,
             removed: Vec::new(),
             notify: yes(),
+            stay_awake: yes(),
             text_size: TextSize::default(),
             motion: Motion::default(),
             own: Own::default(),
@@ -150,20 +185,30 @@ pub struct Damage {
     /// How many projects were left out. `None` when nothing in the file could be read, and none
     /// when only another setting couldn’t.
     pub left_out: Option<usize>,
+    /// The folders of those projects, as far as the file still names them.
+    pub folders: Vec<PathBuf>,
     /// The file as it was found. Without this copy, nothing may be saved over it.
     pub copy: Option<PathBuf>,
+}
+
+/// The projects that this build can't read.
+#[derive(Default)]
+struct LeftOut {
+    count: usize,
+    folders: Vec<PathBuf>,
 }
 
 impl Settings {
     /// Reads the saved spaces, and keeps a copy of a file that this build can’t
     /// read in full before anything replaces it.
     pub fn open(file: &Path) -> Opened {
-        let damaged = |settings, left_out, copy| Opened {
+        let damaged = |settings, left_out, folders, copy| Opened {
             settings,
             first_run: false,
             damage: Some(Damage {
                 file: file.to_owned(),
                 left_out,
+                folders,
                 copy,
             }),
         };
@@ -177,32 +222,32 @@ impl Settings {
             }
             Err(error) => {
                 eprintln!("Couldn’t open {}: {error}", file.display());
-                return damaged(Self::default(), None, None);
+                return damaged(Self::default(), None, Vec::new(), None);
             }
         };
-        let (settings, left_out) = match Self::parse(&bytes) {
-            Ok((settings, 0, true)) => {
+        let (settings, left_out, folders) = match Self::parse(&bytes) {
+            Ok((settings, LeftOut { count: 0, .. }, true)) => {
                 return Opened {
                     settings,
                     ..Default::default()
                 };
             }
-            Ok((settings, count, _)) => (settings, Some(count)),
+            Ok((settings, LeftOut { count, folders }, _)) => (settings, Some(count), folders),
             Err(error) => {
                 eprintln!("Couldn’t load {}: {error}", file.display());
-                (Self::default(), None)
+                (Self::default(), None, Vec::new())
             }
         };
         let copy = keep(file, &bytes)
             .inspect_err(|error| eprintln!("Couldn’t copy {}: {error}", file.display()))
             .ok();
-        damaged(settings, left_out, copy)
+        damaged(settings, left_out, folders, copy)
     }
 
     /// Reads each project and each setting on its own, so that one this build
     /// can’t read doesn’t take the others with it. Also counts the projects left
     /// out, and says whether every other setting was read.
-    fn parse(bytes: &[u8]) -> serde_json::Result<(Self, usize, bool)> {
+    fn parse(bytes: &[u8]) -> serde_json::Result<(Self, LeftOut, bool)> {
         let mut saved: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
         let projects = saved
             .get_mut("projects")
@@ -222,8 +267,12 @@ impl Settings {
         let rest = saved.len() == fields;
         let mut settings: Self = serde_json::from_value(saved.into())?;
         let active = settings.active;
-        let mut left_out = 0;
+        let mut left_out = LeftOut::default();
         for (index, project) in projects.into_iter().enumerate() {
+            let folder = project.get("root").and_then(serde_json::Value::as_str);
+            let folder = folder
+                .map(PathBuf::from)
+                .filter(|folder| folder.is_absolute());
             match serde_json::from_value::<Project>(project) {
                 Ok(project) if project.root.is_absolute() => settings.projects.push(project),
                 unread => {
@@ -232,7 +281,8 @@ impl Settings {
                         |error| error.to_string(),
                     );
                     eprintln!("Couldn’t load project {}: {why}", index + 1);
-                    left_out += 1;
+                    left_out.count += 1;
+                    left_out.folders.extend(folder);
                     // The same space stays on screen.
                     if index < active {
                         settings.active -= 1;
@@ -591,6 +641,20 @@ mod tests {
     }
 
     #[test]
+    fn a_project_of_a_newer_build_is_named_by_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let theme = serde_json::to_value(Theme::for_space(0)).unwrap();
+        let saved = serde_json::json!({
+            "projects": [{"root": "/a", "theme": "of tomorrow"}, {"root": "/b", "theme": theme}],
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+        let damage = Settings::open(&file).damage.unwrap();
+        assert_eq!(damage.left_out, Some(1));
+        assert_eq!(damage.folders, [std::path::Path::new("/a")]);
+    }
+
+    #[test]
     fn a_project_without_an_absolute_folder_is_counted_as_left_out() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("spaces.json");
@@ -603,7 +667,9 @@ mod tests {
         let opened = Settings::open(&file);
         assert_eq!(opened.settings.projects.len(), 1);
         assert_eq!(opened.settings.active, 0);
-        assert_eq!(opened.damage.unwrap().left_out, Some(1));
+        let damage = opened.damage.unwrap();
+        assert_eq!(damage.left_out, Some(1));
+        assert!(damage.folders.is_empty());
     }
 
     #[test]
@@ -634,6 +700,7 @@ mod tests {
             sidebar_width: px(366.),
             sidebar_collapsed: true,
             notify: false,
+            stay_awake: false,
             ..Default::default()
         };
         saved.save(&file).unwrap();
@@ -644,7 +711,7 @@ mod tests {
         assert_eq!(read.icon, saved.icon);
         assert_eq!(read.sidebar_width, saved.sidebar_width);
         assert!(read.sidebar_collapsed);
-        assert!(!read.notify);
+        assert!(!read.notify && !read.stay_awake);
 
         let mut legacy = serde_json::to_value(&saved).unwrap();
         for project in legacy["projects"].as_array_mut().unwrap() {
@@ -655,6 +722,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("sidebar_width");
         legacy.as_object_mut().unwrap().remove("sidebar_collapsed");
         legacy.as_object_mut().unwrap().remove("notify");
+        legacy.as_object_mut().unwrap().remove("stay_awake");
         std::fs::write(&file, legacy.to_string()).unwrap();
         let mut read = Settings::load(&file).unwrap();
         assert_eq!(read.projects[1].used_ms, 0);
@@ -665,7 +733,7 @@ mod tests {
         assert_eq!(read.icon, Icon::default());
         assert_eq!(read.sidebar_width, px(264.));
         assert!(!read.sidebar_collapsed);
-        assert!(read.notify);
+        assert!(read.notify && read.stay_awake);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

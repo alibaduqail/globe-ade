@@ -5,7 +5,8 @@ nothing and shows cases that can't be asked for: a limit, an overloaded
 service, or a subagent that asks for permission just as the main turn ends.
 
 A scenario gives it rules, each a piece of text and a reply. The first rule
-whose text is in the newest message that Claude Code sent decides.
+whose text is in the newest message that Claude Code sent decides. A reply can
+also be a function that makes it from the request.
 """
 
 import http.server
@@ -41,14 +42,18 @@ def error(status, kind, message, times=None, **headers):
 class Api:
     def __init__(self, rules):
         numbers = itertools.count(1)
-        rules = [(wanted, dict(answer)) for wanted, answer in rules]
+        rules = [(wanted, answer if callable(answer) else dict(answer)) for wanted, answer in rules]
         lock = threading.Lock()
 
-        def choose(messages):
-            newest = json.dumps(newest_message(messages))
+        def choose(body):
+            newest = json.dumps(newest_message(body.get("messages", [])))
             with lock:
                 for wanted, answer in rules:
-                    if wanted not in newest or answer.get("left") == 0:
+                    if wanted not in newest:
+                        continue
+                    if callable(answer):
+                        return answer(body)
+                    if answer.get("left") == 0:
                         continue
                     if answer.get("left"):
                         answer["left"] -= 1
@@ -71,7 +76,7 @@ class Api:
                 body = json.loads(self.rfile.read(size) or b"{}")
                 if not self.path.startswith("/v1/messages") or "count_tokens" in self.path:
                     return self.fail(404, {"type": "error"}, {})
-                answer = choose(body.get("messages", []))
+                answer = choose(body)
                 if "status" in answer:
                     return self.fail(answer["status"], answer["body"], answer["headers"])
                 time.sleep(answer["after"])

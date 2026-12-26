@@ -48,6 +48,11 @@ impl Thread {
     }
 
     fn put_permissions(&mut self, permissions: Permissions) {
+        self.plan_lost = false;
+        let codex = self.choice().provider == Provider::Codex;
+        if codex && permissions == Permissions::Plan {
+            return;
+        }
         if self.record.permissions != permissions {
             self.record.permissions = permissions;
             // Also when it changes back before the agent has ended.
@@ -58,6 +63,68 @@ impl Thread {
             self.clear_error();
             self.save();
             self.changed();
+        }
+    }
+
+    /// The user agreed to a plan, so an agent on **Plan first** goes on as on
+    /// **Manual**, and so does everything that was written while it planned. An agent
+    /// on another mode can plan by itself. That changes no choice of the user's.
+    pub(super) fn begin_after_plan(&mut self, with_edits: bool) {
+        let go_on = |permissions: &mut Permissions| {
+            if *permissions == Permissions::Plan {
+                *permissions = Permissions::Manual;
+            }
+        };
+        let agent = self.agent.as_mut();
+        let Some(agent) = agent.filter(|a| a.settings.permissions == Permissions::Plan) else {
+            return;
+        };
+        go_on(&mut agent.settings.permissions);
+        go_on(&mut self.record.permissions);
+        // The user allowed edits for the plan on screen, and not for these.
+        if with_edits && self.record.queue.holds(Permissions::Plan) {
+            self.record.goes_on_ms = None;
+            self.record.queue.paused = true;
+        }
+        self.record.queue.go_on(go_on);
+        self.dirty = true;
+        self.changed();
+    }
+
+    /// Codex has no such thing, and must not look as if it did. A thread that nobody has
+    /// begun has it again once it goes back to Claude Code.
+    pub(super) fn plan_only_with_claude(&mut self) {
+        let record = &mut self.record;
+        let codex = record
+            .model
+            .as_ref()
+            .unwrap_or(&self.default_model)
+            .provider
+            == Provider::Codex;
+        if codex && record.permissions == Permissions::Plan {
+            record.permissions = Permissions::Manual;
+            self.plan_lost = true;
+            // Then this is no choice of the user's.
+            if record.started_on == Permissions::Plan {
+                record.started_on = Permissions::Manual;
+            }
+            self.dirty = true;
+        } else if !codex && std::mem::take(&mut self.plan_lost) && record.unsent() {
+            if record.started_on == record.permissions {
+                record.started_on = Permissions::Plan;
+            }
+            record.permissions = Permissions::Plan;
+            self.dirty = true;
+        }
+    }
+
+    /// The space starts its threads on something else now. One that nobody has begun
+    /// follows, unless the user chose something else for it.
+    pub fn start_on(&mut self, permissions: Permissions) {
+        if self.vacant() {
+            self.record.started_on = permissions;
+            self.plan_lost = false;
+            self.put_permissions(permissions);
         }
     }
 

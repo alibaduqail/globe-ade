@@ -5,8 +5,8 @@ use crate::{
     thread::{Message, Queue, opening},
 };
 use globe_core::{
-    git::Worktree,
-    runtime::Permissions,
+    git::{Kept, Worktree},
+    runtime::{Permissions, Resume},
     session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
@@ -69,11 +69,37 @@ fn past_openers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
     rest
 }
 
+/// Words that lead on to the next one, so no name can end with them.
+#[rustfmt::skip]
+const LEADING_ON: [&str; 22] = [
+    "a", "an", "and", "as", "at", "but", "by", "for", "from", "if", "in", "into", "is", "of",
+    "on", "or", "so", "that", "the", "to", "with", "without",
+];
+
+/// Ends a name that is cut from a longer text: at the end of a part of the
+/// sentence, if most of the words are before it, or else at a word that can end it.
+fn end_well(name: &mut String) {
+    let ends = |c: char| matches!(c, ',' | ';' | ':' | '.' | '!' | '?');
+    // A file such as `hours.ts` has one of them inside its name.
+    let mut parts = name.match_indices(' ').map(|(at, _)| at).rev();
+    let part = parts.find(|&at| name[..at].ends_with(ends) && at * 2 >= name.len());
+    if let Some(at) = part {
+        name.truncate(at);
+    }
+    while let Some((before, last)) = name.rsplit_once(' ')
+        && LEADING_ON.contains(&last.to_lowercase().as_str())
+    {
+        name.truncate(before.len());
+    }
+    let whole = name.trim_end_matches(ends).len();
+    name.truncate(whole);
+}
+
 /// Names a thread after the first words of its prompt that say something.
 fn summary(prompt: &str) -> String {
     let words: Vec<_> = prompt.split_whitespace().take(32).collect();
     let rest = past_openers(&words);
-    let mut name = String::new();
+    let (mut name, mut taken) = (String::new(), 0);
     for word in rest.iter().take(12) {
         let length = name.chars().count() + 1 + word.chars().count();
         if !name.is_empty() && length > LONGEST_NAME {
@@ -83,6 +109,10 @@ fn summary(prompt: &str) -> String {
             name.push(' ');
         }
         name.extend(word.chars().take(LONGEST_NAME));
+        taken += 1;
+    }
+    if taken < rest.len() {
+        end_well(&mut name);
     }
     let capital = |word: &&str| word.starts_with(char::is_uppercase);
     match name.chars().next() {
@@ -102,11 +132,52 @@ fn named_after(prompt: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What answered a turn, and what it takes to go back to it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
     pub resolved: String,
+    /// When it began, in milliseconds since 1970. Older builds didn't note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// The place in the provider's session that it ended at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<String>,
+    /// How the thread's copy was before the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+    /// Why there is no `kept`, if Globe tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<String>,
+}
+
+/// The session of another thread that a new one goes on from. The first turn of its
+/// own gives the new one a session of its own. Until then, this isn't in
+/// [`Source::session`]: an earlier build would go on in it, and change the other thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fork {
+    /// How many turns are from the other thread.
+    pub turns: usize,
+    /// How many of these the session has. The last ones can have been stopped.
+    pub known: usize,
+    pub session: SessionId,
+    /// See [`Source::reached`].
+    pub from: String,
+}
+
+fn is_manual(permissions: &Permissions) -> bool {
+    *permissions == Permissions::Manual
+}
+
+/// The thread that a new one was begun from, and where.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    pub thread: String,
+    /// The first turn that isn't from there, which was that thread's prompt.
+    pub turn: usize,
+    /// The first thread that all of these come from.
+    pub first: String,
 }
 
 /// A change that a remote client asked for, kept so that asking again does not
@@ -203,6 +274,10 @@ pub struct Record {
     /// Zero means unknown, and loading replaces it with the file's time.
     #[serde(default)]
     pub updated_ms: u64,
+    /// How many files of the thread's copy the project lacked when somebody last
+    /// looked. None while nobody has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outside: Option<usize>,
     /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
@@ -213,6 +288,10 @@ pub struct Record {
     /// called them `queued`.
     #[serde(default, alias = "queued", skip_serializing_if = "Queue::is_empty")]
     pub(crate) queue: Queue,
+    /// When the queue goes on by itself, in milliseconds since 1970, because the
+    /// user said so. A time that passed while Globe was closed counts no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes_on_ms: Option<u64>,
     /// The transcript, which is saved apart from the rest. It is empty until
     /// [`Record::opened`].
     #[serde(skip)]
@@ -228,8 +307,18 @@ pub struct Record {
     /// Chosen in the composer. It applies to the prompts sent after the choice.
     #[serde(default)]
     pub permissions: Permissions,
+    /// What the space started the thread on. Anything else is the user's own choice.
+    #[serde(default, skip_serializing_if = "is_manual")]
+    pub started_on: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fork: Option<Fork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: Option<Parent>,
+    /// The files that the thread began with, if they come from another thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) began_with: Option<Kept>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// When the file of an earlier build was written that this is a copy of.
@@ -253,27 +342,54 @@ impl Record {
             settled: false,
             unread: false,
             updated_ms: 0,
+            outside: None,
             draft: String::new(),
             draft_pictures: Vec::new(),
             queue: Queue::default(),
+            goes_on_ms: None,
             session: Session::new(),
             outline: None,
             model: None,
             effort: None,
             permissions: Permissions::default(),
+            started_on: Permissions::default(),
             sources: BTreeMap::new(),
+            fork: None,
+            parent: None,
+            began_with: None,
             deliveries: Vec::new(),
             copied_ms: None,
             saved: false,
         }
     }
 
-    pub fn resume(&self, model: &Model) -> Option<SessionId> {
-        self.sources
-            .values()
-            .next_back()
-            .filter(|source| source.model.same_provider(model))
-            .and_then(|source| source.session.clone())
+    pub fn resume(&self, model: &Model) -> Option<Resume> {
+        let (&turn, source) = self.sources.last_key_value()?;
+        if !source.model.same_provider(model) {
+            return None;
+        }
+        // Without a copy, both threads work in the same folder.
+        let moved = self.worktree.is_some() && self.parent.as_ref().is_some_and(|p| p.turn > 0);
+        if let Some(session) = &source.session {
+            return Some(Resume {
+                moved,
+                ..session.clone().into()
+            });
+        }
+        let fork = self.fork.as_ref().filter(|fork| turn < fork.turns)?;
+        Some(Resume {
+            session: fork.session.clone(),
+            from: Some(fork.from.clone()),
+            moved,
+        })
+    }
+
+    /// Whether the agent will go on without knowing the last of what the thread shows.
+    pub fn forgets(&self) -> bool {
+        let last = self.sources.last_key_value();
+        let own = |fork: &&Fork| last.is_some_and(|(turn, _)| *turn < fork.turns);
+        let fork = self.fork.as_ref().filter(own);
+        fork.is_some_and(|fork| fork.known < fork.turns)
     }
 
     pub fn worktree(&self) -> Option<&Worktree> {
@@ -380,8 +496,8 @@ impl Record {
         self.draft_pictures = pictures;
     }
 
-    /// A new thread the user has not written in, named or pinned. Choosing a
-    /// model does not count.
+    /// A new thread the user has not written in, named or pinned, and that is on the
+    /// permissions it started with. Choosing a model does not count.
     pub fn bare(&self) -> bool {
         self.unsent()
             && !self.drafted()
@@ -389,13 +505,36 @@ impl Record {
             && self.untitled()
             && self.origin.is_none()
             && !self.pinned
-            && self.permissions == Permissions::Manual
+            && self.permissions == self.started_on
     }
 
     /// A bare thread that also has no folder of its own, so nothing is lost
     /// with it.
     pub fn vacant(&self) -> bool {
         self.bare() && self.worktree.is_none()
+    }
+
+    /// The thread that this one was begun from.
+    pub fn parent(&self) -> Option<&Parent> {
+        self.parent.as_ref()
+    }
+
+    /// The first of the threads that were begun from one another, so that tries at the
+    /// same thing can be told from other threads.
+    pub fn family(&self) -> &str {
+        self.parent
+            .as_ref()
+            .map_or(&self.id, |parent| &parent.first)
+    }
+
+    /// Whether it has a conversation, and all of that happened in another thread.
+    pub fn only_inherited(&self) -> bool {
+        let turns = match &self.outline {
+            Some(outline) => outline.turns,
+            None => self.session.turns().len(),
+        };
+        let all = |parent: &Parent| (1..=parent.turn).contains(&turns);
+        self.parent.as_ref().is_some_and(all)
     }
 
     /// The title. A draft without one goes by its first words.
@@ -455,15 +594,21 @@ impl Record {
             settled,
             updated_ms,
             unread,
+            outside,
             draft,
             draft_pictures,
             queue,
+            goes_on_ms,
             session: _,
             outline: _,
             model,
             effort,
             permissions,
+            started_on,
             sources,
+            fork,
+            parent,
+            began_with,
             deliveries,
             copied_ms,
             saved: _,
@@ -484,9 +629,15 @@ impl Record {
             && *model == other.model
             && *effort == other.effort
             && *permissions == other.permissions
+            && *started_on == other.started_on
             && *sources == other.sources
+            && *fork == other.fork
+            && *parent == other.parent
+            && *began_with == other.began_with
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
+            && *goes_on_ms == other.goes_on_ms
+            && *outside == other.outside
     }
 
     pub(crate) fn valid_id(&self) -> bool {
@@ -516,7 +667,24 @@ mod tests {
         let long =
             "Rename every configuration parameter throughout the documentation, then translate";
         let name = summary(long);
-        assert_eq!(name, "Rename every configuration parameter throughout the");
+        assert_eq!(name, "Rename every configuration parameter throughout");
+        for (prompt, name) in [
+            (
+                "Make a small website for my pottery course, with the dates and the prices of each evening",
+                "Make a small website for my pottery course",
+            ),
+            (
+                "Change the closing time in src/hours.ts and then make sure that the page and the server agree",
+                "Change the closing time in src/hours.ts and then make sure",
+            ),
+            // Too little is left before the comma.
+            (
+                "Tomorrow, when the shop is closed, move all of the orders from the old table to the new",
+                "Tomorrow, when the shop is closed",
+            ),
+        ] {
+            assert_eq!(summary(prompt), name);
+        }
         assert_eq!(summary(&"é".repeat(200)).chars().count(), 64);
     }
 }

@@ -2,6 +2,7 @@
 //! at the end of the line under the composer.
 use super::Chat;
 use crate::{
+    accounts::Provider,
     models::{Catalog, Model},
     press::Fixed,
     ui::{self, Button, button},
@@ -42,11 +43,16 @@ impl Chat {
 
     fn context_mark(&self, fill: &Fill, cx: &mut Context<Self>) -> Option<Button> {
         let (percent, window) = (fill.percent()?, fill.window?);
-        let provider = self.thread.read(Thread::active_provider).name();
+        let provider = self.thread.read(Thread::active_provider);
+        let now = match provider {
+            Provider::Claude => ". Type /compact to do it now",
+            Provider::Codex => "",
+        };
+        let provider = provider.name();
         let held = format!("{} of {} tokens", short(fill.used), short(window));
         let tip = format!(
             "This thread fills {held}, all that the model can take in at once. \
-             {provider} shortens the conversation by itself before that is full"
+             {provider} shortens the conversation by itself before that is full{now}"
         );
         Some(
             mark("context", format!("Context {percent}%"))
@@ -54,6 +60,9 @@ impl Chat {
                 .tip(tip)
                 .child(meter(percent, FULL).w(ui::pt(26.)).h(ui::pt(4.)))
                 .child(format!("Context {percent}%"))
+                .when(percent >= FULL, |mark| {
+                    mark.text_color(usage::ink(percent, FULL))
+                })
                 .acts_on(Fixed)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenUsage))),
         )
@@ -75,15 +84,25 @@ impl Chat {
         let limits = usage::plan(model.provider, cx)?;
         let limit = usage::pressing(limits, runs, now)?;
         let Limit { name, used, .. } = limit;
-        let (text, colour) = match used {
-            100 => (format!("{name} reached"), ui::DANGER),
+        let resets = usage::resets(limit, now, cx);
+        let (text, colour) = match (used, &resets) {
+            // Then this is all that matters.
+            (100, Some(at)) => (format!("{name} reached · resets {at}"), ui::DANGER),
+            (100, None) => (format!("{name} reached"), ui::DANGER),
             _ => (format!("{name} {used}% used"), ui::WARNING),
         };
         let provider = model.provider.name();
-        let tip = match usage::resets(limit, now, cx) {
+        let mut tip = match resets.filter(|_| *used < 100) {
             Some(at) => format!("{provider}: {text}. Resets {at}"),
             None => format!("{provider}: {text}"),
         };
+        let general = |limit: &Limit| limit.model.is_none() && !limit.over(now.as_second());
+        let all_stop = limits
+            .iter()
+            .any(|limit| general(limit) && limit.used == 100);
+        if limit.model.is_some() && *used == 100 && !all_stop {
+            tip += ". Your other models still work";
+        }
         Some(
             mark("plan-limit", text)
                 .text_color(colour)

@@ -40,7 +40,7 @@ impl Chat {
             }))
             .when(can_edit, |line| {
                 line.child(
-                    button("git-setup", "Set up…")
+                    button("git-setup", "Change branch…")
                         .quiet()
                         .small()
                         // The line is 18 high, and a pointer needs 24.
@@ -54,7 +54,8 @@ impl Chat {
         } else {
             line.child(name("Works directly in your project folder".into()))
         };
-        let step = self.thread.preparing();
+        let making = self.branching.then_some("Making the new thread…");
+        let step = self.thread.preparing().or(making);
         Some(line.when_some(step, |line, step| {
             line.child(div().debug_selector(|| "preparing".into()).child(step))
         }))
@@ -62,14 +63,26 @@ impl Chat {
 
     /// The way on from a worktree that somebody deleted.
     pub(in crate::chat) fn recreate_button(&self, cx: &mut Context<Self>) -> Div {
-        div().flex().child(
-            button("git-recreate", "Create it again")
-                .acts_on(Fixed)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let _ = this.thread.desk(Action::RecreateFolder);
-                    cx.notify();
-                })),
-        )
+        let kept = self.thread.read(|thread| thread.last_kept().is_some());
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                button("git-recreate", "Create it again")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.thread.desk(Action::RecreateFolder);
+                        cx.notify();
+                    })),
+            )
+            .children(kept.then(|| {
+                div()
+                    .min_w_0()
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::MUTED)
+                    .child("Globe kept the files as they were before your last message. It puts them back, unless the branch has moved on since.")
+            }))
     }
 
     pub(in crate::chat) fn setup_view(&self, form: &Setup, cx: &mut Context<Self>) -> Div {

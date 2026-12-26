@@ -14,7 +14,7 @@ use uuid::Uuid;
 /// The longest path a Unix socket takes: macOS has 104 bytes with the last zero.
 const LONGEST: usize = 103;
 /// Lets the owner of a folder, and no one else, list and enter it.
-const OWNER_ONLY: u32 = 0o700;
+pub(crate) const OWNER_ONLY: u32 = 0o700;
 
 /// The socket of this data folder, which must exist, in a folder that only the
 /// owner can enter. A folder too deep for a socket gets one under `/tmp`, at a

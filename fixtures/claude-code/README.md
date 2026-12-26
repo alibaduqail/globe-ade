@@ -46,6 +46,7 @@ One JSON object per line:
 | `resume-1.jsonl`, `resume-2.jsonl` | Two processes. The second starts with `--resume <session id>` and remembers the first. |
 | `resume-missing.jsonl` | A process started with `--resume` and a session id that does not exist. |
 | `models.jsonl` | The host asks which models the account can use, switches to one and asks what it would run at. It sends no prompt, so no session starts. Recorded on 2026-12-22 from version 2.1.356. |
+| `plan.jsonl` | The agent runs with `--permission-mode plan`. The host declines the first plan with a remark, agrees to the second, and allows a command. |
 | `plan-usage.jsonl` | The host asks how much of the user's plan is used, then sends a prompt. The figures are made up. Recorded on 2026-12-26 from version 2.1.358. |
 | `session-rule-1.jsonl`, `session-rule-2.jsonl` | The host allows a command for the session with what the CLI suggests. The same command is not asked again, and a different one is. A redirect is asked again. The resumed process asks for the first command again. Recorded on 2026-12-24 from version 2.1.358. |
 | `session-edits-1.jsonl`, `session-edits-2.jsonl` | The host allows a `Write` for the session. The next `Write` and an `rm` are not asked. The resumed process asks for a `Write` again. Recorded on 2026-12-24 from version 2.1.358. |
@@ -192,6 +193,16 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - `system` `compact_boundary` says that a summary took the place of the conversation, with its size in `compact_metadata.post_tokens`. No recording has one.
 - With `skip_behaviors: true`, the answer came in 0.3 seconds. Without it, the CLI first reads every transcript on the computer, and no answer came within 45 seconds.
 
+### A plan
+
+- With `--permission-mode plan`, the agent writes its plan to a file in the `plans` folder of the settings, without a request, and calls `ExitPlanMode`. That call has no input of its own. The CLI adds `plan`, the file's text, and `planFilePath`.
+- The request for it has no `permission_suggestions`. To allow it is to agree. The CLI then says `permissionMode: "default"` in a `system` `status` line and goes on in the same turn.
+- An `updatedPermissions` with `setMode` and `acceptEdits` makes it go on in that mode instead. That was tried and isn't recorded.
+- A denial's `message` is what the agent reads as the user's remark. It stays in plan mode.
+- An agent that wrote no plan sends the request with an empty input. To allow it still ends the planning. That was tried with version 2.1.358 and isn't recorded.
+- While it plans, commands go to the CLI's own reviewer, and nobody is asked. That is so on every mode in which the agent begins to plan. `"useAutoModeDuringPlan": false` in the settings makes it ask. Its suggestions then have `setMode` `acceptEdits`, which would end the planning.
+- With Haiku chosen, the recording shows Sonnet as the model that plans.
+
 ### The user's own setup
 
 Seen in 2.1.358 with an empty account and a throwaway home folder. `hostile_repository.rs` checks the first two.
@@ -256,7 +267,7 @@ Four things are separate and need separate state:
 - MCP tools, images, file attachments, hooks, and context compaction.
 - What the real service sends with an error or at a limit, a warning before a limit, and a crash.
 - A request to the host that is never answered and never interrupted.
-- Several requests open at once, plan approval, and a late answer to a withdrawn request.
+- Several requests open at once, and a late answer to a withdrawn request.
 - Changing the model in the middle of a session, or a mode other than `acceptEdits`.
 - A model with long visible thinking, or a reply longer than a few hundred characters.
 - Any model but `haiku`, and a session started with the user's normal settings.

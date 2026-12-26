@@ -1,10 +1,11 @@
 //! One review belongs to one checkout for its whole lifetime.
 use crate::{
+    chat::{Starts, starts},
     computer::Computer,
     text_size::{self, TextSize},
 };
 use globe_core::{
-    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target},
+    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
 };
 use globe_engine::engine::ThreadHandle;
@@ -33,14 +34,8 @@ pub(crate) struct Quote(pub String);
 impl EventEmitter<Quote> for Review {}
 
 pub(crate) enum Source {
-    Here(Target),
+    Here(Workspace),
     There(ThreadHandle, Entity<Computer>),
-}
-
-impl From<Target> for Source {
-    fn from(target: Target) -> Self {
-        Self::Here(target)
-    }
 }
 
 pub(crate) struct Review {
@@ -127,6 +122,9 @@ enum Row {
 
 struct Snapshot {
     files: Files,
+    /// The repository around the project, if that is only a folder in it. The list has
+    /// all of it, because a commit takes all that is staged.
+    around: Option<String>,
     /// The selected file, unless the filter leaves none to select.
     index: Option<usize>,
     body: Body,
@@ -146,8 +144,8 @@ enum Body {
 impl Body {
     /// Reads a change, and returns it as it is now with what there is to show.
     /// That is what Stage and Discard may touch.
-    fn read(target: &Target, file: &Change) -> (Option<Change>, Self) {
-        match git::diff(target, file) {
+    fn read(place: &Workspace, file: &Change) -> (Option<Change>, Self) {
+        match git::diff(place, file) {
             Ok(Preview { change, patch }) => {
                 let body = match patch {
                     Ok(text) => Self::Patch(Patch::new(&text)),
@@ -224,27 +222,34 @@ fn matches_path(path: &Path, words: &[String]) -> bool {
 impl Snapshot {
     /// Reads the list again after a job.
     fn load(
-        target: &Target,
+        place: &Workspace,
         job: &Job,
         worked: bool,
         before: Option<&Changes>,
         follow: &Follow,
     ) -> Result<Self, String> {
         let mut changes = match (job.touches(), before) {
-            (Some(files), Some(before)) => git::recheck(target, before, files)?,
-            _ => git::changes(target)?,
+            (Some(files), Some(before)) => git::recheck(place, before, files)?,
+            _ => git::changes(place)?,
         };
         let index = follow.find(&changes.files, follow.leaves && worked);
         let selected = index.and_then(|index| changes.files.get_mut(index));
         let body = match selected {
             Some(file) => {
-                let (now, body) = Body::read(target, file);
+                let (now, body) = Body::read(place, file);
                 *file = now.unwrap_or_else(|| file.clone());
                 body
             }
             None => Body::Patch(Patch::default()),
         };
+        #[expect(clippy::disallowed_methods, reason = "it runs in the background")]
+        let around = match place {
+            Workspace::Project(path) => git::checkout_root(path).filter(|root| root != path),
+            Workspace::Worktree(_) => None,
+        };
+        let around = around.and_then(|root| Some(root.file_name()?.to_string_lossy().into()));
         Ok(Self {
+            around,
             files: Files::Here(Arc::new(changes)),
             index,
             body,
@@ -321,16 +326,16 @@ impl Job {
         }
     }
 
-    fn apply(&self, target: &Target, stop: &Stop) -> Option<Result<String, String>> {
+    fn apply(&self, place: &Workspace, stop: &Stop) -> Option<Result<String, String>> {
         Some(match self {
             Self::Refresh => return None,
             Self::Stage(files) => {
-                git::stage(target, files).map(|_| format!("Staged {}.", names(files)))
+                git::stage(place, files).map(|_| format!("Staged {}.", names(files)))
             }
             Self::Unstage(files) => {
-                git::unstage(target, files).map(|_| format!("Unstaged {}.", names(files)))
+                git::unstage(place, files).map(|_| format!("Unstaged {}.", names(files)))
             }
-            Self::Discard(file) => git::discard(target, file).map(|_| match file.kind {
+            Self::Discard(file) => git::discard(place, file).map(|_| match file.kind {
                 '?' => format!("Deleted {}.", name(&file.path)),
                 'R' => format!("Moved {} back.", name(&file.path)),
                 _ => format!("Discarded the changes to {}.", name(&file.path)),
@@ -338,31 +343,52 @@ impl Job {
             Self::Commit(message, changes) => {
                 let staged = changes.files.iter().filter(|f| f.area == Area::Staged);
                 let staged = count(staged.count());
-                git::commit(target, message, changes, stop).map(|_| format!("Committed {staged}."))
+                git::commit(place, message, changes, stop).map(|_| format!("Committed {staged}."))
             }
             Self::Merge(changes) => {
-                git::merge(target, changes, stop).map(|_| "Merged into the base branch.".into())
+                let merged = git::merge(copy(place)?, changes, None, stop);
+                merged.map(|_| "Merged into the base branch.".into())
             }
             Self::Push(changes) => {
-                git::push(target, changes, stop).map(|_| "Pushed branch to origin.".into())
+                let pushed = git::push(copy(place)?, changes, stop);
+                pushed.map(|_| "Pushed branch to origin.".into())
             }
         })
     }
 
+    /// Whether it has Git run a file that is new there.
+    fn starts_files(&self, place: &Workspace) -> bool {
+        let there = |changes, there| !started(changes, there).is_empty();
+        match self {
+            Self::Commit(_, changes) if copy(place).is_none() => there(changes, Starts::Here),
+            Self::Commit(_, changes) | Self::Push(changes) => there(changes, Starts::Copy),
+            Self::Merge(changes) => there(changes, Starts::There),
+            _ => false,
+        }
+    }
+
     /// The question to ask first, if there is one. `words` are the filter's.
-    fn confirmation(&self, target: &Target, words: &[String]) -> Option<(&'static str, String)> {
+    fn confirmation(&self, place: &Workspace, words: &[String]) -> Option<(&'static str, String)> {
         Some(match self {
             Self::Discard(file) => {
                 let path = name(&file.path);
+                // In a copy, everything is the thread's.
+                let whose = match copy(place) {
+                    Some(_) => "",
+                    None => " It can be your own work, not the agent’s.",
+                };
                 match (file.kind, &file.from) {
-                    ('?', _) => ("Delete", format!("Delete the new file {path} for good?")),
+                    ('?', _) => (
+                        "Delete",
+                        format!("Delete the new file {path} for good?{whose}"),
+                    ),
                     (_, Some(from)) => {
                         ("Move back", format!("Move {path} back to {}?", name(from)))
                     }
                     ('D', _) => ("Restore", format!("Bring back the deleted file {path}?")),
                     _ => (
                         "Discard",
-                        format!("Discard the unstaged changes to {path} for good?"),
+                        format!("Discard the unstaged changes to {path} for good?{whose}"),
                     ),
                 }
             }
@@ -377,7 +403,11 @@ impl Job {
                     }
                     ref files => format!("The filter hides {} staged files. ", files.len()),
                 };
-                let warning = marked(changes, Area::Staged);
+                let runs = match copy(place) {
+                    Some(_) => started(changes, Starts::Copy),
+                    None => started(changes, Starts::Here),
+                };
+                let warning = format!("{runs}{}", marked(changes, Area::Staged));
                 let ask = match (warning.is_empty(), staged.len()) {
                     (true, _) if hides.is_empty() => return None,
                     (true, 1) => "Commit it?".into(),
@@ -389,11 +419,13 @@ impl Job {
             Self::Merge(changes) => (
                 "Merge",
                 format!(
-                    "{}Merge {} at {} into {} in the original checkout?",
+                    "{}{}{}Merge {} at {} into {} in the original checkout?",
+                    started(changes, Starts::There),
+                    secrets(changes),
                     marked(changes, Area::Committed),
                     changes.branch.as_deref()?,
                     &changes.head[..8],
-                    target.tree.base.as_deref()?
+                    copy(place)?.tree.base.as_deref()?
                 ),
             ),
             Self::Push(changes) => {
@@ -401,7 +433,10 @@ impl Job {
                 (
                     "Push",
                     format!(
-                        "{}Push {branch} at {} to origin/{branch}?",
+                        "{}{}{}{}Push {branch} at {} to origin/{branch}?",
+                        started(changes, Starts::Copy),
+                        workflows(changes),
+                        secrets(changes),
                         marked(changes, Area::Committed),
                         &changes.head[..8]
                     ),
@@ -412,9 +447,48 @@ impl Job {
     }
 }
 
+/// The thread's copy of the project, if that is what this is about. The project's own
+/// folder also has what the user and other threads did there.
+fn copy(place: &Workspace) -> Option<&Target> {
+    match place {
+        Workspace::Worktree(target) => Some(target),
+        Workspace::Project(_) => None,
+    }
+}
+
+/// What to say about files that Git runs by itself.
+fn started(changes: &Changes, place: Starts) -> String {
+    let copy = matches!(place, Starts::Copy);
+    let files = changes.runs.iter();
+    let files = files.filter(|path| !copy || git::of_a_tool(path));
+    let said = starts(files, place);
+    said.map(|said| format!("{said} ")).unwrap_or_default()
+}
+
+/// GitHub runs these by itself as soon as they are there.
+fn workflows(changes: &Changes) -> String {
+    let run =
+        |path: &Path| path.starts_with(".github/workflows") || path.starts_with(".github/actions");
+    let files = changes
+        .files
+        .iter()
+        .filter(|file| file.area == Area::Committed && file.kind != 'D' && run(&file.path));
+    let names: Vec<_> = files.map(|file| name(&file.path)).collect();
+    match names.len() {
+        0 => String::new(),
+        1..=3 => format!("GitHub can run {} once this is pushed. ", names.join(", ")),
+        count => format!("GitHub can run {count} changed workflows once this is pushed. "),
+    }
+}
+
+/// What to say about passwords before the commits leave the thread's copy.
+fn secrets(changes: &Changes) -> String {
+    let said = crate::chat::secrets_in_commits(changes);
+    said.map(|said| format!("{said} ")).unwrap_or_default()
+}
+
 impl Review {
-    pub fn new(source: impl Into<Source>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let source = source.into();
+    pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         if let Source::There(_, computer) = &source {
             cx.observe_in(computer, window, |review, _, window, cx| {
                 review.follow_computer(window, cx);
@@ -563,7 +637,7 @@ impl Review {
         if snapshot.index == Some(index) {
             return;
         }
-        let Source::Here(target) = &self.source else {
+        let Source::Here(place) = &self.source else {
             self.select_elsewhere(index, cx);
             return;
         };
@@ -580,9 +654,9 @@ impl Review {
         self.lines.reset(0);
         self.revision += 1;
         self.reveal();
-        let target = target.clone();
+        let place = place.clone();
         self.reading = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { Body::read(&target, &file) });
+            let read = cx.background_spawn(async move { Body::read(&place, &file) });
             let (now, body) = read.await;
             let _ = this.update(cx, |review, cx| {
                 review.reading = None;
@@ -640,13 +714,13 @@ impl Review {
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         self.rest(window, cx);
         self.reading = None;
-        let Source::Here(target) = &self.source else {
+        let Source::Here(place) = &self.source else {
             if matches!(job, Job::Refresh) {
                 self.refresh_elsewhere(window, cx);
             }
             return;
         };
-        let target = target.clone();
+        let place = place.clone();
         let follow = self.follow(&job, cx);
         let before = self
             .snapshot
@@ -664,10 +738,9 @@ impl Review {
         cx.spawn_in(window, async move |this, cx| {
             let (notice, snapshot, job) = cx
                 .background_spawn(async move {
-                    let notice = job.apply(&target, &stop);
+                    let notice = job.apply(&place, &stop);
                     let worked = matches!(notice, Some(Ok(_)));
-                    let snapshot =
-                        Snapshot::load(&target, &job, worked, before.as_deref(), &follow);
+                    let snapshot = Snapshot::load(&place, &job, worked, before.as_deref(), &follow);
                     (notice, snapshot, job)
                 })
                 .await;
@@ -700,7 +773,7 @@ impl Review {
     }
 
     fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        if let Source::Here(target) = &mut self.source
+        if let Source::Here(Workspace::Worktree(target)) = &mut self.source
             && let Some(branch) = snapshot
                 .files
                 .local()

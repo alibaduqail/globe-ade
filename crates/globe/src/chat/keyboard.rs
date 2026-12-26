@@ -1,7 +1,7 @@
 //! What the shell asks of a chat for the Escape key and the command bar.
 use super::{Chat, Page, Tool};
-use crate::live::Way;
-use globe_engine::thread::Action;
+use crate::live::{Place, Way};
+use globe_engine::thread::{Action, Thread, Transcript};
 use gpui::{App, Context, Focusable, Window};
 
 impl Chat {
@@ -97,6 +97,26 @@ impl Chat {
         true
     }
 
+    /// Shows the conversation at a place, with these words found in it.
+    pub(crate) fn find_at(
+        &mut self,
+        place: Place,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_picker(cx);
+        self.show_conversation();
+        let live = self.live(window, cx);
+        live.update(cx, |live, cx| live.find_at(place, words, window, cx));
+        cx.notify();
+    }
+
+    /// What was said here, for a search. It opens nothing.
+    pub(crate) fn search_transcript(&self) -> Transcript {
+        self.thread.read(Thread::transcript)
+    }
+
     pub(crate) fn tool_open(&self, cx: &App) -> bool {
         self.tools.active.is_some() || self.reviewing(cx)
     }
@@ -130,6 +150,13 @@ impl Chat {
             && self.rename.is_none()
     }
 
+    /// Whether the keyboard is in the composer, or in a tool with its own use for Escape.
+    pub(crate) fn keeps_the_keys(&self, window: &Window, cx: &App) -> bool {
+        let composer = self.draft_field().map(|draft| draft.focus_handle(cx));
+        let mut places = composer.into_iter().chain(self.tool_focus(cx));
+        places.any(|place| place.contains_focused(window, cx))
+    }
+
     /// The name field and the model picker are part of the conversation, which
     /// a tool that is not beside it covers.
     pub(super) fn show_conversation(&mut self) {
@@ -144,6 +171,11 @@ impl Chat {
     #[cfg(test)]
     pub(crate) fn typed(&self, cx: &App) -> String {
         self.draft_value(cx).to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_transcript(&self) -> bool {
+        self.thread.read(|thread| thread.record().opened())
     }
 
     #[cfg(test)]

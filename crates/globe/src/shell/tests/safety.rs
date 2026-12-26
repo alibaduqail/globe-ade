@@ -300,7 +300,7 @@ fn the_list_of_shortcuts_opens_from_a_key_and_the_command_bar(cx: &mut TestAppCo
     w.update(|_, cx| {
         let rows = crate::shell::shortcuts::list(cx);
         let rows: Vec<_> = rows.into_iter().flat_map(|(_, rows)| rows).collect();
-        assert_eq!(rows.len(), 34);
+        assert_eq!(rows.len(), 39);
         for (what, keys) in rows {
             assert!(
                 !keys.is_empty() && keys.iter().all(|k| !k.is_empty()),
@@ -358,8 +358,13 @@ fn on_linux_the_terminal_keeps_its_keys(cx: &mut TestAppContext) {
     );
     w.simulate_keystrokes("ctrl-shift-k");
     assert!(w.debug_bounds("palette").is_some());
-    w.simulate_keystrokes("escape ctrl-shift-j");
+    // In the terminal this stands for the thread's own search, which it covers here.
+    w.simulate_keystrokes("escape ctrl-shift-f");
+    assert!(w.debug_bounds("recall").is_none());
+    w.simulate_keystrokes("ctrl-shift-j");
     assert!(w.debug_bounds("terminal-pane").is_none());
+    w.simulate_keystrokes("ctrl-shift-f");
+    assert!(w.debug_bounds("recall").is_some());
 }
 
 #[gpui::test]

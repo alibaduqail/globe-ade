@@ -28,9 +28,11 @@ impl Chat {
         if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
             cx.notify();
         }
+        // They may have merged something, or taken it out.
+        let _ = self.thread.desk(Action::CountOutside);
         // The user may have edited the project meanwhile. What a thread did only
         // changes with a reply or in Changes.
-        if self.shown.is_some() && self.unsent() {
+        if self.shown.is_some() && (self.unsent() || self.can_undo_adding()) {
             self.look_at_folders(cx);
         }
     }
@@ -142,7 +144,7 @@ impl Chat {
             }
             return;
         }
-        let ready = |t: &Thread| !t.busy() && t.target().is_some();
+        let ready = |t: &Thread| !t.busy() && t.reviewable();
         if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
             self.picker = None;
             self.hold();
@@ -154,7 +156,7 @@ impl Chat {
         let source = match &self.computer {
             Some(computer) => Source::There(self.thread.clone(), computer.clone()),
             None => {
-                let Some(target) = self.thread.read(Thread::target) else {
+                let Some(target) = self.thread.read(Thread::workspace) else {
                     return;
                 };
                 Source::Here(target)
@@ -189,7 +191,7 @@ impl Chat {
     }
 
     /// Puts a line of the changes into the message, on lines of its own.
-    fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.draft(window, cx).update(cx, |draft, cx| {
             let value = draft.value();
             let before = value.get(..draft.cursor()).unwrap_or_default();

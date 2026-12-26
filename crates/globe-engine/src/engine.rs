@@ -26,7 +26,7 @@ pub use window::{Greeted, greet};
 use crate::{
     accounts::Provider,
     archive::{Archive, Worker},
-    history::Record,
+    history::{Record, millis},
     models::{Catalog, Model},
     saved_file,
     store::Unopened,
@@ -36,7 +36,7 @@ use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
-    git::{Checked, Workspace},
+    git::{self, Checked, Stop, Target, Workspace},
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
@@ -53,12 +53,28 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use uuid::Uuid;
 
+/// A thread that tries the same thing as another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Try {
+    pub id: String,
+    pub title: String,
+    /// See [`Summary::outside`].
+    pub outside: usize,
+}
+
 /// How long an agent's reader rests after a batch, about the length of a frame.
 const FRAME: Duration = Duration::from_millis(12);
+/// How often a thread that goes on later looks at the clock.
+const WAIT_LOOK: Duration = Duration::from_secs(20);
+/// How long after a save that failed Globe tries again by itself.
+const SAVE_AGAIN: Duration = match cfg!(feature = "test-support") {
+    true => Duration::from_millis(200),
+    false => Duration::from_secs(30),
+};
 /// The most updates applied at once.
 const BATCH: usize = 2048;
 
@@ -283,6 +299,8 @@ struct Inner {
     link: Option<Box<serve::Told>>,
     /// The prompts that window was told have gone out, once its link is over.
     sent: Vec<(u64, Message)>,
+    /// [`ThreadHandle::save_until_it_works`] runs.
+    saves_again: bool,
     /// Kept by a copy.
     mirror: window::Mirror,
     /// Who waits for the transcript.
@@ -550,6 +568,7 @@ impl Engine {
                 watched: None,
                 link: None,
                 sent: Vec::new(),
+                saves_again: false,
                 mirror: window::Mirror::default(),
                 openers: Vec::new(),
                 #[cfg(feature = "test-support")]
@@ -583,6 +602,82 @@ impl Engine {
                 here.then(|| thread.record().heading().into_owned())
             })
         })
+    }
+
+    /// The threads of a project whose work isn't in it yet, the one used last first,
+    /// each with how many files. A new thread starts without them. Several tries at the
+    /// same thing count once, and those of this thread don't: it is one of them.
+    pub fn left_outside(&self, project: &Path, id: &str) -> Vec<(String, usize)> {
+        let space = space_id(project);
+        let family = |thread: &Thread| thread.record().family().to_owned();
+        let own = self.thread(id).map(|thread| thread.read(family));
+        let slots = self.slots().into_iter();
+        let mut outside: Vec<_> = slots
+            .filter(|slot| slot.space == space && slot.id != id)
+            .filter_map(|slot| {
+                self.handle(slot).read(|thread| {
+                    let summary = thread.summary();
+                    let waits = summary.outside > 0 && summary.open();
+                    waits.then(|| {
+                        let (used, files) = (summary.used_ms, summary.outside);
+                        (used, summary.title.into_owned(), files, family(thread))
+                    })
+                })
+            })
+            .collect();
+        outside.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        let mut seen: HashSet<String> = own.into_iter().collect();
+        outside.retain(|(.., family)| seen.insert(family.clone()));
+        let named = outside
+            .into_iter()
+            .map(|(_, title, files, _)| (title, files));
+        named.collect()
+    }
+
+    /// The other open threads that were begun from this one or from the same one as
+    /// this, and that nobody works in now.
+    pub fn other_tries(&self, id: &str) -> Vec<Try> {
+        let family = |thread: &Thread| thread.record().family().to_owned();
+        let Some(own) = self.thread(id).map(|thread| thread.read(family)) else {
+            return Vec::new();
+        };
+        let slots = self.slots().into_iter().filter(|slot| slot.id != id);
+        let tries = slots.filter_map(|slot| {
+            let id = slot.id.clone();
+            self.handle(slot).read(|thread| {
+                let same = family(thread) == own && thread.open() && thread.can_settle();
+                same.then(|| Try {
+                    id,
+                    title: thread.record().heading().into_owned(),
+                    outside: thread.outside(),
+                })
+            })
+        });
+        tries.collect()
+    }
+
+    /// Counts again what the threads of a project have that it lacks, if their base
+    /// branch moved since the last time. A merge or a revert outside of Globe tells
+    /// nobody. Slow, so not on the owner's thread.
+    fn count_outside(&self, project: &Path) {
+        let space = space_id(project);
+        let slots = self.slots().into_iter().filter(|slot| slot.space == space);
+        let mut tips = HashMap::<Option<String>, Option<String>>::new();
+        for handle in slots.map(|slot| self.handle(slot)) {
+            let waits = |thread: &Thread| {
+                let begun = !thread.record().bare() && thread.open() && !thread.busy();
+                let target = thread.target().filter(|_| begun)?;
+                Some((target, thread.counted_at().map(str::to_owned)))
+            };
+            let Some((target, counted)) = handle.read(waits) else {
+                continue;
+            };
+            let tip = tips.entry(target.tree.base.clone());
+            let tip = tip.or_insert_with(|| git::base_tip(&target).ok());
+            if tip.is_some() && *tip != counted {
+                handle.count(&target);
+            }
+        }
     }
 
     pub fn thread(&self, id: &str) -> Option<ThreadHandle> {
@@ -654,6 +749,25 @@ impl Engine {
         })
     }
 
+    /// Whether a thread goes on by itself at some time, which this process has to
+    /// be there for.
+    ///
+    /// Returns the first of these times, in milliseconds since 1970.
+    pub fn goes_on_ms(&self) -> Option<u64> {
+        let slots = self.slots();
+        let times = slots
+            .iter()
+            .filter_map(|slot| lock(&slot.inner).thread.goes_on_ms());
+        times.min()
+    }
+
+    /// Whether the newest of a thread is only in the memory of this process, because it
+    /// couldn't be written.
+    pub fn holds_unwritten(&self) -> bool {
+        let failed = |slot: &Arc<Slot>| lock(&slot.inner).thread.save_error().is_some();
+        self.slots().iter().any(failed)
+    }
+
     /// Whether a window is linked to this engine.
     pub fn has_window(&self) -> bool {
         lock(&self.0.served).as_ref().is_some_and(|w| !w.ended())
@@ -684,6 +798,7 @@ impl Engine {
             self.unlink();
             #[cfg(feature = "test-support")]
             self.stop_peer();
+            self.hush();
             return;
         }
         for slot in self.slots() {
@@ -697,6 +812,20 @@ impl Engine {
         }
         lock(&self.0.lists).watchers.clear();
         self.finish_saving();
+        self.hush();
+    }
+
+    /// Says nothing more to the window. A thread of the engine can still be at work, such
+    /// as one that counts files, and GPUI ends the process if a task of a window that is
+    /// gone is woken from another thread.
+    fn hush(&self) {
+        let desk = lock(&self.0.lists).desk.take();
+        if let Some(desk) = desk {
+            desk.close();
+        }
+        for slot in self.slots() {
+            lock(&slot.inner).wake.close();
+        }
     }
 
     /// Waits until every save asked for so far is on disk. Nothing saves after.
@@ -931,9 +1060,9 @@ impl ThreadHandle {
                     inner.pump = Some(thread::spawn(move || handle.follow(agent, updates)));
                     continue;
                 }
-                Effect::Check(workspace) => {
+                Effect::Check(workspace, keep) => {
                     let handle = self.clone();
-                    thread::spawn(move || handle.check(workspace));
+                    thread::spawn(move || handle.check(workspace, keep));
                     continue;
                 }
                 Effect::Create(make) => {
@@ -945,6 +1074,11 @@ impl ThreadHandle {
                     });
                     continue;
                 }
+                Effect::Wait(at) => {
+                    let handle = self.clone();
+                    thread::spawn(move || handle.wait_until(at));
+                    continue;
+                }
                 Effect::Look(workspace) => {
                     let handle = self.clone();
                     thread::spawn(move || {
@@ -952,7 +1086,15 @@ impl ThreadHandle {
                         if let Ok(place) = workspace.check() {
                             handle.act(By::Engine, |inner| inner.thread.looked(&place));
                         }
+                        if let Workspace::Worktree(target) = &workspace {
+                            handle.count(target);
+                        }
                     });
+                    continue;
+                }
+                Effect::Count(project) => {
+                    let engine = self.engine.clone();
+                    thread::spawn(move || engine.count_outside(&project));
                     continue;
                 }
                 Effect::Save(reply) => {
@@ -971,6 +1113,11 @@ impl ThreadHandle {
                 }
             };
             inner.news.notices.push(notice);
+        }
+        if inner.thread.save_error().is_some() && !(copy || inner.closed || inner.saves_again) {
+            inner.saves_again = true;
+            let handle = self.clone();
+            thread::spawn(move || handle.save_until_it_works());
         }
         if !inner.thread.busy() {
             inner.theirs = None;
@@ -995,6 +1142,43 @@ impl ThreadHandle {
         self.engine.list(&self.slot.id, listed, by != By::Desk);
     }
 
+    /// Has the thread go on at this time, unless it was told another one since.
+    fn wait_until(&self, at_ms: u64) {
+        loop {
+            let left = at_ms.saturating_sub(millis(SystemTime::now()));
+            if left == 0 {
+                break;
+            }
+            // A clock that only counts stands still while the computer sleeps.
+            thread::sleep(WAIT_LOOK.min(Duration::from_millis(left)));
+            let inner = self.lock();
+            // Taken back, or another wait has its own time.
+            if inner.closed || inner.thread.goes_on_ms() != Some(at_ms) {
+                return;
+            }
+        }
+        let _ = self.opened().recv_blocking();
+        self.act(By::Engine, |inner| {
+            let now = millis(SystemTime::now());
+            inner.thread.time_is_up(&self.engine.catalog(), now);
+        });
+    }
+
+    /// A disk that was full may have room again, and nobody has to be there to press
+    /// **Retry**.
+    fn save_until_it_works(&self) {
+        loop {
+            thread::sleep(SAVE_AGAIN);
+            let mut inner = self.lock();
+            if inner.closed || inner.thread.save_error().is_none() {
+                inner.saves_again = false;
+                return;
+            }
+            drop(inner);
+            self.act(By::Engine, |inner| inner.thread.save_if_dirty());
+        }
+    }
+
     fn wait_for(&self, reply: Reply) {
         let _ = self.engine.0.replies.try_send((self.clone(), reply));
     }
@@ -1006,7 +1190,7 @@ impl ThreadHandle {
         match reply {
             Reply::Save(reply) => {
                 let saved = reply.recv_blocking().unwrap_or_else(stopped);
-                self.act(By::Engine, |inner| inner.thread.saved(saved.is_ok()));
+                self.act(By::Engine, |inner| inner.thread.saved(saved));
             }
             Reply::Record(reply) => {
                 self.engine.wait_while_held();
@@ -1042,13 +1226,36 @@ impl ThreadHandle {
         opened
     }
 
-    fn check(&self, workspace: Workspace) {
+    /// Counts what the thread's copy has and the project doesn't.
+    fn count(&self, target: &Target) {
+        // Asked first, so that a merge in between is counted the next time.
+        let base = git::base_tip(target).ok();
+        let missing = git::changes(target).and_then(|work| git::outside(target, &work));
+        let files = match missing {
+            Ok(missing) => missing.files,
+            // Nothing can come from a copy that is gone.
+            Err(_) if !target.root.exists() => 0,
+            Err(_) => return,
+        };
+        self.act(By::Engine, |inner| {
+            inner.thread.note_outside(files, base);
+        });
+    }
+
+    fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {
         self.engine.wait_while_held();
         // The agent may be in a folder that only the user's shell knows.
         login_shell::wait();
+        let kept = match (&workspace, keep) {
+            // A prompt goes out also if this fails.
+            (Workspace::Worktree(target), Some((stores, stop))) => {
+                Some(git::keep(target, &stores, &self.slot.id, &stop))
+            }
+            _ => None,
+        };
         let result = workspace.check();
         self.act(By::Engine, |inner| {
-            inner.thread.checked(&self.engine.catalog(), result)
+            inner.thread.checked(&self.engine.catalog(), result, kept)
         });
     }
 

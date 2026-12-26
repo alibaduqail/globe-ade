@@ -10,6 +10,10 @@ Threads that wait on the user come first, then drafts, then running, pinned and 
 
 Right-click a thread to split, pin, rename or settle it without opening it.
 
+### New thread from an earlier prompt
+
+In a Git project, send two prompts that each change a file. Right-click the second bubble (`live-prompt`) and choose **New thread from here**. A thread named after that prompt opens, with the first exchange, the second prompt in its composer and the file as it was after the first reply. Send something else and check that the agent knows the first exchange. The other thread, its files and its branch are unchanged. Until the first message, a line above the composer says where the thread came from (`begun-bar`, with `open-parent`), and nothing of how the other one ended shows in its row. After **Stopped** or an error, `branch-again` does the same as the menu. Add one of the two to the project: `bring-settle-others` settles the other, and **Undo** in the sidebar brings it back. **Use again** puts the prompt into the composer, before what you typed. A thread from before this feature has the entry greyed out, with the reason. `git gc --prune=now` in the project must not change any of this, and `git log --all` there must show nothing of it. Run `cargo test --locked -p globe-engine --test engine goes_on_from`, `cargo test --locked -p globe --lib the_menu_of_a_prompt` and `cargo test --locked -p globe-core --lib git::keep`.
+
 ### Drafts and empty threads
 
 A new thread has no row until it holds unsent text. **New thread** is highlighted while an empty one is open. Type, and the row appears under **Drafts** with an orange line and the first words as its title. Clear the text and it goes. Change the model, effort or permissions of an empty thread, open another one, and check that nothing stays behind. A new thread with a name, a pin, a terminal or a run panel keeps its row without the orange line. One that only has a worktree moves to Settled when you leave it, because the folder can hold edits.
@@ -27,6 +31,10 @@ Settle a thread from the menu that its name opens, the right-click menu, the com
 A draft can be settled too. It keeps its text, loses its orange line, and any edit or **Reopen** brings it back. An empty new thread has nothing to settle. A thread that an earlier version archived opens under Settled.
 
 Globe settles a thread a week after its last prompt or finished turn. It checks when a space loads, when another thread opens and once an hour. It skips the open thread, pins, groups, unread replies, replies that failed or were cut off, unsent text, queued messages, terminals and run panels.
+
+### Order and queues in the sidebar
+
+Let three threads ask something, the lowest one first. Under **Needs you** it is on top, and ⇧⌘A opens it first. Queue a message behind a running reply: the row says **1 queued** before the step. Stop the reply, and it says **1 paused**, also after a restart. While the thread asks something, the question comes first.
 
 ## Permission requests and tool rows
 

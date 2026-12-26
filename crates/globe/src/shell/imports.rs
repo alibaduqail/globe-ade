@@ -499,7 +499,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use super::welcome::Step;
-        self.welcome = Some(step);
+        let within = self.welcome.replace(step).is_none();
         window.focus(&self.focus, cx);
         match step {
             Step::Accounts => self.subscriptions.update(cx, |view, cx| {
@@ -508,7 +508,12 @@ impl Shell {
             }),
             Step::Projects if self.picker.is_none() => self.refresh_projects(cx),
             Step::Projects => {}
-            Step::New => self.open_new_project(window, cx),
+            Step::New => {
+                self.open_new_project(window, cx);
+                if let Some(form) = &mut self.new_project {
+                    form.within = within;
+                }
+            }
         }
         cx.notify();
     }

@@ -227,7 +227,8 @@ impl Shell {
             .child(self.space_header(index, finder.is_some(), cx))
             .children(self.whereabouts(index, cx))
             .children(self.unread_notes(index, cx))
-            .children(self.host_note(cx));
+            .children(self.host_note(cx))
+            .children(self.limit_note(cx));
         let Some(finder) = finder else {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))

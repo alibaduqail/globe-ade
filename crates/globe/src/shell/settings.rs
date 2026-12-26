@@ -81,7 +81,7 @@ impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_read(window, cx);
         if self.profile.is_some()
-            || self.commands.is_some()
+            || self.overlaid()
             || self.finder.is_some()
             || self.asking.read(cx).is_open()
         {
@@ -208,7 +208,8 @@ impl Shell {
                 view.refresh(cx);
             });
         } else if panel == Panel::Usage {
-            self.refresh_usage(cx);
+            self.usage.update(cx, |view, cx| view.open(cx));
+            crate::models::refresh(cx);
         } else if panel == Panel::Import {
             self.refresh_projects(cx);
         }
@@ -363,7 +364,7 @@ impl Shell {
                     editor.view(&self.spaces[self.active].project, cx)
                 } else {
                     actions = actions.child(
-                        button("add-space", "Add project…")
+                        button("add-space", "Open folder…")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
                     );

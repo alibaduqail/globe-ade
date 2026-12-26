@@ -117,6 +117,8 @@ fn a_reply_that_only_looked_cut_off_goes_on(cx: &mut TestAppContext) {
     on_disk.apply(Event::ProcessExited { code: None });
     let keys = |cx: &mut VisualTestContext| {
         view.read_with(cx, |live, _| {
+            // A press looks up its row by the places that the map has.
+            assert_eq!(live.drift.borrow().len(), live.list.item_count());
             let keys = live.sections.iter().map(|section| section.key);
             (keys.collect::<Vec<_>>(), live.finished_turns)
         })
@@ -143,6 +145,14 @@ fn a_reply_that_only_looked_cut_off_goes_on(cx: &mut TestAppContext) {
     assert_eq!(answer, "Here it is.");
     let (done, finished) = keys(cx);
     assert!(!done.contains(&Key::Notice(1)) && finished == 2);
+    // Below the last line, a press belongs to the last row.
+    let all = view.read_with(cx, |live, _| live.drift.borrow().viewport());
+    let below = point(all.center().x, all.bottom() - px(4.));
+    cx.simulate_mouse_down(below, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(all.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(all.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -519,6 +529,43 @@ fn a_call_the_user_declined_says_so(cx: &mut TestAppContext) {
     replay(&view, recording, cx);
     assert!(cx.debug_bounds("live-declined").is_some());
     assert!(cx.debug_bounds("live-failed").is_none());
+}
+
+/// The next day, the thread still says why the plan is as it is.
+#[gpui::test]
+fn what_the_user_said_about_a_plan_stays_in_the_thread(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/plan.jsonl");
+    let said = "Ask first which file to change.";
+    let more = "Leave the page alone.";
+    let sent = format!("The user wants you to change the plan and said:\\n{said}\\n\\n{more}");
+    replay(&view, &recording.replace(said, &sent), cx);
+    let plans = view.read_with(cx, |live, _| {
+        let details = live.sections.iter().filter_map(|s| s.details.as_ref());
+        let plans =
+            details.filter(|details| details.work == Some(globe_core::readable::Work::Plan));
+        let shown = plans.map(|details| (details.summary.to_string(), details.expanded));
+        shown.collect::<Vec<_>>()
+    });
+    assert_eq!(
+        plans,
+        [
+            (format!("You said: {said}  {more}"), false),
+            // The one that the work follows is open.
+            ("Date the notes".to_owned(), true),
+        ]
+    );
+    // The line has no room for all of a long answer. Opened, the plan has it below.
+    let found = view.read_with(cx, |live, _| {
+        let sections = live.sections.iter();
+        let mut plans = sections.filter(|s| {
+            let details = s.details.as_ref();
+            details.is_some_and(|d| d.work == Some(globe_core::readable::Work::Plan))
+        });
+        let details = plans.next().unwrap().details.as_ref().unwrap();
+        details.unopened.is_some()
+    });
+    assert!(found, "it is put together when it is opened");
 }
 
 /// The words on screen that count as the agent's reply.

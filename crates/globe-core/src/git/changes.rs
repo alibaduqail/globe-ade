@@ -1,13 +1,18 @@
 use super::{
-    Area, Change, Changes, Lines, Preview, Seen, Stop, Target,
-    command::{LIMIT, error, git, git_long, lines, run, run_long, run_to, tail, text},
-    guard, validate,
-    worktree::{ancestor, name_files, occupied},
+    Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
+    command::{LIMIT, error, git, lines, run, run_hooked, run_to, succeeded, tail, text},
+    guard,
+    hooks::{self, Hooks},
+    validate,
+    worktree::{
+        Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
+        refuse_unfinished, tip,
+    },
 };
 use crate::process::Limit;
 use rustix::fs::OFlags;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs,
     io::{ErrorKind, Read},
@@ -520,8 +525,12 @@ fn has_origin(root: &Path) -> Result<bool, String> {
         .any(|name| name == b"origin"))
 }
 
-pub fn changes(target: &Target) -> Result<Changes, String> {
-    let root = &validate(target)?.root;
+/// Lists the changes of a copy, with the commits of its thread. In the project's own
+/// folder nobody can tell whose commits those are, so it has only what isn't
+/// committed.
+pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
+    let place = place.into();
+    let root = &place.place()?.root;
     let Status {
         head,
         branch,
@@ -530,8 +539,11 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
     count(root, &mut files, &[])?;
     let mut markers = staged_markers(root, &files)?;
     let (mut commits, mut merged) = (0, false);
+    let (mut touched, mut newer) = (Vec::new(), 0);
     // A branch without a commit has none to compare.
-    if !head.is_empty() {
+    if let Workspace::Worktree(target) = &place
+        && !head.is_empty()
+    {
         let (from, has_all) = fork(root, target, &head)?;
         if from != head {
             merged = has_all;
@@ -540,20 +552,169 @@ pub fn changes(target: &Target) -> Result<Changes, String> {
             commits = text(root, &count.map(OsStr::new))?
                 .parse()
                 .map_err(|_| "Invalid Git commit count.")?;
+            touched = files_in(root, &range)?;
+            newer = newer_than_base(root, target, &from)?;
             files.extend(committed_files(root, &from, &head)?);
             let committed = marked(root, &[&from, &head], &head)?;
             markers.extend(committed.into_iter().map(|path| (Area::Committed, path)));
         }
     }
-    Ok(Changes {
+    let mut changes = Changes {
         head,
         branch,
         merged,
         files,
         commits,
+        touched,
+        newer,
         has_origin: has_origin(root)?,
         markers,
+        runs: BTreeSet::new(),
+    };
+    if guard::left().is_none() {
+        changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
+    }
+    Ok(changes)
+}
+
+impl Changes {
+    /// What the thread did that isn't merged.
+    pub fn unmerged(&self) -> impl Iterator<Item = &Change> {
+        let files = self.files.iter();
+        files.filter(|file| file.area != Area::Committed || !self.merged)
+    }
+}
+
+/// The commit that the thread's base branch is at. A branch that has another name now
+/// is most likely the one the project is on.
+pub fn base_tip(target: &Target) -> Result<String, String> {
+    let base = target.tree.base.as_deref();
+    match base.map(|base| tip(&target.project, base)).transpose()? {
+        Some(Some(base)) => Ok(base),
+        _ => Checkout::open(&target.project)?.head(),
+    }
+}
+
+/// What the project lacks of a thread's work. That goes by what is in the files, because
+/// work can come in as another commit, as GitHub makes one, and go out again.
+pub fn outside(target: &Target, work: &Changes) -> Result<Outside, String> {
+    let root = &target.root;
+    let paths = |of: &dyn Fn(&Change) -> bool| -> BTreeSet<&Path> {
+        let files = work.files.iter().filter(|file| of(file));
+        files.map(|file| file.path.as_path()).collect()
+    };
+    let new = paths(&|file| file.kind == '?');
+    let mut open = paths(&|file| file.area != Area::Committed && file.kind != '?');
+    let mut committed = paths(&|file| file.area == Area::Committed);
+    committed.retain(|path| !open.contains(path) && !new.contains(path));
+    if new.is_empty() && open.is_empty() && committed.is_empty() {
+        return Ok(Outside::default());
+    }
+    let base = base_tip(target)?;
+    // The files as they are on disk, against the base.
+    let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+    args.extend(DIFF);
+    args.extend([base.as_str(), "--"]);
+    let args: Vec<_> = args.into_iter().map(OsStr::new).collect();
+    let differ = git(root, &args)?;
+    let differ = differ.split(|&b| b == 0);
+    let differ: HashSet<_> = differ
+        .map(|name| Path::new(OsStr::from_bytes(name)))
+        .collect();
+    open.retain(|path| differ.contains(path));
+    committed.retain(|path| differ.contains(path));
+    let mut taken_out = false;
+    if !committed.is_empty() {
+        if work.merged {
+            let (from, _) = fork(root, target, &work.head)?;
+            taken_out = has_nothing_of(root, &base, &from, &work.head);
+        }
+        // The project can have changed the same files since.
+        if !taken_out && (work.merged || brings_nothing(root, &base, &work.head)) {
+            committed.clear();
+        }
+    }
+    let same = same_as_in(root, &base, &new)?;
+    Ok(Outside {
+        files: open.len() + committed.len() + new.len() - same,
+        taken_out,
     })
+}
+
+/// How many of these files, which Git doesn't know here, are in that commit as they are.
+fn same_as_in(root: &Path, commit: &str, files: &BTreeSet<&Path>) -> Result<usize, String> {
+    // So many are what a program made, and nobody looks at their number.
+    if files.len() > 1000 {
+        return Ok(0);
+    }
+    let files: Vec<_> = files.iter().copied().collect();
+    let mut same = 0;
+    for files in files.chunks(100) {
+        let known = git(root, &with_paths(&["ls-tree", "-z", commit, "--"], files))?;
+        for entry in known.split(|&b| b == 0) {
+            // The mode, the kind, the content's name, and the path behind a tab.
+            let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let there = entry[..tab].split(|&b| b == b' ').next_back();
+            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            let here = git(root, &with_paths(&["hash-object", "--"], &[path]));
+            same += usize::from(here.is_ok_and(|here| Some(here.trim_ascii()) == there));
+        }
+    }
+    Ok(same)
+}
+
+/// The files that some commit of the range adds or changes.
+fn files_in(root: &Path, range: &str) -> Result<Vec<PathBuf>, String> {
+    let args = [
+        "log",
+        "--format=",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=d",
+        "-z",
+        "--end-of-options",
+        range,
+        "--",
+    ];
+    let names = git(root, &args.map(OsStr::new))?;
+    // Between two commits there is an empty line as well.
+    let names = names.split(|&b| b == 0 || b == b'\n');
+    let names = names.filter(|name| !name.is_empty());
+    let names: BTreeSet<_> = names
+        .map(|name| Path::new(OsStr::from_bytes(name)))
+        .collect();
+    Ok(names.into_iter().map(Path::to_owned).collect())
+}
+
+/// How many commits up to `from` the base lacks here.
+fn newer_than_base(root: &Path, target: &Target, from: &str) -> Result<usize, String> {
+    let Some(base) = &target.tree.base else {
+        return Ok(0);
+    };
+    let base = format!("refs/heads/{base}");
+    if git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &base].map(OsStr::new),
+    )
+    .is_err()
+    {
+        return Ok(0);
+    }
+    let without = format!("^{base}");
+    let count = [
+        "rev-list",
+        "--count",
+        "--end-of-options",
+        from,
+        &without,
+        "--",
+    ];
+    let count = text(root, &count.map(OsStr::new))?;
+    count
+        .parse()
+        .map_err(|_| "Invalid Git commit count.".into())
 }
 
 fn staged_markers(root: &Path, files: &[Change]) -> Result<Vec<(Area, PathBuf)>, String> {
@@ -570,8 +731,13 @@ fn staged_markers(root: &Path, files: &[Change]) -> Result<Vec<(Area, PathBuf)>,
 /// The list after something was done to these files. It looks only at them, so
 /// that a click doesn't wait for a search through all of a large repository.
 /// Nothing on the list is trusted for that: whatever acts on it looks again.
-pub fn recheck(target: &Target, before: &Changes, files: &[Change]) -> Result<Changes, String> {
-    let root = &validate(target)?.root;
+pub fn recheck(
+    place: impl Into<Workspace>,
+    before: &Changes,
+    files: &[Change],
+) -> Result<Changes, String> {
+    let place = place.into();
+    let root = &place.place()?.root;
     // Staged on their own, two of these can now be one rename.
     let pairs = before.files.iter().filter(|file| {
         file.area == Area::Staged && matches!(file.kind, 'A' | 'D' | 'R')
@@ -580,11 +746,11 @@ pub fn recheck(target: &Target, before: &Changes, files: &[Change]) -> Result<Ch
     let paths: HashSet<_> = files.iter().chain(pairs).flat_map(Change::paths).collect();
     let only: Vec<_> = paths.iter().copied().collect();
     if only.is_empty() || only.len() > FEW {
-        return changes(target);
+        return changes(&place);
     }
     let mut now = status(root, &only)?;
     if now.head != before.head || now.branch != before.branch {
-        return changes(target);
+        return changes(&place);
     }
     count(root, &mut now.files, &only)?;
     // Git takes a path to mean everything below it as well.
@@ -687,8 +853,8 @@ fn unchanged(files: &[Change], now: &[Change], what: &str) -> Result<(), String>
 }
 
 /// Shows a change as it is now. Stage or discard the one that comes back.
-pub fn diff(target: &Target, change: &Change) -> Result<Preview, String> {
-    let root = &validate(target)?.root;
+pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, String> {
+    let root = &place.into().place()?.root;
     let mut change = now(root, change)?;
     let patch = patch(root, &mut change);
     Ok(Preview { change, patch })
@@ -837,8 +1003,10 @@ fn on_paths(root: &Path, command: &[&str], files: &[Change]) -> Result<(), Strin
 }
 
 /// Stages these unstaged changes, if each is still as it was shown.
-pub fn stage(target: &Target, files: &[Change]) -> Result<(), String> {
-    let root = &validate(target)?.root;
+pub fn stage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String> {
+    let place = place.into();
+    let _alone = place.alone()?;
+    let root = &place.place()?.root;
     let now = current(root, files, Area::Working)?;
     unchanged(files, &now, "staging it")?;
     for file in files {
@@ -888,8 +1056,10 @@ fn still_marked(file: &Path) -> Result<bool, String> {
 
 /// Takes these staged changes out of the next commit, if each is still as it
 /// was shown. The files stay as they are.
-pub fn unstage(target: &Target, files: &[Change]) -> Result<(), String> {
-    let root = &validate(target)?.root;
+pub fn unstage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String> {
+    let place = place.into();
+    let _alone = place.alone()?;
+    let root = &place.place()?.root;
     let now = current(root, files, Area::Staged)?;
     unchanged(files, &now, "unstaging it")?;
     on_paths(root, &["restore", "--staged"], files)
@@ -897,11 +1067,13 @@ pub fn unstage(target: &Target, files: &[Change]) -> Result<(), String> {
 
 /// Throws away an unstaged change for good, if it is still as it was shown. A
 /// new file is deleted, and one that moved goes back.
-pub fn discard(target: &Target, change: &Change) -> Result<(), String> {
+pub fn discard(place: impl Into<Workspace>, change: &Change) -> Result<(), String> {
     if change.area != Area::Working || !matches!(change.kind, 'M' | 'D' | 'T' | 'R' | '?') {
         return Err("Only unstaged edits, deletions and new files can be discarded.".into());
     }
-    let root = &validate(target)?.root;
+    let place = place.into();
+    let _alone = place.alone()?;
+    let root = &place.place()?.root;
     let change = std::slice::from_ref(change);
     let now = current(root, change, Area::Working)?;
     unchanged(change, &now, "discarding it")?;
@@ -932,12 +1104,17 @@ pub fn discard(target: &Target, change: &Change) -> Result<(), String> {
 
 /// Commits what is staged, if that is still what was on screen.
 pub fn commit(
-    target: &Target,
+    place: impl Into<Workspace>,
     message: &str,
     reviewed: &Changes,
     stop: &Stop,
 ) -> Result<(), String> {
-    let root = &validate(target)?.root;
+    let place = place.into();
+    let _alone = place.alone()?;
+    if let Workspace::Project(project) = &place {
+        refuse_unfinished(project)?;
+    }
+    let root = &place.place()?.root;
     if message.trim().is_empty() {
         return Err("Enter a commit message.".into());
     }
@@ -958,16 +1135,29 @@ pub fn commit(
     if now.head != reviewed.head || !now.staged().map(content).eq(shown.map(content)) {
         return Err("What is staged changed after it was shown. Review it, then commit.".into());
     }
+    let project = place.project();
+    let mut starts = Hooks::of(project)?.among(&now.files);
+    // Nothing else of a copy's own runs there.
+    let copy = matches!(place, Workspace::Worktree(_));
+    starts.retain(|path| !copy || hooks::of_a_tool(path));
+    if !starts.is_subset(&reviewed.runs) {
+        return Err(
+            "A file that Git runs by itself changed after it was shown. Review it, then commit."
+                .into(),
+        );
+    }
     let nothing_staged = now.staged().next().is_none();
     let args = ["commit", "-m", message].map(OsStr::new);
-    let Err(reason) = git_long(root, &args, stop) else {
+    let own = copy.then(|| hooks::folder_of(project)).transpose()?;
+    let ended = run_hooked(root, &args, stop, own.as_deref());
+    let Err(reason) = ended.and_then(|ended| succeeded(ended, &args)) else {
         return Ok(());
     };
     if nothing_staged {
         return Err("Nothing is staged. Stage a file, then commit.".into());
     }
     if stop.stopped() {
-        return match validate(target)?.head()? == reviewed.head {
+        return match place.place()?.head()? == reviewed.head {
             true => Err("Stopped. Nothing was committed.".into()),
             // Only a hook that runs after the commit was left.
             false => Ok(()),
@@ -986,7 +1176,8 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
     if !has_origin(root)? {
         return Err("This repository has no origin remote.".into());
     }
-    let result = run_long(
+    let own = hooks::folder_of(&target.project)?;
+    let result = run_hooked(
         root,
         &[
             "push",
@@ -999,6 +1190,7 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
         ]
         .map(OsStr::new),
         stop,
+        Some(&own),
     )
     .map_err(|why| match stop.stopped() {
         true => "Stopped. If origin has the commits already, pushing again changes nothing.".into(),

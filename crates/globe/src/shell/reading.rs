@@ -14,6 +14,7 @@ actions!(
     reading,
     [
         Find,
+        FindEverywhere,
         FindNext,
         FindPrevious,
         PageBack,

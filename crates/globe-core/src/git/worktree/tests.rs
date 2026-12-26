@@ -1,5 +1,5 @@
 use super::{Stop, Target, Unusable, Worktree, discover, recreate, text};
-use crate::git::{Workspace, changes, has_commit};
+use crate::git::{Merged, Workspace, changes, has_commit};
 use std::{
     ffi::OsStr,
     fs,
@@ -23,8 +23,8 @@ fn validate(target: &Target) -> Result<PathBuf, Unusable> {
 }
 
 /// Merges what Changes shows now.
-fn merge(target: &Target) -> Result<(), String> {
-    super::merge(target, &changes(target)?, &Stop::default())
+fn merge(target: &Target) -> Result<Option<Merged>, String> {
+    super::merge(target, &changes(target)?, None, &Stop::default())
 }
 
 fn commit(root: &Path, path: &str, contents: &str) {
@@ -249,7 +249,7 @@ fn merge_fast_forwards_only_after_both_checkouts_are_clean() {
     assert!(merge(&task).is_err());
     let reviewed = changes(&task).expect("review");
     commit(&task.root, "src/file", "finished");
-    assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
+    assert!(super::merge(&task, &reviewed, None, &Stop::default()).is_err());
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
     for staged in [false, true] {
         fs::write(original.join("src/file"), "keep").expect("edit");
@@ -513,10 +513,10 @@ fn a_merge_takes_the_branch_the_thread_is_on_now() {
     assert_eq!(reviewed.branch.as_deref(), Some("feature/x"));
     // The same commit under another name is not what the user confirmed.
     git(&task.root, &["switch", "-c", "other"]);
-    assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
+    assert!(super::merge(&task, &reviewed, None, &Stop::default()).is_err());
     git(&task.root, &["switch", "feature/x"]);
     commit(&original, "second", "two");
-    super::merge(&task, &reviewed, &Stop::default()).expect("merge");
+    super::merge(&task, &reviewed, None, &Stop::default()).expect("merge");
     assert_eq!(
         git(&original, &["log", "-1", "--format=%s"]),
         "Merge branch 'feature/x'"
@@ -590,20 +590,20 @@ fn a_deleted_folder_comes_back_on_its_branch() {
     // Somebody may have the branch open elsewhere by now.
     git(&original, &["worktree", "prune"]);
     git(&original, &["switch", "task"]);
-    let busy = recreate(&task, &Stop::default()).expect_err("open elsewhere");
+    let busy = recreate(&task, None, &Stop::default()).expect_err("open elsewhere");
     assert!(
         busy.starts_with("task is open in another folder, /"),
         "{busy}"
     );
     git(&original, &["switch", "main"]);
-    recreate(&task, &Stop::default()).expect("recreate");
+    recreate(&task, None, &Stop::default()).expect("recreate");
     assert_eq!(
         fs::read_to_string(task.root.join("first")).expect("read"),
         "one"
     );
     // A folder that is there is never replaced.
     fs::write(task.root.join("first"), "newer").expect("edit");
-    assert!(recreate(&task, &Stop::default()).is_err());
+    assert!(recreate(&task, None, &Stop::default()).is_err());
     assert_eq!(
         fs::read_to_string(task.root.join("first")).expect("read"),
         "newer"
@@ -616,9 +616,49 @@ fn a_deleted_folder_comes_back_on_its_branch() {
         panic!("not gone");
     };
     assert!(why.contains("no branch task any more"), "{why}");
-    recreate(&task, &Stop::default()).expect("recreate");
+    recreate(&task, None, &Stop::default()).expect("recreate");
     assert_eq!(branch_at_launch(&task).as_deref(), Some("task"));
     assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), task.tree.start);
+}
+
+/// People tidy up once a thread is merged. The next prompt must not begin with
+/// the project as it was before that.
+#[test]
+fn a_merged_thread_that_was_tidied_up_goes_on_from_its_base() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let mut task = start(&original, "task");
+    commit(&task.root, "first", "one");
+    merge(&task).expect("merge");
+    commit(&original, "later", "two");
+    git(
+        &original,
+        &["worktree", "remove", task.root.to_str().expect("path")],
+    );
+    git(&original, &["branch", "-d", "task"]);
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("from main as it is now"), "{why}");
+    task.tree = recreate(&task, None, &Stop::default())
+        .expect("recreate")
+        .tree;
+    let newest = git(&original, &["rev-parse", "main"]);
+    assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), newest);
+    assert_eq!(task.tree.start, newest);
+    assert!(task.root.join("first").exists() && task.root.join("later").exists());
+
+    // A base that was rewritten lacks what the thread began with.
+    fs::remove_dir_all(&task.root).expect("delete");
+    git(&original, &["worktree", "prune"]);
+    git(&original, &["branch", "-D", "task"]);
+    git(&original, &["reset", "-q", "--hard", "HEAD~1"]);
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("the commit the thread started at"), "{why}");
+    recreate(&task, None, &Stop::default()).expect("recreate");
+    assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), newest);
 }
 
 /// The user can rename the branch in a terminal, and Globe hears of it only when
@@ -635,7 +675,9 @@ fn a_deleted_folder_comes_back_on_the_branch_it_had_last() {
         panic!("not gone");
     };
     assert!(why.contains("Its branch tidy/name is still"), "{why}");
-    task.tree = recreate(&task, &Stop::default()).expect("recreate");
+    task.tree = recreate(&task, None, &Stop::default())
+        .expect("recreate")
+        .tree;
     assert_eq!(task.tree.branch, "tidy/name");
     assert_eq!(branch_at_launch(&task).as_deref(), Some("tidy/name"));
     assert_eq!(

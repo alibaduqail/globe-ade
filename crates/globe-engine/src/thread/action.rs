@@ -2,7 +2,7 @@
 //! reach an engine in another process. [`Thread::perform`] is the one place
 //! that carries an action out.
 
-use super::{Message, Refusal, Reply, Thread};
+use super::{Effect, Message, Refusal, Reply, Thread};
 use crate::models::{Catalog, Model};
 use globe_core::{
     runtime::Permissions,
@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 pub enum Action {
     OpenTranscript,
     LookForRepository,
+    /// How many files of its copy the project lacks.
+    NoteOutside(usize),
+    /// Something may have come into the project, or gone out of it, so its threads with
+    /// a copy are counted again.
+    CountOutside,
     TogglePin,
     MarkRead,
     Hold(bool),
@@ -40,6 +45,16 @@ pub enum Action {
         reply: Reply,
     },
     ResumeQueue,
+    /// At this time, in milliseconds since 1970. With `again`, the last prompt goes
+    /// first if it got no whole answer.
+    GoOnAt {
+        at_ms: u64,
+        again: bool,
+    },
+    /// Takes that back.
+    Stay,
+    /// See [`Thread::use_selection`].
+    UseSelection,
     /// A message goes by its number in [`Queue::previews`](super::Queue::previews).
     /// Once it has left the queue, these three refuse.
     HoldQueued(Option<usize>),
@@ -53,6 +68,8 @@ pub enum Action {
     StartFresh(usize),
     /// A client never does this: it changes a thread that has started.
     ChangePermissionsAtTheComputer(Permissions),
+    /// What new threads of the space start on. See [`Thread::start_on`].
+    StartOn(Permissions),
     /// A client never does this: its allow is for one request only. Allows the
     /// request and what it offers, until the agent's process ends.
     AllowForSessionAtTheComputer {
@@ -80,9 +97,12 @@ impl Action {
             self,
             Self::OpenTranscript
                 | Self::LookForRepository
+                | Self::NoteOutside(_)
+                | Self::CountOutside
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
+                | Self::StartOn(_)
                 | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
@@ -105,9 +125,12 @@ impl Action {
             self,
             Self::OpenTranscript
                 | Self::LookForRepository
+                | Self::NoteOutside(_)
+                | Self::CountOutside
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
+                | Self::StartOn(_)
                 | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
@@ -139,6 +162,12 @@ impl Thread {
         if self.far.is_some() {
             return Err(Refusal::Elsewhere);
         }
+        let acted = self.carry(catalog, action);
+        self.stay_if_changed(catalog);
+        acted
+    }
+
+    fn carry(&mut self, catalog: &Catalog, action: Action) -> Acted {
         let did = |yes| Ok(if yes { Done::Yes } else { Done::No });
         let done = |()| Done::Yes;
         // The arms that fall through can't refuse.
@@ -154,6 +183,11 @@ impl Thread {
             Action::ClearError => self.clear_error(),
             Action::Report(error) => self.report(error),
             Action::LookForRepository => return did(self.look_for_repository()),
+            Action::NoteOutside(count) => return did(self.note_outside(count, None)),
+            Action::CountOutside => {
+                let project = self.record.project.clone();
+                self.effects.push(Effect::Count(project));
+            }
             Action::MarkRead => return did(self.mark_read()),
             Action::SetDefault(model) => return did(self.set_default(model)),
             Action::SetInstructions(answer) => return did(self.set_instructions(answer)),
@@ -171,6 +205,11 @@ impl Thread {
                 return self.answer(catalog, &request, reply).map(done);
             }
             Action::ResumeQueue => return self.resume_queue(catalog).map(done),
+            Action::GoOnAt { at_ms, again } => {
+                return self.go_on_at(catalog, at_ms, again).map(done);
+            }
+            Action::Stay => self.stay(),
+            Action::UseSelection => return self.use_selection(catalog).map(done),
             Action::HoldQueued(held) => return self.hold_queued(catalog, held).map(done),
             Action::RewriteQueued { number, text } => {
                 return self.rewrite_queued(catalog, number, &text).map(done);
@@ -179,6 +218,7 @@ impl Thread {
                 return self.remove_queued(catalog, number).map(done);
             }
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
+            Action::StartOn(permissions) => self.start_on(permissions),
             Action::ChangePermissionsAtTheComputer(permissions) => {
                 return self
                     .change_permissions_at_the_computer(permissions)

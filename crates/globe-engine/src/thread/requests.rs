@@ -8,13 +8,26 @@ use globe_core::{
 };
 use serde::{Deserialize, Serialize};
 
+const DECLINED: &str = "The user declined this request and said:\n";
+const ANOTHER_PLAN: &str = "The user wants you to change the plan and said:\n";
+
 /// Claude Code gives this to the model as the tool's result, so it says whose
 /// words these are.
-pub fn denial(reply: &str) -> String {
-    match reply.trim() {
-        "" => "Declined by the user.".into(),
-        reply => format!("The user declined this request and said:\n{reply}"),
+pub(crate) fn denial(reply: &str, plan: bool) -> String {
+    match (reply.trim(), plan) {
+        ("", false) => "Declined by the user.".into(),
+        ("", true) => {
+            "The user wants you to keep planning. Ask them what to change in the plan.".into()
+        }
+        (reply, false) => format!("{DECLINED}{reply}"),
+        (reply, true) => format!("{ANOTHER_PLAN}{reply}"),
     }
+}
+
+/// What the user said when they declined, from the result that the model got.
+pub fn said_against(result: &str) -> Option<&str> {
+    let said = [DECLINED, ANOTHER_PLAN];
+    said.iter().find_map(|start| result.strip_prefix(start))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,10 +79,12 @@ impl Thread {
         self.answerable(id)?;
         let decision = match reply {
             Reply::Deny { reason } => {
-                let mut message = denial("");
+                let request = self.record.session.request(id);
+                let plan = request.is_some_and(|request| request.ask.plan().is_some());
+                let mut message = denial("", plan);
                 if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
                     if self.decline_carries_reply() {
-                        message = denial(&reason);
+                        message = denial(&reason, plan);
                     } else {
                         self.enqueue(catalog, reason)?;
                     }

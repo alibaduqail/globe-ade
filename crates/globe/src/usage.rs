@@ -4,7 +4,7 @@ use crate::{accounts::Provider, ui};
 use globe_core::usage::{Limit, Limits};
 use gpui::{prelude::*, *};
 use jiff::{Timestamp, tz::TimeZone};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 /// From here on a limit is worth a word beside the message.
 pub(crate) const NEAR: u8 = 75;
@@ -14,11 +14,29 @@ const CLOSE: u8 = 90;
 /// The limits of the user's plans, as last heard.
 pub(crate) struct Plans {
     known: HashMap<Provider, Limits>,
-    /// Where the user is. Finding out reads a file, so it comes with the limits.
-    zone: TimeZone,
 }
 
 impl Global for Plans {}
+
+/// Where the user is. Finding out reads a file, so nobody knows for a moment after
+/// the start.
+pub(crate) struct Zone(TimeZone);
+
+impl Global for Zone {}
+
+/// Asks where the user is, who can have travelled since the last time.
+pub(crate) fn locate(cx: &mut App) {
+    let zone = cx.background_spawn(async { TimeZone::system() });
+    cx.spawn(async move |cx| {
+        let zone = zone.await;
+        cx.update(|cx| {
+            if cx.try_global::<Zone>().is_none_or(|known| known.0 != zone) {
+                cx.set_global(Zone(zone));
+            }
+        });
+    })
+    .detach();
+}
 
 /// A provider listed every limit of the user's plan. What isn't there is gone, as
 /// after another account signed in.
@@ -33,29 +51,58 @@ pub(crate) fn heard(provider: Provider, limits: Limits, cx: &mut App) {
 }
 
 fn change(provider: Provider, change: impl FnOnce(&mut Limits), cx: &mut App) {
-    let (mut known, zone) = match cx.try_global::<Plans>() {
-        Some(plans) => (plans.known.clone(), plans.zone.clone()),
-        None => (HashMap::new(), TimeZone::UTC),
-    };
+    let plans = cx.try_global::<Plans>();
+    let mut known = plans.map_or_else(HashMap::new, |plans| plans.known.clone());
     let before = known.get(&provider).cloned();
     change(known.entry(provider).or_default());
     // Most replies change nothing, and then nothing has to be drawn.
     if before.as_ref() != known.get(&provider) {
-        cx.set_global(Plans { known, zone });
+        cx.set_global(Plans { known });
+        await_reset(cx);
     }
-    let zone = cx.background_spawn(async { TimeZone::system() });
-    cx.spawn(async move |cx| {
-        let zone = zone.await;
+    locate(cx);
+}
+
+/// How long to wait at most before the clock is looked at again.
+const LOOK: Duration = Duration::from_secs(20);
+
+/// The wait for the next limit to start again.
+struct NextReset(#[expect(dead_code, reason = "dropping it ends the wait")] Task<()>);
+
+impl Global for NextReset {}
+
+/// Draws the limits again once one of them has started again, because what was used
+/// of it is over then. Nothing else says so.
+fn await_reset(cx: &mut App) {
+    let now = now();
+    let Some(plans) = cx.try_global::<Plans>() else {
+        return;
+    };
+    let limits = plans.known.values().flat_map(|limits| &limits.0);
+    let next = limits
+        .filter_map(|limit| limit.resets.filter(|_| limit.used > 0))
+        .filter(|at| *at > now.as_second())
+        .min();
+    let Some(next) = next else { return };
+    let wait = cx.spawn(async move |cx| {
+        // A timer can stand still while the computer sleeps, so this looks at the clock.
+        loop {
+            let left = next.saturating_sub(self::now().as_second());
+            let Ok(left) = u64::try_from(left) else {
+                break;
+            };
+            // A little later, so that it is over when that is asked.
+            let wait = Duration::from_secs(left.saturating_add(1)).min(LOOK);
+            cx.background_executor().timer(wait).await;
+        }
         cx.update(|cx| {
-            if cx
-                .try_global::<Plans>()
-                .is_some_and(|plans| plans.zone != zone)
-            {
-                cx.global_mut::<Plans>().zone = zone;
-            }
+            // Who follows the limits hears of it, although none was reported.
+            let known = cx.global::<Plans>().known.clone();
+            cx.set_global(Plans { known });
+            await_reset(cx);
         });
-    })
-    .detach();
+    });
+    cx.set_global(NextReset(wait));
 }
 
 pub(crate) fn now() -> Timestamp {
@@ -76,15 +123,59 @@ pub(crate) fn pressing<'a>(limits: &'a [Limit], model: &str, now: Timestamp) -> 
     near.max_by_key(|limit| limit.used)
 }
 
-/// When a limit starts again, in the user's own time.
-pub(crate) fn resets(limit: &Limit, now: Timestamp, cx: &App) -> Option<String> {
-    let zone = cx.try_global::<Plans>().map(|plans| plans.zone.clone());
-    let zone = zone.unwrap_or(TimeZone::UTC);
-    let at = Timestamp::from_second(limit.resets?).ok()?;
-    (at > now).then(|| moment(at, now, zone))
+/// When no limit stops a prompt to this model any more, in seconds since 1970.
+/// Nothing if none does now, or if the provider didn't say so for each that does.
+pub(crate) fn free_at(limits: &[Limit], model: &str, now: Timestamp) -> Option<i64> {
+    let reached = limits
+        .iter()
+        .filter(|limit| limit.used == 100 && !limit.over(now.as_second()) && limit.covers(model));
+    let resets: Option<Vec<i64>> = reached.map(|limit| limit.resets).collect();
+    resets?.into_iter().max()
 }
 
-/// As someone would say it today: "3:40 PM", "Thursday, 8:00 AM" or "January 5".
+/// When a limit starts again, in the user's own time.
+pub(crate) fn resets(limit: &Limit, now: Timestamp, cx: &App) -> Option<String> {
+    let at = Timestamp::from_second(limit.resets?).ok()?;
+    (at > now).then(|| Some(moment(at, now, zone(cx)?)))?
+}
+
+/// A time in milliseconds since 1970, in the user's own time: "at 3:40 PM" or
+/// "on January 5".
+pub(crate) fn when(at_ms: u64, cx: &App) -> Option<String> {
+    let at = Timestamp::from_millisecond(at_ms.try_into().ok()?).ok()?;
+    let moment = moment(at, now(), zone(cx)?);
+    let today = moment.starts_with(|c: char| c.is_ascii_digit());
+    Some(format!("{} {moment}", if today { "at" } else { "on" }))
+}
+
+/// Says that a thread goes on by itself at this time, in milliseconds since 1970.
+pub(crate) fn continues(at_ms: u64, cx: &App) -> Option<String> {
+    Some(match when(at_ms, cx) {
+        Some(when) => format!("Continues {when}"),
+        None => "Continues later".into(),
+    })
+}
+
+fn zone(cx: &App) -> Option<TimeZone> {
+    Some(cx.try_global::<Zone>()?.0.clone())
+}
+
+/// When something was, in milliseconds since 1970: "3:40 PM" today, "January 5,
+/// 3:40 PM" this year and "January 5, 2025" before that. Nothing while nobody has
+/// asked where the user is.
+pub(crate) fn past(at_ms: u64, cx: &App) -> Option<String> {
+    let zone = zone(cx)?;
+    let at = Timestamp::from_millisecond(at_ms.try_into().ok()?).ok()?;
+    let (at, now) = (at.to_zoned(zone.clone()), now().to_zoned(zone));
+    let format = match () {
+        () if at.date() == now.date() => "%-I:%M %p",
+        () if at.year() == now.year() => "%B %-d, %-I:%M %p",
+        () => "%B %-d, %Y",
+    };
+    Some(at.strftime(format).to_string())
+}
+
+/// As someone would say it today: "3:40 PM", "Thu, 8:00 AM" or "January 5".
 fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone));
     let days = now
@@ -94,7 +185,7 @@ fn moment(at: Timestamp, now: Timestamp, zone: TimeZone) -> String {
     let format = match days {
         0 => "%-I:%M %p",
         // A week from now has the name of today.
-        1..7 => "%A, %-I:%M %p",
+        1..7 => "%a, %-I:%M %p",
         _ => "%B %-d",
     };
     at.strftime(format).to_string()
@@ -116,13 +207,18 @@ pub(crate) fn short(count: u64) -> String {
     format!("{}{unit}", text.trim_end_matches(".0"))
 }
 
-/// A bar that fills up, and changes its colour as it gets close to the end.
-pub(crate) fn meter(used: u8, near: u8) -> Div {
-    let colour = match used {
+/// The colour of something that is this full, in percent.
+pub(crate) fn ink(used: u8, near: u8) -> ui::Shade {
+    match used {
         used if used >= CLOSE.max(near) => ui::DANGER,
         used if used >= near => ui::WARNING,
         _ => ui::MUTED,
-    };
+    }
+}
+
+/// A bar that fills up, and changes its colour as it gets close to the end.
+pub(crate) fn meter(used: u8, near: u8) -> Div {
+    let colour = ink(used, near);
     let filled = f32::from(used.min(100)) / 100.;
     div()
         .rounded_full()
@@ -141,7 +237,7 @@ pub(crate) fn meter(used: u8, near: u8) -> Div {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{heard, listed, moment, plan, pressing, short};
+    use super::{free_at, heard, listed, moment, plan, pressing, short};
     use crate::accounts::Provider;
     use globe_core::usage::{Limit, Limits};
     use gpui::{App, TestAppContext};
@@ -157,6 +253,41 @@ pub(crate) mod tests {
             model: None,
         };
         heard(Provider::Claude, Limits(vec![limit]), cx);
+    }
+
+    /// Claude says when its limit of five hours starts again.
+    pub(crate) fn hear_five_hours(resets: i64, cx: &mut App) {
+        let limit = Limit {
+            key: "five_hour".into(),
+            name: "5-hour limit".into(),
+            used: 40,
+            resets: Some(resets),
+            model: None,
+        };
+        heard(Provider::Claude, Limits(vec![limit]), cx);
+    }
+
+    #[test]
+    fn a_prompt_can_go_once_every_limit_in_its_way_has_started_again() {
+        let limit = |used, resets, model: Option<&str>| Limit {
+            key: String::new(),
+            name: String::new(),
+            used,
+            resets,
+            model: model.map(Into::into),
+        };
+        let now = Timestamp::from_second(100).unwrap();
+        let free = |limits: &[Limit]| free_at(limits, "claude-opus-5-6", now);
+        let (hours, week) = (limit(100, Some(200), None), limit(100, Some(900), None));
+        assert_eq!(free(&[]), None);
+        assert_eq!(free(&[limit(99, Some(200), None)]), None);
+        assert_eq!(free(&[hours.clone(), week]), Some(900));
+        // One that is over, and one of another model, stop nothing.
+        let over = limit(100, Some(99), None);
+        let sonnet = limit(100, Some(900), Some("Sonnet"));
+        assert_eq!(free(&[over, sonnet, hours.clone()]), Some(200));
+        // Nobody knows when this one starts again.
+        assert_eq!(free(&[hours, limit(100, None, None)]), None);
     }
 
     #[gpui::test]
@@ -200,8 +331,8 @@ pub(crate) mod tests {
         let now = at("2026-12-25T23:30:00Z");
         for (then, text) in [
             ("2026-12-25T23:45:00Z", "11:45 PM"),
-            ("2026-12-26T07:20:00Z", "Saturday, 7:20 AM"),
-            ("2026-12-31T13:00:00Z", "Thursday, 1:00 PM"),
+            ("2026-12-26T07:20:00Z", "Sat, 7:20 AM"),
+            ("2026-12-31T13:00:00Z", "Thu, 1:00 PM"),
             ("2027-01-01T13:00:00Z", "January 1"),
         ] {
             assert_eq!(moment(at(then), now, TimeZone::UTC), text, "{then}");

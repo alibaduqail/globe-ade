@@ -177,13 +177,26 @@ const BINARY_EXTENSIONS: &[&str] = &[
 ];
 #[rustfmt::skip]
 const SECRET_EXTENSIONS: &[&str] = &[
-    "env", "jks", "kdbx", "key", "keystore", "p12", "pem", "pfx", "tfstate", "tfvars",
+    "env", "jks", "kdbx", "key", "keystore", "p12", "p8", "pem", "pfx", "ppk", "tfstate", "tfvars",
 ];
 /// Names that hold secrets unless the file is source code.
 #[rustfmt::skip]
 const SECRET_STEMS: &[&str] = &[
     "credentials", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa", "secret", "secrets",
-    "service-account",
+    "service-account", "service_account", "serviceaccountkey",
+];
+/// Whole names, for settings of tools that hold a password or a token.
+#[rustfmt::skip]
+const SECRET_NAMES: &[&str] = &[
+    ".dev.vars", ".envrc", ".git-credentials", ".netrc", ".npmrc", ".pgpass", ".pypirc",
+    "terraform.tfstate.backup",
+];
+/// What a file with one of those stems is instead: code about secrets, a picture of
+/// one, or the half of a key that everyone may have.
+#[rustfmt::skip]
+const HARMLESS_EXTENSIONS: &[&str] = &[
+    "c", "cc", "cpp", "cs", "dart", "ex", "exs", "go", "h", "hpp", "java", "kt", "lua", "php",
+    "pub", "rb", "scala", "sh", "sql", "swift", "tf", "zig",
 ];
 
 fn is_skipped(name: &OsStr) -> bool {
@@ -222,16 +235,39 @@ fn pick(listing: &Listing) -> (Vec<PathBuf>, usize) {
     (files.into_iter().cloned().collect(), total)
 }
 
-fn is_listed(path: &Path) -> bool {
+/// Whether a file is a key or a list of passwords, going by its name.
+pub(crate) fn names_a_secret(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let name = name.to_ascii_lowercase();
     let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
-    let is_secret = SECRET_EXTENSIONS.contains(&extension)
-        || (SECRET_STEMS.contains(&stem) && Language::of(path).is_none());
+    let example = ["example", "sample", "template"];
+    if example.iter().any(|word| name.contains(word)) {
+        return false;
+    }
+    let known = SECRET_STEMS.contains(&stem)
+        || stem.starts_with("client_secret")
+        || (extension.is_empty() && stem.starts_with("id_rsa"));
+    let harmless = HARMLESS_EXTENSIONS.contains(&extension)
+        || BINARY_EXTENSIONS.contains(&extension)
+        || Language::of(path).is_some();
+    // `.env.local`, `.env-prod` and `.ENV` are read like `.env`.
+    let settings = name.strip_prefix(".env");
+    let settings =
+        settings.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '_']));
+    settings
+        || SECRET_NAMES.contains(&&*name)
+        || SECRET_EXTENSIONS.contains(&extension)
+        || (known && !harmless)
+}
+
+fn is_listed(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.to_ascii_lowercase();
+    let (_, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
     let is_generated = GENERATED_SUFFIXES
         .iter()
         .any(|suffix| name.ends_with(suffix));
-    !is_secret && !is_generated && !BINARY_EXTENSIONS.contains(&extension)
+    !names_a_secret(path) && !is_generated && !BINARY_EXTENSIONS.contains(&extension)
 }
 
 /// A kind of file that can reference other files.
@@ -925,7 +961,7 @@ mod tests {
         os::unix::fs::{PermissionsExt as _, symlink},
         path::{Path, PathBuf},
         process, thread,
-        time::Duration,
+        time::{Duration, SystemTime},
     };
 
     /// A project folder that is deleted when the test ends.
@@ -1424,10 +1460,14 @@ mod tests {
             *source = Source::Paths(Vec::new());
         }
         assert_eq!(project.rescan(&mut index).links, []);
+        let before = SystemTime::now();
         fs::write(project.0.join("b.js"), "import './c.js'").unwrap();
         assert_eq!(project.rescan(&mut index).links, [(1, 2)]);
-        // The clock may not have ticked since that write, so nothing is assumed about it yet.
-        assert!(index.sources[Path::new("b.js")].0.is_none());
+        // The clock may not have ticked since that write, so nothing is assumed about it
+        // yet. A busy machine can take longer than that.
+        if before.elapsed().unwrap() < Duration::from_millis(20) {
+            assert!(index.sources[Path::new("b.js")].0.is_none());
+        }
         fs::remove_file(project.0.join("c.js")).unwrap();
         project.rescan(&mut index);
         assert_eq!(index.sources.len(), 2);

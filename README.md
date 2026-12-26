@@ -80,11 +80,12 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 ### What it may do without asking
 
-The button beside the model says what your next prompt runs with. Every new thread starts on **Manual**.
+The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Bypass permissions** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
 
+- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
 - **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
-- **Bypass permissions** never asks. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
+- **Bypass permissions** never asks, except when the agent makes a plan by itself. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
 
 A change applies from the next prompt. A reply that is running keeps its mode until it ends or you press **Stop**. After a change Globe restarts the agent, so what it left running in the background ends.
 
@@ -107,6 +108,9 @@ Files in a project can come from anyone, so Globe doesn't let them change how an
 - **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
 - **A project's instructions count once you say so.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get the text of the file, and of the Markdown and text files it names with `@`. Nothing in the project runs because of it. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
 - **Your own Claude Code setup is off until you turn it on.** **Settings → Accounts** has one switch for your skills, commands, agents, plugins, your own `CLAUDE.md` and what Claude Code remembers of each project. The other is for your hooks and MCP servers, which are programs. Of the servers, only those that you added with `--scope user` count. A project’s own ones stay off. Switching off also ends the agents that had them, once they have nothing to finish.
+- **An agent can't plant anything in Claude Code's memory.** Claude Code lets agents write there without a question, and later sessions read it, also in a terminal. Globe refuses it while your own setup is off. While it is on, Globe asks on Manual and Plan first.
+- **Your own Codex setup always counts.** Codex starts the MCP servers in your `~/.codex/config.toml` for each thread, and Globe has no switch for that.
+- **Git runs your project's hooks.** Saving a thread's work, adding it to your project and pushing run them, as they would in a terminal. In a thread's copy, Globe runs the version that your project has, and not one that the agent changed there. If a thread wrote a file that Git runs by itself, or one that tells Lefthook, pre-commit, Husky or lint-staged what to run, Globe names it before that happens. It doesn't look further: a hook that runs your tests runs what the agent wrote in them.
 - **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
@@ -143,13 +147,17 @@ Click the project name to see every space, and type to find one. You can also sw
 
 **Run**, in the menu under a thread's name, keeps the commands that set up, build and launch your project. See [Run your project](#run-your-project).
 
+### Find something that was said
+
+Press **⇧⌘F** and type a few words of it. Globe looks through what you and your agents wrote in every thread, and leaves out commands, their output, and messages you haven’t sent. Threads with exactly your words come first, then those with all of them in one message, then those where they are spread over the name and several messages. You needn’t type accents. Press Enter to open the thread at that place. The next **⇧⌘F** goes on where you were, and typing replaces the words.
+
 ## Work inside a thread
 
 ### Find the thread that needs you
 
-Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project.
+Threads that need you come first in the sidebar, the one that has waited longest at the top, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. It also says how many messages are **queued** behind the reply, or **paused** until you press **Resume**. **⇧⌘A** opens the next one that needs you, in any project, and then goes through those that failed or finished since you looked. **⌘B** goes back to the thread you were in.
 
-While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
+While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A switch below it says whether Globe keeps the computer from going to sleep by itself while an agent works or a thread waits to continue. That is on, and works only with a plug in, and for a thread that continues within 12 hours. Closing the lid always sends a Mac to sleep. On Linux it can also refuse a suspend that you ask for until the agent is done. A copy started with `cargo run` shows no notifications on a Mac.
 
 A thread stays under **Running** while the agent has a command or a helper at work, also after its reply. The line above the composer names it and can stop it.
 
@@ -159,6 +167,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 - **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
+- **Continue when a limit starts again:** when a limit of your plan stopped a thread, press **Continue at** with the time. The message waits in the queue and goes out by itself a minute after the limit starts again. The window can be closed, and Globe keeps the computer awake if it has power. **Continue now** and **Don’t** are beside it. A message that you add goes out with the others. When a limit stopped several threads today, a note in the sidebar has one button for all of them, and then says when they continue, with one **Don’t** for all. Quitting Globe and **Stop** take the time back. Another model, effort or permissions do too, until you press **Use what is selected now**. If it passes while Globe can’t send, such as during an update, nothing goes out, and the thread says so.
 - **Use an earlier message:** press Up in an empty composer.
 
 Globe saves what you have typed and not sent.
@@ -177,7 +186,7 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 
 - **Context** under the composer says how full the thread is. An agent shortens a long conversation by itself, and can lose details then. A new thread starts empty.
 - **A limit of your plan** shows beside it once 75% is used, with the time it starts again when you point at it.
-- **Settings → Usage** has the limits that Claude Code and Codex report, and the tokens your threads used by day, model and project, subagents included. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
+- **Settings → Usage** has the limits that Claude Code and Codex report, and what your threads used of them, subagents included: in the five hours of the limit that runs now, or in the last 7, 30 or 90 days. It lists threads, projects and models by their share. Click a thread to open it. A share is a part of what Globe's replies used, not of the whole limit. It weighs what a model reads and writes about as providers charge for them, so a long conversation that is read again with each step counts too. It weighs every model the same. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
 
 ### Read a reply
 
@@ -212,9 +221,23 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
 
-### Settle and undo
+### Settle a thread
 
-**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. You can settle a draft too, and it keeps its text.
+**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread, holds unsent text or changed files that your project doesn't have yet. You can settle a draft too, and it keeps its text.
+
+### Try something another way
+
+Right-click a prompt and choose **New thread from here**. The new thread knows what was said before that prompt, has your files as they were then, and holds the prompt for you to change. The thread you came from stays as it is, so you can compare the two and keep the better one.
+
+Globe remembers which threads came from one another. The new thread says where it began and leads back there, and Claude Code is told that the other copy isn't its own. Threads whose names begin the same show how they end. Once you add one of them to your project, **Settle the 2 other tries** puts the rest away.
+
+- The files come back in a copy of their own, with what wasn't committed. Files that Git ignores, such as a `.env`, aren't in it. Before each prompt, Globe keeps the files that changed, in its own data folder. It keeps nothing if that is more than 64 MB or 5,000 files, takes longer than ten seconds, or if work was done in another Git repository inside the copy. The menu then says why.
+- Without Git there are no copies, so both threads work on the same files, as they are now.
+- Claude Code doesn't know a reply that was stopped or failed right before that prompt. It goes on from the one before. Codex can't go on from the middle of a conversation at all. Both times, the new thread shows what was said, and **Insert last exchange** tells the agent the end of it.
+
+**Use again** in the same menu puts the prompt back into the composer. The menu also says when you sent it.
+
+### Take something back
 
 For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
 
@@ -224,11 +247,17 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 
 ### Add everything at once
 
-Click **Add to project…** above the composer. Globe commits the changes and merges them into your folder. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
+Click **Add to project…** above the composer. Globe lists every file, commits the changes and merges them into your folder. It warns about files that look like a place for passwords or keys, and then Enter alone doesn't add them. If the project changed the same lines meanwhile, **Ask the agent to resolve it** writes that request for you. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
+
+**Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses if something could get lost, and says what: once your project has a newer commit or staged changes, if you edited one of those files or put your own where an old one would come back, or if the work was pushed or another branch started from it. Clear that away and press **Undo** again.
+
+A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. That goes by what is in the files, so work that came in with another thread, or with a squash merge on GitHub, counts as added. If your project took the work out again, the thread says that too. Globe doesn't settle such a thread by itself, and a new thread tells you that it starts without that work.
 
 ### Review it line by line
 
 Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line and choose **Quote in chat** to ask the agent about it. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
+
+A thread that works right in your project folder, as an imported chat does, has **Changes** too. There it lists everything that isn't committed, your own edits included, and leaves merging and pushing to you.
 
 It works from the keyboard too: ↑ ↓ choose a file, S stages or unstages it, Space scrolls, C goes to the message, ⌘↩ commits and Escape goes back.
 
@@ -253,7 +282,7 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 - **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
 - **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
 - **While no window is open, a notification tells you** when a thread needs you, fails or finishes, unless you turned them off. A paired phone shows it too, and so does the next window.
-- With no window and phone access off, the host ends 10 minutes after the last work ended.
+- With no window and phone access off, the host ends 10 minutes after the last work ended. It stays for a thread that continues later.
 - The terminal and the commands of **Run** belong to the window and end with it.
 - The computer has to be awake. Agents don't run while it sleeps.
 - After an update, the old host finishes its turns and takes no new prompts. What waits for your answer or runs in the background is stopped, because the new window can't reach it. Then the new host starts. **Stop them now** ends the turns at once.
@@ -320,6 +349,7 @@ Press **⌘/** to see this list in Globe.
 | New thread | ⌘N | Ctrl+N |
 | Next or previous thread | ⌥⌘↓ or ⌥⌘↑ | Ctrl+Page Down or Ctrl+Page Up |
 | Next thread that needs you | ⇧⌘A | Ctrl+Shift+A |
+| Back to the last thread | ⌘B | Ctrl+B |
 | Settle or reopen the thread | ⇧⌘S | Ctrl+Shift+S |
 | Undo settling | ⌘Z | Ctrl+Z |
 | Allow or deny what the agent asks for | ⌘↩ or ⌘D | Ctrl+Enter or Ctrl+D |
@@ -327,6 +357,7 @@ Press **⌘/** to see this list in Globe.
 | Previous or next prompt | ⌥↑ or ⌥↓ | Alt+↑ or Alt+↓ |
 | Start or end of the thread | ⌘Home or ⌘End | Ctrl+Home or Ctrl+End |
 | Find in the thread | ⌘F | Ctrl+F |
+| Find in all threads | ⇧⌘F | Ctrl+Shift+F |
 | Pane on the right or left | ⌥⌘→ or ⌥⌘← | Ctrl+Alt+→ or Ctrl+Alt+← |
 | **Spaces** | | |
 | Next or previous space | ⌃Tab or ⌃⇧Tab | Ctrl+Tab or Ctrl+Shift+Tab |
@@ -341,14 +372,15 @@ Press **⌘/** to see this list in Globe.
 | Settings | ⌘, | Ctrl+, |
 | Larger, smaller or usual text | ⌘+, ⌘− or ⌘0 | Ctrl++, Ctrl+− or Ctrl+0 |
 | Keyboard shortcuts | ⌘/ | Ctrl+/ |
+| Close the window | ⌘W | Ctrl+W |
 | Quit | ⌘Q | Ctrl+Q |
 
-Escape goes from a tool back to the chat, except in the terminal, where the program gets it. On Linux, programs in the terminal also get Ctrl with K, N, J and Q. Add Shift to reach Globe.
+Escape goes from a tool back to the chat, except in the terminal, where the program gets it. On Linux, programs in the terminal also get Ctrl with B, J, K, N, Q and W. Add Shift to reach Globe.
 
 ## When something goes wrong
 
 - **An agent or tool isn't found.** Globe looks where your own terminal looks, including nvm, Homebrew and cargo installs. If it can't read your shell's setup, it looks in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.local/bin` and the PATH it was started with.
-- **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed are lost.
+- **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed come back as they were before your last message, unless something was committed since. What the last reply did is lost.
 - **Globe closed in the middle of a reply.** The agent works on. Open Globe again to see it. Only when the process that runs the agents ends, as when the computer restarts, is a reply cut off. What had arrived is kept, and any agent that was left running is ended first. After a crash Globe opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
 
 ## License

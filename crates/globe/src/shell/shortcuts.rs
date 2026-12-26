@@ -6,11 +6,13 @@
 //! such as a letter or an arrow, and shows that one. Never write `shift-` with a
 //! punctuation key: a keyboard reports the character that Shift makes of it.
 use super::{
-    AllowRequest, DenyRequest, EditSpace, ImportProjects, NewThread, NextSpace, NextThread,
-    NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread,
-    Quit, SettleThread, ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
+    AllowRequest, CloseWindow, DenyRequest, EditSpace, ImportProjects, LastThread, NewThread,
+    NextSpace, NextThread, NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight,
+    PreviousSpace, PreviousThread, Quit, SettleThread, ShowShortcuts, StopReply, TakeBack,
+    ToggleSidebar, ToggleTerminal,
     reading::{
-        EarlierPrompt, Find, FindNext, FindPrevious, LaterPrompt, PageBack, PageOn, ToEnd, ToStart,
+        EarlierPrompt, Find, FindEverywhere, FindNext, FindPrevious, LaterPrompt, PageBack, PageOn,
+        ToEnd, ToStart,
     },
 };
 use crate::text_size::{LargerText, SmallerText, UsualTextSize};
@@ -63,6 +65,12 @@ fn table(linux: bool) -> Vec<Shortcut> {
             "Next thread that needs you",
             &["secondary-shift-a"],
             Box::new(NextWaiting),
+        ),
+        entry(
+            threads,
+            "Back to the last thread",
+            &["secondary-b"],
+            Box::new(LastThread),
         ),
         entry(
             threads,
@@ -130,6 +138,12 @@ fn table(linux: bool) -> Vec<Shortcut> {
             "Find in the thread",
             &["secondary-f"],
             Box::new(Find),
+        ),
+        entry(
+            reading,
+            "Find in all threads",
+            &["secondary-shift-f"],
+            Box::new(FindEverywhere),
         ),
         entry(reading, "Next match", &["secondary-g"], Box::new(FindNext)),
         entry(
@@ -213,19 +227,27 @@ fn table(linux: bool) -> Vec<Shortcut> {
             &["secondary-/"],
             Box::new(ShowShortcuts),
         ),
+        entry(
+            globe,
+            "Close the window",
+            &["secondary-w"],
+            Box::new(CloseWindow),
+        ),
         entry(globe, "Quit Globe", &["secondary-q"], Box::new(Quit)),
     ]
 }
 
 /// On Linux these belong to the program in the terminal. Beside some is what
 /// does the same there, with Shift as in other terminals.
-const TERMINAL: [(&str, Option<&str>); 12] = [
+const TERMINAL: [(&str, Option<&str>); 14] = [
     ("secondary-k", Some("ctrl-shift-k")),
     ("secondary-n", Some("ctrl-shift-n")),
     ("secondary-j", Some("ctrl-shift-j")),
     ("secondary-q", Some("ctrl-shift-q")),
     ("secondary-f", Some("ctrl-shift-f")),
     ("secondary-g", None),
+    ("secondary-b", None),
+    ("secondary-w", None),
     ("secondary-home", None),
     ("secondary-end", None),
     ("secondary-s", None),
@@ -247,6 +269,10 @@ pub(super) fn bind(cx: &mut App) {
         // `label` reads the last one.
         for keys in shortcut.keys.into_iter().rev() {
             let taken = TERMINAL.iter().find(|(taken, _)| linux && *taken == keys);
+            // In the terminal, the key stands in for another one.
+            let held = keys.replace("secondary-", "ctrl-");
+            let mut instead = TERMINAL.iter().filter_map(|(_, instead)| *instead);
+            let lent = linux && instead.any(|instead| instead == held);
             // Without Command or Control, a key is for the program on any system.
             let bare = !keys.contains("secondary-") && !keys.contains("ctrl-");
             let mut bind = |keys: &str, context| {
@@ -262,7 +288,8 @@ pub(super) fn bind(cx: &mut App) {
             if shortcut.section == "Reading" {
                 bind(keys, Some(composer.clone()));
             }
-            bind(keys, (bare || taken.is_some()).then(|| outside.clone()));
+            let elsewhere = bare || lent || taken.is_some();
+            bind(keys, elsewhere.then(|| outside.clone()));
         }
     }
     cx.bind_keys(bindings);
@@ -307,6 +334,18 @@ pub(super) fn list(cx: &App) -> Vec<(&'static str, Vec<Row>)> {
             .1
             .push((shortcut.what, keys));
     }
+    // The composer reads these itself, while it is empty.
+    let composer = [
+        ("Bring back an earlier message", "up"),
+        ("Choose the marked answer", "enter"),
+    ];
+    sections[0].1.extend(composer.map(|(what, key)| {
+        let key = Keystroke {
+            key: key.into(),
+            ..Keystroke::default()
+        };
+        (what, vec![Kbd::format(&key)])
+    }));
     let spaces = [0, 8].map(|index| space_label(index, cx)).join(" to ");
     sections[1]
         .1

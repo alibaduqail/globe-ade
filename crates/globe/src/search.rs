@@ -1,22 +1,78 @@
 //! How every search in Globe compares text: the command bar, Files, the list of
 //! spaces and the files behind `@`.
-use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use std::ops::Range;
 
-/// Text in the one form that searches compare. Capitals don't count. Neither
-/// does how a letter is stored: macOS can hand out `ü` and `ガ` in two parts
-/// where a keyboard types one, and `ＡＢＣ` is also typed as `ABC`.
+/// Text in the one form that searches compare. Capitals don't count, and neither do
+/// the marks on Latin letters and the shape of quotes and dashes, because not every
+/// keyboard has them. How a letter is stored doesn't count either: macOS can hand
+/// out `ガ` in two parts where a keyboard types one, and `ＡＢＣ` is also typed as
+/// `ABC`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Key(String);
 
 impl Key {
     pub fn new(text: &str) -> Self {
         let whole = ComposingNormalizerBorrowed::new_nfkc().normalize(text);
-        Self(whole.to_lowercase())
+        let lower = whole.to_lowercase();
+        Self(match lower.is_ascii() {
+            true => lower,
+            false => plain(&lower),
+        })
+    }
+
+    /// Whether it has all of the other in one piece.
+    pub fn holds(&self, other: &Self) -> bool {
+        self.0.contains(&other.0)
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Each word on its own.
+    pub fn words(&self) -> Vec<Self> {
+        let words = self.0.split_whitespace();
+        words.map(|word| Self(word.into())).collect()
+    }
+}
+
+/// Takes the marks off Latin letters only: `ガ` without its marks is another letter.
+fn plain(text: &str) -> String {
+    let parts = DecomposingNormalizerBorrowed::new_nfd();
+    let mut plain = String::with_capacity(text.len());
+    let mut buffer = [0; 4];
+    for c in text.chars() {
+        match c {
+            _ if c.is_ascii() => plain.push(c),
+            // Unicode takes these for letters of their own, and writes a capital İ with a
+            // dot that stays when it becomes a small letter.
+            'ł' => plain.push('l'),
+            'đ' => plain.push('d'),
+            'ø' => plain.push('o'),
+            '\u{307}' if plain.ends_with('i') => {}
+            '‘' | '’' | '‚' | 'ʼ' => plain.push('\''),
+            '“' | '”' | '„' => plain.push('"'),
+            '‐' | '‑' | '‒' | '–' | '—' => plain.push('-'),
+            _ => {
+                let letter = parts.normalize(c.encode_utf8(&mut buffer));
+                match letter.chars().next().filter(char::is_ascii_alphabetic) {
+                    Some(letter) => plain.push(letter),
+                    None => plain.push(c),
+                }
+            }
+        }
+    }
+    plain
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -94,9 +150,11 @@ pub(crate) fn places(query: &Key, text: &str, markdown: bool) -> Vec<Range<usize
         from.resize(compared.len(), (start, end));
     }
     let found = compared.match_indices(query);
+    let found = found.map(|(at, _)| from[at].0..from[at + query.len() - 1].1);
+    let mut found: Vec<_> = found.collect();
+    // One sign can stand for several, such as `…` for three dots.
+    found.dedup();
     found
-        .map(|(at, _)| from[at].0..from[at + query.len() - 1].1)
-        .collect()
 }
 
 #[cfg(test)]
@@ -111,6 +169,10 @@ mod tests {
         };
         assert_eq!(found("rye", "Rye bread, rye", false), ["Rye", "rye"]);
         assert_eq!(found("mül", "Herr Mu\u{308}ller", false), ["Mu\u{308}l"]);
+        assert_eq!(found("mul", "Herr Müller", false), ["Mül"]);
+        assert_eq!(found("don't", "We don’t store it", false), ["don’t"]);
+        assert_eq!(found("istan", "In İstanbul", false), ["İstan"]);
+        assert_eq!(found(".", "Wait… go.", false), ["…", "."]);
         assert_eq!(found("ガ", "カ\u{3099}ラス", false), ["カ\u{3099}"]);
         assert_eq!(found("k", "カ é k", false), ["k"]);
         assert_eq!(found("two lines", "on two\nlines", false), ["two\nlines"]);
@@ -127,6 +189,12 @@ mod tests {
             ("カ\u{3099}ラス棚.md", "ガラス"),
             ("Mu\u{308}ller.txt", "mül"),
             ("cafe\u{301}", "CAFÉ"),
+            ("Café corner", "cafe"),
+            ("İstanbul", "istanbul"),
+            ("Łódź", "lodz"),
+            ("Đà Nẵng", "da nang"),
+            ("Øresund", "oresund"),
+            ("9:00–17:00", "9:00-17:00"),
             ("ABC-notes", "ＡＢＣ"),
         ] {
             let (stored, typed) = (Key::new(stored), Key::new(typed));

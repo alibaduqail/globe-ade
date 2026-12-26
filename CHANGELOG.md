@@ -21,9 +21,31 @@
 
 **Also new:**
 
+- **A crash is fixed.** Globe’s window closed when you opened it while an agent replied and then clicked in that thread. The agent went on.
+- **Agents no longer write Claude Code's memory without a question.** Later sessions read it, also in a terminal, so a text hidden in a project could have planted something there.
+- **Add to project** lists every file that goes in, and warns about files that usually hold passwords or keys, also if a commit of the thread had one and a later one deleted it. **Merge** and **Push** warn as well. After a conflict, one click writes the request that asks the agent to resolve it.
+- **A thread whose copy was deleted** gets a new one from the project as it is now, and not from where the thread began.
+- **Add to project** also warns when a thread wrote a file that Git runs by itself, such as a hook in `.husky`. When Globe saves a thread’s work, it runs the hooks as your project has them, and not as the agent changed them.
+- **Changes also works in your project folder,** where every imported chat and every thread without a copy works. It lists what isn’t committed there, your own edits included.
+- **The thread that has waited longest for you comes first** in the sidebar, and each thread says how many messages are queued behind its reply, or paused until you resume them.
+- **Nothing is lost without a word.** Globe tries again by itself when a thread couldn’t be saved, asks before it quits until then, and says why it couldn’t. A deleted copy comes back with the edits that were never committed, as they were before your last message, or Globe says why they didn’t. The sidebar also counts threads that the system doesn’t let Globe read, and names a project that it can’t open.
+- **Undo after Add to project** puts your project back to how it was, as long as nothing would be lost by that. The thread keeps its changes.
+- **Work that isn’t in your project yet** is easy to see: the sidebar says how many files of a thread weren’t added, a new thread tells you what it starts without, and Globe no longer settles such a thread by itself.
+- **Keys for many agents.** **⇧⌘A** goes on to threads that failed or finished once none needs you. **⌘B** goes back to the thread you were in, and **⌘W** closes the window while agents go on. A number pressed too early no longer turns into a refused question.
+- **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page.
+- **Open page** shows a changed web page in your browser, before and after you add it to your project.
+- **The keyboard reaches more.** Shortcuts go on working after a button that you pressed goes away, Escape leads back to the message, Enter chooses the marked answer, and the command bar has **Add to project** and **New thread from the last message**. Screen readers hear what was added and why something failed.
+- **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
+- **Usage** says what its chart leaves out, and a limit that is used up says when it starts again.
+- **Plan first.** Choose it beside the model, and Claude Code shows you a plan and waits. Agree to begin, or say what to do differently. What you say about a plan stays in the thread.
+- **Choose what new threads start on.** **Edit space…** has **Plan first**, **Manual** and **Auto** beside the model, for each project.
+- **Try something another way.** Right-click a prompt and choose **New thread from here**. The new thread knows what was said before it, has your files as they were then, and holds the prompt for you to change. The other thread stays as it is. Each knows where it came from, and once one is in your project, one button settles the others. **Use again** puts an earlier prompt back into the composer.
+- **Continue when a limit starts again.** When a limit of your plan stops a thread, press **Continue at 2:06 AM**, or whenever yours starts again. Globe sends the message then, also with the window closed. If several threads stopped, one button in the sidebar does it for all, and one takes it back. More messages can join it, and if you choose another model meanwhile, **Use what is selected now** sends them to that one.
+- **The computer stays awake** while an agent works or a thread waits to continue, if it has power. **Settings → Notifications** turns that off.
 - **Your own skills and commands.** Turn them on in **Settings → Accounts**, then type **/** to pick one. Your agents, plugins, your own `CLAUDE.md` and Claude Code’s memory come along. A second switch adds your hooks and the MCP servers you added for all projects. What a project brings stays off, as before.
 - **Shorten a conversation** of Claude Code with **/compact**. The thread also says when Claude Code did so by itself.
-- **See how much is used.** The line under the composer says how full a thread’s context is, and names a limit of your plan once 75% of it is used. **Settings → Usage** shows your limits with the time each starts again, and the tokens of your threads by day, model and project. Globe counts from now on.
+- **Find in all threads.** Press **⇧⌘F** and type a few words of what you or an agent wrote. Enter opens the thread at that place. It finds words that are spread over a thread, doesn’t mind accents, and goes on where you were when you open it again. The command bar hands over what you typed there.
+- **See how much is used.** The line under the composer says how full a thread’s context is, and names a limit of your plan once 75% of it is used. **Settings → Usage** shows your limits with the time each starts again, and which threads, projects and models used them up, in the last five hours or by day. Globe counts from now on.
 - **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
 - **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
 - **Settle is the only way to put a thread away.** Archive is gone, and your archived threads are now under **Settled**. You can settle a draft too, and it keeps its text.
@@ -31,7 +53,7 @@
 
 Good to know:
 
-- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends.
+- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends. 0.3.0 can’t read a thread that is on **Plan first**, and leaves it out until you open a newer Globe again, so choose **Manual** there before.
 - Quit the version you have now before you open this one. The two don't know of each other, and both would write your threads.
 - The terminal and the commands of **Run** still end with the window.
 

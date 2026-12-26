@@ -1,6 +1,6 @@
 //! Prompts on their way out and back: one that the agent doesn't have yet, one
 //! that got no answer, and earlier ones to change and send again.
-use super::{Chat, Page};
+use super::{Chat, Page, again::BranchOff};
 use crate::{
     pictures,
     press::Serial,
@@ -56,7 +56,7 @@ fn silent(turn: &Turn) -> bool {
 }
 
 /// The prompt of a turn, with its pictures.
-fn prompt(turn: &Turn) -> Option<Message> {
+pub(super) fn prompt(turn: &Turn) -> Option<Message> {
     Some(Message {
         text: turn.prompt.clone()?,
         pictures: turn.pictures.clone(),
@@ -65,6 +65,10 @@ fn prompt(turn: &Turn) -> Option<Message> {
 
 /// The last turn, if the user may want it again.
 fn unfinished(thread: &Thread) -> Option<&Turn> {
+    // What failed in the thread that this one was begun from is nothing to try again.
+    if thread.record().only_inherited() {
+        return None;
+    }
     let turn = thread.record().session.turns().last()?;
     let bad = match &turn.state {
         TurnState::Finished(outcome) => *outcome != Outcome::Completed,
@@ -91,7 +95,12 @@ impl Chat {
     }
 
     /// Puts a prompt back in the composer, before anything typed since.
-    fn give_back(&mut self, mut prompt: Message, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn give_back(
+        &mut self,
+        mut prompt: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut draft = self.draft_message(cx);
         draft.pictures.retain(|p| !prompt.pictures.contains(p));
         if draft.text.starts_with(&prompt.text) {
@@ -162,15 +171,17 @@ impl Chat {
         )
     }
 
-    /// Offers the last prompt again when its reply failed, was stopped or was
-    /// cut off, unless its words are in the composer already.
-    pub(super) fn again_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// Whether the last prompt is offered again because its reply failed, was stopped
+    /// or was cut off, and then whether the agent did anything. Its words may be in
+    /// the composer already.
+    pub(super) fn offers_again(&self, cx: &App) -> Option<bool> {
         let (last, kept) = self.thread.read(|thread| {
             if thread.busy() || thread.session_lost() {
                 return None;
             }
             let turn = unfinished(thread)?;
-            Some((prompt(turn)?, !silent(turn)))
+            let last = prompt(turn)?;
+            (!thread.tries_again()).then_some((last, !silent(turn)))
         })?;
         let draft = self.draft_message(cx);
         let shown = |picture| draft.pictures.contains(picture);
@@ -179,12 +190,18 @@ impl Chat {
         {
             return None;
         }
+        Some(kept)
+    }
+
+    pub(super) fn again_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let kept = self.offers_again(cx)?;
         // Trying again undoes nothing: it goes on in the same folder and session.
         let says = match kept {
             true => "What the agent already did stays as it is.",
             false => "Send the same message again, or change it first.",
         };
         let turn = self.finished_turns();
+        let last = self.last_prompt();
         Some(
             div()
                 .debug_selector(|| "again-bar".into())
@@ -195,7 +212,12 @@ impl Chat {
                 .gap(px(6.))
                 .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
-                .child(div().min_w(ui::pt(200.)).flex_1().child(says))
+                .child(
+                    ui::said("again-says", Role::Label, says)
+                        .min_w(ui::pt(200.))
+                        .flex_1()
+                        .child(says),
+                )
                 .child(
                     button("try-again", "Try again")
                         .small()
@@ -203,6 +225,7 @@ impl Chat {
                         .acts_on(turn)
                         .on_click(cx.listener(|this, &turn, w, cx| this.try_again(turn, w, cx))),
                 )
+                .children(self.later_button(true, cx))
                 .child(
                     button("edit-again", "Edit message")
                         .small()
@@ -214,8 +237,35 @@ impl Chat {
                                 this.focus_draft(w, cx);
                             }
                         })),
-                ),
+                )
+                .children(last.map(|last| {
+                    button("branch-again", "Start over in a new thread")
+                        .small()
+                        .tip("With your files as they were before this message. This thread stays as it is")
+                        .acts_on(Serial(last))
+                        .on_click(cx.listener(|_, &Serial(turn), _, cx| {
+                            cx.emit(BranchOff(turn));
+                        }))
+                })),
         )
+    }
+
+    /// See [`BranchOff`].
+    pub(crate) fn start_over(&self, cx: &mut Context<Self>) {
+        if let Some(turn) = self.last_prompt() {
+            cx.emit(BranchOff(turn));
+        }
+    }
+
+    /// The turn of the last prompt, if a new thread can begin there with files of its own.
+    pub(crate) fn last_prompt(&self) -> Option<usize> {
+        self.thread
+            .read(|thread| {
+                let last = thread.record().session.turns().len().checked_sub(1)?;
+                let copy = thread.record().worktree().is_some();
+                (copy && thread.can_branch_off(last).is_ok()).then_some(last)
+            })
+            .filter(|_| !self.branching)
     }
 
     /// The prompt that the buttons were drawn for, if its turn is still the last.

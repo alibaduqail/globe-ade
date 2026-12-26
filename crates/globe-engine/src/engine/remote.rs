@@ -430,7 +430,12 @@ fn prompt(
     let shown = Settings {
         model: thread.model(catalog),
         effort: thread.level(catalog),
-        permissions: thread.record().permissions,
+        // A client is told Manual for a thread on Plan first, because its protocol has
+        // no word for that. What it sends back leaves the thread's own mode alone.
+        permissions: match thread.record().permissions {
+            Permissions::Plan => Permissions::Manual,
+            permissions => permissions,
+        },
     };
     if *seen != shown {
         return Err(Rejection::SettingsChanged);
@@ -506,7 +511,9 @@ fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Ans
             let carried = message
                 .as_deref()
                 .filter(|_| thread.decline_carries_reply());
-            Some(denial(carried.unwrap_or_default()))
+            let open = thread.record().session.request(request);
+            let plan = open.is_some_and(|request| request.ask.plan().is_some());
+            Some(denial(carried.unwrap_or_default(), plan))
         }
         _ => None,
     };

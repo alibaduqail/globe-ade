@@ -1,6 +1,9 @@
 //! What the keyboard reaches without the pointer: the next thread, the next
 //! pane and the way back to the prompt.
-use super::{NextThread, NextWaiting, Page, PaneLeft, PaneRight, PreviousThread, Shell};
+use super::{
+    CloseWindow, LastThread, NextThread, NextWaiting, Page, PaneLeft, PaneRight, PreviousThread,
+    Shell,
+};
 use crate::chat::Chat;
 use gpui::{prelude::*, *};
 
@@ -11,6 +14,8 @@ impl Shell {
                 cx.listener(|this, _: &PreviousThread, w, cx| this.step_thread(false, w, cx)),
             )
             .on_action(cx.listener(|this, _: &NextWaiting, w, cx| this.next_waiting(w, cx)))
+            .on_action(cx.listener(|this, _: &LastThread, w, cx| this.last_thread(w, cx)))
+            .on_action(|_: &CloseWindow, w, _| super::leave::close(w))
             .on_action(cx.listener(|this, _: &PaneRight, w, cx| this.step_pane(true, w, cx)))
             .on_action(cx.listener(|this, _: &PaneLeft, w, cx| this.step_pane(false, w, cx)))
             // Whatever is smaller than a tool takes Escape first and keeps it.
@@ -39,7 +44,8 @@ impl Shell {
     }
 
     /// Opens the next thread that needs the user: first those below the open one,
-    /// then those of the other spaces, and last those above it.
+    /// then those of the other spaces, and last those above it. Once none is left,
+    /// it goes on with news from any space, what failed first.
     pub(super) fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.spaces.len();
         let mut waiting = Vec::new();
@@ -55,8 +61,30 @@ impl Shell {
         {
             waiting.rotate_left(at + 1);
         }
-        if let Some(next) = waiting.first() {
-            self.open_thread(next, window, cx);
+        let next = waiting.first().cloned().or_else(|| self.next_news(cx));
+        if let Some(next) = next {
+            self.open_thread(&next, window, cx);
+        }
+    }
+
+    fn next_news(&self, cx: &App) -> Option<Entity<Chat>> {
+        let count = self.spaces.len();
+        let spaces = (0..count).map(|step| (self.active + step) % count);
+        let news = spaces.flat_map(|index| {
+            let space = &self.spaces[index];
+            let news = space.news(cx).into_iter();
+            news.map(|(mark, i)| (mark, space.threads[i].clone()))
+        });
+        // The first of equals, so this space comes before the others.
+        news.min_by_key(|(mark, _)| *mark).map(|(_, thread)| thread)
+    }
+
+    /// Goes back to the thread that was open before this one, and from there back
+    /// here again.
+    fn last_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.last.as_ref().and_then(WeakEntity::upgrade);
+        if let Some(last) = last {
+            self.open_thread(&last, window, cx);
         }
     }
 
@@ -74,13 +102,23 @@ impl Shell {
         if self.welcome.is_some() {
             return;
         }
-        self.commands = None;
+        self.leave_overlays(cx);
         if self.panel.is_some() {
             self.close_settings(window, cx);
         }
+        let from = self.open_now();
         self.switch(index, window, cx);
         self.spaces[index].reveal = true;
         self.select_thread(thread.entity_id(), window, cx);
+        // On the way, the other space may have shown the thread it had open.
+        if from.entity_id() != thread.entity_id() {
+            self.last = Some(from);
+        }
+    }
+
+    pub(super) fn open_now(&self) -> WeakEntity<Chat> {
+        let space = &self.spaces[self.active];
+        space.threads[space.selected].downgrade()
     }
 
     fn step_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -103,6 +141,18 @@ impl Shell {
         self.select_thread(id, window, cx);
     }
 
+    /// Leads back to the composer from a button. A tool beside the chat, such as a
+    /// terminal, must not get words that are meant for the agent.
+    pub(super) fn focus_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let covered = self.profile.is_some() || self.overlaid() || self.finder.is_some();
+        let space = &self.spaces[self.active];
+        if covered || self.panel.is_some() || self.importing.is_some() || space.page != Page::Chat {
+            return self.focus_page(window, cx);
+        }
+        let chat = space.threads[space.selected].clone();
+        chat.update(cx, |chat, cx| chat.focus_draft(window, cx));
+    }
+
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.finder.is_some() || self.thread_menu.is_some() {
             return;
@@ -112,7 +162,11 @@ impl Shell {
         } else {
             let chat = self.focused_chat(window, cx);
             if !chat.update(cx, |chat, cx| chat.escape_tool(window, cx)) {
-                return;
+                if self.panel.is_some() || chat.read(cx).keeps_the_keys(window, cx) {
+                    return;
+                }
+                // Nothing is left to close, and what is typed next is for the agent.
+                self.focus_message(window, cx);
             }
         }
         cx.stop_propagation();

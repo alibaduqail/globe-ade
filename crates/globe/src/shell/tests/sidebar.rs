@@ -3,7 +3,7 @@ use super::{click, drag, finish_slide, setup};
 use crate::{
     chat::Chat,
     history::{Listing, Record, millis},
-    shell::{Shell, thread_groups::DROP_HINT},
+    shell::{Shell, status, thread_groups::DROP_HINT},
 };
 use globe_core::session::{Ask, BlockContent, Command, Event, Outcome};
 use gpui::{
@@ -136,6 +136,57 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     feed(&works, w, vec![prompt()]);
     feed(&works, w, vec![finished()]);
     assert!(!works.read_with(w, |chat, _| chat.summary().unread));
+}
+
+/// Otherwise the agent that has been idle longest is served last.
+#[gpui::test]
+fn the_question_that_has_waited_longest_comes_first(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    for draft in ["first", "second", "third"] {
+        w.simulate_input(draft);
+        click(w, "new-thread");
+    }
+    // A new thread comes first in the list, and these asked in the other order.
+    for i in [2, 3, 1] {
+        let chat = chat(&shell, w, 0, i);
+        feed(&chat, w, vec![prompt(), started(), question()]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let tops = ["thread-2", "thread-3", "thread-1"].map(|id| top(w, id));
+    assert!(tops.is_sorted(), "{tops:?}");
+    let first = chat(&shell, w, 0, 2);
+    // What an agent does later is no newer question.
+    feed(&first, w, vec![started()]);
+    let tops = ["thread-2", "thread-3", "thread-1"].map(|id| top(w, id));
+    assert!(tops.is_sorted(), "{tops:?}");
+    w.simulate_keystrokes("secondary-shift-a");
+    w.run_until_parked();
+    let open = shell.read_with(w, |s, _| s.spaces[0].threads[s.spaces[0].selected].clone());
+    assert_eq!(open, first);
+}
+
+/// People line up work and leave.
+#[gpui::test]
+fn a_row_says_what_waits_behind_a_reply_and_that_it_is_held(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    let chat = chat(&shell, w, 0, 0);
+    feed(&chat, w, vec![prompt(), started()]);
+    w.simulate_input("And then this");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    let line = |w: &VisualTestContext| {
+        chat.read_with(w, |chat, cx| status::line(&chat.summary(), None, 0, cx))
+    };
+    assert!(line(w).starts_with("1 queued · "), "{}", line(w));
+    let failed = Outcome::Failed {
+        errors: vec!["The network is down".into()],
+    };
+    feed(&chat, w, vec![Event::TurnFinished { outcome: failed }]);
+    assert_eq!(line(w), "1 paused · The network is down");
+    // It was seen, and the message still waits for the user.
+    assert!(!chat.read_with(w, |chat, _| chat.summary().unread));
+    let tally = shell.read_with(w, |shell, cx| shell.space_tally(0, cx));
+    assert_eq!(tally.words(), "1 failed");
 }
 
 #[gpui::test]

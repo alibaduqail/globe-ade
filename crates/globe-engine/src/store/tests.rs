@@ -352,6 +352,7 @@ fn a_file_of_an_earlier_build_is_copied_and_never_changed() {
         model: Model::default(),
         session: record.session.info().map(|info| info.id.clone()),
         resolved: "opus".into(),
+        ..Source::default()
     };
     record.sources.insert(0, source);
     let old = disk.write_v1(&record, &["updated_ms", "settled"]);
@@ -449,8 +450,8 @@ fn files_from_before_models_resume_only_on_claude_even_in_a_codex_space() {
     assert_eq!(restored.session.turns(), legacy.session.turns());
     assert_eq!(restored.model, Some(Model::default()));
     assert_eq!(
-        restored.resume(&Model::default()).as_ref(),
-        Some(&legacy.session.info().unwrap().id)
+        restored.resume(&Model::default()),
+        Some(legacy.session.info().unwrap().id.clone().into())
     );
     let codex = Model {
         provider: Provider::Codex,
@@ -484,18 +485,31 @@ fn an_import_never_replaces_a_thread() {
 fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
     let disk = Disk::new();
     let project = Path::new("/a/globe");
-    for permissions in [Permissions::Auto, Permissions::Bypass] {
+    let all = [Permissions::Plan, Permissions::Auto, Permissions::Bypass];
+    for permissions in all {
         let mut record = Record::new(project.to_owned());
         record.permissions = permissions;
         disk.open().save(&record).unwrap();
     }
     let records = disk.load(project);
-    assert_eq!(records.len(), 2);
+    for permissions in all {
+        assert!(records.iter().any(|r| r.permissions == permissions));
+    }
+    assert_eq!(records.len(), 3);
     for record in records {
         assert_ne!(record.permissions, Permissions::Manual);
         assert!(!record.vacant());
         assert!(!record.bare());
     }
+    // The space started this one on it, so nobody has chosen anything.
+    let mut record = Record::new("/b".into());
+    record.permissions = Permissions::Auto;
+    record.started_on = Permissions::Auto;
+    disk.open().save(&record).unwrap();
+    let mut record = disk.only(&record);
+    assert!(record.vacant());
+    record.permissions = Permissions::Manual;
+    assert!(!record.vacant());
 }
 
 /// Archiving is gone. What was archived is settled, and stays as the user
@@ -598,6 +612,7 @@ fn a_failed_save_leaves_the_last_one_and_only_the_owner_can_read_it() {
 
 #[test]
 fn damaged_threads_do_not_hide_or_lose_the_others() {
+    use std::os::unix::fs::PermissionsExt;
     let disk = Disk::new();
     let project = Path::new("/a");
     let mut record = Record::new(project.to_owned());
@@ -612,6 +627,21 @@ fn damaged_threads_do_not_hide_or_lose_the_others() {
         fs::write(disk.file(&broken, name), "{").unwrap();
         damaged.push(disk.file(&broken, name));
     }
+    // One without its description, but with what was said in it.
+    let lost = Record::new(project.to_owned());
+    history.save(&lost).unwrap();
+    fs::write(disk.file(&lost, EVENTS), "{}\n").unwrap();
+    fs::remove_file(disk.file(&lost, META)).unwrap();
+    // An import that a crash cut short is no thread yet.
+    let half = Record::new(project.to_owned());
+    history.save(&half).unwrap();
+    fs::remove_file(disk.file(&half, META)).unwrap();
+    // The system doesn't let anybody look into this one, as after a backup came back.
+    let closed = Record::new(project.to_owned());
+    history.save(&closed).unwrap();
+    let folder = disk.file(&closed, META).parent().unwrap().to_owned();
+    let closes = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    closes(0);
     // A thread that says it belongs to another project.
     let moved = Record::new(project.to_owned());
     history.save(&moved).unwrap();
@@ -624,7 +654,8 @@ fn damaged_threads_do_not_hide_or_lose_the_others() {
 
     let history = disk.open();
     let mut listing = history.list(project).unwrap();
-    assert_eq!(listing.unreadable, 3);
+    closes(0o755);
+    assert_eq!(listing.unreadable, 5);
     assert_eq!(listing.folder, directory);
     // A list reads no transcript. The damage shows when that thread is opened.
     assert_eq!(listing.records.len(), 2);

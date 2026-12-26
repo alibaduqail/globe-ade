@@ -90,7 +90,7 @@ fn a_narrow_row_drops_the_name_of_the_level_first(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (_chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-    for (width, named) in [(740., true), (448., true), (330., false), (200., false)] {
+    for (width, named) in [(740., true), (448., false), (330., false), (200., false)] {
         w.simulate_resize(size(px(width), px(484.)));
         w.run_until_parked();
         let pill = w.debug_bounds("choose-model").unwrap();
@@ -513,6 +513,7 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
                     model: Model::default(),
                     session: None,
                     resolved: resolved.into(),
+                    ..Source::default()
                 },
             );
         }
@@ -880,7 +881,7 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
     for (width, height, labelled) in [
         (1000., 700., true),
         (740., 520., true),
-        (448., 484., false),
+        (448., 484., true),
         (330., 300., false),
         (200., 300., false),
     ] {
@@ -915,7 +916,7 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
         }
     }
     click(w, "choose-permissions");
-    w.simulate_keystrokes("down down enter");
+    w.simulate_keystrokes("down down down enter");
     assert_eq!(permissions(&chat, w), Permissions::Auto);
     w.simulate_input("typed");
     chat.read_with(w, |c, cx| {
@@ -959,7 +960,7 @@ fn bypass_asks_once_in_each_thread_before_it_turns_on(cx: &mut TestAppContext) {
     assert!(!marked(w));
 
     click(w, "choose-permissions");
-    w.simulate_keystrokes("down down down enter");
+    w.simulate_keystrokes("down down down down enter");
     w.run_until_parked();
     w.simulate_keystrokes("down enter");
     w.run_until_parked();

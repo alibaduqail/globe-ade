@@ -4,31 +4,36 @@
 
 mod common;
 
-use common::{RESULT, offering, replay};
+use common::{RESULT, limited, offering, replay};
 use globe_core::{
+    git::Stop,
     runtime::{ACCOUNTS, Own, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
+    accounts::Provider,
     archive::Worker,
+    branch::No,
     engine::{
         Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
         Start, Status, ThreadHandle, ThreadWatch, Verdict,
     },
-    history::{Delivered, Delivery, History, Record},
+    history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
-    thread::{Action, Change, Effect, Refusal, Reply, State, Thread},
+    thread::{Action, Alert, Change, Done, Effect, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
 const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+const LIMIT: &str = include_str!("../../../fixtures/claude-code/usage-limit.jsonl");
 const INTERRUPT: &str = include_str!("../../../fixtures/claude-code/permission-interrupt.jsonl");
 
 /// An engine over temporary folders, as the desktop sets one up.
@@ -725,6 +730,7 @@ fn launched(host: &Host) -> Vec<String> {
 
 fn flag(permissions: Permissions) -> String {
     match permissions {
+        Permissions::Plan => "plan",
         Permissions::Manual => "manual",
         Permissions::Auto => "auto",
         Permissions::Bypass => "bypassPermissions",
@@ -816,6 +822,51 @@ fn a_client_cannot_change_the_mode_of_a_thread_that_has_started() {
         client.until(answered(2));
         assert!(launched(&host).iter().all(|launch| *launch == flag(mode)));
     }
+}
+
+#[test]
+fn a_thread_on_codex_cannot_be_set_to_plan_first() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    let choose = || {
+        let plan = Action::ChangePermissionsAtTheComputer(Permissions::Plan);
+        thread.desk(plan).unwrap();
+        thread.record().permissions
+    };
+    thread
+        .desk(Action::SetModel(Model {
+            provider: Provider::Codex,
+            ..Model::default()
+        }))
+        .unwrap();
+    assert_eq!(choose(), Permissions::Manual);
+    thread.desk(Action::SetModel(Model::default())).unwrap();
+    assert_eq!(choose(), Permissions::Plan);
+}
+
+/// A phone has no word for a plan, so it is told Manual. What it sends goes to an
+/// agent that plans.
+#[test]
+fn a_client_can_write_to_a_thread_that_plans_first() {
+    let host = Host::new(&answering());
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    thread.desk_with(|t| t.record_mut().permissions = Permissions::Plan);
+    let manual = Permissions::Manual;
+    assert_eq!(ask(&host, &thread, manual, manual), Ok(Accepted::Started));
+    client.until(|c| c.status.state == State::Running);
+    let refused = Err(Rejection::SettingsChanged);
+    assert_eq!(ask(&host, &thread, Permissions::Auto, manual), refused);
+    let pending = {
+        let (asked, seen) = (settings(), settings());
+        let engine = &host.engine;
+        engine.send_prompt("second", thread.id(), "And then?", asked, &seen)
+    };
+    assert_eq!(verdict(pending), Ok(Accepted::Queued));
+    host.release("release");
+    client.until(answered(2));
+    assert_eq!(thread.record().permissions, Permissions::Plan);
+    assert_eq!(launched(&host), [flag(Permissions::Plan)]);
 }
 
 #[test]
@@ -940,6 +991,39 @@ fn a_clients_allow_is_for_one_request_even_when_a_grant_is_offered() {
     assert_eq!(thread.desk(allow), Err(Refusal::NotOpen));
     assert_eq!(thread.read(|t| t.request_id()), Some(id));
     assert!(!holds_a_grant(&thread));
+}
+
+/// Agreeing to a plan with leave to edit is for that plan, and not for what was
+/// written to get a plan of its own.
+#[test]
+fn leave_to_edit_for_a_plan_is_not_for_what_waits() {
+    const PLAN: &str = include_str!("../../../fixtures/claude-code/plan.jsonl");
+    for with_edits in [false, true] {
+        let mut script = replay(PLAN, &[]);
+        script.push_str("read -r line || :\n");
+        let host = Host::new(&script);
+        let thread = host.thread();
+        thread.desk_with(|t| t.record_mut().permissions = Permissions::Plan);
+        submit(&thread, "Date the notes. Show me a plan first.");
+        until(&thread, |t| t.request_id().is_some());
+        thread.desk_with(|t| t.enqueue(&Catalog::loading(), "Then this").unwrap());
+        let request = thread.request_id().unwrap();
+        let first = request.clone();
+        let choices = Vec::new();
+        let answer = match with_edits {
+            true => Action::AllowForSessionAtTheComputer { request },
+            false => Action::Answer {
+                request,
+                reply: Reply::Allow { choices },
+            },
+        };
+        thread.desk(answer).unwrap();
+        until(&thread, |t| t.request_id().is_none_or(|next| next != first));
+        thread.read(|t| {
+            assert_eq!(t.record().permissions, Permissions::Manual);
+            assert_eq!(t.queue().paused(), with_edits);
+        });
+    }
 }
 
 /// Its hooks and MCP servers are programs that run beside an idle agent.
@@ -1252,6 +1336,64 @@ fn a_thread_gets_its_deleted_folder_back() {
     assert!(root.join("received").exists());
 }
 
+/// The agent adds a line to a file that nobody commits.
+#[test]
+fn a_deleted_folder_comes_back_with_the_newest_files_that_were_kept_or_none() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    let again = |thread: &ThreadHandle| {
+        let root = thread.read(|t| t.working_directory());
+        fs::remove_dir_all(&root).unwrap();
+        thread.desk(Action::RecreateFolder).unwrap();
+        until(thread, |t| !t.busy());
+        assert_eq!(thread.error(), None);
+        root
+    };
+    for (i, prompt) in ["First", "Second"].into_iter().enumerate() {
+        submit(&thread, prompt);
+        replied(&thread, i + 1);
+    }
+    let root = again(&thread);
+    assert_eq!(runs(&thread), 1);
+
+    // A new thread from there has them too, before it has sent anything.
+    let new = go_back(&host, &thread, 1);
+    let new = host.engine.adopt(new, Model::default());
+    again(&new);
+    assert_eq!(runs(&new), 1);
+
+    // Nothing could be kept before the last message. What was kept before that is older
+    // than the work.
+    git(&root, &["init", "nested"]);
+    submit(&thread, "Third");
+    replied(&thread, 3);
+    assert!(thread.read(|t| t.last_kept().is_none()));
+    again(&thread);
+    assert!(!root.join("notes").exists());
+}
+
+#[test]
+fn what_a_full_disk_refused_is_saved_as_soon_as_it_can_be() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    // The folder is there once the first save is done.
+    thread.drain_saves();
+    let folder = thread.read(|t| t.pictures_folder().unwrap());
+    let folder = folder.parent().unwrap().to_owned();
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    let _ = thread.desk(Action::Rename("Renamed".into()));
+    until(&thread, |t| t.save_error().is_some());
+    assert!(host.engine.holds_unwritten());
+    // Nothing more happens in the thread, and nobody presses Retry.
+    allow(0o700);
+    until(&thread, |t| t.save_error().is_none());
+    assert!(!host.engine.holds_unwritten());
+    assert!(host.saved().iter().any(|record| record.title == "Renamed"));
+}
+
 #[test]
 fn stopping_a_checkout_sends_nothing_and_the_next_try_works() {
     let host = in_git("");
@@ -1310,7 +1452,12 @@ fn a_checkout_that_ends_before_the_stop_reaches_it_is_kept() {
     let effects = thread.take_effects();
     assert!(effects.iter().any(|e| matches!(e, Effect::Record(_))));
     assert!(thread.busy());
-    thread.recorded(&catalog, Ok(()));
+    // If that fails, the next save has to bring it.
+    thread.recorded(&catalog, Err("Couldn’t save".into()));
+    assert!(thread.save_error().is_some());
+    thread.save_if_dirty();
+    let effects = thread.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Save(_))));
     assert!(!thread.busy() && thread.agent().is_none());
     assert!(thread.working_directory().join(".git").exists());
 }
@@ -1360,4 +1507,675 @@ fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() 
     host.release("release");
     client.until(|c| c.status.running_permissions.is_none());
     assert_eq!(thread.agent(), None);
+}
+
+/// A thread of the engine can be at work a moment longer than the window, and must not
+/// wake it any more.
+#[test]
+fn an_engine_that_shut_down_says_nothing_to_its_window() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let (feed, wake) = (host.engine.feed(), thread.wake());
+    submit(&thread, "What is a git worktree?");
+    replied(&thread, 1);
+    assert!(!feed.is_closed() && !wake.is_closed());
+    host.engine.shutdown();
+    assert!(feed.is_closed() && wake.is_closed());
+}
+
+/// How often the agent has run in the folder of a thread.
+fn runs(thread: &ThreadHandle) -> usize {
+    let folder = thread.read(|t| t.working_directory());
+    let notes = fs::read_to_string(folder.join("notes")).unwrap();
+    notes.lines().count()
+}
+
+/// Makes a thread that goes on from there, and reads it as the desktop does.
+fn go_back(host: &Host, from: &ThreadHandle, turn: usize) -> Record {
+    let branch = from
+        .read(|t| t.branch_off(turn, &["Second".into()]))
+        .unwrap();
+    let id = branch.make(&Stop::default()).unwrap();
+    let archive = host.engine.archive().unwrap();
+    let listing = archive.load(host.project(), Some(id.clone()));
+    let records = listing.recv_blocking().unwrap().unwrap().records;
+    records.into_iter().find(|record| record.id == id).unwrap()
+}
+
+/// The CLI is asked to go on from there in a session of its own, once.
+#[test]
+fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
+    let mut host = in_git("echo x >> notes; { printf '%s ' \"$@\"; echo; } >> ../launches");
+    let old = host.thread();
+    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
+        submit(&old, prompt);
+        replied(&old, i + 1);
+    }
+    let (id, session) = (old.id().to_owned(), old.record().session);
+    drop(old);
+    host.restart();
+    let old = host.engine.thread(&id).unwrap();
+    // Nothing of it has been read yet.
+    assert_eq!(old.read(|t| t.can_branch_off(1)), Err(No::NotHere));
+    old.opened().recv_blocking().unwrap_err();
+    let from = old.record();
+    let launches = from.worktree().map(|_| {
+        let folder = old.read(|t| t.working_directory());
+        folder.with_file_name("launches")
+    });
+    let launches = || fs::read_to_string(launches.as_ref().unwrap()).unwrap();
+
+    let record = go_back(&host, &old, 1);
+    assert_eq!((&*record.title, &*record.draft), ("Second (2)", "Second"));
+    assert_eq!(record.session.turns(), &session.turns()[..1]);
+    // An earlier build would go on in it, and the old thread with it.
+    assert!(record.sources[&0].session.is_none());
+    let new = host.engine.adopt(record, Model::default());
+    assert_ne!(branch(&new), branch(&old));
+    assert_eq!((runs(&new), runs(&old)), (1, 3));
+    let parent = new.record().parent().cloned().unwrap();
+    assert_eq!((&*parent.thread, parent.turn), (old.id(), 1));
+    assert!(new.record().only_inherited());
+    submit(&new, "Something else");
+    replied(&new, 2);
+    assert!(!new.record().only_inherited());
+    // Its history names files in the other copy.
+    let told = |thread: &ThreadHandle| {
+        let folder = thread.read(|t| t.working_directory());
+        let lines = fs::read_to_string(folder.join("received")).unwrap();
+        lines.contains("began in another copy") && lines.contains(folder.to_str().unwrap())
+    };
+    assert!(told(&new) && !told(&old));
+    // The recorded session, and the only message in it.
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let resumed = format!("--resume {}", id(1));
+    let forked = format!("{resumed} --fork-session --resume-session-at {}", id(31));
+    let said = launches();
+    assert!(said.lines().last().unwrap().contains(&forked), "{said}");
+    // From here on it is like any other.
+    submit(&new, "More");
+    replied(&new, 3);
+    let said = launches();
+    let last = said.lines().last().unwrap();
+    assert!(
+        last.contains(&resumed) && !last.contains("--fork"),
+        "{last}"
+    );
+    assert_eq!((runs(&new), runs(&old)), (3, 3));
+    assert_eq!(old.record().session.turns(), session.turns());
+
+    // Its first own prompt was sent into the session of the old thread too.
+    let third = host.engine.adopt(go_back(&host, &new, 1), Model::default());
+    assert_eq!(third.record().family(), old.id());
+    let others = host.engine.other_tries(old.id()).into_iter();
+    let mut others: Vec<_> = others.map(|other| other.id).collect();
+    others.sort();
+    let mut tries = [new.id().to_owned(), third.id().to_owned()];
+    tries.sort();
+    assert_eq!(others, tries);
+    submit(&third, "A third way");
+    replied(&third, 2);
+    let said = launches();
+    assert!(said.lines().last().unwrap().contains(&forked), "{said}");
+
+    // A prompt that came along has its files where the old thread kept them.
+    let long = host.engine.adopt(go_back(&host, &old, 2), Model::default());
+    assert_eq!(runs(&long), 2);
+    let short = host
+        .engine
+        .adopt(go_back(&host, &long, 1), Model::default());
+    assert_eq!((runs(&short), runs(&long), runs(&old)), (1, 2, 3));
+}
+
+/// Nothing ran in it yet, so it has nothing to say about that.
+#[test]
+fn a_new_thread_does_not_say_how_the_other_one_ended() {
+    let host = Host::new(&limited());
+    let old = host.thread();
+    submit(&old, "What is a git worktree?");
+    // The recorded CLI ends after that, and must not get the next prompt.
+    until(&old, |t| t.state() == State::Failed && t.agent().is_none());
+    submit(&old, "Try once more");
+    replied(&old, 2);
+    let new = host.engine.adopt(go_back(&host, &old, 1), Model::default());
+    assert_eq!(new.state(), State::Done);
+    assert!(new.read(|t| t.summary().note.is_none() && t.summary().unsent));
+}
+
+/// The project went on meanwhile, and maybe has the work of the first try.
+#[test]
+fn a_new_thread_from_the_first_prompt_begins_where_the_old_one_did() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    git(&host.project(), &["merge", "-q", &branch(&old)]);
+    fs::write(host.project().join("later"), "").unwrap();
+    git(&host.project(), &["add", "later"]);
+    git(&host.project(), &["commit", "-qm", "Later"]);
+    let record = go_back(&host, &old, 0);
+    assert!(record.unsent());
+    assert_eq!(record.heading(), "First");
+    let new = host.engine.adopt(record, Model::default());
+    let folder = new.read(|t| t.working_directory());
+    assert!(!folder.join("notes").exists() && !folder.join("later").exists());
+    submit(&new, "First, but better");
+    replied(&new, 1);
+    assert_eq!(runs(&new), 1);
+}
+
+/// Someone stops a reply, says what was wrong, and wants to say it in another way.
+#[test]
+fn a_new_thread_after_a_stopped_reply_goes_on_from_the_one_before() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
+        submit(&old, prompt);
+        replied(&old, i + 1);
+    }
+    let whole = go_back(&host, &old, 2);
+    assert!(!whole.forgets());
+    // As if the second had been stopped before it said anything whole.
+    old.desk_with(|thread| {
+        let record = thread.record_mut();
+        record.sources.get_mut(&1).unwrap().reached = None;
+        let mut session = serde_json::to_value(&record.session).unwrap();
+        session["turns"][1]["state"] = serde_json::json!({ "Finished": "Interrupted" });
+        record.session = serde_json::from_value(session).unwrap();
+    });
+    let record = go_back(&host, &old, 2);
+    assert!(record.forgets());
+    let model = Model::default();
+    let resume = record.resume(&model).unwrap();
+    assert_eq!(resume, whole.resume(&model).unwrap());
+    // It can be told what it doesn't know.
+    let new = host.engine.adopt(record, model);
+    assert!(
+        new.read(|t| t.handoff())
+            .unwrap()
+            .contains("Request: Second")
+    );
+    submit(&new, "Third, but better");
+    replied(&new, 3);
+    assert!(!new.record().forgets());
+    assert_eq!(new.read(|t| t.handoff()), None);
+    // With nothing whole before it, it starts fresh.
+    let record = go_back(&host, &old, 1);
+    old.desk_with(|thread| thread.record_mut().sources.get_mut(&0).unwrap().reached = None);
+    assert!(record.resume(&Model::default()).is_some());
+    let record = go_back(&host, &old, 1);
+    assert_eq!(record.resume(&Model::default()), None);
+}
+
+/// Every copy and every branch that Git knows of.
+fn trees(host: &Host) -> String {
+    let said = ["worktree list", "branch --all"].map(|args| {
+        let mut git = Command::new("git");
+        git.args(args.split(' ')).current_dir(host.project());
+        String::from_utf8(git.output().unwrap().stdout).unwrap()
+    });
+    said.concat()
+}
+
+/// Its folder is there, and maybe half of the files. No thread knows of it.
+#[test]
+fn a_copy_that_a_crash_left_half_made_is_removed_at_the_next_start() {
+    let mut host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    submit(&old, "Second");
+    replied(&old, 2);
+    let before = trees(&host);
+    let id = "00000000-0000-4000-8000-000000000009";
+    let root = host
+        .dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("support/worktrees")
+        .join(id);
+    let kept = serde_json::to_value(&old.record().sources[&1].kept).unwrap();
+    let head = kept["head"].as_str().unwrap();
+    let add = ["worktree", "add", "-q", "--no-checkout", "-b", "globe/half"];
+    git(
+        &host.project(),
+        &[&add[..], &[root.to_str().unwrap(), head]].concat(),
+    );
+    let note = serde_json::json!({ "project": host.project(), "root": root,
+        "branch": "globe/half", "kept": kept });
+    let making = host.dir.path().join("support/making");
+    fs::create_dir_all(&making).unwrap();
+    // One that is still being made, by a process that runs.
+    let other = making.join("00000000-0000-4000-8000-000000000008.json");
+    fs::write(&other, "{}").unwrap();
+    let running = fs::File::open(&other).unwrap();
+    running.lock().unwrap();
+    fs::write(making.join(format!("{id}.json")), note.to_string()).unwrap();
+    assert_ne!(trees(&host), before);
+    host.restart();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while making.join(format!("{id}.json")).exists() {
+        assert!(Instant::now() < deadline, "the note is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(trees(&host), before);
+    assert!(!root.exists() && other.exists());
+}
+
+#[test]
+fn a_new_thread_that_is_not_made_leaves_nothing_behind() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    submit(&old, "Second");
+    replied(&old, 2);
+    let before = trees(&host);
+    let make = |stop: &Stop| {
+        let branch = old.read(|t| t.branch_off(1, &[])).unwrap();
+        branch.make(stop).unwrap_err()
+    };
+    let stop = Stop::default();
+    stop.now();
+    make(&stop);
+    assert_eq!(trees(&host), before);
+    // The copy is made, and then the thread can't be saved.
+    old.drain_saves();
+    let threads = host.dir.path().join("support/threads/v2");
+    let project = fs::read_dir(&threads).unwrap().next().unwrap().unwrap();
+    let away = host.dir.path().join("away");
+    fs::rename(project.path(), &away).unwrap();
+    fs::write(project.path(), "in the way").unwrap();
+    make(&Stop::default());
+    assert_eq!(trees(&host), before);
+    fs::remove_file(project.path()).unwrap();
+    fs::rename(&away, project.path()).unwrap();
+}
+
+/// The files of the time are gone, so the conversation would talk about others.
+#[test]
+fn no_thread_begins_where_the_files_of_the_copy_were_not_kept() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    submit(&thread, "Second");
+    replied(&thread, 2);
+    assert_eq!(thread.read(|t| t.can_branch_off(1)), Ok(()));
+    assert_eq!(thread.read(|t| t.can_branch_off(2)), Err(No::NotHere));
+    thread.desk_with(|t| t.record_mut().sources.get_mut(&1).unwrap().kept = None);
+    assert_eq!(
+        thread.read(|t| t.can_branch_off(1)),
+        Err(No::NothingKept(None))
+    );
+    assert!(thread.read(|t| t.branch_off(1, &[])).is_none());
+}
+
+/// Has the limit stop a prompt, and chooses to go on this much later.
+fn stopped(host: &Host, wait: Duration) -> ThreadHandle {
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    until(&thread, |t| t.state() == State::Failed);
+    let at_ms = millis(SystemTime::now() + wait);
+    thread.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), Some(at_ms));
+    assert!(thread.read(|t| t.queue().paused() && t.tries_again()));
+    assert!(host.engine.goes_on_ms().is_some());
+    thread
+}
+
+/// The messages that wait, and whether the thread is about to go on.
+fn waiting(thread: &ThreadHandle) -> (Vec<String>, bool) {
+    thread.read(|t| {
+        let texts = t.queue().prompts().map(|(_, message)| message.text.clone());
+        (texts.collect(), t.goes_on_ms().is_some() || t.busy())
+    })
+}
+
+#[test]
+fn a_prompt_that_a_limit_stopped_goes_out_again_at_the_time_the_user_chose() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_millis(400));
+    // A window that was left open on Changes holds prompts back.
+    thread.desk(Action::Hold(true)).unwrap();
+    // Not one moment before.
+    let at = thread.read(|t| t.goes_on_ms()).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    assert!(millis(SystemTime::now()) >= at);
+    until(&thread, |t| !t.busy() && t.queue().is_empty());
+    assert_eq!(thread.state(), State::Done);
+    let prompts = thread.read(|t| {
+        let turns = t.record().session.turns().iter();
+        turns.map(|turn| turn.prompt.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(prompts, vec![Some("What is a git worktree?".to_owned()); 2]);
+    assert!(host.engine.goes_on_ms().is_none());
+    // It is still for the user to go on.
+    submit_held(&thread);
+}
+
+/// The failed prompt is only on disk until somebody opens the thread.
+#[test]
+fn a_saved_thread_that_a_limit_stopped_can_be_told_to_go_on() {
+    let mut host = Host::new(&limited());
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    submit(&thread, "And then?");
+    until(&thread, |t| t.state() == State::Failed);
+    assert_eq!(waiting(&thread).0, ["And then?"]);
+    let id = thread.id().to_owned();
+    drop(thread);
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(thread.read(|t| !t.record().opened()));
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(60));
+    thread.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
+    until(&thread, |t| t.goes_on_ms() == Some(at_ms));
+    let both = ["What is a git worktree?", "And then?"].map(str::to_owned);
+    assert_eq!(waiting(&thread), (both.to_vec(), true));
+    assert!(host.engine.goes_on_ms().is_some());
+}
+
+/// Whoever thinks of one more thing before bed writes it down here.
+#[test]
+fn a_message_to_a_waiting_thread_waits_with_the_others() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(60));
+    submit(&thread, "And list the dead imports");
+    let all = ["What is a git worktree?", "And list the dead imports"].map(str::to_owned);
+    assert_eq!(waiting(&thread), (all.to_vec(), true));
+    // With other permissions, all of them would need a yes. One click gives it, and the
+    // time is there again.
+    let at = thread.read(|t| t.goes_on_ms());
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+    let at_ms = at.unwrap();
+    let refused = thread.desk(Action::GoOnAt {
+        at_ms,
+        again: false,
+    });
+    assert_eq!(refused, Err(Refusal::SettingsChanged));
+    // Back to what they were written for, nothing stands in their way.
+    let manual = Action::ChangePermissionsAtTheComputer(Permissions::Manual);
+    thread.desk(manual).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), at);
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    thread.desk(Action::UseSelection).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), at);
+    assert_eq!(waiting(&thread), (all.to_vec(), true));
+    // Settling takes it away, and so does Undo bring it back.
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), at);
+    // But not after the user said no.
+    thread.desk(Action::Stay).unwrap();
+    thread.desk(Action::ToggleSettled).unwrap();
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert_eq!(thread.read(|t| t.goes_on_ms()), None);
+}
+
+/// Whoever stops or takes out what waits is done with that time.
+#[test]
+fn a_time_that_was_given_up_does_not_come_back_with_other_messages() {
+    let auto = || Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    for give_up in [Action::Stop, Action::RemoveQueued(0)] {
+        let host = Host::new(&limited());
+        let thread = stopped(&host, Duration::from_secs(60));
+        thread.desk(auto()).unwrap();
+        let _ = thread.desk(give_up.clone());
+        thread.desk(Action::UseSelection).unwrap();
+        assert_eq!(thread.read(|t| t.goes_on_ms()), None, "{give_up:?}");
+        host.engine.shutdown();
+    }
+}
+
+/// Such as from the button in the sidebar for all of them.
+#[test]
+fn a_time_that_is_refused_leaves_the_queue_as_it_was() {
+    let host = Host::new(&limited());
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    submit(&thread, "And then?");
+    until(&thread, |t| t.state() == State::Failed);
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    let at_ms = millis(SystemTime::now() + Duration::from_secs(60));
+    let refused = thread.desk(Action::GoOnAt { at_ms, again: true });
+    assert_eq!(refused, Err(Refusal::SettingsChanged));
+    assert_eq!(waiting(&thread), (vec!["And then?".into()], false));
+    assert!(!thread.read(Thread::tries_again));
+}
+
+/// The window was left with a message open for changes.
+#[test]
+fn an_edit_left_open_does_not_hold_a_thread_back() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_millis(400));
+    let number = thread.read(|t| t.queue().previews().next().unwrap().0);
+    thread.desk(Action::HoldQueued(Some(number))).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    until(&thread, |t| !t.busy() && t.queue().is_empty());
+    assert_eq!(thread.state(), State::Done);
+
+    // A later message still waits for the end of its edit.
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(1));
+    submit(&thread, "Not like this");
+    let number = thread.read(|t| t.queue().previews().last().unwrap().0);
+    thread.desk(Action::HoldQueued(Some(number))).unwrap();
+    until(&thread, |t| t.goes_on_ms().is_none());
+    until(&thread, |t| !t.busy() && t.state() == State::Done);
+    assert_eq!(waiting(&thread).0, ["Not like this"]);
+}
+
+fn submit_held(thread: &ThreadHandle) {
+    let held = thread.desk(Action::Submit("Another".into()));
+    assert_eq!(held, Err(Refusal::Held));
+}
+
+/// The user agreed to a time. An update of Globe before it changes nothing, and once
+/// it has passed, opening Globe must not start an agent.
+#[test]
+fn a_restart_keeps_the_time_to_go_on_until_it_has_passed() {
+    let mut host = Host::new(&limited());
+    let id = stopped(&host, Duration::from_secs(3)).id().to_owned();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(host.engine.goes_on_ms().is_some());
+    until(&thread, |t| t.goes_on_ms().is_none() && !t.busy());
+    until(&thread, |t| t.state() == State::Done);
+    drop(thread);
+
+    let mut host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_millis(300));
+    let (id, before) = (
+        thread.id().to_owned(),
+        thread.read(|t| t.summary().into_owned()),
+    );
+    drop(thread);
+    host.engine.shutdown();
+    let sent = host.received();
+    std::thread::sleep(Duration::from_millis(400));
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(!waiting(&thread).1);
+    assert_eq!(waiting(&thread).0.len(), 1);
+    // The user counted on it.
+    assert!(thread.read(|t| t.summary().unread && t.state() == State::Error));
+    let alert = thread.read(|t| t.summary().alert(&before));
+    assert_eq!(alert, Some(Alert::Failed));
+    assert!(host.engine.goes_on_ms().is_none());
+    assert_eq!(host.received(), sent);
+    // The message is about that once.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(thread.read(|t| t.error().map(str::to_owned)), None);
+    thread.opened().recv_blocking().unwrap_err();
+    thread.desk(Action::ResumeQueue).unwrap();
+    until(&thread, |t| !t.busy() && t.queue().is_empty());
+}
+
+/// Whatever the user does about the thread after the click takes the time back.
+#[test]
+fn a_time_to_go_on_is_over_once_the_user_chooses_otherwise() {
+    for change in [
+        Action::Stay,
+        Action::SetEffort("high".into()),
+        Action::ChangePermissionsAtTheComputer(Permissions::Auto),
+        Action::ToggleSettled,
+        Action::RemoveQueued(0),
+        Action::ResumeQueue,
+    ] {
+        let host = Host::new(&limited());
+        let thread = stopped(&host, Duration::from_secs(60));
+        thread.desk(change.clone()).unwrap();
+        assert_eq!(thread.read(|t| t.goes_on_ms()), None, "{change:?}");
+        assert!(host.engine.goes_on_ms().is_none());
+        host.engine.shutdown();
+    }
+    // A choice that is no other one changes nothing.
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(60));
+    thread.desk(Action::KeepDraft("And then".into())).unwrap();
+    thread
+        .desk(Action::RewriteQueued {
+            number: 0,
+            text: "What is a worktree?".into(),
+        })
+        .unwrap();
+    assert_eq!(waiting(&thread), (vec!["What is a worktree?".into()], true));
+    // The first words don't come back beside the new ones.
+    thread.desk(Action::Stay).unwrap();
+    let at_ms = u64::MAX;
+    thread.desk(Action::GoOnAt { at_ms, again: true }).unwrap();
+    assert_eq!(waiting(&thread).0, ["What is a worktree?"]);
+}
+
+/// The process of an agent can live on after its reply, and end whenever it likes.
+#[test]
+fn an_agent_that_ends_after_the_click_takes_no_time_back() {
+    let script = replay(LIMIT, &[]);
+    let host = Host::new(&format!(
+        "{script}\nwhile [ ! -f leave ]; do sleep 0.01; done\n"
+    ));
+    let thread = stopped(&host, Duration::from_secs(60));
+    assert!(thread.read(|t| t.agent().is_some()));
+    host.release("leave");
+    until(&thread, |t| t.agent().is_none());
+    assert_eq!(
+        waiting(&thread),
+        (vec!["What is a git worktree?".into()], true)
+    );
+}
+
+/// The button beside the queue sends the queue, and the one beside **Try again** the
+/// last prompt too.
+#[test]
+fn only_what_the_button_is_beside_goes_on() {
+    for again in [false, true] {
+        let host = Host::new(&replay(LIMIT, &[RESULT]));
+        let thread = host.thread();
+        submit(&thread, "First");
+        until(&thread, |t| t.can_queue() && t.record().session.turn_open());
+        thread.desk(Action::Enqueue("Second".into())).unwrap();
+        host.release("release");
+        until(&thread, |t| t.state() == State::Failed);
+        let at_ms = u64::MAX;
+        thread.desk(Action::GoOnAt { at_ms, again }).unwrap();
+        let expected: &[&str] = if again {
+            &["First", "Second"]
+        } else {
+            &["Second"]
+        };
+        assert_eq!(waiting(&thread).0, expected);
+        // Nothing waits in a thread whose reply ended well.
+        host.engine.shutdown();
+    }
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    submit(&thread, "What is a git worktree?");
+    replied(&thread, 1);
+    let at_ms = u64::MAX;
+    let refused = thread.desk(Action::GoOnAt { at_ms, again: true });
+    assert_eq!(refused, Err(Refusal::NothingQueued));
+}
+
+/// No window has to look for that.
+#[test]
+fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
+    let mut host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "Take a note");
+    replied(&thread, 1);
+    // The note, and what the stand-in for the agent writes down.
+    until(&thread, |t| t.outside() == 2);
+    thread.desk(Action::MarkRead).unwrap();
+    assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
+    let next = host.thread();
+    let left = host.engine.left_outside(&host.project(), next.id());
+    assert_eq!(left, [("Take a note".to_owned(), 2)]);
+    let id = thread.id().to_owned();
+    drop((thread, next));
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(thread.read(|t| t.summary().outside), 2);
+    // Whoever settles it by hand has seen that.
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert!(host.engine.left_outside(&host.project(), "").is_empty());
+    thread.desk(Action::ToggleSettled).unwrap();
+    thread.desk(Action::NoteOutside(0)).unwrap();
+    assert!(thread.read(|t| t.would_settle(u64::MAX, false)));
+
+    // An older build never counted, so that comes first.
+    let settle = Action::SettleIfIdle {
+        now_ms: u64::MAX,
+        in_use: false,
+    };
+    drop(thread);
+    host.engine.shutdown();
+    let mut metas = host
+        .transcripts()
+        .into_iter()
+        .map(|path| path.with_file_name("meta.json"));
+    let meta = metas
+        .find(|path| path.to_string_lossy().contains(&id))
+        .unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    assert_eq!(saved["outside"].take(), 0);
+    fs::write(&meta, saved.to_string()).unwrap();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
+    until(&thread, |t| t.outside() == 2);
+    assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
+    // Nothing can come from a copy that somebody deleted.
+    fs::remove_dir_all(thread.read(|t| t.working_directory())).unwrap();
+    thread.desk(Action::LookForRepository).unwrap();
+    until(&thread, |t| t.outside() == 0);
+    assert_eq!(thread.desk(settle), Ok(Done::Yes));
+}
+
+/// Setup can leave a file in the copy of a thread that nobody writes in.
+#[test]
+fn an_empty_thread_with_something_in_its_copy_can_be_put_away() {
+    let host = in_git("");
+    let thread = host.thread();
+    assert_eq!(thread.desk(Action::ToggleSettled), Err(Refusal::Unsent));
+    let create = Action::CreateWorktree {
+        branch: "globe/empty".into(),
+        base: None,
+    };
+    thread.desk(create).unwrap();
+    until(&thread, |t| t.record().worktree().is_some() && !t.busy());
+    assert_eq!(thread.desk(Action::ToggleSettled), Err(Refusal::Unsent));
+    let folder = thread.read(|t| t.working_directory());
+    fs::write(folder.join("package-lock.json"), "{}").unwrap();
+    thread.desk(Action::LookForRepository).unwrap();
+    until(&thread, |t| t.outside() == 1);
+    thread.desk(Action::ToggleSettled).unwrap();
+    assert!(thread.read(|t| t.settled()));
 }

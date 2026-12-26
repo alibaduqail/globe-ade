@@ -14,12 +14,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runtime::{ACCOUNTS, Own};
+use crate::runtime::{ACCOUNTS, Own, Permissions};
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
 };
-use crate::usage::{Limit, Limits, Spent, Tokens};
+use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 
 /// How every Claude Code of ours starts, also one that only lists models.
 ///
@@ -30,18 +30,39 @@ use crate::usage::{Limit, Limits, Spent, Tokens};
 /// comes along: no skill, command, agent, hook, MCP server or `CLAUDE.md`. If the
 /// user allows it, [`instruct`] brings back the text of a project's `CLAUDE.md`,
 /// and only that.
-pub fn args(own: Own) -> Vec<&'static str> {
+///
+/// While an agent plans, which it can also begin by itself, the CLI has its own
+/// reviewer answer for commands. That is what **Auto** means, so the others turn it
+/// off and the user is asked.
+///
+/// The CLI also lets an agent write its long-term memory without a question. Every
+/// later session reads that, also one in the terminal, so a text in a project could
+/// plant something there. See [`memory_rule`].
+pub fn args(own: Own, permissions: Permissions) -> Vec<String> {
     let mut args = vec!["--print", "--setting-sources", "user"];
+    // Hooks and MCP servers both start programs, for every thread.
     match own {
         Own::Nothing => args.extend(["--safe-mode", "--strict-mcp-config"]),
-        // Both start programs, for every thread.
-        Own::Skills => args.extend([
-            "--strict-mcp-config",
-            "--settings",
-            r#"{"disableAllHooks":true}"#,
-        ]),
+        Own::Skills => args.push("--strict-mcp-config"),
         Own::All => {}
     }
+    let mut settings = serde_json::Map::new();
+    if own == Own::Skills {
+        settings.insert("disableAllHooks".into(), true.into());
+    }
+    if permissions != Permissions::Auto {
+        settings.insert("useAutoModeDuringPlan".into(), false.into());
+    }
+    if let Some(answer) = memory_rule(own, permissions) {
+        let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        // A rule takes two slashes for the start of the disk.
+        let folder = folder.map_or("~/.claude".into(), |folder| format!("/{folder}"));
+        let rule = format!("Edit({folder}/projects/*/memory/**)");
+        settings.insert("permissions".into(), json!({ answer: [rule] }));
+    }
+    let settings = Value::Object(settings).to_string();
+    // The CLI takes only the last of several.
+    args.extend(["--settings", &settings]);
     args.extend([
         "--input-format",
         "stream-json",
@@ -49,7 +70,18 @@ pub fn args(own: Own) -> Vec<&'static str> {
         "stream-json",
         "--verbose",
     ]);
-    args
+    args.into_iter().map(str::to_owned).collect()
+}
+
+/// What happens when an agent wants to write its memory. Without the user's own
+/// setup nothing of it is read, so nothing may be written either. With it, the user
+/// is asked as before any other edit, except where they chose not to be.
+fn memory_rule(own: Own, permissions: Permissions) -> Option<&'static str> {
+    match (own, permissions) {
+        (Own::Nothing, _) => Some("deny"),
+        (_, Permissions::Plan | Permissions::Manual) => Some("ask"),
+        (_, Permissions::Auto | Permissions::Bypass) => None,
+    }
 }
 
 /// One stdout line, parsed. A line of a type this module does not know still
@@ -80,6 +112,21 @@ impl Incoming {
     pub(crate) fn declines_instructions(&self) -> bool {
         matches!(&self.0, Parsed::Known(Wire::ControlResponse { response })
             if response.request_id == INSTRUCT && response.subtype.as_deref() == Some("error"))
+    }
+
+    /// The place in the session after this message of the main agent. A session can
+    /// go on from there. See [`crate::runtime::Resume`].
+    pub(crate) fn reached(&self) -> Option<&str> {
+        match &self.0 {
+            Parsed::Known(Wire::Assistant {
+                uuid,
+                parent_tool_use_id: None,
+                aborted: false,
+                is_api_error_message: false,
+                ..
+            }) => uuid.as_deref(),
+            _ => None,
+        }
     }
 
     /// The limits of the user's plan, if this says how much of them is used.
@@ -192,6 +239,37 @@ pub struct Decoder {
     messages: HashMap<String, Vec<StreamedBlock>>,
     /// The main agent's last request: its model, and what it read and wrote.
     request: Option<(String, Usage)>,
+    mode: Mode,
+}
+
+/// What the CLI last said about its permission mode.
+#[derive(Debug, Default)]
+struct Mode {
+    now: String,
+    /// The one that it began to plan in. Empty if it started with a plan.
+    before: String,
+}
+
+impl Mode {
+    fn hear(&mut self, now: Option<String>) {
+        let Some(now) = now.filter(|now| *now != self.now) else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.now, now);
+        if self.plans() {
+            self.before = old;
+        }
+    }
+
+    fn plans(&self) -> bool {
+        self.now == "plan"
+    }
+
+    /// Whether agreeing to the plan may also allow edits. The others allow them
+    /// already, and it would take the CLI out of them.
+    fn may_begin_with_edits(&self) -> bool {
+        ["", "default", "acceptEdits"].contains(&self.before.as_str())
+    }
 }
 
 #[derive(Debug)]
@@ -208,6 +286,7 @@ impl Decoder {
         self.messages.clear();
         self.tasks.clear();
         self.request = None;
+        self.mode = Mode::default();
     }
 
     pub fn new() -> Self {
@@ -232,11 +311,19 @@ impl Decoder {
                 session_id,
                 model,
                 cwd,
-            }) => vec![Event::TurnStarted {
-                session: SessionId::new(session_id),
-                model,
-                cwd,
-            }],
+                permission_mode,
+            }) => {
+                self.mode.hear(permission_mode);
+                vec![Event::TurnStarted {
+                    session: SessionId::new(session_id),
+                    model,
+                    cwd,
+                }]
+            }
+            Wire::System(System::Status { permission_mode }) => {
+                self.mode.hear(permission_mode);
+                Vec::new()
+            }
             Wire::System(System::ApiRetry {
                 attempt,
                 max_retries,
@@ -331,8 +418,7 @@ impl Decoder {
                 }]
             }
             Wire::System(
-                System::Status
-                | System::Informational { .. }
+                System::Informational { .. }
                 | System::ThinkingTokens
                 | System::UiInvalidate
                 | System::TaskStarted { .. }
@@ -438,7 +524,8 @@ impl Decoder {
                         .map(str::to_owned),
                     path: blocked_path,
                 };
-                let grants = offered(&tool_name, &permission_suggestions, stopped_at_path);
+                let mode = &self.mode;
+                let grants = offered(&tool_name, &permission_suggestions, stopped_at_path, mode);
                 vec![Event::RequestOpened {
                     request: RequestId::new(request_id),
                     call: ToolCallId::new(tool_use_id),
@@ -451,8 +538,11 @@ impl Decoder {
             // See `Incoming::limits`, which reads the second.
             Wire::ControlResponse { .. } | Wire::RateLimitEvent { .. } => Vec::new(),
             Wire::Result(result) => {
-                let lost =
-                    result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                // The session is gone, or the place in it that a new one goes on from.
+                let lost = matches!(
+                    result.startup_failure_reason.as_deref(),
+                    Some("resume_target_not_found" | "resume_message_not_found")
+                );
                 let own = result
                     .origin
                     .as_ref()
@@ -567,6 +657,28 @@ pub(crate) const SUMMARY: [&str; 5] = ["pattern", "url", "query", "description",
 /// The tool that asks the user something.
 pub(crate) const QUESTION: &str = "AskUserQuestion";
 
+/// The tool that shows the user a plan and asks to begin.
+pub(crate) const PLAN: &str = "ExitPlanMode";
+
+/// The plan in the input of [`PLAN`]. The CLI also names the file it keeps it in,
+/// in a folder of its own.
+pub(crate) fn plan(input: &Value) -> Option<&str> {
+    let [plan, file] = PLAN_FIELDS;
+    input[plan].as_str().filter(|_| input[file].is_string())
+}
+
+pub(crate) const PLAN_FIELDS: [&str; 2] = ["plan", "planFilePath"];
+
+/// A completed call's input as the model wrote it. The CLI adds the plan to
+/// [`PLAN`] once the call has streamed.
+pub(crate) fn as_streamed(tool: &str, input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(fields) = input.as_object_mut().filter(|_| tool == PLAN) {
+        fields.retain(|name, _| !PLAN_FIELDS.contains(&name.as_str()));
+    }
+    input
+}
+
 /// The questions in the input of [`QUESTION`].
 pub(crate) fn questions(input: &Value) -> Option<Vec<Question>> {
     input.get("questions")?;
@@ -634,8 +746,15 @@ fn suggested(suggestion: &Value) -> Option<Vec<Grant>> {
 /// writes or reads outside what the session may. A rule for the command allows
 /// the command and not the path, so without something that covers the path the
 /// same command would be asked again.
-fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool) -> Vec<Grant> {
-    let grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
+fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool, mode: &Mode) -> Vec<Grant> {
+    // The CLI suggests nothing for a plan, and takes the mode it goes on in.
+    if tool == PLAN {
+        let edits = mode.may_begin_with_edits().then_some(Grant::Edits);
+        return edits.into_iter().collect();
+    }
+    let mut grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
+    // To allow edits ends the planning, and the user has seen no plan yet.
+    grants.retain(|grant| !(mode.plans() && matches!(grant, Grant::Edits)));
     let covers_path = grants.iter().any(|grant| match grant {
         Grant::Edits => true,
         Grant::Tool { tool, .. } => ["Read", "Edit", "Write"].contains(&tool.as_str()),
@@ -1154,6 +1273,8 @@ enum Wire {
         parent_tool_use_id: Option<String>,
     },
     Assistant {
+        #[serde(default)]
+        uuid: Option<String>,
         message: AssistantMessage,
         #[serde(default)]
         aborted: bool,
@@ -1208,8 +1329,13 @@ enum System {
         session_id: String,
         model: String,
         cwd: String,
+        #[serde(default, rename = "permissionMode")]
+        permission_mode: Option<String>,
     },
-    Status,
+    Status {
+        #[serde(default, rename = "permissionMode")]
+        permission_mode: Option<String>,
+    },
     /// Words for the user of a terminal.
     Informational {
         #[serde(default)]
@@ -1374,7 +1500,7 @@ const OTHER: &str = "Another limit";
 fn named_limit(key: &str, used: f64, resets: Option<i64>) -> Option<Limit> {
     let weekly = || Limit::new(key, WEEKLY.into(), used, resets);
     Some(match key {
-        "five_hour" => Limit::new(key, "5-hour limit".into(), used, resets),
+        "five_hour" => Limit::new(key, FIVE_HOURS.into(), used, resets),
         "seven_day" => weekly(),
         "seven_day_opus" => weekly().of_model("Opus"),
         "seven_day_sonnet" => weekly().of_model("Sonnet"),

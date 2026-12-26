@@ -8,7 +8,7 @@ use globe_core::{
     claude::{self, ListedCommand},
     login_shell,
     process::stop_group,
-    runtime::{CLAUDE_EFFORTS, Own, codex},
+    runtime::{CLAUDE_EFFORTS, Own, Permissions, codex},
     usage::Limits,
 };
 use globe_protocol as protocol;
@@ -380,7 +380,11 @@ pub fn load(
     match provider {
         Provider::Claude => ask(
             provider,
-            &[&claude::args(own)[..], &["--no-session-persistence"]].concat(),
+            &claude::args(own, Permissions::Manual)
+                .iter()
+                .map(String::as_str)
+                .chain(["--no-session-persistence"])
+                .collect::<Vec<_>>(),
             publish,
             move |stdin, stdout, publish| {
                 let _ = survey(stdin, stdout, &known, publish);

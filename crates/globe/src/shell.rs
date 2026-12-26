@@ -6,7 +6,6 @@ use crate::{
     computer::Computer,
     glyph::{self, Glyph},
     graph::Graph,
-    history::Record,
     icon::Icon,
     models::{Catalog, Model},
     motion::{self, Motion, reduce_motion},
@@ -31,14 +30,15 @@ use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use startup::Startup;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use subscriptions::Subscriptions;
-use usage::UsageView;
+use usage::{OpenThread, UsageView};
 
 actions!(
     globe,
@@ -56,6 +56,8 @@ actions!(
         NextSpace,
         NextThread,
         NextWaiting,
+        LastThread,
+        CloseWindow,
         PreviousThread,
         PaneLeft,
         PaneRight,
@@ -102,9 +104,11 @@ pub(crate) fn register_menu(cx: &mut App) {
             MenuItem::action("Next thread", NextThread),
             MenuItem::action("Previous thread", PreviousThread),
             MenuItem::action("Next thread that needs you", NextWaiting),
+            MenuItem::action("Last thread", LastThread),
             MenuItem::action("Settle or reopen thread", SettleThread),
             MenuItem::action("Toggle terminal", ToggleTerminal),
             MenuItem::action("Find in thread…", reading::Find),
+            MenuItem::action("Find in all threads…", reading::FindEverywhere),
             MenuItem::action("Larger text", LargerText),
             MenuItem::action("Smaller text", SmallerText),
             MenuItem::action("Usual text size", UsualTextSize),
@@ -117,6 +121,7 @@ pub(crate) fn register_menu(cx: &mut App) {
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Keyboard shortcuts", ShowShortcuts),
             MenuItem::separator(),
+            MenuItem::action("Close window", CloseWindow),
             MenuItem::action("Stop All Agents and Quit", StopAndQuit),
             MenuItem::action("Quit Globe", Quit),
         ]),
@@ -228,6 +233,13 @@ pub struct Shell {
     importing: Option<imports::Import>,
     panel: Option<Panel>,
     commands: Option<commands::Commands>,
+    /// The search through all threads.
+    recall: Option<recall::Open>,
+    /// Threads that go on from another one, while their copies are made.
+    making: Vec<branch::Making>,
+    recalled: Option<recall::Last>,
+    /// The thread that was open before the one that is.
+    last: Option<WeakEntity<Chat>>,
     scan: Option<Task<()>>,
     picker: Option<imports::Picker>,
     profile: Option<profile::Editor>,
@@ -251,6 +263,8 @@ pub struct Shell {
     crashed: Option<startup::Crash>,
     unread: unread::Unread,
     others: elsewhere::Others,
+    /// What the sidebar said last about threads that a limit stopped.
+    limited: RefCell<limits::Stopped>,
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
@@ -328,6 +342,10 @@ impl Shell {
             importing: None,
             panel: None,
             commands: None,
+            recall: None,
+            making: Vec::new(),
+            recalled: None,
+            last: None,
             scan: None,
             picker: None,
             profile: None,
@@ -346,13 +364,14 @@ impl Shell {
                 kept: settings.elsewhere,
                 ..Default::default()
             },
+            limited: RefCell::default(),
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
             placement_rests: None,
             removed: settings.removed,
             question: None,
             undo: None,
-            notify: notify::Notify::new(settings.notify),
+            notify: notify::Notify::new(settings.notify, settings.stay_awake),
             text_size: settings.text_size,
             motion: settings.motion,
             own: settings.own,
@@ -386,6 +405,33 @@ impl Shell {
         });
         cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
             .detach();
+        let titles = cx.weak_entity();
+        this.usage.update(cx, |view, _| {
+            view.titles = Some(Rc::new(move |cx| {
+                let Some(shell) = titles.upgrade() else {
+                    return HashMap::new();
+                };
+                let threads = shell.read(cx).spaces.iter().flat_map(|s| &s.threads);
+                let named = threads.map(|chat| {
+                    let chat = chat.read(cx);
+                    (chat.id().to_owned(), chat.summary().title.into_owned())
+                });
+                named.collect()
+            }));
+        });
+        cx.subscribe_in(
+            &this.usage,
+            window,
+            |shell, _, OpenThread(id), window, cx| {
+                shell.open_told(id.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.observe_global::<crate::usage::Plans>(|shell, cx| shell.follow_limits(cx))
+            .detach();
+        // The rows name times.
+        cx.observe_global::<crate::usage::Zone>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
             let own = cx.global::<Catalog>().own();
@@ -405,6 +451,19 @@ impl Shell {
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
             async {}
+        })
+        .detach();
+        // A button that was pressed with a key can go away with that, as **Try again**
+        // does. Without a focus, no shortcut works any more.
+        cx.on_focus_lost(window, |_, window, cx| {
+            // This runs while a frame is drawn. What gets the focus there takes no text
+            // before the next one, and nothing asks for that.
+            let lost = window.focused(cx);
+            cx.defer_in(window, move |shell, window, cx| {
+                if window.focused(cx) == lost {
+                    shell.focus_message(window, cx);
+                }
+            });
         })
         .detach();
         Self::follow_return(window, cx);
@@ -468,6 +527,11 @@ impl Shell {
                     Feed::Thread(id) => {
                         let chats = shell.spaces.iter().flat_map(|space| &space.threads);
                         let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
+                        // Only the end of a reply is counted.
+                        let ended = chat.is_none_or(|chat| !chat.read(cx).summary().busy);
+                        if ended && shell.panel == Some(Panel::Usage) {
+                            shell.usage.update(cx, |view, cx| view.check_soon(cx));
+                        }
                         if let Some(chat) = chat.cloned() {
                             chat.update(cx, |_, cx| cx.notify());
                         }
@@ -570,8 +634,17 @@ impl Shell {
             self.save();
         }
         self.saver.finish();
+        for making in self.making.drain(..) {
+            making.cancel();
+        }
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
+        // Closing the window leaves everything to the host. Quitting ends it.
+        if !(self.host.apart() && self.host.keep) {
+            for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+                chat.update(cx, |chat, _| chat.stay());
+            }
+        }
         // A copy that is closed while it is linked closes the host's thread too,
         // so the link goes first.
         if self.host.apart() {
@@ -608,7 +681,7 @@ impl Shell {
         .detach();
         let graph = cx.new(|_| Graph::new(project.theme));
         let chat = self.chat(
-            Record::new(project.root.clone()),
+            project.new_thread(),
             &project,
             Home {
                 environment: environment.clone(),
@@ -693,6 +766,7 @@ impl Shell {
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
                 notify: self.notify.on,
+                stay_awake: self.notify.stay_awake,
                 text_size: self.text_size,
                 motion: self.motion,
                 own: self.own,
@@ -908,6 +982,9 @@ impl Shell {
         self.slide = None;
         self.profile = None;
         let space = self.spaces.remove(index);
+        for chat in &space.threads {
+            chat.update(cx, |chat, _| chat.stay());
+        }
         space.shutdown(cx);
         if self.active > index {
             self.active -= 1;
@@ -925,7 +1002,7 @@ impl Shell {
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commands.is_some() || self.question.is_some() || cx.has_active_drag() {
+        if self.overlaid() || self.question.is_some() || cx.has_active_drag() {
             return;
         }
         if self.sidebar_drag_offset.is_some() {
@@ -1361,15 +1438,15 @@ impl Shell {
         if !asking {
             root = root
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-                    this.commands = None;
+                    this.leave_overlays(cx);
                     this.open_settings(w, cx)
                 }))
                 .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
-                    this.commands = None;
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::GitHub, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
-                    this.commands = None;
+                    this.leave_overlays(cx);
                     this.open_panel(Panel::Shortcuts, w, cx);
                 }))
                 .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
@@ -1377,7 +1454,19 @@ impl Shell {
                     if this.panel.is_some() {
                         this.close_settings(w, cx);
                     }
+                    this.close_recall(w, cx);
                     this.toggle_commands(w, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &reading::FindEverywhere, w, cx| {
+                    cx.stop_propagation();
+                    if this.panel.is_some() {
+                        this.close_settings(w, cx);
+                    }
+                    // What was typed into the command bar needn't be typed again.
+                    let commands = this.commands.as_ref();
+                    let words = commands.map(|commands| commands.words(cx));
+                    this.close_commands(w, cx);
+                    this.recall_for(&words.unwrap_or_default(), w, cx);
                 }));
             root = Self::undo_key(root, cx);
         }
@@ -1390,7 +1479,7 @@ impl Shell {
                 .child(self.sidebar_handle(width, cx))
                 .child(self.asking.clone());
         }
-        if self.commands.is_none() && !asking {
+        if !self.overlaid() && !asking {
             root = root
                 .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
                     this.slide = None;
@@ -1491,10 +1580,12 @@ impl Shell {
             .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
             .child(self.asking.clone())
+            .children(self.recall_overlay(cx))
     }
 }
 
 mod answer_keys;
+mod branch;
 mod commands;
 mod connect;
 mod dial;
@@ -1505,6 +1596,7 @@ mod host;
 mod imports;
 mod keyboard;
 mod leave;
+mod limits;
 mod new_project;
 mod notify;
 mod pane;
@@ -1512,6 +1604,7 @@ mod peek;
 mod phone;
 mod profile;
 mod reading;
+mod recall;
 mod settings;
 mod shortcuts;
 mod sidebar;

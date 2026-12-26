@@ -1,4 +1,5 @@
 use crate::{
+    accounts::Provider,
     computer::{self, Computer},
     environment::Note,
     graph::Graph,
@@ -7,7 +8,7 @@ use crate::{
     model_picker::ModelPicker,
     models::{self, Model, engine::Catalog},
     text_size::TextSize,
-    usage::Plans,
+    usage::{Plans, Zone},
 };
 use globe_core::session::RequestId;
 use globe_engine::{
@@ -19,8 +20,12 @@ use gpui_component::{
     input::{InputEvent, InputState, TextareaState},
     menu::PopupMenu,
 };
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
+pub(crate) mod again;
 mod allowed;
 mod answer_keys;
 mod attach;
@@ -29,10 +34,13 @@ mod bring;
 mod checkout;
 mod composer;
 mod elsewhere;
+mod going_in;
 pub(crate) mod instructions;
 mod keyboard;
+mod later;
 mod mentions;
-mod permissions;
+pub(crate) mod permissions;
+pub(crate) use going_in::{Starts, secrets_in_commits, starts};
 pub(crate) use permissions::never_asks;
 mod questions;
 mod queue;
@@ -62,6 +70,8 @@ pub(crate) struct Home {
     /// Where the space is, unless it is on this computer.
     pub computer: Option<Entity<Computer>>,
 }
+/// Claude Code has commands as well.
+const WITH_COMMANDS: &str = "Ask the agent. Type @ to add a file, or / for a command";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
@@ -164,6 +174,8 @@ pub(crate) struct Chat {
     behind: bool,
     /// The user has said yes to Bypass permissions in this thread.
     bypass_agreed: bool,
+    /// A new thread is being made from this one.
+    branching: bool,
 }
 
 impl Chat {
@@ -223,6 +235,7 @@ impl Chat {
             keys: Default::default(),
             behind: false,
             bypass_agreed: false,
+            branching: false,
         }
     }
 
@@ -315,6 +328,7 @@ impl Chat {
         })
         .detach();
         cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Zone>(|_, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
@@ -333,6 +347,14 @@ impl Chat {
                 }
             }
         }));
+        if self.computer.is_none() {
+            let this = cx.weak_entity();
+            live.update(cx, |live, _| {
+                live.prompt_menu = Some(Rc::new(move |turn, menu, cx| {
+                    Self::prompt_menu(&this, turn, menu, cx)
+                }));
+            });
+        }
         cx.subscribe_in(&live, window, |chat, _, file: &OpenFile, window, cx| {
             chat.open_file(file.path.clone(), file.line, window, cx);
         })
@@ -388,6 +410,7 @@ impl Chat {
         match self.thread.request_id() {
             Some(_) => "Or say what to do instead…",
             None if self.computer.is_some() => PLACEHOLDER_ELSEWHERE,
+            None if self.thread.choice().provider == Provider::Claude => WITH_COMMANDS,
             None => PLACEHOLDER,
         }
     }
@@ -426,9 +449,7 @@ impl Chat {
         self.can_reuse()
             && self.thread.read(|thread| {
                 let record = thread.record();
-                record.model.is_none()
-                    && record.effort.is_none()
-                    && record.permissions == Default::default()
+                record.model.is_none() && record.effort.is_none()
             })
     }
 
@@ -482,9 +503,10 @@ impl Chat {
     }
 
     /// Back to the composer from something in it. A tool beside the chat has no
-    /// part in that, and the next words must not go to its shell.
-    fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tools.docked && self.picker.is_none() {
+    /// part in that, and the next words must not go to its shell. Another page covers
+    /// the composer, and the keys are for that one.
+    pub(crate) fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.docked && self.picker.is_none() && matches!(self.page, Page::Chat) {
             self.draft(window, cx).focus_handle(cx).focus(window, cx);
         } else {
             self.focus(window, cx);
@@ -627,6 +649,7 @@ impl Chat {
         // A frame is on its way already, or this chat isn't on screen.
         let waiting = self.needs_sync && !self.unsent();
         self.hold();
+        self.left_while_rewriting(window, cx);
         self.follow_reply(cx);
         if news.changed {
             let settled = self.thread.settled();
@@ -663,7 +686,8 @@ impl Chat {
                     }
                 }
                 Notice::Declined(message) => {
-                    if message == globe_engine::thread::denial(&self.draft_value(cx)) {
+                    let said = globe_engine::thread::said_against(&message);
+                    if said == Some(self.draft_value(cx).trim()) {
                         self.clear_draft(window, cx);
                     }
                 }

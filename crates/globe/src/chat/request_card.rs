@@ -3,6 +3,7 @@
 use super::Chat;
 use crate::{
     live::pieces,
+    plan,
     readable::Piece,
     ui::{self, Shade},
     work::{self, Part},
@@ -49,6 +50,8 @@ pub(super) enum Body {
         scroll: Scroll,
         /// The agent offers to stop asking.
         offers: bool,
+        /// It is about a plan, so its buttons begin the work or go on planning.
+        plan: bool,
     },
     Question {
         questions: Rc<[Question]>,
@@ -104,6 +107,8 @@ pub(super) enum Row {
     Says(SharedString, Shade),
     /// Part of a block, and whether it goes on with the row before.
     Piece(Piece, bool),
+    /// A line of a plan.
+    Plan(plan::Line),
     /// The line above what "Allow for session" covers.
     Offer(SharedString),
     Grant(SharedString, Option<SharedString>),
@@ -173,7 +178,31 @@ fn notes(reach: &Reach, folder: &Path) -> Vec<Row> {
     rows
 }
 
+/// The button that also stops the agent from asking about what follows.
+pub(super) fn session_name(plan: bool) -> &'static str {
+    match plan {
+        true => "Start and allow edits",
+        false => "Allow for session",
+    }
+}
+
+impl Body {
+    pub(super) fn is_plan(&self) -> bool {
+        matches!(self, Self::Permission { plan: true, .. })
+    }
+
+    /// The button that says yes, and the one that says no.
+    pub(super) fn answers(&self) -> [&'static str; 2] {
+        match self {
+            Self::Question { .. } => ["Answer", "Skip"],
+            Self::Permission { plan: true, .. } => ["Start", "Keep planning"],
+            Self::Permission { .. } => ["Allow once", "Deny"],
+        }
+    }
+}
+
 struct Asked<'a> {
+    plan: bool,
     tool: &'a str,
     input: &'a Value,
     description: Option<&'a str>,
@@ -232,12 +261,18 @@ fn rows(
         block.text = unmistakable(&block.text, block.tone);
     }
     for block in blocks {
+        // Only the plan itself has no name.
+        if asked.plan && block.name.is_none() {
+            rows.extend(plan::lines(&block.text).into_iter().map(Row::Plan));
+            continue;
+        }
         let pieces = pieces(vec![block]).into_iter().enumerate();
         rows.extend(pieces.map(|(i, piece)| Row::Piece(piece, i > 0)));
     }
     // Under the request itself, so that a small window shows that first.
     if !asked.grants.is_empty() {
-        let words = format!("“Allow for session” covers, while {provider} runs:");
+        let button = session_name(asked.plan);
+        let words = format!("“{button}” covers, while {provider} runs:");
         rows.push(Row::Offer(words.into()));
         for (words, value) in readable::grants(asked.grants, held) {
             // Twice the same text would ask to be compared.
@@ -260,6 +295,7 @@ impl Row {
     fn spoken(&self) -> SharedString {
         match self {
             Self::Title(text, _) | Self::Says(text, _) | Self::Offer(text) => text.clone(),
+            Self::Plan(line) => line.source.clone(),
             Self::Piece(piece, _) => match &piece.name {
                 Some(name) => format!("{name}: {}", piece.text).into(),
                 None => piece.text.clone(),
@@ -272,12 +308,17 @@ impl Row {
     fn size(&self) -> usize {
         // A blank line takes room as well.
         let lines = |text: &str| text.len() + 40 * text.matches('\n').count();
-        lines(&self.spoken())
+        let own = lines(&self.spoken());
+        // Each line of a plan is a row of its own.
+        own + if matches!(self, Self::Plan(_)) { 40 } else { 0 }
     }
 
     /// Whether `next` goes on with the same change or the same text, so that no
     /// gap belongs between them.
     fn runs_into(&self, next: Option<&Self>) -> bool {
+        if matches!((self, next), (Self::Plan(_), Some(Self::Plan(_)))) {
+            return true;
+        }
         let (Self::Piece(this, _), Some(Self::Piece(next, goes_on))) = (self, next) else {
             return false;
         };
@@ -301,6 +342,7 @@ impl Row {
                 .child(titled(text, name.as_ref(), window, cx)),
             Self::Says(text, shade) => row.text_color(*shade).child(text.clone()),
             Self::Piece(piece, _) => row.child(piece.view(&[], cx)),
+            Self::Plan(line) => row.child(line.view(window, cx)),
             Self::Offer(text) => row
                 .debug_selector(|| "session-offer".into())
                 .mt(px(4.))
@@ -445,6 +487,7 @@ impl Chat {
             } => {
                 let folder = self.working_directory();
                 let asked = Asked {
+                    plan: request.ask.plan().is_some(),
                     tool,
                     input,
                     description: description.as_deref(),
@@ -471,6 +514,7 @@ impl Chat {
                     rows,
                     scroll,
                     offers: !grants.is_empty(),
+                    plan: request.ask.plan().is_some(),
                 }
             }
         };

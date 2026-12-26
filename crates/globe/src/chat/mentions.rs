@@ -258,7 +258,8 @@ impl Chat {
         menu.more = catalog.own() == Own::Nothing;
         (menu.listed, menu.commands) = (true, true);
         // A message can also start with a path.
-        menu.visible = !menu.found.is_empty() || (menu.more && query.is_empty());
+        let command = !query.contains('/');
+        menu.visible = !menu.found.is_empty() || (menu.more && command);
     }
 
     /// Takes a new list of files, and keeps the place in the menu.
@@ -403,6 +404,7 @@ impl Chat {
             div()
                 .debug_selector(|| "own-skills-off".into())
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.))
                 .px(px(8.))
@@ -421,21 +423,17 @@ impl Chat {
 
     fn mention_row(&self, i: usize, found: &Found, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = i == self.mentions.selected && self.mentions.takes;
-        let (title, beside, paths) = match found {
+        let (title, beside, hint, paths) = match found {
             Found::Place(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let folder = path.to_string_lossy().ends_with('/');
                 let slash = if folder { "/" } else { "" };
                 let inside = path.parent().map(|parent| parent.display().to_string());
-                (format!("{name}{slash}"), inside, true)
+                (format!("{name}{slash}"), inside, None, true)
             }
             Found::Command(command) => {
-                let hint = Some(&command.hint).filter(|hint| !hint.is_empty());
-                let title = match hint {
-                    Some(hint) => format!("{} {hint}", found.name()),
-                    None => found.name(),
-                };
-                (title, Some(command.description.clone()), false)
+                let hint = Some(command.hint.clone()).filter(|hint| !hint.is_empty());
+                (found.name(), Some(command.description.clone()), hint, false)
             }
         };
         let name = found.name();
@@ -465,6 +463,14 @@ impl Chat {
                     .when(paths, |beside| beside.text_ellipsis_start())
                     .text_color(ui::MUTED)
                     .child(beside)
+            }))
+            // What to write after it matters least while choosing.
+            .children(hint.map(|hint| {
+                div()
+                    .max_w(relative(0.3))
+                    .truncate()
+                    .text_color(ui::FAINT)
+                    .child(hint)
             }))
             .acts_on(name)
             .on_click(cx.listener(|this, name: &String, w, cx| this.choose_mention(name, w, cx)))

@@ -4,7 +4,9 @@ use crate::{
     process::{Leftovers, Limit, capture_watched},
 };
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -21,7 +23,7 @@ const QUICK: Duration = Duration::from_secs(90);
 
 /// For a large checkout, a first push, or a hook that runs a test suite. The
 /// person who waits has a Stop button, so this only ends what they forgot.
-const LONG: Duration = Duration::from_secs(60 * 60);
+pub(super) const LONG: Duration = Duration::from_secs(60 * 60);
 
 /// Lets one thread end the Git command that another one waits for.
 #[derive(Clone, Debug, Default)]
@@ -57,28 +59,141 @@ fn program() -> PathBuf {
     "/usr/bin/git".into()
 }
 
+/// A folder of Git objects of Globe's own. What a repository has already is only
+/// read from there, and what is new goes into this folder.
+pub(super) struct Store {
+    objects: PathBuf,
+    lent: PathBuf,
+    index: Option<PathBuf>,
+}
+
+impl Store {
+    /// The store in `folder`, for the repository around `dir`.
+    pub fn new(dir: &Path, folder: &Path) -> Result<Self, String> {
+        let objects = folder.join("objects");
+        fs::create_dir_all(&objects).map_err(|e| e.to_string())?;
+        let lent = ["rev-parse", "--git-path", "objects"].map(OsStr::new);
+        let lent = dir.join(text(dir, &lent)?);
+        Ok(Self {
+            objects,
+            lent,
+            index: None,
+        })
+    }
+
+    /// The same store with an index of this name, which isn't there yet.
+    pub fn with_new_index(&self, name: &OsStr) -> Self {
+        let mut index = OsString::from("index-");
+        index.push(name);
+        let index = self.objects.with_file_name(index);
+        // One that was left behind would be read.
+        let _ = fs::remove_file(&index);
+        Self {
+            objects: self.objects.clone(),
+            lent: self.lent.clone(),
+            index: Some(index),
+        }
+    }
+
+    /// Puts the index into its place, which can be on another disk.
+    pub fn move_index(&self, place: &Path) -> Result<(), String> {
+        let Some(index) = &self.index else {
+            return Ok(());
+        };
+        let near = place.with_file_name("index.globe");
+        fs::copy(index, &near)
+            .and_then(|_| fs::rename(&near, place))
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(index);
+        Ok(())
+    }
+
+    /// Uses a copy of this index, so that Git reads only the files that changed and
+    /// what is staged stays as it is.
+    pub fn with_index(mut self, original: &Path) -> Result<Self, String> {
+        let copy = self.objects.with_file_name("index");
+        let copied = || {
+            fs::copy(original, &copy)?;
+            // A file that changed in the same moment as the index was written is read
+            // again. Git tells that by the time of the index.
+            let written = original.metadata()?.modified()?;
+            fs::File::open(&copy)?.set_modified(written)
+        };
+        copied().map_err(|e: std::io::Error| e.to_string())?;
+        // Git leaves this one if it is ended in the middle.
+        let _ = fs::remove_file(copy.with_extension("lock"));
+        self.index = Some(copy);
+        Ok(self)
+    }
+
+    fn lend(&self, cmd: &mut Command) {
+        // Several folders would have a colon between them, so one in a name is quoted.
+        let mut lent = OsString::from("\"");
+        let path = self.lent.as_os_str().as_bytes();
+        for byte in path {
+            if matches!(byte, b'"' | b'\\') {
+                lent.push("\\");
+            }
+            lent.push(OsStr::from_bytes(std::slice::from_ref(byte)));
+        }
+        lent.push("\"");
+        cmd.env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", lent);
+        if let Some(index) = &self.index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+    }
+}
+
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, None, Limit::Complete(LIMIT))
+    run_to(dir, args, Limit::Complete(LIMIT))
+}
+
+/// [`git`] over a store of Globe's own, for no longer than this.
+pub(super) fn git_with(
+    dir: &Path,
+    args: &[&OsStr],
+    store: Option<&Store>,
+    stop: &Stop,
+    within: Duration,
+) -> Result<Vec<u8>, String> {
+    succeeded(
+        run_until(dir, args, stop, within, store, None, Limit::Complete(LIMIT))?,
+        args,
+    )
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, Some(stop), Limit::Complete(LIMIT))
+    run_hooked(dir, args, stop, None)
+}
+
+/// [`run_long`] with the hooks in this folder, or with those that Git finds by itself.
+pub(super) fn run_hooked(
+    dir: &Path,
+    args: &[&OsStr],
+    stop: &Stop,
+    hooks: Option<&Path>,
+) -> Result<Output, String> {
+    run_until(dir, args, stop, LONG, None, hooks, Limit::Complete(LIMIT))
 }
 
 /// [`run`] for output that is of use without its end.
 pub(super) fn run_to(dir: &Path, args: &[&OsStr], limit: Limit) -> Result<Output, String> {
-    run_until(dir, args, None, limit)
+    run_until(dir, args, &Stop::default(), QUICK, None, None, limit)
 }
 
 fn run_until(
     dir: &Path,
     args: &[&OsStr],
-    stop: Option<&Stop>,
+    stop: &Stop,
+    within: Duration,
+    store: Option<&Store>,
+    hooks: Option<&Path>,
     limit: Limit,
 ) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
-    if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore")) {
+    if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore" | "read-tree")) {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
         login_shell::wait();
     }
@@ -115,24 +230,31 @@ fn run_until(
             "-c",
             "log.showSignature=false",
         ]);
-    if !runs_hooks(args) {
+    if let Some(hooks) = hooks {
+        let mut set = OsString::from("core.hooksPath=");
+        set.push(hooks);
+        cmd.arg("-c").arg(set);
+    } else if !(runs_hooks(args) || args == HOOKS.map(OsStr::new)) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
     if matches!(command, Some("commit" | "merge")) {
         cmd.args(stand_in(dir));
     }
-    let mut quick = QUICK;
-    if let Some(left) = guard::left() {
+    if let Some(store) = store {
+        // Git would put a part of the copied index beside the real one, and refuse
+        // some line ends.
+        cmd.args(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
+        store.lend(&mut cmd);
+    }
+    let within = if let Some(left) = guard::left() {
         guard::secure(&mut cmd, dir, args)?;
         cmd.args(guard::arguments(args));
-        quick = quick.min(left);
+        within.min(left)
     } else {
         cmd.args(args);
-    }
-    match stop {
-        None => stoppable(&mut cmd, "Git", quick, &Stop::default(), limit),
-        Some(stop) => stoppable(&mut cmd, "Git", LONG, stop, limit),
-    }
+        within
+    };
+    stoppable(&mut cmd, "Git", within, stop, limit)
 }
 
 /// The setting of a project that Globe made for someone whose name Git didn't
@@ -172,6 +294,9 @@ fn ssh(own: Option<String>) -> String {
         command
     }
 }
+
+/// Asks where the hooks are, and runs none.
+pub(super) const HOOKS: [&str; 3] = ["rev-parse", "--git-path", "hooks"];
 
 fn runs_hooks(args: &[&OsStr]) -> bool {
     matches!(
@@ -312,7 +437,7 @@ pub(super) fn git_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Vec<u
     succeeded(run_long(dir, args, stop)?, args)
 }
 
-fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
+pub(super) fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
     if !output.status.success() {
         return Err(if runs_hooks(args) {
             transcript(&output)

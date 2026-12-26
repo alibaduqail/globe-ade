@@ -15,7 +15,7 @@ use crate::{
 };
 use checkout::Purpose;
 use globe_core::{
-    git::{Checked, Workspace, Worktree},
+    git::{Again, Checked, Kept, Stop, Workspace},
     readable,
     runtime::{ACCOUNTS, Runtime, Settings, Update},
     session::{
@@ -48,6 +48,7 @@ mod submission;
 
 pub use action::{Acted, Action, Done};
 use checkout::Preparation;
+pub(crate) use checkout::branch_name;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
 use far::Far;
@@ -56,7 +57,8 @@ pub use message::{Message, counted};
 pub(crate) use message::{opening, with_pictures};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
-pub use requests::{Reply, denial};
+pub(crate) use requests::denial;
+pub use requests::{Reply, said_against};
 use submission::Submission;
 
 /// The longest that text an agent sent stays only in memory. It leaves time for
@@ -129,11 +131,37 @@ pub struct Summary<'a> {
     pub unsent: bool,
     /// How many prompts wait for a reply to end, or for the user.
     pub queued: usize,
+    /// The last save failed, so quitting would lose what is new in it.
+    pub unsaved: bool,
+    /// They go out only once the user says so.
+    pub paused: bool,
+    /// Since when it has waited for an answer, in milliseconds since 1970.
+    pub asked_ms: Option<u64>,
+    /// When they go out by themselves, in milliseconds since 1970.
+    pub goes_on_ms: Option<u64>,
+    /// How many files of its copy aren't in the project yet, as far as Globe knows.
+    pub outside: usize,
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
     /// Its agent never asks before it does something.
     pub bypass: bool,
+}
+
+/// Where a search finds what was said in a thread.
+pub enum Transcript {
+    Here(Box<Session>),
+    Saved(Unopened),
+}
+
+impl Transcript {
+    /// Slow for a long one that is only on disk.
+    pub fn read(self) -> Result<Session, String> {
+        match self {
+            Self::Here(session) => Ok(*session),
+            Self::Saved(transcript) => transcript.peek(),
+        }
+    }
 }
 
 /// What is worth telling a user who looks elsewhere.
@@ -161,6 +189,11 @@ impl Summary<'_> {
     pub fn alert(&self, before: &Summary) -> Option<Alert> {
         if self.needs_attention {
             return (!before.needs_attention).then_some(Alert::Waiting);
+        }
+        // It was to go on by itself, and nothing went out.
+        let missed = before.goes_on_ms.is_some() && self.goes_on_ms.is_none();
+        if missed && !self.at_work && self.unread && self.state == State::Error {
+            return Some(Alert::Failed);
         }
         if !before.at_work || self.at_work || !self.unread {
             return None;
@@ -249,14 +282,23 @@ pub enum Effect {
     Open(Archive, Unopened),
     /// The transcript is here now, or an error says why not.
     Opened,
-    /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
-    Check(Workspace),
+    /// Off the owner's thread, run [`git::keep`] with these stores if there are any, and
+    /// then [`Workspace::check`], because a program starts there next. Then call
+    /// [`Thread::checked`].
+    ///
+    /// [`git::keep`]: globe_core::git::keep
+    Check(Workspace, Option<(PathBuf, Stop)>),
+    /// Call [`Thread::time_is_up`] at this time, in milliseconds since 1970.
+    Wait(u64),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
-    Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
+    Create(Box<dyn FnOnce() -> Result<Again, String> + Send>),
     /// Run [`Workspace::check`] off the owner's thread. If the folder is fine,
     /// call [`Thread::looked`].
     Look(Workspace),
+    /// Call [`Engine::count_outside`](crate::engine::Engine::count_outside) for this
+    /// project.
+    Count(PathBuf),
     /// Wait for the save, then call [`Thread::saved`].
     Save(async_channel::Receiver<Result<(), String>>),
     /// Wait for the save, then call [`Thread::recorded`].
@@ -325,7 +367,7 @@ pub struct Thread {
     /// Something to tell the user that has nothing to do with the agent, so it
     /// neither holds the queue nor counts as a failure of the thread.
     notice: Option<String>,
-    save_error: bool,
+    save_error: Option<String>,
     dirty: bool,
     /// The events since the last save.
     unsaved: Vec<Row>,
@@ -338,6 +380,17 @@ pub struct Thread {
     tap: Option<Vec<Event>>,
     /// Present in a copy of a thread on another computer.
     far: Option<Box<Far>>,
+    /// How the copy was before the prompt that is on its way, or why nobody knows.
+    kept: Option<Result<Kept, String>>,
+    /// The commit of the base branch that [`Record::outside`] was counted against.
+    counted_at: Option<String>,
+    /// It was on **Plan first** until a Codex model was chosen.
+    plan_lost: bool,
+    /// See [`Summary::asked_ms`].
+    asked_ms: Option<u64>,
+    /// The time at which the queue was to go on, after a change of the selection or
+    /// settling took it away.
+    taken_time: Option<u64>,
 }
 
 // An owner on any OS thread can hold one.
@@ -349,7 +402,7 @@ const _: fn() = || {
 impl Thread {
     /// Costs nothing: no disk, no process. Every saved thread is one of these.
     pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
-        Self {
+        let mut thread = Self {
             repository: record.worktree().is_some(),
             record,
             default_model,
@@ -367,7 +420,7 @@ impl Thread {
             gone: None,
             no_commit: false,
             notice: None,
-            save_error: false,
+            save_error: None,
             dirty: false,
             unsaved: Vec::new(),
             last_save: Instant::now(),
@@ -379,7 +432,36 @@ impl Thread {
             log: None,
             tap: None,
             far: None,
+            kept: None,
+            counted_at: None,
+            plan_lost: false,
+            asked_ms: None,
+            taken_time: None,
+        };
+        thread.plan_only_with_claude();
+        // Nothing may start because Globe does, so a time that has passed is over.
+        match thread.record.goes_on_ms {
+            Some(at) if at > millis(SystemTime::now()) => thread.effects.push(Effect::Wait(at)),
+            Some(_) => thread
+                .missed("This was to continue while Globe wasn’t running. Press Resume to go on."),
+            None => {}
         }
+        thread
+    }
+
+    /// The transcript for a search, which changes nothing: what is here, or where
+    /// to read it.
+    pub fn transcript(&self) -> Transcript {
+        match &self.archive {
+            Some(archive) if !self.record.opened() => {
+                Transcript::Saved(archive.unopened(&self.record))
+            }
+            _ => Transcript::Here(Box::new(self.record.session.clone())),
+        }
+    }
+
+    pub(crate) fn archive(&self) -> Option<&Archive> {
+        self.archive.as_ref()
     }
 
     /// Reads the transcript, unless it is here already.
@@ -397,10 +479,16 @@ impl Thread {
     /// The result of an [`Effect::Open`].
     pub fn opened(&mut self, catalog: &Catalog, result: Result<Session, String>) {
         self.opening = false;
+        let mut later = None;
         let waiting = match self.preparing.take() {
             Some(Preparation::Opening(waiting)) => {
                 self.changed();
                 waiting
+            }
+            Some(Preparation::OpeningFor(at_ms)) => {
+                self.changed();
+                later = Some(at_ms);
+                None
             }
             other => {
                 self.preparing = other;
@@ -413,6 +501,11 @@ impl Thread {
                 if let Some(submission) = waiting {
                     // A failure shows in `error`.
                     let _ = self.send_prompt(catalog, submission);
+                }
+                if let Some(at_ms) = later
+                    && self.go_on_at(catalog, at_ms, true).is_err()
+                {
+                    self.missed("There is no message here that could go out again.");
                 }
             }
             Err(error) => {
@@ -490,8 +583,9 @@ impl Thread {
     }
 
     /// The last save failed.
-    pub fn save_error(&self) -> bool {
-        self.save_error
+    /// Why the last save failed. What is new since the one before is only in memory.
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
     }
 
     pub fn pending(&self) -> Option<&Command> {
@@ -610,6 +704,11 @@ impl Thread {
             note: self.note(),
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
+            unsaved: self.save_error.is_some(),
+            paused: self.record.queue.paused() && self.record.goes_on_ms.is_none(),
+            asked_ms: self.asked_ms,
+            goes_on_ms: self.record.goes_on_ms,
+            outside: self.outside(),
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
         }
@@ -646,13 +745,14 @@ impl Thread {
         if let Some(error) = &self.error {
             return Some(readable::line(error).into());
         }
-        if self.save_error {
+        if self.save_error.is_some() {
             return Some("Couldn’t save this thread".into());
         }
         if let Some(task) = session.background().first() {
             return Some(readable::line(&task.description).into());
         }
-        match self.record.last_turn() {
+        let last = self.record.last_turn();
+        match last.filter(|_| !self.record.only_inherited()) {
             Some(TurnState::Finished(Outcome::Failed { errors })) => Some(match errors.first() {
                 Some(error) => readable::line(error).into(),
                 None => "The reply failed".into(),
@@ -682,7 +782,9 @@ impl Thread {
             Status::WaitingOnUser => State::Waiting,
             Status::Working => State::Running,
             Status::Interrupting => State::Stopping,
-            _ if self.error.is_some() || self.save_error => State::Error,
+            _ if self.error.is_some() || self.save_error.is_some() => State::Error,
+            // How another thread ended says nothing about this one.
+            _ if self.record.only_inherited() => State::Done,
             status => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
                 _ if status == Status::Background => State::Background,
@@ -728,21 +830,24 @@ impl Thread {
         Ok(())
     }
 
-    /// Drafts too, but not a new thread that holds nothing yet.
+    /// Drafts too, but not a new thread that holds nothing yet, not even in its copy.
     pub fn can_settle(&self) -> bool {
-        (self.exists_elsewhere() || self.far.is_none() && !self.record.bare()) && !self.at_work()
+        (self.exists_elsewhere()
+            || self.far.is_none() && (!self.record.bare() || self.outside() > 0))
+            && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
     pub fn toggle_settled(&mut self) -> Result<(), Refusal> {
         if !self.can_settle() {
-            return Err(match self.record.bare() {
-                true => Refusal::Unsent,
-                false => Refusal::Busy,
+            return Err(match self.at_work() {
+                true => Refusal::Busy,
+                false => Refusal::Unsent,
             });
         }
         if self.settled() {
             self.record.touch();
+            self.bring_time_back();
         } else {
             self.settle();
         }
@@ -759,6 +864,11 @@ impl Thread {
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.would_settle(now_ms, in_use);
+        if idle && !self.counted() {
+            // The next check has the answer.
+            self.look();
+            return false;
+        }
         if idle {
             self.settle();
         }
@@ -775,11 +885,14 @@ impl Thread {
             && !in_use
             && !self.record.has_draft()
             && self.record.queue.is_empty()
+            // Nobody would think of it again.
+            && self.outside() == 0
     }
 
     fn settle(&mut self) {
         // The next prompt starts a new process and resumes the same session.
         self.agent = None;
+        self.taken_time = self.record.goes_on_ms.take();
         self.record.unread = false;
         self.record.settled = true;
     }
@@ -852,11 +965,22 @@ impl Thread {
         }
     }
 
-    /// The result of an [`Effect::Save`].
-    pub fn saved(&mut self, succeeded: bool) {
-        if self.save_error == succeeded {
-            self.save_error = !succeeded;
+    /// The result of an [`Effect::Save`]. What couldn't be written is due again, and
+    /// goes with the next save whether or not more has happened by then.
+    pub fn saved(&mut self, result: Result<(), String>) {
+        let error = result.err();
+        self.dirty |= error.is_some();
+        if self.save_error != error {
+            self.save_error = error;
             self.changed();
+        }
+    }
+
+    /// The provider's session can go on from here.
+    fn reached(&mut self, place: String) {
+        if let Some(source) = self.record.sources.values_mut().next_back() {
+            source.reached = Some(place);
+            self.dirty = true;
         }
     }
 
@@ -874,12 +998,23 @@ impl Thread {
                 .iter()
                 .position(|turn| !matches!(turn.state, TurnState::Finished(_)))
                 .unwrap_or(self.record.session.turns().len());
+            // The CLI can say twice that a turn begins.
+            let before = self.record.sources.remove(&index).unwrap_or_default();
+            let (kept, not_kept) = match self.kept.take() {
+                Some(Ok(kept)) => (Some(kept), None),
+                Some(Err(why)) => (None, Some(why)),
+                None => (before.kept, before.not_kept),
+            };
             self.record.sources.insert(
                 index,
                 Source {
                     model: model.clone(),
                     session: Some(session.clone()),
                     resolved: resolved.clone(),
+                    at_ms: before.at_ms.or(Some(millis(SystemTime::now()))),
+                    reached: before.reached,
+                    kept,
+                    not_kept,
                 },
             );
         }
@@ -916,6 +1051,9 @@ impl Thread {
             self.unsaved.push(Row::new(seq, event.clone()));
         }
         self.record.session.apply(event);
+        let waits = self.record.session.status() == Status::WaitingOnUser;
+        let now = || millis(SystemTime::now());
+        self.asked_ms = waits.then(|| self.asked_ms.unwrap_or_else(now));
         if let (Some(log), Some(before)) = (&mut self.log, before) {
             log.push(before, &self.record.session);
         }
@@ -1010,12 +1148,13 @@ impl Thread {
             Some(Preparation::Saving(purpose)) => return self.moved(purpose, result),
             _ => return,
         };
-        self.saved(result.is_ok());
+        self.saved(result.clone());
         if let Err(error) = result {
             if let Some(flight) = self.flight.take() {
                 self.record.deliveries.retain(|d| d.id != flight.id);
                 self.delivered = Some((flight.id, Err(Refusal::Unsaved)));
             }
+            self.unread_if_sent(&purpose);
             self.fail_folder(format!("Nothing was sent. {error}"));
             return;
         }
@@ -1120,6 +1259,10 @@ impl Thread {
                     continue;
                 }
                 Update::Event(event) => event,
+                Update::Reached(place) => {
+                    self.reached(place);
+                    continue;
+                }
                 // Neither is about this thread, so nothing in it needs drawing.
                 Update::Spent(spent) => {
                     self.count(spent, &model);
@@ -1135,6 +1278,13 @@ impl Thread {
                     streamed = Some(*block)
                 }
                 _ => other = true,
+            }
+            if let Event::Sent(Command::Answer { request, decision }) = &event
+                && !matches!(decision, Decision::Deny { .. })
+                && let Some(request) = self.record.session.request(request)
+                && request.ask.plan().is_some()
+            {
+                self.begin_after_plan(matches!(decision, Decision::AllowForSession { .. }));
             }
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
@@ -1177,7 +1327,12 @@ impl Thread {
                 Event::ProcessExited { .. } => {
                     // A follow-up still waiting on its worktree check starts a new process.
                     let unsent = self.record.queue.sending && self.pending.is_none();
-                    if !completed && !unsent {
+                    // An agent that had nothing to do can end at any time, which says
+                    // nothing about a time to go on.
+                    let idle = !self.replying();
+                    if !completed && !unsent && idle {
+                        self.halt_queue();
+                    } else if !completed && !unsent {
                         self.pause_queue();
                     }
                     self.agent = None;
@@ -1285,6 +1440,8 @@ impl Thread {
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Spent(spent) = update {
                     self.count(spent, &agent.model);
+                } else if let Update::Reached(place) = update {
+                    self.reached(place);
                 } else if let Update::Event(event) = update {
                     if let Event::Sent(Command::Prompt(text)) = &event {
                         let prompt = self.prompt(text);
@@ -1302,7 +1459,7 @@ impl Thread {
             }
         }
         // The writer has ended, so a prompt it didn't report never went.
-        self.pause_queue();
+        self.halt_queue();
         if self.dirty
             && let Some(archive) = &self.archive
         {

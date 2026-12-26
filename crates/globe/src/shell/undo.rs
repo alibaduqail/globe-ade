@@ -25,6 +25,12 @@ enum Taken {
         /// The groups of its space, before and after it left.
         groups: (ThreadGroups, ThreadGroups),
     },
+    /// Several tries at the same thing.
+    Tries {
+        chats: Vec<Entity<Chat>>,
+        /// The groups of their space, before and after they left.
+        groups: (ThreadGroups, ThreadGroups),
+    },
     Space {
         root: PathBuf,
         index: usize,
@@ -70,8 +76,61 @@ impl Shell {
             shown: space.threads[space.selected] == *chat,
             groups: (before, after),
         };
-        let message = format!("Settled “{}”", chat.read(cx).summary().title);
+        let summary = chat.read(cx).summary();
+        // First, because the end of a long title is cut.
+        let outside = match summary.outside {
+            0 => "",
+            1 => "1 file not added · ",
+            n => &format!("{n} files not added · "),
+        };
+        let message = format!("{outside}Settled “{}”", summary.title);
         self.offer(taken, message, cx);
+    }
+
+    /// Settles all of these, and takes all of them back at once.
+    pub(super) fn settle_all(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let threads = self.spaces.iter().flat_map(|space| &space.threads);
+        let listed = threads.filter(|chat| {
+            let chat = chat.read(cx);
+            ids.iter().any(|id| id == chat.id()) && chat.summary().open()
+        });
+        let listed: Vec<_> = listed.cloned().collect();
+        let holds = |space: &&super::Space| listed.iter().any(|chat| space.threads.contains(chat));
+        let Some(before) = self
+            .spaces
+            .iter()
+            .find(holds)
+            .map(|s| s.project.groups.clone())
+        else {
+            return;
+        };
+        let mut after = before.clone();
+        let mut files = 0;
+        for chat in &listed {
+            files += chat.read(cx).with_summary(|chat| chat.outside);
+            after.detach(chat.read(cx).id());
+            chat.update(cx, |chat, cx| chat.toggle_settled(cx));
+        }
+        let tries = match listed.len() {
+            1 => "Settled the other try".to_owned(),
+            count => format!("Settled {count} other tries"),
+        };
+        let message = match files {
+            0 => tries,
+            1 => format!("1 file not added · {tries}"),
+            n => format!("{n} files not added · {tries}"),
+        };
+        // Each of them offers itself once this is through, and this one comes last.
+        let shell = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                let taken = Taken::Tries {
+                    chats: listed,
+                    groups: (before, after),
+                };
+                shell.offer(taken, message, cx);
+            });
+        });
     }
 
     pub(super) fn offer_space(&mut self, root: PathBuf, index: usize, cx: &mut Context<Self>) {
@@ -122,6 +181,25 @@ impl Shell {
                     self.save();
                     self.focus_page(window, cx);
                 }
+            }
+            Taken::Tries {
+                chats,
+                groups: (before, after),
+            } => {
+                for chat in &chats {
+                    if !chat.read(cx).summary().open() {
+                        chat.update(cx, |chat, cx| chat.toggle_settled(cx));
+                    }
+                }
+                let holds = |space: &&mut super::Space| {
+                    chats.iter().any(|chat| space.threads.contains(chat))
+                };
+                if let Some(space) = self.spaces.iter_mut().find(holds)
+                    && space.project.groups == after
+                {
+                    space.project.groups = before;
+                }
+                self.save();
             }
             Taken::Space { root, index } => {
                 self.open_folders(vec![root.clone()], window, cx);

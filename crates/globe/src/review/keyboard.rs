@@ -72,7 +72,8 @@ impl Review {
                 self.message.focus_handle(cx).focus(window, cx)
             }
             "/" if !held => self.filter.focus_handle(cx).focus(window, cx),
-            "enter" if !held => self.confirm(window, cx),
+            // Pressed out of habit, it must not start a file that nobody read.
+            "enter" if !held && !self.asks_for_a_look() => self.confirm(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -137,6 +138,10 @@ impl Review {
         }
     }
 
+    fn asks_for_a_look(&self) -> bool {
+        matches!((&self.source, &self.phase), (Source::Here(place), Phase::Confirm { job, .. }) if job.starts_files(place))
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Phase::Confirm { job, .. } = &self.phase {
             let job = job.clone();
@@ -145,10 +150,10 @@ impl Review {
     }
 
     pub(super) fn ask_or_start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        let Source::Here(target) = &self.source else {
+        let Source::Here(place) = &self.source else {
             return self.start(job, window, cx);
         };
-        let Some((title, question)) = job.confirmation(target, &self.words(cx)) else {
+        let Some((title, question)) = job.confirmation(place, &self.words(cx)) else {
             return self.start(job, window, cx);
         };
         self.notice = None;

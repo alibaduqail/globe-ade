@@ -46,6 +46,7 @@ impl Review {
                 };
                 Ok::<_, String>(Snapshot {
                     files: Files::There(Arc::new(list)),
+                    around: None,
                     index,
                     body,
                 })

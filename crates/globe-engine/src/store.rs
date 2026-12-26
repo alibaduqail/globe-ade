@@ -155,6 +155,12 @@ impl Unopened {
         }
     }
 
+    /// The transcript as it is on disk now, for a search. The thread stays as it
+    /// is, so whoever opens it later reads it again. Slow for a long one.
+    pub(crate) fn peek(self) -> Result<Session, String> {
+        self.read().map(|(session, _)| session)
+    }
+
     pub(crate) fn read(self) -> Result<(Session, Opened), String> {
         let (session, place) = read_transcript(&self.folder).map_err(|error| {
             let folder = self.folder.display();
@@ -274,6 +280,12 @@ impl History {
 
     fn folder(&self, record: &Record) -> PathBuf {
         self.directory("v2", &record.project).join(&record.id)
+    }
+
+    /// Whether a thread of this project was saved under this id.
+    pub(crate) fn has(&self, project: &Path, id: &str) -> bool {
+        let folder = self.directory("v2", project).join(id);
+        folder.join(META).exists()
     }
 
     /// Where the files of a thread's pictures are. The transcript only names them.
@@ -451,8 +463,10 @@ impl History {
                 }
                 Err(error) => {
                     eprintln!("Couldn’t load thread at {}: {error}", path.display());
-                    // An import or a copy that a crash cut short left no thread.
-                    if path.join(META).exists() {
+                    // An import or a copy that a crash cut short left no thread. That is
+                    // certain only if the system lets us look, and nothing was ever added.
+                    let never = |name| matches!(path.join(name).try_exists(), Ok(false));
+                    if !(never(META) && never(EVENTS)) {
                         listing.unreadable += 1;
                         unreadable.insert(id.to_owned());
                     }

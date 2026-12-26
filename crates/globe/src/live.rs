@@ -19,7 +19,7 @@ use crate::{
     history::Source,
     logo,
     motion::reduce_motion,
-    pictures,
+    pictures, plan,
     press::Fixed,
     readable::{Found, Piece, found_ground, highlights, with_words},
     text_size,
@@ -30,7 +30,7 @@ use chunks::{Body, Rows};
 pub(crate) use colours::{Coloured, install as colour_code};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use find::Find;
-pub(crate) use find::Look;
+pub(crate) use find::{Look, Passage, Place, said};
 use globe_core::{
     readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
@@ -38,9 +38,10 @@ use globe_core::{
         ToolInput, Turn, TurnState,
     },
 };
+use globe_engine::thread::said_against;
 use gpui::{prelude::*, *};
 use gpui_base::{SelectableText, TextSelection};
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 pub(crate) use links::OpenFile;
 use links::{Asked, Target};
@@ -127,7 +128,11 @@ pub(crate) struct Live {
     /// The last key went down a page, maybe to the end.
     paged: bool,
     find: Option<Find>,
+    /// Adds what the chat offers for the prompt of a turn to its menu.
+    pub(crate) prompt_menu: Option<PromptMenu>,
 }
+
+type PromptMenu = Rc<dyn Fn(usize, PopupMenu, &App) -> PopupMenu>;
 
 /// What a chat shows, for [`Live::sync`].
 pub(crate) struct Update<'a> {
@@ -180,7 +185,7 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Key {
     /// What the prompt shows, above its words.
     Pictures(usize),
@@ -458,8 +463,19 @@ impl Section {
             if let ToolInput::Complete(input) = &tool.input {
                 did = summary(input, folders);
             }
-            answered = !tool.answers.is_empty();
-            if answered {
+            let chose = !tool.answers.is_empty();
+            // The plan that the rest of the thread follows stays open too. One that
+            // was turned down gives its place to what the user said about it.
+            let plan = work == Some(Work::Plan);
+            answered = chose || (plan && tool.result.is_some() && !tool.declined);
+            if plan
+                && tool.declined
+                && let Some(result) = &tool.result
+                && let Some(words) = said_against(&printed(&result.output))
+            {
+                did = format!("You said: {}", visible(words).replace('\n', " "));
+            }
+            if chose {
                 did = visible(&tool.answers.join(" · ")).replace('\n', " ");
             }
             declined = tool.declined && version.refused;
@@ -521,18 +537,46 @@ impl Section {
                     let asked = (details.work == Some(Work::Question))
                         .then(|| exchange(input, &tool.answers))
                         .flatten();
-                    // The answers are all that the output of a question holds.
-                    if asked.is_none() || tool.answers.is_empty() {
+                    // The answers are all that the output of a question holds, and a
+                    // plan's repeats the plan to the model.
+                    let told = asked.is_some() && !tool.answers.is_empty()
+                        || details.work == Some(Work::Plan);
+                    if !told {
                         details.output = tool
                             .result
                             .as_ref()
                             .map(|r| Body::plain(&printed(&r.output)));
                     }
-                    details.input = pieces(asked.unwrap_or_else(|| blocks(input, folders)));
+                    // The line has room for the first words of it only.
+                    if details.work == Some(Work::Plan)
+                        && tool.declined
+                        && let Some(result) = &tool.result
+                        && let Some(words) = said_against(&printed(&result.output))
+                    {
+                        details.output = Some(Body::plain(&visible(words)));
+                    }
+                    let shown = asked.unwrap_or_else(|| blocks(input, folders));
+                    details.input = match details.work {
+                        Some(Work::Plan) => plan_pieces(shown),
+                        _ => pieces(shown),
+                    };
                 }
             }
         }
     }
+}
+
+/// The lines of a plan, and whatever else the agent sent with it.
+fn plan_pieces(blocks: Vec<Block>) -> Vec<Piece> {
+    let pieces = blocks.into_iter().flat_map(|block| match &block.name {
+        // Only the plan itself has no name.
+        None => plan::lines(&block.text)
+            .into_iter()
+            .map(Piece::of_plan)
+            .collect(),
+        Some(_) => pieces(vec![block]),
+    });
+    pieces.collect()
 }
 
 /// Blocks cut into pieces that are each short enough to draw alone.
@@ -588,6 +632,7 @@ impl Live {
             jump: None,
             paged: false,
             find: None,
+            prompt_menu: None,
         }
     }
 
@@ -848,6 +893,7 @@ impl Live {
         self.tail = None;
         self.jump = None;
         self.list.reset(0);
+        self.drift.borrow_mut().replace_all(Vec::new());
     }
 
     /// Adds streamed text to the reply at the end without drawing a frame. Its
@@ -1184,7 +1230,11 @@ impl Live {
                             )
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
-                        ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
+                        match &piece.plan {
+                            // A search counts the signs too, so it marks the plan as written.
+                            Some(line) if found.is_empty() => ("Input", line.view(window, cx), 1.),
+                            _ => ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.),
+                        }
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();
@@ -1354,6 +1404,9 @@ impl Live {
                             view.sections.get(section_ix).filter(|s| s.key == key)
                         {
                             menu = menu.item(copy_item("Copy message", section.body.source_text()));
+                            if let (Key::Prompt(turn), Some(more)) = (key, &view.prompt_menu) {
+                                menu = more(turn, menu, cx);
+                            }
                         }
                     }
                     menu

@@ -1,8 +1,8 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
 use super::{Effect, Refusal, Thread, submission::Submission};
-use crate::models::Catalog;
+use crate::{archive::Archive, models::Catalog};
 use globe_core::{
-    git::{self, Checked, Stop, Target, Unusable, Workspace, Worktree},
+    git::{self, Again, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
     login_shell,
 };
 use serde::{Deserialize, Serialize};
@@ -20,12 +20,16 @@ pub(super) enum Purpose {
 pub(super) enum Preparation {
     /// Reading the transcript that a prompt goes on from.
     Opening(Option<Submission>),
+    /// Reading the transcript, because the last prompt in it goes out again at this
+    /// time. See [`Thread::go_on_at`].
+    OpeningFor(u64),
     /// Writing down a queued or a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
     Creating(Option<Purpose>, Stop),
     /// Writing down that the thread has a worktree, before anything runs there.
     Saving(Option<Purpose>),
-    Checking(Option<Purpose>),
+    /// First writes down how the copy is, which can be stopped.
+    Checking(Option<Purpose>, Stop),
     /// This thread is a copy, and the engine takes the step.
     Elsewhere(Step),
 }
@@ -64,12 +68,13 @@ impl Words {
 impl Preparation {
     pub fn step(&self) -> Step {
         let words = match self {
-            Self::Opening(_) => Words::Opening,
+            Self::Opening(_) | Self::OpeningFor(_) => Words::Opening,
             Self::Recording(_) => Words::Sending,
             Self::Creating(_, stop) if stop.stopped() => Words::Stopping,
             Self::Creating(..) | Self::Saving(_) => Words::Copying,
-            Self::Checking(None) => Words::Finishing,
-            Self::Checking(_) => Words::Checking,
+            Self::Checking(_, stop) if stop.stopped() => Words::Stopping,
+            Self::Checking(None, _) => Words::Finishing,
+            Self::Checking(..) => Words::Checking,
             Self::Elsewhere(step) => return *step,
         };
         Step {
@@ -105,7 +110,8 @@ impl Preparation {
             Self::Recording(purpose)
             | Self::Creating(purpose, _)
             | Self::Saving(purpose)
-            | Self::Checking(purpose) => matches!(purpose, Some(Purpose::Prompt(_))),
+            | Self::Checking(purpose, _) => matches!(purpose, Some(Purpose::Prompt(_))),
+            Self::OpeningFor(_) => false,
             Self::Elsewhere(step) => step.has_prompt,
         }
     }
@@ -114,13 +120,14 @@ impl Preparation {
     pub fn cancel(&mut self) -> Option<Submission> {
         match self {
             Self::Opening(submission) => return submission.take(),
-            Self::Creating(purpose, stop) => {
+            Self::Creating(purpose, stop) | Self::Checking(purpose, stop) => {
                 stop.now();
                 *purpose = None;
             }
-            Self::Recording(purpose) | Self::Saving(purpose) | Self::Checking(purpose) => {
+            Self::Recording(purpose) | Self::Saving(purpose) => {
                 *purpose = None;
             }
+            Self::OpeningFor(_) => *self = Self::Opening(None),
             Self::Elsewhere(_) => {}
         }
         None
@@ -174,6 +181,14 @@ fn slug(text: &str) -> String {
     slug
 }
 
+/// The branch for a thread with this id, named after these words.
+pub(crate) fn branch_name(id: &str, words: &str) -> String {
+    match slug(words) {
+        slug if slug.is_empty() => format!("globe/{}", &id[..8]),
+        slug => format!("globe/{slug}{}", &id[..4]),
+    }
+}
+
 impl Thread {
     /// Whether the project was found in a Git repository that has a commit.
     /// Reads no disk.
@@ -210,6 +225,33 @@ impl Thread {
         }
     }
 
+    /// How many files of the copy aren't in the project, as far as anybody looked.
+    pub fn outside(&self) -> usize {
+        self.record.outside.unwrap_or_default()
+    }
+
+    /// Whether that is known, or nobody ever worked there. An older build never counted.
+    pub(super) fn counted(&self) -> bool {
+        self.record.outside.is_some() || self.record.bare() || self.target().is_none()
+    }
+
+    pub(crate) fn counted_at(&self) -> Option<&str> {
+        self.counted_at.as_deref()
+    }
+
+    /// Somebody looked, when the base branch was at this commit. Returns whether that is
+    /// news.
+    pub fn note_outside(&mut self, count: usize, base: Option<String>) -> bool {
+        self.counted_at = base;
+        let news = self.record.outside != Some(count);
+        if news {
+            self.record.outside = Some(count);
+            self.save();
+            self.changed();
+        }
+        news
+    }
+
     /// The result of an [`Effect::Look`].
     pub fn looked(&mut self, place: &Checked) {
         if let Some(branch) = place.branch()
@@ -232,10 +274,7 @@ impl Thread {
         } else {
             &self.record.title
         };
-        match slug(words) {
-            slug if slug.is_empty() => format!("globe/{}", &self.record.id[..8]),
-            slug => format!("globe/{slug}{}", &self.record.id[..4]),
-        }
+        branch_name(&self.record.id, words)
     }
 
     /// Checks the disk, so that a repository created a moment ago counts. Don't
@@ -281,6 +320,15 @@ impl Thread {
         }
     }
 
+    /// Whether Git can tell what changed where the thread works.
+    pub fn reviewable(&self) -> bool {
+        match self.record.worktree() {
+            Some(_) => self.archive.is_some(),
+            // Before the first prompt, only the user can have changed something.
+            None => self.repository && !self.record.unsent(),
+        }
+    }
+
     pub fn working_directory(&self) -> PathBuf {
         self.workspace()
             .map_or_else(|| self.record.project.clone(), |place| place.path())
@@ -299,6 +347,11 @@ impl Thread {
         self.error = Some(message.clone());
         self.changed();
         Refusal::Failed(message)
+    }
+
+    /// The user may look elsewhere by the time a prompt turns out not to go.
+    pub(super) fn unread_if_sent(&mut self, purpose: &Option<Purpose>) {
+        self.record.unread |= matches!(purpose, Some(Purpose::Prompt(_)));
     }
 
     /// The only way a thread changes folder. Its agent keeps the folder it
@@ -374,7 +427,11 @@ impl Thread {
             archive.worktree_root(&self.record),
         );
         self.make(purpose, move |stop| {
-            git::create(&project, &root, &branch, base.as_deref(), stop)
+            let tree = git::create(&project, &root, &branch, base.as_deref(), stop)?;
+            Ok(Again {
+                tree,
+                without: None,
+            })
         });
         Ok(())
     }
@@ -385,7 +442,19 @@ impl Thread {
         self.gone.is_some() && self.gone == self.error && !self.busy()
     }
 
-    /// Makes a deleted worktree again on its branch, and sends nothing.
+    /// How the copy was before the last prompt, or as the thread began if it has sent
+    /// none. Nothing if that isn't known, because anything older lacks what was done
+    /// since.
+    pub fn last_kept(&self) -> Option<Kept> {
+        let own = self.record.parent().map_or(0, |parent| parent.turn);
+        match self.record.sources.range(own..).next_back() {
+            Some((_, last)) => last.kept.clone(),
+            None => self.record.began_with.clone(),
+        }
+    }
+
+    /// Makes a deleted worktree again on its branch, with the files of [`Self::last_kept`],
+    /// and sends nothing.
     pub fn recreate_folder(&mut self) -> Result<(), Refusal> {
         if self.busy() {
             return Err(Refusal::Busy);
@@ -393,14 +462,20 @@ impl Thread {
         let Some(target) = self.target() else {
             return Err(Refusal::NoWorktree);
         };
-        self.make(None, move |stop| git::recreate(&target, stop));
+        let kept = self
+            .last_kept()
+            .zip(self.archive.as_ref().map(Archive::kept_folder));
+        self.make(None, move |stop| {
+            let kept = kept.as_ref().map(|(kept, stores)| (kept, stores.as_path()));
+            git::recreate(&target, kept, stop)
+        });
         Ok(())
     }
 
     fn make(
         &mut self,
         purpose: Option<Purpose>,
-        make: impl FnOnce(&Stop) -> Result<Worktree, String> + Send + 'static,
+        make: impl FnOnce(&Stop) -> Result<Again, String> + Send + 'static,
     ) {
         let stop = Stop::default();
         self.clear_error();
@@ -411,14 +486,20 @@ impl Thread {
     }
 
     /// The result of an [`Effect::Create`].
-    pub fn created(&mut self, result: Result<Worktree, String>) {
+    pub fn created(&mut self, result: Result<Again, String>) {
         let Some(Preparation::Creating(purpose, stop)) = self.preparing.take() else {
             return;
         };
         match (result, &self.archive) {
-            (Ok(tree), Some(archive)) => {
+            (Ok(Again { tree, without }), Some(archive)) => {
                 let archive = archive.clone();
                 self.move_to(tree);
+                self.error = without.map(|why| {
+                    format!(
+                        "The copy is back, with what was committed. The edits that weren’t \
+                         committed didn’t come back. {why}"
+                    )
+                });
                 let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
                 self.last_save = std::time::Instant::now();
                 self.dirty = false;
@@ -428,6 +509,7 @@ impl Thread {
             // The user knows that they stopped it.
             (Err(_), _) if stop.stopped() => {}
             (Err(error), _) => {
+                self.unread_if_sent(&purpose);
                 self.fail_folder(error);
             }
             (Ok(_), None) => {}
@@ -437,7 +519,7 @@ impl Thread {
 
     /// The thread's new worktree is written down, or `result` says why not.
     pub(super) fn moved(&mut self, purpose: Option<Purpose>, result: Result<(), String>) {
-        self.save_error = result.is_err();
+        self.saved(result.clone());
         if let Err(error) = result {
             self.fail_folder(error);
         } else if let Some(purpose) = purpose {
@@ -453,18 +535,34 @@ impl Thread {
                 self.fail_folder("Globe can’t find this thread’s copy of the project.".into())
             );
         };
-        if self.save_error {
+        if self.save_error.is_some() {
             return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
-        self.preparing = Some(Preparation::Checking(Some(purpose)));
+        // An agent changes files while it works, so only what is between two turns is
+        // a state to go back to.
+        let prompt = matches!(purpose, Purpose::Prompt(_)) && !self.replying();
+        let stop = Stop::default();
+        let stores = self.archive.as_ref().map(Archive::kept_folder);
+        // What took too long once would hold up every prompt.
+        let last = self.record.sources.values().next_back();
+        let slow = last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW));
+        let keep = stores.filter(|_| prompt && !slow);
+        let keep = keep.map(|stores| (stores, stop.clone()));
+        self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));
+        self.preparing = Some(Preparation::Checking(Some(purpose), stop));
         self.changed();
-        self.effects.push(Effect::Check(workspace));
+        self.effects.push(Effect::Check(workspace, keep));
         Ok(())
     }
 
     /// The result of an [`Effect::Check`].
-    pub fn checked(&mut self, catalog: &Catalog, result: Result<Checked, Unusable>) {
-        let Some(Preparation::Checking(purpose)) = self.preparing.take() else {
+    pub fn checked(
+        &mut self,
+        catalog: &Catalog,
+        result: Result<Checked, Unusable>,
+        kept: Option<Result<Kept, String>>,
+    ) {
+        let Some(Preparation::Checking(purpose, _)) = self.preparing.take() else {
             return;
         };
         if let Ok(place) = &result {
@@ -473,10 +571,12 @@ impl Thread {
         match (result, purpose) {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
+                self.kept = kept.or(self.kept.take());
                 // A failure shows in `error`.
                 let _ = self.submit_in(catalog, cwd, *submission);
             }
-            (Err(error), _) => {
+            (Err(error), purpose) => {
+                self.unread_if_sent(&purpose);
                 if !self.busy() {
                     self.end_agent();
                 }

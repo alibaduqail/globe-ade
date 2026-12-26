@@ -4,12 +4,16 @@ use super::{
     Effect, Message, Refusal, State, Thread, checkout::Preparation, submission::Submission,
 };
 use crate::{
-    history::{Delivered, Delivery},
+    history::{Delivered, Delivery, millis},
     models::Catalog,
 };
-use globe_core::session::{Command, Decision, Picture, Status};
+use globe_core::{
+    runtime::Permissions,
+    session::{Command, Decision, Outcome, Picture, Status, TurnState},
+};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
+use std::time::SystemTime;
 
 /// Saved with the thread. A saved queue is paused when it loads, so that a
 /// restart never sends anything by itself.
@@ -20,6 +24,9 @@ pub struct Queue {
     /// The number of the next message to join.
     next: usize,
     pub(super) sending: bool,
+    /// The first message was on its way once before, when Globe stopped, so the agent
+    /// may have it. A try that is refused changes nothing about that.
+    left_before: bool,
     pub(super) paused: bool,
     /// The message being rewritten. The ones before it still go out, and it
     /// waits for the new words.
@@ -70,6 +77,19 @@ impl Queue {
                 .prompt
                 .id
                 .take_if(|(id, _)| deliveries.iter().any(|d| d.id == *id));
+        }
+    }
+
+    /// Whether a message was written under these permissions.
+    pub(super) fn holds(&self, permissions: Permissions) -> bool {
+        let mut messages = self.messages.iter();
+        messages.any(|message| message.prompt.permissions() == permissions)
+    }
+
+    /// Changes the permissions that every message was written under.
+    pub(super) fn go_on(&mut self, change: impl Fn(&mut Permissions)) {
+        for message in &mut self.messages {
+            message.prompt.go_on(&change);
         }
     }
 
@@ -161,9 +181,14 @@ impl Queue {
     }
 
     fn join(&mut self, prompt: Submission) {
+        let waiting = self.new_waiting(prompt);
+        self.messages.push_back(waiting);
+    }
+
+    fn new_waiting(&mut self, prompt: Submission) -> Waiting {
         let number = self.next;
         self.next += 1;
-        self.messages.push_back(Waiting { number, prompt });
+        Waiting { number, prompt }
     }
 
     /// Where a message is that isn't on its way.
@@ -205,6 +230,9 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
+        } else if step.is_none() && self.record.goes_on_ms.is_some() && !self.replying() {
+            // It goes out with the others. Sent now, it would only meet the same limit.
+            None
         } else if !self.takes_follow_up() {
             Some(Refusal::Idle)
         } else {
@@ -289,6 +317,50 @@ impl Thread {
         Ok(())
     }
 
+    /// Whether every queued prompt would still go where it was written to go.
+    pub fn all_match(&self, catalog: &Catalog) -> bool {
+        let mut waiting = self.record.queue.messages.iter();
+        waiting.all(|waiting| waiting.prompt.matches(self, catalog))
+    }
+
+    /// Everything that waits goes to what is selected now, as if it had been written just
+    /// now. A time that the change of the selection took away comes back.
+    pub fn use_selection(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+        if self.record.queue.sending {
+            return Err(Refusal::Sending);
+        }
+        for place in 0..self.record.queue.messages.len() {
+            let message = self.record.queue.messages[place].prompt.entry().1.clone();
+            let mut prompt = Submission::new(self, catalog, message);
+            let old = &mut self.record.queue.messages[place].prompt;
+            prompt.id = old.id.take();
+            prompt.again = old.again;
+            prompt.leaving = old.leaving;
+            *old = prompt;
+        }
+        self.bring_time_back();
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// Goes on at the time that something other than the user's **Don't** took away, if
+    /// that is still to come. Returns whether it does.
+    pub(super) fn bring_time_back(&mut self) -> bool {
+        let ahead = |at: &u64| *at > millis(SystemTime::now());
+        if self.record.goes_on_ms.is_none()
+            && !self.record.queue.is_empty()
+            && !self.busy()
+            && let Some(at) = self.taken_time.take().filter(ahead)
+        {
+            self.record.queue.paused = true;
+            self.record.goes_on_ms = Some(at);
+            self.effects.push(Effect::Wait(at));
+            return true;
+        }
+        false
+    }
+
     /// Whether the next queued prompt would still go where it was written to go.
     pub fn next_matches(&self, catalog: &Catalog) -> bool {
         let next = self.record.queue.messages.front();
@@ -310,8 +382,132 @@ impl Thread {
             return Err(Refusal::Busy);
         }
         self.record.queue.paused = false;
+        self.record.goes_on_ms = None;
+        self.taken_time = None;
         self.clear_error();
         self.go_on(catalog)
+    }
+
+    /// When the queue goes on by itself. See [`Thread::go_on_at`].
+    pub fn goes_on_ms(&self) -> Option<u64> {
+        self.record.goes_on_ms
+    }
+
+    /// Whether the last prompt got no whole answer and waits in the queue again, maybe
+    /// in other words.
+    pub fn tries_again(&self) -> bool {
+        self.record.queue.messages.iter().any(|m| m.prompt.again)
+    }
+
+    /// The last prompt, if its reply failed, was stopped or was cut off.
+    fn unanswered(&self) -> Option<Message> {
+        let turn = self.record.session.turns().last()?;
+        let whole = match turn.state {
+            TurnState::Finished(ref outcome) => *outcome == Outcome::Completed,
+            _ => true,
+        };
+        (!whole).then_some(())?;
+        Some(Message {
+            text: turn.prompt.clone()?,
+            pictures: turn.pictures.clone(),
+        })
+    }
+
+    /// Has the queue go on by itself at this time, in milliseconds since 1970. With
+    /// `again`, the last prompt goes first if it got no whole answer, to what is
+    /// selected now. The queue is paused until then, so everything in it can still be
+    /// changed. Whatever pauses it later withdraws the time.
+    pub fn go_on_at(&mut self, catalog: &Catalog, at_ms: u64, again: bool) -> Result<(), Refusal> {
+        if self.busy() || self.retiring {
+            return Err(Refusal::Busy);
+        }
+        if again && !self.record.opened() {
+            // The last prompt is only on disk yet.
+            self.open_transcript();
+            self.preparing = Some(Preparation::OpeningFor(at_ms));
+            self.changed();
+            return Ok(());
+        }
+        // The user counts on all of them.
+        if !self.all_match(catalog) {
+            return Err(Refusal::SettingsChanged);
+        }
+        let last = self.unanswered().filter(|_| again && !self.tries_again());
+        if let Some(last) = last {
+            let mut last = Submission::new(self, catalog, last);
+            last.again = true;
+            let last = self.record.queue.new_waiting(last);
+            self.record.queue.messages.push_front(last);
+        }
+        if self.record.queue.is_empty() {
+            return Err(Refusal::NothingQueued);
+        }
+        self.record.queue.paused = true;
+        self.taken_time = None;
+        self.record.goes_on_ms = Some(at_ms);
+        self.effects.push(Effect::Wait(at_ms));
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// The queue waits for the user again.
+    pub fn stay(&mut self) {
+        if self.record.goes_on_ms.take().is_some() {
+            self.save();
+            self.changed();
+        }
+    }
+
+    /// While something else is selected than what was, the queued prompts wouldn't go out,
+    /// so the time is gone until the selection is as it was.
+    pub(super) fn stay_if_changed(&mut self, catalog: &Catalog) {
+        let matches = self.all_match(catalog);
+        if self.record.goes_on_ms.is_some() && !matches {
+            self.taken_time = self.record.goes_on_ms;
+            self.stay();
+        } else if matches && !self.record.settled && self.bring_time_back() {
+            // Only then: a window answers each change with an action, which leads here.
+            self.save();
+            self.changed();
+        }
+    }
+
+    /// The time that [`Thread::go_on_at`] named may have come. One that was changed
+    /// since has a wait of its own.
+    pub(crate) fn time_is_up(&mut self, catalog: &Catalog, now_ms: u64) {
+        // The next Globe reads the time from disk.
+        if self.retiring || self.record.goes_on_ms.is_none_or(|at| at > now_ms) {
+            return;
+        }
+        // A window holds prompts back while it shows something that could change where
+        // they go. This one is for what was selected at the click, and nobody may be
+        // there to close that.
+        let held = std::mem::take(&mut self.held);
+        // An edit of the first message that was left open doesn't hold it back either. What
+        // was saved goes out, and the window keeps the new words. The queue stops at a later
+        // one, as it always does.
+        let queue = &mut self.record.queue;
+        let first = queue.messages.front().map(|first| first.number);
+        queue.held.take_if(|held| Some(*held) == first);
+        let resumed = self.resume_queue(catalog);
+        self.held = held;
+        if resumed.is_err() {
+            self.missed(match self.next_matches(catalog) {
+                true => "Globe couldn’t send this when it was to continue. Press Resume to try again.",
+                false => "This didn’t continue, because the model, effort, permissions or your own setup changed since.",
+            });
+        }
+        self.changed();
+    }
+
+    /// A time passed, and nothing went out. The user counts on it, so it is news.
+    pub(super) fn missed(&mut self, why: &str) {
+        self.record.goes_on_ms = None;
+        self.record.queue.paused = true;
+        self.record.unread = true;
+        self.error = Some(why.into());
+        self.save();
     }
 
     /// Sends the next prompt, unless that has to wait for the running reply.
@@ -341,21 +537,25 @@ impl Thread {
             Some(Refusal::Held)
         } else if let Some(error) = &self.error {
             Some(Refusal::Failed(error.clone()))
-        } else if self.save_error {
-            Some(Refusal::Failed("Couldn’t save thread.".into()))
+        } else if let Some(error) = &self.save_error {
+            Some(Refusal::Failed(error.clone()))
         } else if !next.matches(self, catalog) {
             Some(Refusal::SettingsChanged)
         } else {
             None
         };
         if let Some(refusal) = refusal {
+            // Nobody may be there to see that it stopped.
+            self.record.unread |= refusal == Refusal::SettingsChanged;
+            self.record.goes_on_ms = None;
             self.record.queue.paused = true;
             return Err(refusal);
         }
         let next = next.clone();
         self.record.queue.sending = true;
         if let Some(next) = self.record.queue.messages.front_mut() {
-            next.prompt.leaving = true;
+            let before = std::mem::replace(&mut next.prompt.leaving, true);
+            self.record.queue.left_before = before;
         }
         let sent = self.send_prompt(catalog, next);
         if !self.busy() {
@@ -365,13 +565,19 @@ impl Thread {
     }
 
     pub(super) fn pause_queue(&mut self) {
+        self.record.goes_on_ms = None;
+        self.halt_queue();
+    }
+
+    /// [`Thread::pause_queue`] because Globe ends. The next one keeps the time.
+    pub(super) fn halt_queue(&mut self) {
         let queue = &mut self.record.queue;
         queue.paused = true;
         // The agent's writer says when it has a prompt, so this one didn't go.
         if std::mem::take(&mut queue.sending)
             && let Some(next) = queue.messages.front_mut()
         {
-            next.prompt.leaving = false;
+            next.prompt.leaving = queue.left_before;
             self.dirty = true;
         }
     }
@@ -437,6 +643,7 @@ impl Thread {
         let old = &mut self.record.queue.messages[place].prompt;
         prompt.id = old.id.take();
         prompt.name = std::mem::take(&mut old.name);
+        prompt.again = old.again;
         *old = prompt;
         self.save();
         Ok(())
@@ -447,6 +654,11 @@ impl Thread {
         let queue = &mut self.record.queue;
         let place = queue.place(number).ok_or(Refusal::Sending)?;
         let gone = queue.messages.remove(place);
+        if queue.is_empty() {
+            self.record.goes_on_ms = None;
+            self.taken_time = None;
+        }
+        let queue = &mut self.record.queue;
         queue.held.take_if(|held| *held == number);
         self.save();
         for picture in gone.iter().flat_map(|gone| &gone.prompt.entry().1.pictures) {

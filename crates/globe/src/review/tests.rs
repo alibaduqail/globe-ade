@@ -1,6 +1,6 @@
-use super::{Body, Review, Source, patch};
+use super::{Body, Job, Review, Source, patch};
 use globe_core::{
-    git::{self, Stop, Target},
+    git::{self, Changes, Stop, Target, Workspace},
     process::{Leftovers, Limit, capture},
 };
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -9,6 +9,7 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use tempfile::{TempDir, tempdir};
@@ -77,6 +78,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
+    open_in(cx, |target| target.into())
+}
+
+fn open_in(
+    cx: &mut TestAppContext,
+    place: fn(&Target) -> Workspace,
+) -> (TempDir, Target, &mut VisualTestContext) {
     let dir = tempdir().expect("scratch folder");
     let project = dir.path().join("source");
     let root = dir.path().join("thread");
@@ -102,10 +110,10 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
         root,
         tree,
     };
-    let checkout = target.clone();
+    let place = place(&target);
     cx.update(crate::initialize);
     let (_, view) = cx.add_window_view(move |w, cx| {
-        let review = cx.new(|cx| Review::new(Source::Here(checkout), w, cx));
+        let review = cx.new(|cx| Review::new(Source::Here(place), w, cx));
         Root::new(review, w, cx)
     });
     view.simulate_resize(size(px(440.), px(484.)));
@@ -168,6 +176,27 @@ fn review_stages_commits_then_confirms_push_and_merge(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&original).expect("base"), "old\n");
     click(cx, "git-confirm");
     assert_eq!(fs::read_to_string(&original).expect("merged"), "new\n");
+}
+
+/// An edit there can be the user's own, and so is the branch.
+#[gpui::test]
+fn in_the_project_folder_it_commits_and_leaves_the_branch_to_the_user(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open_in(cx, |target| Workspace::Project(target.project.clone()));
+    let project = &checkout.project;
+    fs::write(project.join("file"), "agent\n").expect("edit");
+    fs::write(project.join("mine"), "by hand\n").expect("new file");
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-merge").is_none() && cx.debug_bounds("git-push").is_none());
+    click(cx, "git-stage");
+    click(cx, "git-commit-message");
+    cx.simulate_input("Only this");
+    click(cx, "git-commit");
+    assert_eq!(git(project, &["log", "-1", "--format=%s"]), "Only this\n");
+    assert_eq!(git(project, &["status", "--porcelain"]), "?? mine\n");
+    click(cx, "git-discard");
+    assert!(project.join("mine").exists(), "it asks first");
+    click(cx, "git-confirm");
+    assert!(!project.join("mine").exists());
 }
 
 #[gpui::test]
@@ -652,4 +681,66 @@ fn added_and_removed_lines_stay_apart_without_red_and_green() {
         }
     }
     assert!(apart(Side::Removed.ink().into(), Side::Added.ink().into()) > 0.3);
+}
+
+/// Each place has a sentence of its own, and it has to be true there.
+#[gpui::test]
+fn what_git_runs_by_itself_is_named_before_it_does(cx: &mut TestAppContext) {
+    let (_dir, checkout, _) = open(cx);
+    let write = |root: &Path| {
+        fs::create_dir_all(root.join(".github/workflows")).expect("folder");
+        fs::write(root.join(".github/workflows/ci.yml"), "x").expect("workflow");
+        fs::write(root.join("lefthook.yml"), "x").expect("tool");
+    };
+    git(&checkout.project, &["config", "--unset", "core.hooksPath"]);
+    let hooks = checkout.project.join(".git/hooks");
+    fs::create_dir_all(&hooks).expect("folder");
+    globe_testing::script(&hooks.join("pre-commit"), "#!/bin/sh\n");
+    write(&checkout.root);
+    git(&checkout.root, &["add", "."]);
+    let copy = Workspace::Worktree(checkout.clone());
+    let says = |place: &Workspace, job: fn(Arc<Changes>) -> Job| {
+        let changes = git::changes(place).expect("changes");
+        let question = job(Arc::new(changes)).confirmation(place, &[]);
+        question.expect("a question").1
+    };
+    let commit = |changes| Job::Commit("Words".into(), changes);
+    let said = says(&copy, commit);
+    assert!(said.contains("do what lefthook.yml says"), "{said}");
+    git(&checkout.root, &["commit", "-qm", "Both"]);
+    let said = says(&copy, Job::Push);
+    assert!(said.contains("do what lefthook.yml says"), "{said}");
+    assert!(
+        said.contains("GitHub can run .github/workflows/ci.yml"),
+        "{said}"
+    );
+    let said = says(&copy, Job::Merge);
+    assert!(said.contains("Once it is in your project"), "{said}");
+
+    write(&checkout.project);
+    git(&checkout.project, &["add", "."]);
+    let said = says(&Workspace::Project(checkout.project), commit);
+    assert!(said.contains("also with this commit"), "{said}");
+}
+
+#[gpui::test]
+fn enter_alone_does_not_agree_to_a_file_that_git_runs(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open_in(cx, |target| Workspace::Project(target.project.clone()));
+    let project = &checkout.project;
+    git(project, &["config", "core.hooksPath", "tools"]);
+    fs::write(project.join("page"), "x").expect("page");
+    git(project, &["add", "page"]);
+    fs::create_dir(project.join("tools")).expect("folder");
+    globe_testing::script(&project.join("tools/pre-commit"), "#!/bin/sh\n");
+    let head = || git(project, &["rev-parse", "HEAD"]);
+    let before = head();
+    click(cx, "git-refresh");
+    click(cx, "git-commit-message");
+    cx.simulate_input("A page");
+    click(cx, "git-commit");
+    press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(head(), before);
+    click(cx, "git-confirm");
+    assert_ne!(head(), before);
 }

@@ -1,7 +1,13 @@
-use super::{Page, Shell, Space, startup::Threads, status::Twins, thread_groups::Row};
+use super::{
+    Page, Shell, Space,
+    startup::Threads,
+    status::{Mark, Twins},
+    thread_groups::Row,
+};
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Home, Settled, Summary,
+        again::{BranchOff, OpenParent, SettleOthers},
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
@@ -179,6 +185,22 @@ impl Space {
             };
             sections[place as usize].1.push(row);
         }
+        // The one that has waited longest is served first.
+        sections[Section::Waiting as usize]
+            .1
+            .sort_by_cached_key(|row| {
+                let since = |i: &usize| {
+                    let chat = self.threads[*i].read(cx);
+                    chat.with_summary(|chat| {
+                        chat.needs_attention
+                            .then(|| chat.asked_ms.unwrap_or(chat.used_ms))
+                    })
+                };
+                match row {
+                    Row::Thread(i) => since(i),
+                    Row::Group(items) => items.iter().filter_map(since).min(),
+                }
+            });
         sections
     }
 
@@ -223,6 +245,19 @@ impl Space {
                 .with_summary(|c| c.needs_attention)
         };
         rows.filter(waits).collect()
+    }
+
+    /// Threads with news that nobody has seen: what failed first, then what finished.
+    pub(super) fn news(&self, cx: &App) -> Vec<(Mark, usize)> {
+        let threads = self.threads.iter().enumerate();
+        let news = threads.filter_map(|(i, thread)| {
+            let mark = thread.read(cx).with_summary(|chat| {
+                let mark = Mark::of(&chat).filter(|_| chat.unread);
+                mark.filter(|mark| matches!(mark, Mark::Failed | Mark::CutOff | Mark::Done))
+            });
+            Some((mark?, i))
+        });
+        news.collect()
     }
 
     fn grouped(&self, chat: &Chat) -> bool {
@@ -347,6 +382,18 @@ impl Shell {
             shell.select_panel(super::Panel::Subscriptions, window, cx);
         })
         .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, BranchOff(turn), window, cx| {
+            shell.branch_off(chat, *turn, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, _: &OpenParent, window, cx| {
+            shell.open_parent(chat, window, cx);
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, _, SettleOthers(ids), cx| {
+            shell.settle_all(ids, cx);
+        })
+        .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenUsage, window, cx| {
             shell.open_panel(super::Panel::Usage, window, cx);
         })
@@ -395,11 +442,24 @@ impl Shell {
             return;
         }
         // The engine has it already, so the chat takes it from there.
-        let chat = self.chat(record, &space.project, space.home(), window, cx);
-        self.spaces[i].threads.insert(0, chat);
-        self.spaces[i].selected += 1;
+        self.list_first(i, record, window, cx);
         self.open_wanted(window, cx);
+    }
+
+    /// Puts a thread above the others of its space.
+    pub(super) fn list_first(
+        &mut self,
+        space: usize,
+        record: Record,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Chat> {
+        let from = &self.spaces[space];
+        let chat = self.chat(record, &from.project, from.home(), window, cx);
+        self.spaces[space].threads.insert(0, chat.clone());
+        self.spaces[space].selected += 1;
         cx.notify();
+        chat
     }
 
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -566,6 +626,7 @@ impl Shell {
         }
         let _ = self.spaces[i].settle_idle(cx);
         self.open_wanted(window, cx);
+        self.cover_all(cx);
         if redraw {
             cx.notify();
         }
@@ -577,6 +638,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.open_now();
+        if from.entity_id() != id {
+            self.last = Some(from);
+        }
         let space = &mut self.spaces[self.active];
         let Some(index) = space.threads.iter().position(|t| t.entity_id() == id) else {
             return;
@@ -606,7 +671,7 @@ impl Shell {
             return;
         }
         let chat = self.chat(
-            Record::new(space.project.root.clone()),
+            space.project.new_thread(),
             &space.project,
             space.home(),
             window,

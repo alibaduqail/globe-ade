@@ -29,6 +29,7 @@ mod open;
 mod palette;
 mod pictures;
 mod placement;
+mod plan;
 mod press;
 mod readable;
 mod review;
@@ -85,6 +86,7 @@ fn initialize(cx: &mut App) {
     });
     live::colour_code(cx);
     models::initialize(cx);
+    usage::locate(cx);
     // Last, because the later binding wins and gpui-component binds shortcuts too.
     shell::register_menu(cx);
 }

@@ -1,7 +1,8 @@
 //! Git operations for a single thread. Run these on a background thread.
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
+    collections::BTreeSet,
+    fmt, fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -11,16 +12,26 @@ mod command;
 mod files;
 pub mod github;
 mod guard;
+mod hooks;
+mod keep;
 mod project;
 mod worktree;
 
-pub use changes::{Shown, changes, commit, diff, discard, preview, push, recheck, stage, unstage};
+pub use changes::{
+    Shown, base_tip, changes, commit, diff, discard, outside, preview, push, recheck, stage,
+    unstage,
+};
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
 pub use guard::guarded;
+pub use hooks::of_a_tool;
+pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Standing, bring_home, init, installed, standing};
-use worktree::validate;
-pub use worktree::{checkout_root, create, discover, has_commit, linked_target, merge, recreate};
+pub use worktree::{
+    Again, Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate,
+    take_back,
+};
+use worktree::{Place, validate};
 
 // An origin URL can include credentials. Callers only need equality.
 #[derive(PartialEq, Eq, Hash)]
@@ -80,7 +91,46 @@ pub enum Workspace {
     Worktree(Target),
 }
 
+impl From<&Target> for Workspace {
+    fn from(target: &Target) -> Self {
+        Self::Worktree(target.clone())
+    }
+}
+
+impl From<&Workspace> for Workspace {
+    fn from(place: &Workspace) -> Self {
+        place.clone()
+    }
+}
+
 impl Workspace {
+    /// The checkout this is in, proven to be the right one. The project's own is
+    /// whatever is there now.
+    fn place(&self) -> Result<Place, Unusable> {
+        match self {
+            Self::Project(path) => worktree::project_place(path).map_err(Unusable::Other),
+            Self::Worktree(target) => validate(target),
+        }
+    }
+
+    /// The project's own folder also gets what threads add to it and give back. While
+    /// that goes on, nothing else may change what Git has there, because Git would take
+    /// it along or throw it away. A thread's copy is only its own.
+    fn alone(&self) -> Result<Option<fs::File>, String> {
+        match self {
+            Self::Project(path) => worktree::lock_now(path).map(Some),
+            Self::Worktree(_) => Ok(None),
+        }
+    }
+
+    /// The project that this is, or that it is a copy of.
+    fn project(&self) -> &Path {
+        match self {
+            Self::Project(path) => path,
+            Self::Worktree(target) => &target.project,
+        }
+    }
+
     pub fn path(&self) -> PathBuf {
         match self {
             Self::Project(path) => path.clone(),
@@ -227,6 +277,16 @@ pub struct Preview {
     pub patch: Result<String, String>,
 }
 
+/// What the project lacks of a thread's work. See [`outside`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outside {
+    /// The files that aren't in the project as they are in the thread's copy.
+    pub files: usize,
+    /// The project had the thread's commits and took them out again. Git still takes them
+    /// for merged, so another merge brings nothing.
+    pub taken_out: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changes {
     pub head: String,
@@ -239,7 +299,16 @@ pub struct Changes {
     pub files: Vec<Change>,
     /// The thread's own commits, without what it took in from its base.
     pub commits: usize,
+    /// Every file that one of those commits has, also if a later one takes it out
+    /// again. A merge brings all of them into the history of the base.
+    pub touched: Vec<PathBuf>,
+    /// Commits from origin that the base doesn't have here yet. A merge of a thread
+    /// that took them in brings them along.
+    pub newer: usize,
     pub has_origin: bool,
     /// Staged and committed files that still hold conflict markers.
     pub markers: Vec<(Area, PathBuf)>,
+    /// Those of the files that Git runs by itself, or that say what it runs, once the
+    /// project has them. In a thread's copy that goes only for [`of_a_tool`].
+    pub runs: BTreeSet<PathBuf>,
 }

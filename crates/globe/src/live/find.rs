@@ -9,8 +9,8 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::{
-    readable::visible,
-    session::{Outcome, Session, Turn, TurnState},
+    readable::{Work, visible},
+    session::{ItemContent, Outcome, Session, Turn, TurnState},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -41,8 +41,67 @@ struct Match {
     depth: f32,
 }
 
+/// Where something was said in a thread.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct Place(Key);
+
+/// Something that the user or an agent said.
+pub(crate) struct Passage {
+    pub place: Place,
+    /// The user wrote it.
+    pub yours: bool,
+    /// It is drawn from Markdown, so nobody sees the signs around its words.
+    pub markdown: bool,
+    pub text: String,
+}
+
+/// What was said in a thread, without what the agent did in between.
+pub(crate) fn said(session: &Session) -> Vec<Passage> {
+    let asking: Vec<_> = session.asking().cloned().collect();
+    let mut passages = Vec::new();
+    for (i, turn) in session.turns().iter().enumerate() {
+        let prompt = turn
+            .prompt
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        passages.extend(prompt.map(|text| Passage {
+            place: Place(Key::Prompt(i)),
+            yours: true,
+            markdown: false,
+            text: text.to_owned(),
+        }));
+        for item in turn.items.iter().filter(|item| speaks(item)) {
+            let mut section = Section::new(Key::Item(item.block));
+            section.update_item(item, session, &[]);
+            // A question or a plan is closed until the user opens it.
+            if let Some(details) = &mut section.details {
+                details.expanded = true;
+                if details.unopened.take().is_some() {
+                    section.fill_details(item, &[], &asking);
+                }
+            }
+            let text = match &item.content {
+                ItemContent::Text(text) => text.clone(),
+                _ => {
+                    let parts = (0..section.len()).filter_map(|part| section.text(part));
+                    parts.collect::<Vec<_>>().join("\n")
+                }
+            };
+            passages.push(Passage {
+                place: Place(section.key),
+                yours: false,
+                markdown: matches!(item.content, ItemContent::Text(_)),
+                text,
+            });
+        }
+    }
+    passages
+}
+
 pub(super) struct Find {
     field: Entity<InputState>,
+    /// Where these words are to be shown, once the thread has been read.
+    aim: Option<(Key, search::Key)>,
     /// What had the focus before.
     back: Option<FocusHandle>,
     /// What the matches are for.
@@ -52,6 +111,8 @@ pub(super) struct Find {
     /// The section that was opened to show the match in it.
     opened: Option<(Key, Unfolded)>,
     looking: Option<Task<()>>,
+    /// The thread has changed since the first search for these words began.
+    stale: bool,
 }
 
 /// What had to be opened for a match.
@@ -164,6 +225,7 @@ impl Section {
     }
 
     fn search(&self, query: &search::Key, found: &mut Vec<Match>) {
+        let before = found.len();
         for part in 0..self.len() {
             let places = self.places(part, query);
             if places.is_empty() {
@@ -175,6 +237,29 @@ impl Section {
                 part,
                 depth: depth(&text, range.start),
                 range,
+            }));
+        }
+        self.search_across(query, found);
+        found[before..].sort_by_key(|found| (found.part, found.range.start));
+    }
+
+    /// Finds words that go on in the next line of a plan, where each line is a row. The
+    /// first of the two shows where they begin.
+    fn search_across(&self, query: &search::Key, found: &mut Vec<Match>) {
+        let details = self.details.as_ref();
+        let Some(details) = details.filter(|d| d.work == Some(Work::Plan)) else {
+            return;
+        };
+        for (i, pair) in details.input.windows(2).enumerate() {
+            let (first, next) = (&pair[0].text, &pair[1].text);
+            let both = format!("{first}\n{next}");
+            let places = search::places(query, &both, false).into_iter();
+            let across = places.filter(|at| at.start < first.len() && at.end > first.len() + 1);
+            found.extend(across.map(|at| Match {
+                key: self.key,
+                part: i + 1,
+                depth: depth(first, at.start),
+                range: at.start..first.len(),
             }));
         }
     }
@@ -193,12 +278,14 @@ impl Live {
             .detach();
             self.find = Some(Find {
                 field,
+                aim: None,
                 back: window.focused(cx),
                 query: search::Key::default(),
                 matches: Vec::new(),
                 at: None,
                 opened: None,
                 looking: None,
+                stale: false,
             });
         }
         if let Some(find) = &self.find {
@@ -208,6 +295,25 @@ impl Live {
             });
         }
         cx.notify();
+    }
+
+    /// Opens the search on these words, at a place that has them. The transcript
+    /// may still have to be read.
+    pub(crate) fn find_at(
+        &mut self,
+        Place(key): Place,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_find(window, cx);
+        let Some(find) = &mut self.find else { return };
+        find.query = search::Key::default();
+        find.aim = Some((key, search::Key::new(words.trim())));
+        let words = words.to_owned();
+        find.field
+            .update(cx, |field, cx| field.set_value(words, window, cx));
+        cx.emit(Look);
     }
 
     pub(crate) fn finding(&self) -> bool {
@@ -236,7 +342,9 @@ impl Live {
     pub(crate) fn look(&mut self, session: Session, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else { return };
         let query = search::Key::new(find.field.read(cx).value().trim());
-        let again = query == find.query;
+        // Whoever comes from a list of places waits for nothing.
+        let aimed = find.aim.as_ref().is_some_and(|(_, words)| *words == query);
+        let again = query == find.query && !aimed;
         if query.is_empty() {
             (find.query, find.at, find.looking) = (query, None, None);
             find.matches.clear();
@@ -249,30 +357,51 @@ impl Live {
             }
             let search = cx.background_spawn(async move {
                 let found = look(&session, &folders, &query);
-                (query, found)
+                (query, found, session.turns().is_empty())
             });
-            let (query, found) = search.await;
-            let _ = live.update(cx, |live, cx| live.found(query, found, cx));
+            let (query, found, empty) = search.await;
+            let _ = live.update(cx, |live, cx| live.found(query, found, empty, cx));
         }));
     }
 
     /// Searches again because the thread has changed.
     pub(super) fn look_again(&mut self, session: &Session, cx: &mut Context<Self>) {
-        if self
-            .find
-            .as_ref()
-            .is_some_and(|find| !find.query.is_empty())
-        {
+        let Some(find) = &mut self.find else { return };
+        if !find.query.is_empty() {
             self.look(session.clone(), cx);
+        } else if find.looking.is_some() {
+            // To begin again now could go on for as long as the agent writes.
+            find.stale = true;
         }
     }
 
-    fn found(&mut self, query: search::Key, matches: Vec<Match>, cx: &mut Context<Self>) {
+    /// Takes the answer of a search. The thread was `empty` if its transcript was
+    /// still to come.
+    fn found(
+        &mut self,
+        query: search::Key,
+        matches: Vec<Match>,
+        empty: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(find) = &mut self.find else { return };
         let old = find.at.and_then(|at| find.matches.get(at)).cloned();
         let same = find.query == query;
         find.looking = None;
+        if std::mem::take(&mut find.stale) {
+            cx.emit(Look);
+        }
         (find.query, find.matches, find.at) = (query, matches, None);
+        if let Some((key, words)) = &find.aim {
+            let there = find.matches.iter().position(|found| found.key == *key);
+            let over = !empty || *words != find.query;
+            if over {
+                find.aim = None;
+            }
+            if let Some(there) = there {
+                return self.show_match(there, cx);
+            }
+        }
         if same && let Some(old) = old {
             // New text moves nobody.
             find.at = find.matches.iter().position(|found| *found == old);

@@ -1,6 +1,7 @@
 use super::{
     EditSpace, ImportProjects, NewThread, NextWaiting, OpenSettings, Page, SettleThread, Shell,
     ShowShortcuts, ToggleSidebar, ToggleTerminal,
+    reading::FindEverywhere,
     settings::Panel,
     shortcuts,
     status::{self, Mark},
@@ -20,6 +21,9 @@ enum Destination {
     Thread(Entity<Chat>),
     New,
     Waiting,
+    Recall,
+    /// A project from nothing.
+    Make,
     Add,
     Settings,
     Panel(Panel),
@@ -29,6 +33,10 @@ enum Destination {
     Sidebar,
     Open(Tool),
     Changes,
+    /// Adds the thread's work to the project, after its question.
+    Bring,
+    /// A new thread that begins before the last message of this one.
+    StartOver,
     Settle,
     Back,
     Model,
@@ -46,6 +54,13 @@ pub(super) struct Commands {
     actions: Vec<Destination>,
     chat: Entity<Chat>,
     previous: Option<FocusHandle>,
+}
+
+impl Commands {
+    /// What has been typed.
+    pub(super) fn words(&self, cx: &App) -> String {
+        self.view.read(cx).words(cx)
+    }
 }
 
 impl Shell {
@@ -70,11 +85,15 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
-        if self.needing(cx) > 0 {
+        let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
+        if self.needing(cx) > 0 || news {
             let title = "Next thread that needs you";
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }
-        add("Add project", "Action", Destination::Add);
+        let everywhere = keys(&FindEverywhere);
+        add("Find in all threads", &everywhere, Destination::Recall);
+        add("New project", "Action", Destination::Make);
+        add("Open folder as project", "Action", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
         if !self.spaces[self.active].is_elsewhere() {
@@ -85,6 +104,7 @@ impl Shell {
             (Panel::Import, keys(&ImportProjects)),
             (Panel::Subscriptions, "Action · Settings".to_owned()),
             (Panel::Phone, "Action · Settings".to_owned()),
+            (Panel::Usage, "Action · Settings".to_owned()),
             (Panel::Notifications, "Action · Settings".to_owned()),
             (Panel::Shortcuts, keys(&ShowShortcuts)),
         ];
@@ -92,6 +112,12 @@ impl Shell {
             let title = panel.visible_title(self.connect.read(cx).is_set_up());
             add(title, &detail, Destination::Panel(panel));
         }
+        let skills = "Action · Your own Claude Code setup";
+        add(
+            "Skills and commands",
+            skills,
+            Destination::Panel(Panel::Subscriptions),
+        );
         add("Welcome to Globe", "Action", Destination::Welcome);
         add(
             "Toggle sidebar",
@@ -123,12 +149,24 @@ impl Shell {
                     Destination::Open(Tool::GitHub),
                 );
             }
-            if facts.branch.is_some() && !facts.busy && !current.reviewing(cx) {
+            if current.reviewable() && !facts.busy && !current.reviewing(cx) {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
         if current.shows_changes() {
             add("Review changes", "Action · Git", Destination::Changes);
+        }
+        if current.can_bring() {
+            let detail = "Action · What this thread changed";
+            add("Add to project", detail, Destination::Bring);
+        }
+        if current.last_prompt().is_some() {
+            let detail = "Action · Same as a right click on it";
+            add(
+                "New thread from the last message",
+                detail,
+                Destination::StartOver,
+            );
         }
         if current.can_settle() {
             let title = if facts.settled {
@@ -165,7 +203,14 @@ impl Shell {
             add("Choose model", "Action", Destination::Model);
         }
         if current.can_change_permissions(cx) {
-            add("Choose permissions", "Action", Destination::Permissions);
+            let modes = if current.allows(&ThreadAction::ChangePermissionsAtTheComputer(
+                globe_core::runtime::Permissions::Plan,
+            )) {
+                "Action · Plan first, Manual, Auto or Bypass"
+            } else {
+                "Action · Manual, Auto or Bypass"
+            };
+            add("Choose permissions", modes, Destination::Permissions);
         }
         if current.can_open_tool(cx) {
             add("Add pictures or files", "Action", Destination::Pictures);
@@ -210,7 +255,7 @@ impl Shell {
                     let mark = Mark::of(&chat).filter(|mark| *mark != Mark::Draft);
                     mark.map_or("Thread", Mark::label)
                 };
-                let line = status::line(&chat, twins.get(&i), now);
+                let line = status::line(&chat, twins.get(&i), now, cx);
                 add(
                     &chat.title,
                     &format!("{kind} · {name} · {line}"),
@@ -241,6 +286,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether something covers the window that takes every key.
+    pub(super) fn overlaid(&self) -> bool {
+        self.commands.is_some() || self.recall.is_some()
+    }
+
+    /// For what takes the focus itself.
+    pub(super) fn leave_overlays(&mut self, cx: &App) {
+        self.commands = None;
+        self.forget_recall(cx);
+    }
+
+    pub(super) fn close_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commands.is_some() {
+            self.pick(&Pick::Cancel, window, cx);
+        }
+    }
+
     fn pick(&mut self, pick: &Pick, w: &mut Window, cx: &mut Context<Self>) {
         let Some(commands) = self.commands.take() else {
             return;
@@ -257,9 +319,15 @@ impl Shell {
             Pick::Cancel => return,
             Pick::Index(index) => commands.actions.get(*index),
             Pick::File(_) => None,
+            Pick::Words(words) => return self.recall_for(words, w, cx),
         };
         match action {
             Some(Destination::New) => self.new_thread(w, cx),
+            Some(Destination::Recall) => self.toggle_recall(w, cx),
+            Some(Destination::Make) => {
+                self.slide = None;
+                self.welcome_step(super::welcome::Step::New, w, cx);
+            }
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),
@@ -290,6 +358,8 @@ impl Shell {
                 commands.chat.update(cx, |chat, cx| match (action, pick) {
                     (Some(Destination::Open(tool)), _) => chat.open_tool(*tool, w, cx),
                     (Some(Destination::Changes), _) => chat.open_review(w, cx),
+                    (Some(Destination::Bring), _) => chat.ask_to_bring(w, cx),
+                    (Some(Destination::StartOver), _) => chat.start_over(cx),
                     (Some(Destination::Settle), _) => chat.toggle_settled(cx),
                     (Some(Destination::Back), _) => chat.leave_tool(w, cx),
                     (Some(Destination::Model), _) => chat.choose_model(w, cx),

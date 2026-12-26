@@ -588,7 +588,10 @@ impl ThreadHandle {
             return Ok(if kept { Done::Yes } else { Done::No });
         }
         // So are the settings of the space, which a window sets before it has a link.
-        if matches!(action, Action::SetDefault(_) | Action::SetInstructions(_)) {
+        if matches!(
+            action,
+            Action::SetDefault(_) | Action::StartOn(_) | Action::SetInstructions(_)
+        ) {
             return self.act(By::Desk, |inner| {
                 let catalog = self.engine.catalog();
                 inner.thread.perform(&catalog, action.clone())
@@ -629,9 +632,11 @@ impl ThreadHandle {
 #[cfg(feature = "test-support")]
 pub(super) mod test_pair {
     use super::{Engine, Linked, Up, WAIT, Worker, lock};
-    use crate::archive::Archive;
+    use crate::{archive::Archive, engine::Shared};
     use std::{
+        cell::RefCell,
         os::unix::net::UnixStream,
+        sync::{Arc, Weak},
         thread::{self, JoinHandle},
         time::Duration,
     };
@@ -660,7 +665,27 @@ pub(super) mod test_pair {
             engine,
             serving: Some(serving),
         });
+        OPEN.with(|open| open.0.borrow_mut().push(Arc::downgrade(&window.0)));
         window
+    }
+
+    /// The windows of this thread, which is one test. Both ends of a link keep
+    /// threads that hold their engine, and few tests quit. Without this, a whole run
+    /// adds up to more threads than macOS allows a process.
+    struct Open(RefCell<Vec<Weak<Shared>>>);
+
+    thread_local! {
+        static OPEN: Open = const { Open(RefCell::new(Vec::new())) };
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            for window in self.0.take().iter().filter_map(Weak::upgrade) {
+                if let Some(conn) = Engine(window).conn() {
+                    conn.wire.end();
+                }
+            }
+        }
     }
 
     impl super::Conn {

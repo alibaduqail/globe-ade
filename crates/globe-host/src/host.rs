@@ -3,13 +3,14 @@
 
 use crate::{
     Ask, Say,
+    awake::{self, Awake},
     connect::{self, Connect},
     crash, far,
     log::Log,
     notify,
     phone::{self, Phone, Setup, computer_name},
     server::Server,
-    socket::{same_user, socket_path},
+    socket::{OWNER_ONLY, same_user, socket_path},
 };
 use globe_connect::{list::Kind, relay::Relay};
 use globe_core::login_shell;
@@ -142,6 +143,8 @@ pub(crate) fn lock(data: &Path) -> io::Result<File> {
 fn serve(options: Options) -> io::Result<()> {
     fs::create_dir_all(&options.data)?;
     let data = options.data.canonicalize()?;
+    // The copies of projects are in it too, with the modes that Git gives them.
+    fs::set_permissions(&data, fs::Permissions::from_mode(OWNER_ONLY))?;
     let _lock = lock(&data)?;
     crash::log_to(&data);
     let log = Log(data.join("host.log"));
@@ -214,6 +217,8 @@ fn serve(options: Options) -> io::Result<()> {
     // Off until the first window says what the user chose.
     let notify = Arc::new(AtomicBool::new(false));
     let wanted = notify.clone();
+    let awake = Arc::new(AtomicBool::new(options.kind == Kind::Server));
+    let stays = awake.clone();
     let showing = Arc::new(AtomicBool::new(false));
     let shows = showing.clone();
     engine.on_window_ask(move |ask| {
@@ -231,6 +236,7 @@ fn serve(options: Options) -> io::Result<()> {
                     thread::spawn(notify::clear);
                 }
             }
+            Ok(Ask::StayAwake(on)) => stays.store(on, Ordering::Relaxed),
             Err(_) => {}
         }
     });
@@ -271,7 +277,7 @@ fn serve(options: Options) -> io::Result<()> {
             server.look();
         }
     };
-    let why = wait(&engine, &phone, stays, look, &gone, options.idle);
+    let why = wait(&engine, &phone, stays, look, &gone, options.idle, &awake);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
@@ -376,13 +382,19 @@ fn wait(
     look: impl Fn(),
     gone: &mpsc::Receiver<Leaving>,
     idle: Duration,
+    stay_awake: &AtomicBool,
 ) -> &'static str {
     let mut since = Instant::now();
+    let mut awake = Awake::default();
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
         look();
-        let working = engine.working() > 0;
+        let later = engine.goes_on_ms();
+        let working = engine.working() > 0 || later.is_some() || engine.holds_unwritten();
+        // A thread that waits for an answer can wait until the user is back.
+        let busy = engine.progressing() || later.is_some_and(awake::is_soon);
+        awake.follow(stay_awake.load(Ordering::Relaxed) && busy);
         if matches!(how, Ok(Leaving::Window(Left::Bye | Left::Lost))) && !engine.has_window() {
             // Nobody sees the code any more.
             phone.ask(phone::Ask::CancelPairing);

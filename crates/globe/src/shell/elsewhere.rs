@@ -92,6 +92,7 @@ impl Shell {
     pub(super) fn follow_computers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.connect.read(cx).status();
         let on = status.state == State::On;
+        let switched_off = status.state == State::Off;
         let joined = matches!(
             status.state,
             State::On | State::Off | State::Connecting | State::Trouble { .. }
@@ -123,6 +124,7 @@ impl Shell {
             computer.update(cx, |computer, cx| {
                 let came = on && !computer.connected;
                 computer.connected = on;
+                computer.switched_off = switched_off;
                 if let Some((_, name, online)) = found {
                     let came = came || *online && !computer.online;
                     computer.name = name.clone();
@@ -173,6 +175,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let switched_off = self.connect.read(cx).status().state == State::Off;
         let Some((auth, dial, folder)) = self.host.other(id) else {
             return;
         };
@@ -203,6 +206,7 @@ impl Shell {
         computer.update(cx, |computer, cx| {
             computer.following = following;
             computer.connected = connected;
+            computer.switched_off = switched_off;
             computer.online = online;
             computer.hear_reach(cx);
         });

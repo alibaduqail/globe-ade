@@ -291,10 +291,6 @@ impl Shell {
     /// reached. Nothing for a space of this computer.
     fn whereabouts(&self, index: usize, cx: &App) -> Option<Div> {
         let computer = self.spaces[index].computer.as_ref()?.read(cx);
-        let text = match computer.line() {
-            Some(line) => format!("{} · {}", computer.name, line.short),
-            None => computer.name.to_string(),
-        };
         Some(
             div()
                 .debug_selector(|| "space-computer".into())
@@ -302,10 +298,15 @@ impl Shell {
                 .px(px(10.))
                 .mt(px(-5.))
                 .mb(px(9.))
-                .truncate()
+                .flex()
                 .text_size(px(12.))
                 .text_color(rgba(0xffffffba))
-                .child(text),
+                // A long name gives way to what is wrong.
+                .child(div().min_w_0().truncate().child(computer.name.clone()))
+                .children(computer.line().map(|line| {
+                    let short = format!(" · {}", line.short);
+                    div().flex_shrink_0().whitespace_nowrap().child(short)
+                })),
         )
     }
 

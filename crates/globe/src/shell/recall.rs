@@ -640,7 +640,7 @@ impl Render for Recall {
             () if self.query.is_empty() => Some("Type a few words of what was said."),
             () if !self.rows.is_empty() => None,
             () if self.left > 0 || self.behind => Some("Nothing yet"),
-            () => Some("No thread has all these words. Try fewer, or other ones."),
+            () => Some("No thread on this computer has all these words. Try fewer, or other ones."),
         };
         div()
             .id("recall")

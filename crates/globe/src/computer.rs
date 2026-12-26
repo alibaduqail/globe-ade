@@ -19,6 +19,8 @@ pub(crate) struct Computer {
     pub online: bool,
     /// This computer is connected to Globe Connect itself.
     pub connected: bool,
+    /// The user switched Globe Connect off here.
+    pub switched_off: bool,
     /// It isn't on the device list any more.
     pub gone: bool,
     reach: Reach,
@@ -52,6 +54,7 @@ impl Computer {
             engine,
             online: false,
             connected: true,
+            switched_off: false,
             gone: false,
             reach: Reach::Connecting,
             following: Task::ready(()),
@@ -93,6 +96,11 @@ impl Computer {
         match &self.reach {
             Reach::Connected => None,
             Reach::Connecting => line(format!("Connecting to {name}…"), "connecting…", false),
+            Reach::Off | Reach::Waiting(_) if self.switched_off => line(
+                "Globe Connect is off. Turn it on in Settings → Phones and computers.".into(),
+                "Globe Connect is off",
+                false,
+            ),
             Reach::Off | Reach::Waiting(_) if !self.connected => line(
                 "This computer isn’t connected to Globe Connect. Trying again.".into(),
                 "not connected",

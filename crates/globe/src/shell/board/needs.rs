@@ -166,6 +166,7 @@ impl Shell {
                     return Empty.into_any_element();
                 };
                 let project = &self.spaces[i].project;
+                let computer = self.spaces[i].computer_name(cx);
                 line.debug_selector(move || format!("needs-space-{i}"))
                     .pt(px(16.))
                     .pb(px(4.))
@@ -176,6 +177,14 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(project.emblem(20.))
                     .child(div().min_w_0().truncate().child(project.name()))
+                    .children(computer.map(|name| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(ui::MUTED)
+                            .child(format!("on {name}"))
+                    }))
                     .into_any_element()
             }
             Item::Thread(chat) => {

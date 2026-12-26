@@ -449,6 +449,13 @@ fn a_computer_that_starts_is_tried_at_once(cx: &mut TestAppContext) {
     // It has no spaces yet, so the list of them says why.
     click(cx, "space-menu");
     assert!(shows(cx, "finder-retry"));
+    // Nothing is tried while the user has it switched off.
+    off.state = globe_host::connect::State::Off;
+    desk.say(&shell, cx, &off);
+    until(cx, |cx| {
+        line(cx).is_some_and(|line| line.starts_with("Globe Connect is off."))
+    });
+    assert!(!shows(cx, "finder-retry"));
     desk.there["laptop"].road.open();
     desk.join(&shell, cx, &["laptop"]);
     until(cx, |cx| line(cx).is_none() && spaces(&shell, cx).len() == 2);

@@ -249,6 +249,53 @@ fn a_phone_is_paired_and_removed_from_the_page(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_page_names_the_phone_that_signed_codex_in(cx: &mut TestAppContext) {
+    let computer = Computer::new();
+    let (shell, cx) = computer.open(cx);
+    show_page(cx);
+    click(cx, "phone-switch");
+    let codex = computer.file("codex");
+    let fake = include_str!("../../../../globe-remote/tests/fake-codex.sh");
+    globe_testing::script(&codex, fake);
+    fs::write(computer.file("codex.approved"), "").unwrap();
+    let port = port(&shell, cx).unwrap();
+    let code = cx.read(|cx| {
+        let listener = cx.global::<Running>().0.listener().unwrap();
+        listener.use_codex(codex);
+        listener.new_code().code
+    });
+    let mut phone = Phone::connect(port);
+    phone.ask(json!({"op": "pair", "protocol": 1, "code": code, "name": "Test phone"}));
+    settle(cx);
+    let asked = |cx: &VisualTestContext| cx.read(|cx| cx.global::<crate::models::Catalog>().asked);
+    let before = asked(cx);
+    assert!(cx.debug_bounds("phone-codex").is_none());
+
+    let mut action = "login";
+    while phone.ask(json!({"op": "codex_account", "action": action}))["result"]["state"]
+        != "chatgpt"
+    {
+        action = "poll";
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(cx);
+    assert!(cx.debug_bounds("phone-codex").is_some());
+    cx.read(|cx| {
+        let codex = &shell.read(cx).phone.read(cx).status.codex;
+        assert_eq!(codex.as_ref().unwrap().phone, "Test phone");
+    });
+    // Once: the pairing and the removal of a phone don't ask again.
+    assert_eq!(asked(cx), before + 1);
+    click(cx, "remove-phone-0");
+    click(cx, "confirm-remove-0");
+    assert_eq!(asked(cx), before + 1);
+    assert!(cx.debug_bounds("phone-codex").is_some());
+    // Whoever comes back after it was switched off still sees it.
+    click(cx, "phone-switch");
+    assert!(cx.debug_bounds("phone-codex").is_some());
+}
+
+#[gpui::test]
 fn a_code_does_not_outlive_the_part_that_shows_it(cx: &mut TestAppContext) {
     let computer = Computer::new();
     let (shell, cx) = computer.open(cx);

@@ -712,6 +712,7 @@ A paired phone can send prompts and approve commands, so it can do what the user
 - **Pairing:** only the person at the computer can make a code. There is one at a time, for one phone, for 5 minutes, and 5 wrong tries end it. It is compared in constant time.
 - **Keys:** each phone gets 32 random bytes. Globe keeps only their SHA-256, which is enough because nobody can guess them. Access ends after 30 days without use, or at once when the phone is removed.
 - **Permissions:** a phone can't raise, lower or otherwise change the permissions of a thread that has a turn. Its prompt is taken only under the mode the thread shows. While a reply still runs on another mode, the phone is told which.
+- **Codex account:** while Codex is signed out, a paired phone can run `codex login --device-auth` on this computer and approve the code. Only the phone that started it gets the code, and the credentials stay with Codex. The page names the phone and says when, until Globe quits. Closing the listener ends a login that is under way.
 - **Input:** only `ClientMessage::parse` reads what a phone sends. It bounds every size. A name is cut to one plain line.
 - **Limits:** 10 s to sign in, 8 connections, 15 s of silence, and 10 s for each write plus 1 s for each 32 KiB. Connections that have not signed in count toward the 8.
 - **Disclosure:** the listener adds no folder path to what it sends, though tool text can contain paths. It logs no address, request or message. `/pair` answers with one fixed line.

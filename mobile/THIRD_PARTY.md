@@ -12,7 +12,7 @@ The arrangement of the screens follows T3 Code's phone app: the tab bar with a s
 
 ## Icons and logos
 
-- The icons are Ionicons, from `@expo/vector-icons`, under the MIT license. The three in `assets/tabs/` are pictures of them for Android's tab bar.
+- The icons are Ionicons, from `@expo/vector-icons`, under the MIT license. The icons in `assets/tabs/` are pictures of them for Android's tab bar.
 - `assets/providers/claude.png` and `assets/providers/chatgpt.png` are pictures of the files in [`assets/providers/`](../assets/providers/README.md), in the colors the desktop app draws them. The same trademark note applies to them.
 
 ## T3 Code's license

@@ -10,9 +10,9 @@ mod host;
 pub mod limits;
 mod thread;
 
-pub use client::{Answer, ClientMessage, Op, Rejected};
+pub use client::{AccountAction, Answer, ClientMessage, Op, Rejected};
 pub use error::{Error, ErrorCode, Side};
-pub use host::{Body, Hello, Host, HostMessage, Response};
+pub use host::{AccountState, Body, Hello, Host, HostMessage, Response};
 pub use thread::{
     Ask, Change, Choice, Content, Cursor, DenyText, Item, Listing, ModelEntry, ModelGroup,
     ModelRef, OpenRequest, Permissions, Progress, Question, Queue, Queued, Settings, Space, State,
@@ -168,4 +168,9 @@ secret! {
 secret! {
     /// What a paired device signs in with.
     DeviceKey, opaque
+}
+
+secret! {
+    /// A short-lived Codex login code for the phone that requested it.
+    LoginCode, |s| (6..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }

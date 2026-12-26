@@ -79,6 +79,14 @@ pub struct Device {
     pub last_used: SystemTime,
 }
 
+/// A phone signed this computer's Codex in to ChatGPT.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodexSignIn {
+    /// What the phone calls itself. It is one line, and it is still untrusted.
+    pub phone: String,
+    pub at: SystemTime,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub on: bool,
@@ -91,6 +99,9 @@ pub struct Status {
     pub port: Option<u16>,
     pub pairing: Pairing,
     pub devices: Vec<Device>,
+    /// The last one, also after phone access was switched off. Whoever comes back
+    /// sees it, until this process ends.
+    pub codex: Option<CodexSignIn>,
 }
 
 /// Where phone access keeps its files and how it reaches Tailscale.
@@ -361,6 +372,10 @@ impl Worker {
             };
         }
         self.status.devices = devices;
+        let codex = listener.as_ref().and_then(|l| l.codex_sign_in());
+        if let Some(globe_remote::CodexSignIn { phone, at }) = codex {
+            self.status.codex = Some(CodexSignIn { phone, at });
+        }
         if self.reported.as_ref() != Some(&self.status) {
             (self.report)(&self.status);
             self.reported = Some(self.status.clone());

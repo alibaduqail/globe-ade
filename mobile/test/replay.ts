@@ -50,6 +50,8 @@ export async function replay(rig: Rig, lines: Line[]) {
         return client.loadEarlier(thread);
       case 'list_models':
         return client.listModels();
+      case 'codex_account':
+        return client.codexAccount(line.action);
       case 'answer':
         return client.answer(thread, line.request, line.answer);
       case 'stop':

@@ -105,6 +105,7 @@ fn every_example_line_reads_and_writes_back() {
         operations,
         [
             "answer",
+            "codex_account",
             "list_models",
             "load_earlier",
             "mark_read",

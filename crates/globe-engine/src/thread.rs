@@ -188,6 +188,11 @@ impl Summary<'_> {
         if self.needs_attention {
             return (!before.needs_attention).then_some(Alert::Waiting);
         }
+        // It was to go on by itself, and nothing went out.
+        let missed = before.goes_on_ms.is_some() && self.goes_on_ms.is_none();
+        if missed && !self.at_work && self.unread && self.state == State::Error {
+            return Some(Alert::Failed);
+        }
         if !before.at_work || self.at_work || !self.unread {
             return None;
         }
@@ -377,6 +382,9 @@ pub struct Thread {
     plan_lost: bool,
     /// See [`Summary::asked_ms`].
     asked_ms: Option<u64>,
+    /// The time at which the queue was to go on, after a change of the selection or
+    /// settling took it away.
+    taken_time: Option<u64>,
 }
 
 // An owner on any OS thread can hold one.
@@ -421,6 +429,7 @@ impl Thread {
             counted_at: None,
             plan_lost: false,
             asked_ms: None,
+            taken_time: None,
         };
         thread.plan_only_with_claude();
         // Nothing may start because Globe does, so a time that has passed is over.
@@ -808,6 +817,7 @@ impl Thread {
         }
         if self.settled() {
             self.record.touch();
+            self.bring_time_back();
         } else {
             self.settle();
         }
@@ -852,7 +862,7 @@ impl Thread {
     fn settle(&mut self) {
         // The next prompt starts a new process and resumes the same session.
         self.agent = None;
-        self.record.goes_on_ms = None;
+        self.taken_time = self.record.goes_on_ms.take();
         self.record.unread = false;
         self.record.settled = true;
     }

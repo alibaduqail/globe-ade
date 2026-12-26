@@ -666,9 +666,14 @@ impl Engine {
 
     /// Whether a thread goes on by itself at some time, which this process has to
     /// be there for.
-    pub fn goes_on_later(&self) -> bool {
-        let later = |slot: &Arc<Slot>| lock(&slot.inner).thread.goes_on_ms().is_some();
-        self.slots().iter().any(later)
+    ///
+    /// Returns the first of these times, in milliseconds since 1970.
+    pub fn goes_on_ms(&self) -> Option<u64> {
+        let slots = self.slots();
+        let times = slots
+            .iter()
+            .filter_map(|slot| lock(&slot.inner).thread.goes_on_ms());
+        times.min()
     }
 
     /// Whether the newest of a thread is only in the memory of this process, because it

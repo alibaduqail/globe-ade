@@ -2,7 +2,7 @@
 
 use super::{Effect, Message, Refusal, Thread, checkout::Preparation, submission::Submission};
 use crate::{
-    history::{Delivered, Delivery},
+    history::{Delivered, Delivery, millis},
     models::Catalog,
 };
 use globe_core::{
@@ -11,6 +11,7 @@ use globe_core::{
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
+use std::time::SystemTime;
 
 /// Saved with the thread. A saved queue is paused when it loads, so that a
 /// restart never sends anything by itself.
@@ -208,6 +209,9 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
+        } else if step.is_none() && self.record.goes_on_ms.is_some() && !self.replying() {
+            // It goes out with the others. Sent now, it would only meet the same limit.
+            None
         } else if !self.record.session.turn_open()
             || self.record.session.status() == Status::Interrupting
         {
@@ -258,6 +262,50 @@ impl Thread {
         Ok(())
     }
 
+    /// Whether every queued prompt would still go where it was written to go.
+    pub fn all_match(&self, catalog: &Catalog) -> bool {
+        let mut waiting = self.record.queue.messages.iter();
+        waiting.all(|waiting| waiting.prompt.matches(self, catalog))
+    }
+
+    /// Everything that waits goes to what is selected now, as if it had been written just
+    /// now. A time that the change of the selection took away comes back.
+    pub fn use_selection(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+        if self.record.queue.sending {
+            return Err(Refusal::Sending);
+        }
+        for place in 0..self.record.queue.messages.len() {
+            let message = self.record.queue.messages[place].prompt.entry().1.clone();
+            let mut prompt = Submission::new(self, catalog, message);
+            let old = &mut self.record.queue.messages[place].prompt;
+            prompt.id = old.id.take();
+            prompt.again = old.again;
+            prompt.leaving = old.leaving;
+            *old = prompt;
+        }
+        self.bring_time_back();
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// Goes on at the time that something other than the user's **Don't** took away, if
+    /// that is still to come. Returns whether it does.
+    pub(super) fn bring_time_back(&mut self) -> bool {
+        let ahead = |at: &u64| *at > millis(SystemTime::now());
+        if self.record.goes_on_ms.is_none()
+            && !self.record.queue.is_empty()
+            && !self.busy()
+            && let Some(at) = self.taken_time.take().filter(ahead)
+        {
+            self.record.queue.paused = true;
+            self.record.goes_on_ms = Some(at);
+            self.effects.push(Effect::Wait(at));
+            return true;
+        }
+        false
+    }
+
     /// Whether the next queued prompt would still go where it was written to go.
     pub fn next_matches(&self, catalog: &Catalog) -> bool {
         let next = self.record.queue.messages.front();
@@ -280,6 +328,7 @@ impl Thread {
         }
         self.record.queue.paused = false;
         self.record.goes_on_ms = None;
+        self.taken_time = None;
         self.clear_error();
         self.go_on(catalog)
     }
@@ -324,6 +373,10 @@ impl Thread {
             self.changed();
             return Ok(());
         }
+        // The user counts on all of them.
+        if !self.all_match(catalog) {
+            return Err(Refusal::SettingsChanged);
+        }
         let last = self.unanswered().filter(|_| again && !self.tries_again());
         if let Some(last) = last {
             let mut last = Submission::new(self, catalog, last);
@@ -335,6 +388,7 @@ impl Thread {
             return Err(Refusal::NothingQueued);
         }
         self.record.queue.paused = true;
+        self.taken_time = None;
         self.record.goes_on_ms = Some(at_ms);
         self.effects.push(Effect::Wait(at_ms));
         self.save();
@@ -350,10 +404,17 @@ impl Thread {
         }
     }
 
-    /// Something else was selected since, so the next prompt wouldn't go out.
+    /// While something else is selected than what was, the queued prompts wouldn't go out,
+    /// so the time is gone until the selection is as it was.
     pub(super) fn stay_if_changed(&mut self, catalog: &Catalog) {
-        if self.record.goes_on_ms.is_some() && !self.next_matches(catalog) {
+        let matches = self.all_match(catalog);
+        if self.record.goes_on_ms.is_some() && !matches {
+            self.taken_time = self.record.goes_on_ms;
             self.stay();
+        } else if matches && !self.record.settled && self.bring_time_back() {
+            // Only then: a window answers each change with an action, which leads here.
+            self.save();
+            self.changed();
         }
     }
 
@@ -368,6 +429,12 @@ impl Thread {
         // they go. This one is for what was selected at the click, and nobody may be
         // there to close that.
         let held = std::mem::take(&mut self.held);
+        // An edit of the first message that was left open doesn't hold it back either. What
+        // was saved goes out, and the window keeps the new words. The queue stops at a later
+        // one, as it always does.
+        let queue = &mut self.record.queue;
+        let first = queue.messages.front().map(|first| first.number);
+        queue.held.take_if(|held| Some(*held) == first);
         let resumed = self.resume_queue(catalog);
         self.held = held;
         if resumed.is_err() {
@@ -423,6 +490,8 @@ impl Thread {
             None
         };
         if let Some(refusal) = refusal {
+            // Nobody may be there to see that it stopped.
+            self.record.unread |= refusal == Refusal::SettingsChanged;
             self.record.goes_on_ms = None;
             self.record.queue.paused = true;
             return Err(refusal);
@@ -531,6 +600,7 @@ impl Thread {
         let gone = queue.messages.remove(place);
         if queue.is_empty() {
             self.record.goes_on_ms = None;
+            self.taken_time = None;
         }
         let queue = &mut self.record.queue;
         queue.held.take_if(|held| *held == number);

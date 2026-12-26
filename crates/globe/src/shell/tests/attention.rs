@@ -246,6 +246,10 @@ fn one_switch_turns_all_of_it_off(cx: &mut TestAppContext) {
     click(w, "notify-switch");
     assert!(Settings::load(&file).unwrap().notify);
     assert_eq!(shell.read_with(w, |s, _| s.notify.badge), 1);
+    // The switch below it has nothing to do with this one.
+    click(w, "awake-switch");
+    let saved = Settings::load(&file).unwrap();
+    assert!(saved.notify && !saved.stay_awake);
 }
 
 #[gpui::test]

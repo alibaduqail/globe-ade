@@ -2,7 +2,9 @@
 //! windows, and know when to stop.
 
 use crate::{
-    Ask, Say, crash,
+    Ask, Say,
+    awake::{self, Awake},
+    crash,
     log::Log,
     notify,
     phone::{self, Phone, Setup},
@@ -166,6 +168,8 @@ fn serve(options: Options) -> io::Result<()> {
     // Off until the first window says what the user chose.
     let notify = Arc::new(AtomicBool::new(false));
     let wanted = notify.clone();
+    let awake = Arc::new(AtomicBool::new(false));
+    let stays = awake.clone();
     let showing = Arc::new(AtomicBool::new(false));
     let shows = showing.clone();
     engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
@@ -178,6 +182,7 @@ fn serve(options: Options) -> io::Result<()> {
                 thread::spawn(notify::clear);
             }
         }
+        Ok(Ask::StayAwake(on)) => stays.store(on, Ordering::Relaxed),
         Err(_) => {}
     });
     let clicked = engine.clone();
@@ -199,7 +204,7 @@ fn serve(options: Options) -> io::Result<()> {
     let (left, gone) = mpsc::channel();
     end_on(signals, left.clone())?;
     accept(listener, engine.clone(), options.build, left, log.clone())?;
-    let why = wait(&engine, &phone, &gone, options.idle);
+    let why = wait(&engine, &phone, &gone, options.idle, &awake);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
@@ -288,12 +293,18 @@ fn wait(
     phone: &Phone,
     gone: &mpsc::Receiver<Left>,
     idle: Duration,
+    stay_awake: &AtomicBool,
 ) -> &'static str {
     let mut since = Instant::now();
+    let mut awake = Awake::default();
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
-        let working = engine.working() > 0 || engine.goes_on_later() || engine.holds_unwritten();
+        let later = engine.goes_on_ms();
+        let working = engine.working() > 0 || later.is_some() || engine.holds_unwritten();
+        // A thread that waits for an answer can wait until the user is back.
+        let busy = engine.progressing() || later.is_some_and(awake::is_soon);
+        awake.follow(stay_awake.load(Ordering::Relaxed) && busy);
         if matches!(how, Ok(Left::Bye | Left::Lost)) {
             // Nobody sees the code any more.
             phone.ask(phone::Ask::CancelPairing);

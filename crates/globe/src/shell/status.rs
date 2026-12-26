@@ -396,7 +396,8 @@ impl Space {
             let mark = thread.read(cx).with_summary(|chat| {
                 // Held messages wait for the user as long as they are there.
                 let held = chat.queued > 0 && chat.paused;
-                let shown = chat.at_work || chat.unread || held && chat.open();
+                let later = waits(&chat);
+                let shown = chat.at_work || chat.unread || later || held && chat.open();
                 shown.then(|| Mark::of(&chat)).flatten()
             });
             if let Some(mark) = mark {

@@ -10,6 +10,7 @@
     clippy::indexing_slicing
 )]
 
+mod awake;
 pub mod crash;
 mod host;
 mod log;
@@ -37,6 +38,8 @@ pub enum Ask {
     /// Whether to tell the user about threads once this window is gone. Until
     /// then the window does.
     Notify(bool),
+    /// Whether to keep the computer awake while agents work.
+    StayAwake(bool),
 }
 
 /// What the host tells its window.

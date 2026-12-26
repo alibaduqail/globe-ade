@@ -53,6 +53,9 @@ fn a_broken_message_is_refused_with_the_right_code() {
         json!({"op": "ping"}),
         json!({"id": "1", "op": "ping"}),
         message("stop", json!({"thread": "t"})),
+        message("set_pinned", json!({"thread": "t"})),
+        message("set_pinned", json!({"thread": "t", "pinned": "false"})),
+        message("set_pinned", json!({"thread": "", "pinned": true})),
         message("mark_read", json!({"thread": ""})),
         message(
             "mark_read",

@@ -72,6 +72,10 @@ pub enum Op {
         /// The turn the user saw running, so a late Stop cannot end the next one.
         turn: TurnId,
     },
+    SetPinned {
+        thread: ThreadId,
+        pinned: bool,
+    },
     MarkRead {
         thread: ThreadId,
     },
@@ -83,7 +87,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 15] = [
+const OPS: [&str; 16] = [
     "pair",
     "sign_in",
     "unpair",
@@ -96,6 +100,7 @@ const OPS: [&str; 15] = [
     "send_prompt",
     "answer",
     "stop",
+    "set_pinned",
     "mark_read",
     "outcome",
     "ping",

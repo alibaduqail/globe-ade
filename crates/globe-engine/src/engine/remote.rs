@@ -341,6 +341,18 @@ impl Engine {
         })
     }
 
+    /// Set an explicit value so a stale list cannot invert a newer pin.
+    pub fn set_pinned(&self, change: &str, thread: &str, pinned: bool) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            Some(handle.client(|inner, _| {
+                if inner.thread.record().pinned != pinned {
+                    inner.thread.toggle_pin()?;
+                }
+                Ok(Accepted::Done)
+            }))
+        })
+    }
+
     /// Clears the unread mark, here and on the desktop.
     pub fn mark_read(&self, change: &str, thread: &str) -> Pending {
         self.on_thread(change, thread, |handle| {

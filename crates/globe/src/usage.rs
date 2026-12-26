@@ -4,7 +4,7 @@ use crate::{accounts::Provider, ui};
 use globe_core::usage::{Limit, Limits};
 use gpui::{prelude::*, *};
 use jiff::{Timestamp, tz::TimeZone};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 /// From here on a limit is worth a word beside the message.
 pub(crate) const NEAR: u8 = 75;
@@ -58,8 +58,42 @@ fn change(provider: Provider, change: impl FnOnce(&mut Limits), cx: &mut App) {
     // Most replies change nothing, and then nothing has to be drawn.
     if before.as_ref() != known.get(&provider) {
         cx.set_global(Plans { known });
+        await_reset(cx);
     }
     locate(cx);
+}
+
+/// The wait for the next limit to start again.
+struct NextReset(#[expect(dead_code, reason = "dropping it ends the wait")] Task<()>);
+
+impl Global for NextReset {}
+
+/// Draws the limits again once one of them has started again, because what was used
+/// of it is over then. Nothing else says so.
+fn await_reset(cx: &mut App) {
+    let now = now();
+    let Some(plans) = cx.try_global::<Plans>() else {
+        return;
+    };
+    let limits = plans.known.values().flat_map(|limits| &limits.0);
+    let next = limits
+        .filter_map(|limit| limit.resets.filter(|_| limit.used > 0))
+        .filter(|at| *at > now.as_second())
+        .min();
+    let Some(next) = next else { return };
+    // A little later, so that it is over when that is asked.
+    let left = u64::try_from(next.saturating_sub(now.as_second())).unwrap_or_default();
+    let wait = Duration::from_secs(left.saturating_add(1));
+    let wait = cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        cx.update(|cx| {
+            // Who follows the limits hears of it, although none was reported.
+            let known = cx.global::<Plans>().known.clone();
+            cx.set_global(Plans { known });
+            await_reset(cx);
+        });
+    });
+    cx.set_global(NextReset(wait));
 }
 
 pub(crate) fn now() -> Timestamp {

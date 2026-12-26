@@ -1,4 +1,4 @@
-use super::{Report, State, folder, top};
+use super::{Range, Report, State, days, folder, hours, percent, top, weight};
 use crate::{
     accounts::Provider,
     shell::{
@@ -15,7 +15,7 @@ use globe_core::{
 };
 use globe_engine::usage::Entry;
 use gpui::{TestAppContext, VisualTestContext};
-use jiff::{Timestamp, civil::date, tz::TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use std::path::PathBuf;
 
 fn entry(at: &str, provider: Provider, model: &str, project: &str, output: u64) -> Entry {
@@ -48,27 +48,71 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
     ];
     let now = "2026-12-25T20:00:00Z".parse().unwrap();
     let west = TimeZone::fixed(jiff::tz::offset(-8));
-    let report = Report::new(&entries, 7, now, &west);
+    let report = Report::new(&entries, days(7, now, &west));
 
-    let days: Vec<_> = report.days.iter().map(|day| (day.date, day.used)).collect();
-    assert_eq!(days.len(), 7);
-    assert_eq!(days[0], (date(2026, 12, 19), [10, 0]));
-    assert_eq!(days[1], (date(2026, 12, 20), [0, 0]));
-    assert_eq!(days[6], (date(2026, 12, 25), [30, 100]));
-    // The cache has a figure of its own, and is in none of the others.
-    assert_eq!((report.total.output, report.total.cache_read), (128, 4000));
-    let models: Vec<_> = report.models.iter().map(|((_, m), n)| (&**m, *n)).collect();
-    assert_eq!(models, [("astra", 100), ("haiku", 20), ("opus", 20)]);
+    let shown: Vec<_> = report.parts.iter().map(|p| (&*p.short, p.used)).collect();
+    assert_eq!(shown.len(), 7);
+    assert_eq!(shown[0], ("December 19", [10, 0]));
+    assert_eq!(shown[1], ("December 20", [0, 0]));
+    assert_eq!(shown[6], ("December 25", [30, 100]));
+    assert_eq!(report.parts[6].name, "Friday, December 25");
+    // What came from the cache is in the figure for that, and not in the chart.
+    let total = report.total.tokens;
+    assert_eq!((total.output, total.cache_read), (128, 4000));
+    // Opus wrote less than Haiku, but it read the conversation twice.
+    let models = report.models.iter().map(|((_, model), _)| &**model);
+    assert_eq!(models.collect::<Vec<_>>(), ["astra", "opus", "haiku"]);
     let projects = report
         .projects
         .iter()
-        .map(|(p, n)| (p.to_str().unwrap(), *n));
+        .map(|(p, sum)| (p.to_str().unwrap(), sum));
+    let projects: Vec<_> = projects.map(|(p, sum)| (p, sum.tokens.output)).collect();
+    assert_eq!(projects, [("/notes", 114), ("/bakery", 14)]);
+    let more = Report::new(&entries, days(30, now, &west));
+    assert_eq!(more.projects[0].1.tokens.output, 914);
+}
+
+/// The limit began at 3:30 PM, and everything before that was for the last one.
+#[test]
+fn a_limit_of_five_hours_has_what_was_used_since_it_began() {
+    use Provider::{Claude, Codex};
+    let mut entries = [
+        entry("2026-12-25T15:29:59Z", Claude, "opus", "/bakery", 900),
+        entry("2026-12-25T15:30:00Z", Claude, "opus", "/bakery", 7),
+        entry("2026-12-25T17:29:00Z", Claude, "opus", "/notes", 17),
+        entry("2026-12-25T17:31:00Z", Codex, "astra", "/notes", 27),
+    ];
+    entries[2].thread = "other".into();
+    let resets = "2026-12-25T20:30:00Z".parse().unwrap();
+    let report = Report::new(&entries, hours(resets, &TimeZone::UTC));
+    let used: Vec<_> = report.parts.iter().map(|part| part.used).collect();
+    assert_eq!(used, [[10, 0], [20, 0], [0, 30], [0, 0], [0, 0]]);
+    assert_eq!(report.parts[1].name, "4:30 PM to 5:30 PM");
+    let threads = report
+        .threads
+        .iter()
+        .map(|((_, id), sum)| (&**id, sum.tokens.output));
     assert_eq!(
-        projects.collect::<Vec<_>>(),
-        [("/notes", 120), ("/bakery", 20)]
+        threads.collect::<Vec<_>>(),
+        [("t", 27), ("other", 17), ("t", 7)]
     );
-    let more = Report::new(&entries, 30, now, &west);
-    assert_eq!(more.projects[0].1, 923);
+}
+
+/// A long thread reads its whole conversation again with each step.
+#[test]
+fn a_share_counts_what_a_token_costs_and_not_only_how_many_there_are() {
+    let tokens = |input, output, cache_read, cache_write| Tokens {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    };
+    let one = weight(&tokens(1000, 0, 0, 0));
+    assert_eq!(weight(&tokens(0, 200, 0, 0)), one);
+    assert_eq!(weight(&tokens(0, 0, 10_000, 0)), one);
+    assert!(weight(&tokens(0, 0, 0, 1000)) > one);
+    assert_eq!(weight(&tokens(u64::MAX, 1, 1, 1)), u64::MAX);
+    assert_eq!([0.424, 0.004, 1.].map(percent), ["42%", "< 1%", "100%"]);
 }
 
 #[test]
@@ -103,7 +147,10 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
     // Nothing is counted yet, which is no error.
     let read = |cx: &VisualTestContext| {
         shell.read_with(cx, |shell, cx| match &shell.usage.read(cx).state {
-            State::Read { reports, .. } => reports.iter().map(|r| r.models.len()).collect(),
+            State::Read { reports, .. } => {
+                let models = reports.iter().map(|(_, report)| report.models.len());
+                models.collect()
+            }
             _ => Vec::new(),
         })
     };
@@ -121,12 +168,18 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
             40,
         )
     });
-    let reports = super::RANGES.map(|days| Report::new(&entries, days, now, &TimeZone::UTC));
+    let reports = super::DAYS.map(|count| {
+        let range = Range::Days(count);
+        (
+            range,
+            Report::new(&entries, range.parts(now, &TimeZone::UTC)),
+        )
+    });
     cx.update(|_, cx| {
         let view = shell.read(cx).usage.clone();
         view.update(cx, |view, cx| {
             view.state = State::Read {
-                reports: Box::new(reports),
+                reports: reports.into(),
                 never: false,
                 unreadable: 1,
             };
@@ -135,7 +188,7 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("usage-day-29").is_some());
-    click(cx, "usage-days-0");
+    click(cx, "usage-range-0");
     cx.run_until_parked();
     assert!(cx.debug_bounds("usage-day-6").is_some());
     assert!(cx.debug_bounds("usage-day-7").is_none());

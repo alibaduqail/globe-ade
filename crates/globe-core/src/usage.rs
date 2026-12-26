@@ -67,6 +67,9 @@ impl Context {
     }
 }
 
+/// The name of a limit that lasts so long, for every provider.
+pub(crate) const FIVE_HOURS: &str = "5-hour limit";
+
 /// One limit of a plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {
@@ -110,6 +113,11 @@ impl Limit {
         let model = model.to_lowercase();
         let only = self.model.as_ref();
         only.is_none_or(|only| model.contains(&only.to_lowercase()))
+    }
+
+    /// Whether it starts again every five hours, which both providers have a limit for.
+    pub fn lasts_five_hours(&self) -> bool {
+        self.name == FIVE_HOURS
     }
 
     /// Whether it has started again since this was said, so that `used` is over.

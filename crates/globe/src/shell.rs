@@ -36,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subscriptions::Subscriptions;
-use usage::UsageView;
+use usage::{OpenThread, UsageView};
 
 actions!(
     globe,
@@ -382,6 +382,23 @@ impl Shell {
         });
         cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
             .detach();
+        let titles = cx.weak_entity();
+        this.usage.update(cx, |view, _| {
+            view.titles = Some(Rc::new(move |id, cx| {
+                let shell = titles.upgrade()?;
+                let mut threads = shell.read(cx).spaces.iter().flat_map(|s| &s.threads);
+                let thread = threads.find(|chat| chat.read(cx).id() == id)?;
+                Some(thread.read(cx).summary().title.into_owned().into())
+            }));
+        });
+        cx.subscribe_in(
+            &this.usage,
+            window,
+            |shell, _, OpenThread(id), window, cx| {
+                shell.open_told(id.clone(), window, cx);
+            },
+        )
+        .detach();
         // The rows name times.
         cx.observe_global::<crate::usage::Zone>(|_, cx| cx.notify())
             .detach();
@@ -456,6 +473,9 @@ impl Shell {
             while let Ok(told) = feed.recv().await {
                 let heard = this.update_in(cx, |shell, window, cx| match told {
                     Feed::Thread(id) => {
+                        if shell.panel == Some(Panel::Usage) {
+                            shell.usage.update(cx, |view, cx| view.check_soon(cx));
+                        }
                         let chats = shell.spaces.iter().flat_map(|space| &space.threads);
                         let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
                         if let Some(chat) = chat.cloned() {

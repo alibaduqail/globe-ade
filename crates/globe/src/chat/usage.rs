@@ -88,10 +88,13 @@ impl Chat {
             _ => (format!("{name} {used}% used"), ui::WARNING),
         };
         let provider = model.provider.name();
-        let tip = match resets.filter(|_| *used < 100) {
+        let mut tip = match resets.filter(|_| *used < 100) {
             Some(at) => format!("{provider}: {text}. Resets {at}"),
             None => format!("{provider}: {text}"),
         };
+        if limit.model.is_some() && *used == 100 {
+            tip += ". Your other models still work";
+        }
         Some(
             mark("plan-limit", text)
                 .text_color(colour)

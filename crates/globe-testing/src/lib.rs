@@ -20,12 +20,15 @@ use std::{
 ///
 /// # Panics
 ///
-/// If the script can't be written.
+/// If the script is empty or can't be written.
 pub fn script(path: &Path, source: &str) {
     let draft = path.with_added_extension("draft");
+    // It leaves after the last byte, and doesn't wait for the pipe to close. On macOS a
+    // process that another test starts at this moment can hold the pipe open.
     let mut writer = Command::new("/bin/sh")
-        .args(["-c", r#"exec cat > "$0""#])
+        .args(["-c", r#"exec head -c "$1" > "$0""#])
         .arg(&draft)
+        .arg(source.len().to_string())
         .stdin(Stdio::piped())
         .spawn()
         .expect("start the script writer");

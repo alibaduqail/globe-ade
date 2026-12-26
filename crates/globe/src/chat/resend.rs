@@ -1,6 +1,6 @@
 //! Prompts on their way out and back: one that the agent doesn't have yet, one
 //! that got no answer, and earlier ones to change and send again.
-use super::{Chat, Page};
+use super::{Chat, Page, again::BranchOff};
 use crate::{
     pictures,
     press::Serial,
@@ -65,6 +65,10 @@ pub(super) fn prompt(turn: &Turn) -> Option<Message> {
 
 /// The last turn, if the user may want it again.
 fn unfinished(thread: &Thread) -> Option<&Turn> {
+    // What failed in the thread that this one was begun from is nothing to try again.
+    if thread.record().only_inherited() {
+        return None;
+    }
     let turn = thread.record().session.turns().last()?;
     let bad = match &turn.state {
         TurnState::Finished(outcome) => *outcome != Outcome::Completed,
@@ -197,6 +201,7 @@ impl Chat {
             false => "Send the same message again, or change it first.",
         };
         let turn = self.finished_turns();
+        let last = self.last_prompt();
         Some(
             div()
                 .debug_selector(|| "again-bar".into())
@@ -227,8 +232,28 @@ impl Chat {
                                 this.focus_draft(w, cx);
                             }
                         })),
-                ),
+                )
+                .children(last.map(|last| {
+                    button("branch-again", "Start over in a new thread")
+                        .small()
+                        .tip("With your files as they were before this message. This thread stays as it is")
+                        .acts_on(Serial(last))
+                        .on_click(cx.listener(|_, &Serial(turn), _, cx| {
+                            cx.emit(BranchOff(turn));
+                        }))
+                })),
         )
+    }
+
+    /// The turn of the last prompt, if a new thread can begin there with files of its own.
+    fn last_prompt(&self) -> Option<usize> {
+        self.thread
+            .read(|thread| {
+                let last = thread.record().session.turns().len().checked_sub(1)?;
+                let copy = thread.record().worktree().is_some();
+                (copy && thread.can_branch_off(last).is_ok()).then_some(last)
+            })
+            .filter(|_| !self.branching)
     }
 
     /// The prompt that the buttons were drawn for, if its turn is still the last.

@@ -170,6 +170,16 @@ fn is_manual(permissions: &Permissions) -> bool {
     *permissions == Permissions::Manual
 }
 
+/// The thread that a new one was begun from, and where.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    pub thread: String,
+    /// The first turn that isn't from there, which was that thread's prompt.
+    pub turn: usize,
+    /// The first thread that all of these come from.
+    pub first: String,
+}
+
 /// A change that a remote client asked for, kept so that asking again does not
 /// send it again. It is written before the prompt goes to the agent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -304,6 +314,8 @@ pub struct Record {
     pub sources: BTreeMap<usize, Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fork: Option<Fork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: Option<Parent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// When the file of an earlier build was written that this is a copy of.
@@ -340,6 +352,7 @@ impl Record {
             started_on: Permissions::default(),
             sources: BTreeMap::new(),
             fork: None,
+            parent: None,
             deliveries: Vec::new(),
             copied_ms: None,
             saved: false,
@@ -351,13 +364,19 @@ impl Record {
         if !source.model.same_provider(model) {
             return None;
         }
+        // Without a copy, both threads work in the same folder.
+        let moved = self.worktree.is_some() && self.parent.as_ref().is_some_and(|p| p.turn > 0);
         if let Some(session) = &source.session {
-            return Some(session.clone().into());
+            return Some(Resume {
+                moved,
+                ..session.clone().into()
+            });
         }
         let fork = self.fork.as_ref().filter(|fork| turn < fork.turns)?;
         Some(Resume {
             session: fork.session.clone(),
             from: Some(fork.from.clone()),
+            moved,
         })
     }
 
@@ -491,6 +510,29 @@ impl Record {
         self.bare() && self.worktree.is_none()
     }
 
+    /// The thread that this one was begun from.
+    pub fn parent(&self) -> Option<&Parent> {
+        self.parent.as_ref()
+    }
+
+    /// The first of the threads that were begun from one another, so that tries at the
+    /// same thing can be told from other threads.
+    pub fn family(&self) -> &str {
+        self.parent
+            .as_ref()
+            .map_or(&self.id, |parent| &parent.first)
+    }
+
+    /// Whether it has a conversation, and all of that happened in another thread.
+    pub fn only_inherited(&self) -> bool {
+        let turns = match &self.outline {
+            Some(outline) => outline.turns,
+            None => self.session.turns().len(),
+        };
+        let all = |parent: &Parent| (1..=parent.turn).contains(&turns);
+        self.parent.as_ref().is_some_and(all)
+    }
+
     /// The title. A draft without one goes by its first words.
     pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
@@ -561,6 +603,7 @@ impl Record {
             started_on,
             sources,
             fork,
+            parent,
             deliveries,
             copied_ms,
             saved: _,
@@ -584,6 +627,7 @@ impl Record {
             && *started_on == other.started_on
             && *sources == other.sources
             && *fork == other.fork
+            && *parent == other.parent
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
             && *goes_on_ms == other.goes_on_ms

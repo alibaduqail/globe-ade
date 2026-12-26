@@ -118,6 +118,52 @@ pub(super) fn age(then_ms: u64, now_ms: u64) -> Option<String> {
     Some(format!("{count} {unit}{s} ago"))
 }
 
+/// About as much of a title as the sidebar shows.
+const SHOWN: usize = 24;
+
+/// The end of each title that begins like another one, because the sidebar cuts it. A
+/// second try at something is often called like the first, with a word more.
+fn ends<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<(&'a str, String)> {
+    let mut starts = HashMap::<String, Vec<&str>>::new();
+    for title in titles {
+        let start: String = title.chars().take(SHOWN).collect();
+        starts.entry(start).or_default().push(title);
+    }
+    let mut ends = Vec::new();
+    for mut alike in starts.into_values().filter(|alike| alike.len() > 1) {
+        // Neighbours in order have the most in common.
+        alike.sort_unstable();
+        // Up to the word in which two of them differ. One can be the start of the other,
+        // but "hour" isn't the start of "hours".
+        let same = |a: &str, b: &str| {
+            let common = a
+                .char_indices()
+                .zip(b.chars())
+                .take_while(|((_, a), b)| a == b);
+            let common = common.last().map_or(0, |((at, c), _)| at + c.len_utf8());
+            let ends = |title: &str| {
+                let next = title[common..].chars().next();
+                next.is_none_or(|c| !c.is_alphanumeric())
+            };
+            let whole = ends(a) && ends(b);
+            let word = a[..common].rfind(' ').map_or(0, |at| at + 1);
+            if whole { common } else { word }
+        };
+        let common = alike.windows(2).map(|pair| same(pair[0], pair[1])).min();
+        for title in alike {
+            let end = title[common.unwrap_or_default()..].trim();
+            let short: String = end.chars().take(SHOWN).collect();
+            let more = if short.len() < end.len() { "…" } else { "" };
+            match end {
+                "" => {}
+                _ if end.starts_with('(') => ends.push((title, short)),
+                _ => ends.push((title, format!("… {short}{more}"))),
+            }
+        }
+    }
+    ends
+}
+
 /// What tells a thread apart from others with the same title, by its index.
 pub(super) type Twins = HashMap<usize, String>;
 
@@ -371,7 +417,10 @@ impl Space {
             titles.entry(title.unwrap_or_default()).or_default().push(i);
         }
         titles.remove("");
-        let mut twins = Twins::new();
+        let mut twins = ends(titles.keys().map(String::as_str))
+            .into_iter()
+            .flat_map(|(title, end)| titles[title].iter().map(move |i| (*i, end.clone())))
+            .collect::<Twins>();
         for alike in titles.into_values().filter(|alike| alike.len() > 1) {
             let summaries: Vec<_> = alike
                 .iter()
@@ -393,7 +442,9 @@ impl Space {
                     None => branch.to_owned(),
                 }));
                 if !words.is_empty() {
-                    twins.insert(alike[at], words.join(" · "));
+                    // The end of the title comes first, if that differs from others too.
+                    let words = twins.remove(&alike[at]).into_iter().chain(words);
+                    twins.insert(alike[at], words.collect::<Vec<_>>().join(" · "));
                 }
             }
         }

@@ -3,7 +3,7 @@
 use crate::{
     accounts::Provider,
     archive::Archive,
-    history::{Fork, History, Record},
+    history::{Fork, History, Parent, Record},
     saved_file,
     thread::{Thread, branch_name},
 };
@@ -118,6 +118,11 @@ impl Thread {
         let sources = old.sources.range(..turn);
         record.sources = sources.map(|(at, from)| (*at, from.clone())).collect();
         record.fork = old.fork_at(turn);
+        record.parent = Some(Parent {
+            thread: old.id.clone(),
+            turn,
+            first: old.family().to_owned(),
+        });
         if let Some(mut last) = record.sources.last_entry() {
             last.get_mut().session = None;
         }

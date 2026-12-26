@@ -31,6 +31,7 @@ impl Shell {
             can_settle,
             ..
         } = chat.summary();
+        let parent = chat.begun_from().is_some();
         let grouped = space.project.groups.members(chat.id()).is_some();
         let current = &space.threads[space.selected];
         let can_split = current != thread && current.read(cx).summary().open();
@@ -72,6 +73,15 @@ impl Shell {
                     })
                     .disabled(!can_split),
                 )
+            };
+            let menu = match parent {
+                true => menu.item(item(
+                    "Open the thread this began from",
+                    |shell, thread, window, cx| {
+                        shell.open_parent(&thread, window, cx);
+                    },
+                )),
+                false => menu,
             };
             menu.separator()
                 .item(item(

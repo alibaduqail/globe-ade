@@ -229,6 +229,8 @@ Drag one thread onto another in the sidebar. Drop more onto the group to add the
 
 Right-click a prompt and choose **New thread from here**. The new thread knows what was said before that prompt, has your files as they were then, and holds the prompt for you to change. The thread you came from stays as it is, so you can compare the two and keep the better one.
 
+Globe remembers which threads came from one another. The new thread says where it began and leads back there, and Claude Code is told that the other copy isn't its own. Threads whose names begin the same show how they end. Once you add one of them to your project, **Settle the 2 other tries** puts the rest away.
+
 - The files come back in a copy of their own, with what wasn't committed. Files that Git ignores, such as a `.env`, aren't in it. Before each prompt, Globe keeps the files that changed, in its own data folder. It keeps nothing if that is more than 64 MB or 5,000 files, takes longer than ten seconds, or if work was done in another Git repository inside the copy. The menu then says why.
 - Without Git there are no copies, so both threads work on the same files, as they are now.
 - Claude Code doesn't know a reply that was stopped or failed right before that prompt. It goes on from the one before. Codex can't go on from the middle of a conversation at all. Both times, the new thread shows what was said, and **Insert last exchange** tells the agent the end of it.

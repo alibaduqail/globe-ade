@@ -51,6 +51,15 @@ use std::{
 };
 use uuid::Uuid;
 
+/// A thread that tries the same thing as another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Try {
+    pub id: String,
+    pub title: String,
+    /// See [`Summary::outside`].
+    pub outside: usize,
+}
+
 /// How long an agent's reader rests after a batch, about the length of a frame.
 const FRAME: Duration = Duration::from_millis(12);
 /// How often a thread that goes on later looks at the clock.
@@ -503,9 +512,12 @@ impl Engine {
     }
 
     /// The threads of a project whose work isn't in it yet, the one used last first,
-    /// each with how many files. A new thread starts without them.
+    /// each with how many files. A new thread starts without them. Several tries at the
+    /// same thing count once, and those of this thread don't: it is one of them.
     pub fn left_outside(&self, project: &Path, id: &str) -> Vec<(String, usize)> {
         let space = space_id(project);
+        let family = |thread: &Thread| thread.record().family().to_owned();
+        let own = self.thread(id).map(|thread| thread.read(family));
         let slots = self.slots().into_iter();
         let mut outside: Vec<_> = slots
             .filter(|slot| slot.space == space && slot.id != id)
@@ -513,13 +525,42 @@ impl Engine {
                 self.handle(slot).read(|thread| {
                     let summary = thread.summary();
                     let waits = summary.outside > 0 && summary.open();
-                    waits.then(|| (summary.used_ms, summary.title.into_owned(), summary.outside))
+                    waits.then(|| {
+                        let (used, files) = (summary.used_ms, summary.outside);
+                        (used, summary.title.into_owned(), files, family(thread))
+                    })
                 })
             })
             .collect();
         outside.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
-        let named = outside.into_iter().map(|(_, title, files)| (title, files));
+        let mut seen: HashSet<String> = own.into_iter().collect();
+        outside.retain(|(.., family)| seen.insert(family.clone()));
+        let named = outside
+            .into_iter()
+            .map(|(_, title, files, _)| (title, files));
         named.collect()
+    }
+
+    /// The other open threads that were begun from this one or from the same one as
+    /// this, and that nobody works in now.
+    pub fn other_tries(&self, id: &str) -> Vec<Try> {
+        let family = |thread: &Thread| thread.record().family().to_owned();
+        let Some(own) = self.thread(id).map(|thread| thread.read(family)) else {
+            return Vec::new();
+        };
+        let slots = self.slots().into_iter().filter(|slot| slot.id != id);
+        let tries = slots.filter_map(|slot| {
+            let id = slot.id.clone();
+            self.handle(slot).read(|thread| {
+                let same = family(thread) == own && thread.open() && thread.can_settle();
+                same.then(|| Try {
+                    id,
+                    title: thread.record().heading().into_owned(),
+                    outside: thread.outside(),
+                })
+            })
+        });
+        tries.collect()
     }
 
     /// Counts again what the threads of a project have that it lacks, if their base

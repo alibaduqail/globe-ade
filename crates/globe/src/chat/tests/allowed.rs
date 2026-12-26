@@ -1,6 +1,6 @@
 //! Allowing a request for the session, through a scripted CLI.
 
-use super::{Chat, Record, Worker, click, open, wait};
+use super::{Chat, Record, Worker, click, open, wait, wait_for};
 use crate::{chat::request_card::session_name, models::Catalog};
 use globe_core::claude;
 use globe_core::runtime::Permissions;
@@ -60,6 +60,8 @@ fn ask(chat: &Entity<Chat>, cx: &mut VisualTestContext, prompt: &str) {
     cx.simulate_input(prompt);
     cx.simulate_keystrokes("enter");
     wait(chat, cx, |chat| chat.thread.request_id().is_some());
+    // The window hears of it a moment after the thread has it.
+    wait_for(cx, "the card", |cx| cx.debug_bounds("allow").is_some());
 }
 
 fn answered(chat: &Entity<Chat>, cx: &mut VisualTestContext) {

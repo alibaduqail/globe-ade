@@ -423,6 +423,14 @@ fn the_users_own_setup_is_off_until_chosen_and_stays_as_chosen(cx: &mut TestAppC
     let data = tempfile::tempdir().unwrap();
     let (shell, cx) = open(cx, data.path(), "Atlas");
     let own = |cx: &mut VisualTestContext| cx.update(|_, cx| cx.global::<Catalog>().own());
+    // The welcome has only what someone needs to begin.
+    let page = |step, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.welcome_step(step, window, cx)));
+        cx.run_until_parked();
+    };
+    page(Step::Accounts, cx);
+    assert!(cx.debug_bounds("what-leaves").is_some());
+    assert!(cx.debug_bounds("claude-own-setup").is_none());
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             s.finish_welcome(window, cx);

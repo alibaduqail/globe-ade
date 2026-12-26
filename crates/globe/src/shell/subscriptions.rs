@@ -29,6 +29,9 @@ pub(super) struct Subscriptions {
     looking: HashSet<Provider>,
     /// Waits to look for a CLI that is missing. It ends when nobody sees the page.
     waiting: Option<Task<()>>,
+    /// Whether the page is the one in Settings. The welcome has only what someone
+    /// needs to begin.
+    pub(super) in_settings: bool,
     /// Every check asked for, since tests don't run the CLIs.
     #[cfg(test)]
     pub(super) asked: Vec<Provider>,
@@ -506,8 +509,8 @@ impl Render for Subscriptions {
                 )
                 .child(text)
         };
-        let own_rules =
-            (!matches!(self.claude, State::Ready(Status::Missing))).then(|| Self::own_setup(cx));
+        let own_rules = (self.in_settings && !matches!(self.claude, State::Ready(Status::Missing)))
+            .then(|| Self::own_setup(cx));
         let privacy = note(
             "What leaves this computer",
             "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe has no server and collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone you connect gets a copy of your chats.",

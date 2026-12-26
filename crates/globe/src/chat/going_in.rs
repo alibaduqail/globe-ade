@@ -33,6 +33,8 @@ pub(super) struct GoingIn {
     /// Without those that are only in an earlier commit.
     pub count: usize,
     warnings: Vec<String>,
+    /// The files that Git runs as programs.
+    runs: Option<String>,
     /// Commits of others that come along.
     newer: usize,
 }
@@ -56,6 +58,42 @@ pub(crate) fn secrets_in_commits(work: &Changes) -> Option<String> {
         "{} {is} in this thread’s commits, and such files usually hold passwords or keys. Everyone who gets these commits can read {it}, also if a later one deletes {it}. Ask the agent to rewrite its commits without {it}, and change every password that was there.",
         names(files.into_iter())
     ))
+}
+
+/// Where Git is about to run what a file says.
+#[derive(Clone, Copy)]
+pub(crate) enum Starts {
+    /// The file is on its way into the project.
+    There,
+    /// It is in the project's folder already, and this is a commit there.
+    Here,
+    /// Globe commits or pushes in a thread's copy. A hook of the project reads the file.
+    Copy,
+}
+
+/// What to say before that happens.
+pub(crate) fn starts<'a>(
+    files: impl IntoIterator<Item = &'a PathBuf>,
+    place: Starts,
+) -> Option<String> {
+    let files: Vec<_> = files.into_iter().collect();
+    let (it, is) = match files.len() {
+        0 => return None,
+        1 => ("it", "it is"),
+        _ => ("them", "they are"),
+    };
+    let named = names(files.into_iter());
+    Some(match place {
+        Starts::There => format!(
+            "Git runs files like {named} by itself in this project, and this thread wrote {it}. Once {is} in your project, that happens on your computer, so read {it} first."
+        ),
+        Starts::Here => format!(
+            "Git runs files like {named} by itself in this project, also with this commit, and what is in {it} isn’t committed yet. Read {it} first."
+        ),
+        Starts::Copy => format!(
+            "The hooks of this project do what {named} says, and this thread wrote {it}. That happens on your computer, so read {it} first."
+        ),
+    })
 }
 
 impl GoingIn {
@@ -151,12 +189,14 @@ impl GoingIn {
             rows,
             count,
             warnings,
+            runs: starts(&work.runs, Starts::There),
             newer: work.newer,
         }
     }
 
-    pub fn has_secrets(&self) -> bool {
-        !self.warnings.is_empty()
+    /// Whether a key pressed out of habit must not be enough.
+    pub fn warns(&self) -> bool {
+        !self.warnings.is_empty() || self.runs.is_some()
     }
 
     /// The words under the list, each with its colour.
@@ -165,6 +205,8 @@ impl GoingIn {
         let mut notes: Vec<_> = warnings
             .map(|text| ("bring-secrets", text, ui::WARNING))
             .collect();
+        let runs = self.runs.clone();
+        notes.extend(runs.map(|text| ("bring-runs", text, ui::WARNING)));
         let newer = match self.newer {
             0 => return notes,
             1 => {
@@ -318,7 +360,7 @@ mod tests {
         );
         let going_in = GoingIn::of(&work);
         assert_eq!(going_in.count, 6);
-        assert!(going_in.has_secrets());
+        assert!(going_in.warns());
         assert!(going_in.warnings[0].starts_with("zz.env looks like"));
         assert_eq!(secrets_in_commits(&work), None);
     }

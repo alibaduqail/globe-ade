@@ -38,7 +38,7 @@ mod keyboard;
 mod later;
 mod mentions;
 pub(crate) mod permissions;
-pub(crate) use going_in::secrets_in_commits;
+pub(crate) use going_in::{Starts, secrets_in_commits, starts};
 pub(crate) use permissions::never_asks;
 mod questions;
 mod queue;

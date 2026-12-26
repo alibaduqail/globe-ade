@@ -140,7 +140,8 @@ impl Review {
     }
 
     pub(super) fn ask_or_start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((title, question)) = job.confirmation(&self.place, &self.words(cx)) else {
+        let question = job.confirmation(&self.place, &self.words(cx));
+        let Some((title, question)) = question else {
             return self.start(job, window, cx);
         };
         self.notice = None;

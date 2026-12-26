@@ -17,7 +17,7 @@ use std::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Whether Git can be started. On a Mac without Apple's developer tools,
 /// starting it would open a system dialog, so this asks for the tools instead.
@@ -169,6 +169,7 @@ pub fn bring_home(
                 .any(|newer| newer == file.path)
     });
     if now.head != reviewed.head
+        || !now.runs.is_subset(&reviewed.runs)
         || !as_before
         || paths(&now) != paths(reviewed)
         || !area(&now, Area::Working).is_empty()

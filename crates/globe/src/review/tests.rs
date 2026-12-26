@@ -1,6 +1,6 @@
-use super::Review;
+use super::{Job, Review};
 use globe_core::{
-    git::{self, Stop, Target, Workspace},
+    git::{self, Changes, Stop, Target, Workspace},
     process::{Leftovers, Limit, capture},
 };
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -9,6 +9,7 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use tempfile::{TempDir, tempdir};
@@ -642,4 +643,44 @@ fn added_and_removed_lines_stay_apart_without_red_and_green() {
         }
     }
     assert!(apart(Side::Removed.ink().into(), Side::Added.ink().into()) > 0.3);
+}
+
+/// Each place has a sentence of its own, and it has to be true there.
+#[gpui::test]
+fn what_git_runs_by_itself_is_named_before_it_does(cx: &mut TestAppContext) {
+    let (_dir, checkout, _) = open(cx);
+    let write = |root: &Path| {
+        fs::create_dir_all(root.join(".github/workflows")).expect("folder");
+        fs::write(root.join(".github/workflows/ci.yml"), "x").expect("workflow");
+        fs::write(root.join("lefthook.yml"), "x").expect("tool");
+    };
+    git(&checkout.project, &["config", "--unset", "core.hooksPath"]);
+    let hooks = checkout.project.join(".git/hooks");
+    fs::create_dir_all(&hooks).expect("folder");
+    globe_testing::script(&hooks.join("pre-commit"), "#!/bin/sh\n");
+    write(&checkout.root);
+    git(&checkout.root, &["add", "."]);
+    let copy = Workspace::Worktree(checkout.clone());
+    let says = |place: &Workspace, job: fn(Arc<Changes>) -> Job| {
+        let changes = git::changes(place).expect("changes");
+        let question = job(Arc::new(changes)).confirmation(place, &[]);
+        question.expect("a question").1
+    };
+    let commit = |changes| Job::Commit("Words".into(), changes);
+    let said = says(&copy, commit);
+    assert!(said.contains("do what lefthook.yml says"), "{said}");
+    git(&checkout.root, &["commit", "-qm", "Both"]);
+    let said = says(&copy, Job::Push);
+    assert!(said.contains("do what lefthook.yml says"), "{said}");
+    assert!(
+        said.contains("GitHub can run .github/workflows/ci.yml"),
+        "{said}"
+    );
+    let said = says(&copy, Job::Merge);
+    assert!(said.contains("Once it is in your project"), "{said}");
+
+    write(&checkout.project);
+    git(&checkout.project, &["add", "."]);
+    let said = says(&Workspace::Project(checkout.project), commit);
+    assert!(said.contains("also with this commit"), "{said}");
 }

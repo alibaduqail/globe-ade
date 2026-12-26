@@ -1,5 +1,8 @@
 //! One review belongs to one checkout for its whole lifetime.
-use crate::text_size::{self, TextSize};
+use crate::{
+    chat::{Starts, starts},
+    text_size::{self, TextSize},
+};
 use globe_core::{
     git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
@@ -368,7 +371,11 @@ impl Job {
                     }
                     ref files => format!("The filter hides {} staged files. ", files.len()),
                 };
-                let warning = marked(changes, Area::Staged);
+                let runs = match copy(place) {
+                    Some(_) => started(changes, Starts::Copy),
+                    None => started(changes, Starts::Here),
+                };
+                let warning = format!("{runs}{}", marked(changes, Area::Staged));
                 let ask = match (warning.is_empty(), staged.len()) {
                     (true, _) if hides.is_empty() => return None,
                     (true, 1) => "Commit it?".into(),
@@ -380,7 +387,8 @@ impl Job {
             Self::Merge(changes) => (
                 "Merge",
                 format!(
-                    "{}{}Merge {} at {} into {} in the original checkout?",
+                    "{}{}{}Merge {} at {} into {} in the original checkout?",
+                    started(changes, Starts::There),
                     secrets(changes),
                     marked(changes, Area::Committed),
                     changes.branch.as_deref()?,
@@ -393,7 +401,9 @@ impl Job {
                 (
                     "Push",
                     format!(
-                        "{}{}Push {branch} at {} to origin/{branch}?",
+                        "{}{}{}{}Push {branch} at {} to origin/{branch}?",
+                        started(changes, Starts::Copy),
+                        workflows(changes),
                         secrets(changes),
                         marked(changes, Area::Committed),
                         &changes.head[..8]
@@ -411,6 +421,31 @@ fn copy(place: &Workspace) -> Option<&Target> {
     match place {
         Workspace::Worktree(target) => Some(target),
         Workspace::Project(_) => None,
+    }
+}
+
+/// What to say about files that Git runs by itself.
+fn started(changes: &Changes, place: Starts) -> String {
+    let copy = matches!(place, Starts::Copy);
+    let files = changes.runs.iter();
+    let files = files.filter(|path| !copy || git::of_a_tool(path));
+    let said = starts(files, place);
+    said.map(|said| format!("{said} ")).unwrap_or_default()
+}
+
+/// GitHub runs these by itself as soon as they are there.
+fn workflows(changes: &Changes) -> String {
+    let run =
+        |path: &Path| path.starts_with(".github/workflows") || path.starts_with(".github/actions");
+    let files = changes
+        .files
+        .iter()
+        .filter(|file| file.area == Area::Committed && file.kind != 'D' && run(&file.path));
+    let names: Vec<_> = files.map(|file| name(&file.path)).collect();
+    match names.len() {
+        0 => String::new(),
+        1..=3 => format!("GitHub can run {} once this is pushed. ", names.join(", ")),
+        count => format!("GitHub can run {count} changed workflows once this is pushed. "),
     }
 }
 

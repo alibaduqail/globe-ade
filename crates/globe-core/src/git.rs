@@ -1,6 +1,7 @@
 //! Git operations for a single thread. Run these on a background thread.
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fmt, fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,6 +11,7 @@ mod changes;
 mod command;
 mod files;
 pub mod github;
+mod hooks;
 mod keep;
 mod project;
 mod worktree;
@@ -19,6 +21,7 @@ pub use changes::{
 };
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
+pub use hooks::of_a_tool;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Standing, bring_home, init, installed, standing};
 pub use worktree::{
@@ -113,6 +116,14 @@ impl Workspace {
         match self {
             Self::Project(path) => worktree::lock_now(path).map(Some),
             Self::Worktree(_) => Ok(None),
+        }
+    }
+
+    /// The project that this is, or that it is a copy of.
+    fn project(&self) -> &Path {
+        match self {
+            Self::Project(path) => path,
+            Self::Worktree(target) => &target.project,
         }
     }
 
@@ -285,4 +296,7 @@ pub struct Changes {
     pub has_origin: bool,
     /// Staged and committed files that still hold conflict markers.
     pub markers: Vec<(Area, PathBuf)>,
+    /// Those of the files that Git runs by itself, or that say what it runs, once the
+    /// project has them. In a thread's copy that goes only for [`of_a_tool`].
+    pub runs: BTreeSet<PathBuf>,
 }

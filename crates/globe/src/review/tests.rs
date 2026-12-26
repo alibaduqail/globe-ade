@@ -28,7 +28,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .stderr(Stdio::piped());
     let timeout = Duration::from_secs(30);
     let limit = Limit::Complete(1 << 20);
-    let output = capture(&mut command, timeout, limit, Leftovers::Stop, || false).expect("run Git");
+    let output =
+        capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).expect("run Git");
     assert!(
         output.status.success(),
         "{args:?} {}",

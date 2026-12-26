@@ -84,6 +84,25 @@ pub fn program() -> PathBuf {
         .unwrap_or_else(|| usual.into())
 }
 
+/// Says that a process without a terminal has the variables of one.
+const TERMINAL: &str = "GLOBE_FROM_TERMINAL";
+
+/// Whether this process was started from a terminal, or by one of ours that was.
+fn from_terminal() -> bool {
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+        || env::var_os(TERMINAL).is_some()
+}
+
+/// Has a process that gets no terminal look for programs where this one does.
+pub fn pass_on(command: &mut Command) {
+    match from_terminal() {
+        true => command.env(TERMINAL, "1"),
+        false => command.env_remove(TERMINAL),
+    };
+}
+
 /// Asks the shell in the background. Asking again picks up what the user has
 /// installed since, and keeps the last answer if the shell fails.
 pub fn learn() {
@@ -97,10 +116,7 @@ pub fn learn() {
         let home = env::home_dir().unwrap_or_else(|| "/".into());
         // Started from a terminal, Globe already has what that terminal has,
         // such as the Node version picked there.
-        let terminal = std::io::stdin().is_terminal()
-            || std::io::stdout().is_terminal()
-            || std::io::stderr().is_terminal();
-        let answer = if terminal {
+        let answer = if from_terminal() {
             Some(env::vars_os().collect())
         } else {
             ask(&program(), &home, LIMIT)
@@ -292,7 +308,7 @@ fn ask(shell: &Path, home: &Path, limit: Duration) -> Option<Variables> {
         limit,
         Limit::Prefix(4 * 1024 * 1024),
         Leftovers::Stop,
-        || false,
+        |_| false,
     )
     .ok()?;
     parse(&output.stdout)

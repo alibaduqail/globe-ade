@@ -191,7 +191,7 @@ fn run_cli(
             Duration::from_secs(10),
             Limit::Complete(16384),
             Leftovers::Stop,
-            || tx.is_closed(),
+            |_| tx.is_closed(),
         )
         .ok()?;
         status_of(&String::from_utf8_lossy(&out.stderr))
@@ -222,7 +222,7 @@ fn run_cli(
         Duration::from_secs(900),
         Limit::Prefix(0),
         Leftovers::Stop,
-        || {
+        |_| {
             tx.is_closed()
                 || (prompt_ready.is_empty()
                     && (prompt_ready.is_closed()

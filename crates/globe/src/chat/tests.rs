@@ -275,7 +275,7 @@ impl Chat {
 
     /// Blocks until the archive has finished every job queued before this one.
     pub(crate) fn drain(&self) {
-        self.thread.read(Thread::drain_saves);
+        self.thread.drain_saves();
     }
 
     pub(crate) fn receive_partial_reply(

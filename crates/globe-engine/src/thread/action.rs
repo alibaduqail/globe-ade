@@ -72,6 +72,57 @@ pub enum Action {
     FailFolder(String),
 }
 
+impl Action {
+    /// Whether a window's own copy can answer for it. Such an action only
+    /// changes the thread, so a window linked to an engine does not wait. The
+    /// window asks some of these about every thread, so waiting would stall it.
+    pub(crate) fn quiet(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenTranscript
+                | Self::LookForRepository
+                | Self::MarkRead
+                | Self::Hold(_)
+                | Self::SetDefault(_)
+                | Self::SetInstructions(_)
+                | Self::Remember
+                | Self::KeepDraft(_)
+                | Self::Discard(_)
+                | Self::Save
+                | Self::SaveIfDirty
+                | Self::SettleIfIdle { .. }
+                | Self::SetModel(_)
+                | Self::SetEffort(_)
+                | Self::ClearError
+                | Self::Report(_)
+                | Self::FailFolder(_)
+        )
+    }
+
+    /// Whether the user did this. The window does the rest by itself, so a lost
+    /// link has nothing to say about them.
+    pub(crate) fn by_hand(&self) -> bool {
+        !matches!(
+            self,
+            Self::OpenTranscript
+                | Self::LookForRepository
+                | Self::MarkRead
+                | Self::Hold(_)
+                | Self::SetDefault(_)
+                | Self::SetInstructions(_)
+                | Self::Remember
+                | Self::KeepDraft(_)
+                | Self::Discard(_)
+                | Self::Save
+                | Self::SaveIfDirty
+                | Self::SettleIfIdle { .. }
+                | Self::ClearError
+                | Self::Report(_)
+                | Self::FailFolder(_)
+        )
+    }
+}
+
 /// What an action did, when it did not refuse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Done {

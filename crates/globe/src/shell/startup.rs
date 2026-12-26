@@ -1,17 +1,14 @@
-use super::phone;
+use super::host;
 use crate::{
     archive::{Archive, Worker},
-    crash,
     history::Listing,
     placement::Placement,
     spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
 };
 use async_channel::Receiver;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use globe_host::crash;
+use std::path::{Path, PathBuf};
 
 /// What the shell needs from disk. None of it needs a window, so the app
 /// starts reading while macOS is still creating the first one.
@@ -24,17 +21,41 @@ pub(crate) struct Startup {
     pub(super) crashed: Option<Crash>,
     /// The threads of each space, by its index in the settings.
     pub(super) threads: Vec<(usize, Threads)>,
-    /// The phone access setting, when there is somewhere to keep it.
-    pub(super) phone: Option<Arc<phone::Store>>,
+    /// Where the settings are, which phone access keeps its own beside.
+    pub(super) phone: Option<PathBuf>,
+    /// Where the agents run, when it isn't this process.
+    pub(crate) host: Option<host::At>,
+    pub(crate) claim: Option<host::Claim>,
 }
 
-/// The last run ended without quitting.
+/// Something of Globe's ended without quitting.
 pub(super) struct Crash {
+    /// The window of the last run, which opens without its last thread then.
+    pub window: bool,
+    /// What ran the agents, which cut off their replies.
+    pub host: bool,
     /// Where panics are written down. Not every crash can write one, such as a
     /// loss of power.
     pub log: Option<PathBuf>,
-    /// The thread that was on screen.
+    /// The thread that was on screen as the window went.
     pub thread: Option<String>,
+}
+
+impl Crash {
+    pub fn new(
+        window: bool,
+        host: bool,
+        thread: Option<String>,
+        preferences: Option<&Path>,
+    ) -> Self {
+        let log = preferences.map(|p| p.with_file_name(crash::FILE));
+        Self {
+            window,
+            host,
+            log: log.filter(|log| log.exists()),
+            thread,
+        }
+    }
 }
 
 pub(super) type Threads = Receiver<Result<Listing, String>>;
@@ -45,7 +66,33 @@ impl Startup {
         self.settings.window.as_ref()
     }
 
+    /// Whether agents went on while no window was open. Then a click on what they
+    /// had to say can be what starts Globe.
+    pub fn resumes(&self) -> bool {
+        let host = self.host.as_ref();
+        host.is_some_and(|host| globe_host::taken(&host.data))
+    }
+
+    /// Everything in this process.
     pub fn begin(preferences: Option<PathBuf>) -> Self {
+        Self::read(preferences, None, None)
+    }
+
+    /// A window whose agents run in a host, which owns the threads. The window
+    /// reads what is on disk as well, so that its first frame waits for no host.
+    pub fn linked(
+        preferences: Option<PathBuf>,
+        host: host::At,
+        claim: Option<host::Claim>,
+    ) -> Self {
+        Self::read(preferences, Some(host), claim)
+    }
+
+    fn read(
+        preferences: Option<PathBuf>,
+        host: Option<host::At>,
+        claim: Option<host::Claim>,
+    ) -> Self {
         let Opened {
             mut settings,
             first_run,
@@ -77,14 +124,17 @@ impl Startup {
         let worker = preferences
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|root| Worker::start(root.to_owned()));
-        let crashed = worker.as_ref().filter(|worker| worker.crashed).map(|_| {
-            let log = preferences.as_ref().map(|p| p.with_file_name(crash::FILE));
-            Crash {
-                log: log.filter(|log| log.exists()),
-                thread: (settings.projects.get(settings.active))
-                    .and_then(|project| project.last_thread.clone()),
-            }
+            .map(|root| match host {
+                Some(_) => Worker::read_only(root.to_owned()),
+                None => Worker::start(root.to_owned()),
+            });
+        // A host says by itself how the one before it ended.
+        let both = worker.as_ref().is_some_and(|worker| worker.crashed);
+        let window = both || claim.as_ref().is_some_and(|claim| claim.unclean);
+        let crashed = window.then(|| {
+            let shown = settings.projects.get(settings.active);
+            let last = shown.and_then(|project| project.last_thread.clone());
+            Crash::new(window, both, last, preferences.as_deref())
         });
         let threads = worker
             .as_ref()
@@ -93,7 +143,7 @@ impl Startup {
         let phone = preferences
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|folder| Arc::new(phone::Store::read(folder.to_owned())));
+            .map(std::path::Path::to_owned);
         Self {
             preferences,
             first_run,
@@ -103,6 +153,8 @@ impl Startup {
             worker,
             threads,
             phone,
+            host,
+            claim,
         }
     }
 }

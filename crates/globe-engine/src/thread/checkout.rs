@@ -5,6 +5,7 @@ use globe_core::{
     git::{self, Checked, Stop, Target, Unusable, Workspace, Worktree},
     login_shell,
 };
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// What a folder is being readied for.
@@ -19,23 +20,59 @@ pub(super) enum Purpose {
 pub(super) enum Preparation {
     /// Reading the transcript that a prompt goes on from.
     Opening(Option<Submission>),
-    /// Writing down a remote client's prompt before it goes anywhere.
+    /// Writing down a queued or a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
     Creating(Option<Purpose>, Stop),
     /// Writing down that the thread has a worktree, before anything runs there.
     Saving(Option<Purpose>),
     Checking(Option<Purpose>),
+    /// This thread is a copy, and the engine takes the step.
+    Elsewhere(Step),
+}
+
+/// A [`Preparation`] as a copy of the thread needs it.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct Step {
+    words: Words,
+    /// Whether a prompt goes out once this is done.
+    has_prompt: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Words {
+    Opening,
+    Sending,
+    Stopping,
+    Copying,
+    Finishing,
+    Checking,
 }
 
 impl Preparation {
+    pub fn step(&self) -> Step {
+        let words = match self {
+            Self::Opening(_) => Words::Opening,
+            Self::Recording(_) => Words::Sending,
+            Self::Creating(_, stop) if stop.stopped() => Words::Stopping,
+            Self::Creating(..) | Self::Saving(_) => Words::Copying,
+            Self::Checking(None) => Words::Finishing,
+            Self::Checking(_) => Words::Checking,
+            Self::Elsewhere(step) => return *step,
+        };
+        Step {
+            words,
+            has_prompt: self.has_prompt(),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
-        match self {
-            Self::Opening(_) => "Opening…",
-            Self::Recording(_) => "Sending…",
-            Self::Creating(_, stop) if stop.stopped() => "Stopping…",
-            Self::Creating(..) | Self::Saving(_) => "Making the copy…",
-            Self::Checking(None) => "Finishing setup…",
-            Self::Checking(_) => "Checking the copy…",
+        match self.step().words {
+            Words::Opening => "Opening…",
+            Words::Sending => "Sending…",
+            Words::Stopping => "Stopping…",
+            Words::Copying => "Making the copy…",
+            Words::Finishing => "Finishing setup…",
+            Words::Checking => "Checking the copy…",
         }
     }
 
@@ -47,6 +84,7 @@ impl Preparation {
             | Self::Creating(purpose, _)
             | Self::Saving(purpose)
             | Self::Checking(purpose) => matches!(purpose, Some(Purpose::Prompt(_))),
+            Self::Elsewhere(step) => step.has_prompt,
         }
     }
 
@@ -61,6 +99,7 @@ impl Preparation {
             Self::Recording(purpose) | Self::Saving(purpose) | Self::Checking(purpose) => {
                 *purpose = None;
             }
+            Self::Elsewhere(_) => {}
         }
         None
     }

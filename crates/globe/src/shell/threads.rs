@@ -410,6 +410,7 @@ impl Shell {
         );
         self.spaces[i].threads.insert(0, chat);
         self.spaces[i].selected += 1;
+        self.open_wanted(window, cx);
         cx.notify();
     }
 
@@ -555,6 +556,7 @@ impl Shell {
             space.restore_groups(cx);
         }
         let _ = self.spaces[i].settle_idle(cx);
+        self.open_wanted(window, cx);
         if redraw {
             cx.notify();
         }
@@ -637,19 +639,20 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(IDLE_CHECK).await;
-                let settled = this.update(cx, |shell, cx| {
-                    for space in &shell.spaces {
-                        let _ = space.settle_idle(cx);
-                    }
-                    // The rows say how long ago each thread was used.
-                    cx.notify();
-                });
-                if settled.is_err() {
+                if this.update(cx, Self::settle_every_idle).is_err() {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    pub(super) fn settle_every_idle(&mut self, cx: &mut Context<Self>) {
+        for space in &self.spaces {
+            let _ = space.settle_idle(cx);
+        }
+        // The rows say how long ago each thread was used.
+        cx.notify();
     }
 
     /// An empty new thread has no row of its own, so the button stands for it.

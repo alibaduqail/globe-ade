@@ -59,15 +59,7 @@ impl Shell {
                     .child(brand),
             );
         if self.panel.is_some() {
-            return bar.when(self.profile.is_none(), |bar| {
-                bar.child(
-                    button("done", "Done")
-                        .small()
-                        .bg(rgba(0xffffff26))
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
-                )
-            });
+            return bar;
         }
         let control = |id: &'static str, label: &'static str, tip: String, icon: Glyph| {
             button(id, label)
@@ -232,7 +224,8 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.space_header(index, finder.is_some(), cx))
-            .children(self.unread_notes(index, cx));
+            .children(self.unread_notes(index, cx))
+            .children(self.host_note(cx));
         let Some(finder) = finder else {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))

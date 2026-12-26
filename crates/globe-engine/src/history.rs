@@ -102,7 +102,7 @@ fn named_after(prompt: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
@@ -111,7 +111,7 @@ pub struct Source {
 
 /// A change that a remote client asked for, kept so that asking again does not
 /// send it again. It is written before the prompt goes to the agent.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Delivery {
     pub id: String,
     /// The turn the prompt started. Without one, nobody knows whether it went.
@@ -130,7 +130,7 @@ pub enum Delivered {
     Thread,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
     #[serde(default)]
     pub t3: bool,
@@ -206,8 +206,9 @@ pub struct Record {
     /// The pictures beside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_pictures: Vec<Picture>,
-    /// The prompts that wait for a reply to end.
-    #[serde(default, skip_serializing_if = "Queue::is_empty")]
+    /// The prompts that wait for a reply to end. A build that was never released
+    /// called them `queued`.
+    #[serde(default, alias = "queued", skip_serializing_if = "Queue::is_empty")]
     pub(crate) queue: Queue,
     /// The transcript, which is saved apart from the rest. It is empty until
     /// [`Record::opened`].
@@ -231,6 +232,9 @@ pub struct Record {
     /// When the file of an earlier build was written that this is a copy of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) copied_ms: Option<u64>,
+    /// It was read from a file, so an engine that reads the project finds it.
+    #[serde(skip)]
+    pub(crate) saved: bool,
 }
 
 impl Record {
@@ -257,6 +261,7 @@ impl Record {
             sources: BTreeMap::new(),
             deliveries: Vec::new(),
             copied_ms: None,
+            saved: false,
         }
     }
 
@@ -313,6 +318,12 @@ impl Record {
             Some(outline) => outline.turns == 0,
             None => self.session.turns().is_empty(),
         }
+    }
+
+    /// The outline, also of a transcript that is here.
+    pub(crate) fn outlined(&self) -> Outline {
+        let outline = self.outline.clone();
+        outline.unwrap_or_else(|| Outline::of(&self.session))
     }
 
     pub(crate) fn last_turn(&self) -> Option<&TurnState> {
@@ -409,6 +420,63 @@ impl Record {
             && !self.pinned
             && !self.archived
             && u128::from(now_ms.saturating_sub(self.updated_ms)) >= SETTLE_AFTER.as_millis()
+    }
+
+    /// The record without its transcript.
+    pub(crate) fn head(&self) -> Self {
+        Self {
+            session: Session::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether everything but the transcript is the same. The queue's state is
+    /// no part of a record, only its prompts are.
+    pub(crate) fn same_head(&self, other: &Self) -> bool {
+        // Every field is named, so that a new one can't be missed.
+        let Self {
+            origin,
+            id,
+            project,
+            worktree,
+            title,
+            archived,
+            pinned,
+            settled,
+            updated_ms,
+            unread,
+            draft,
+            draft_pictures,
+            queue,
+            session: _,
+            outline: _,
+            model,
+            effort,
+            permissions,
+            sources,
+            deliveries,
+            copied_ms,
+            saved: _,
+        } = self;
+        *origin == other.origin
+            && *id == other.id
+            && *project == other.project
+            && *worktree == other.worktree
+            && *title == other.title
+            && *archived == other.archived
+            && *pinned == other.pinned
+            && *settled == other.settled
+            && *updated_ms == other.updated_ms
+            && *unread == other.unread
+            && *draft == other.draft
+            && *draft_pictures == other.draft_pictures
+            && queue.same_prompts(&other.queue)
+            && *model == other.model
+            && *effort == other.effort
+            && *permissions == other.permissions
+            && *sources == other.sources
+            && *deliveries == other.deliveries
+            && *copied_ms == other.copied_ms
     }
 
     pub(crate) fn valid_id(&self) -> bool {

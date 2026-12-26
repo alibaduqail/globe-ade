@@ -121,7 +121,7 @@ impl Saved {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 if s.engine.archive().is_none() {
-                    s.use_storage(self.storage.path().into(), cx);
+                    s.use_storage(self.storage.path().into(), window, cx);
                 }
                 s.open_folders(vec![self.root()], window, cx);
                 if let Some(last) = last {
@@ -135,6 +135,8 @@ impl Saved {
 
     /// Waits until the worker has done everything asked of it so far.
     fn sync(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
+        // Over a link, the engine has heard the window first.
+        shell.read_with(w, |s, _| s.engine.sync());
         let last = shell.read_with(w, |s, _| {
             s.engine.archive().unwrap().load("/none".into(), None)
         });
@@ -151,6 +153,8 @@ impl Saved {
             });
         });
         w.run_until_parked();
+        // Nobody can open it again before the engine has let go of it.
+        self.sync(shell, w);
         self.open(shell, w);
     }
 

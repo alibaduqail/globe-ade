@@ -99,6 +99,52 @@ fn recorded_tools_expand_and_collapse_independently(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("live-answer").is_some());
 }
 
+/// A new window draws a thread from the disk, where a reply that waits for an
+/// answer looks cut off. Then the engine says how it is.
+#[gpui::test]
+fn a_reply_that_only_looked_cut_off_goes_on(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    let mut session = Session::new();
+    session.import_exchange("First".into(), "Done.".into());
+    session.apply(Event::ProcessStarted);
+    session.apply(Event::Sent(Command::Prompt("Write a file".into())));
+    session.apply(Event::BlockStarted {
+        block,
+        kind: BlockKind::Text,
+    });
+    let mut on_disk = session.clone();
+    on_disk.apply(Event::ProcessExited { code: None });
+    let keys = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |live, _| {
+            let keys = live.sections.iter().map(|section| section.key);
+            (keys.collect::<Vec<_>>(), live.finished_turns)
+        })
+    };
+    sync(&view, &on_disk, cx);
+    let (cut, finished) = keys(cx);
+    assert!(cut.contains(&Key::Notice(1)) && finished == 2);
+
+    sync(&view, &session, cx);
+    let (running, finished) = keys(cx);
+    assert!(!running.contains(&Key::Notice(1)) && finished == 1);
+    session.apply(Event::BlockCompleted {
+        block,
+        content: BlockContent::Text("Here it is.".into()),
+        aborted: false,
+    });
+    session.apply(Event::TurnFinished {
+        outcome: Outcome::Completed,
+    });
+    sync(&view, &session, cx);
+    let answer = view.read_with(cx, |live, _| {
+        live.sections.last().unwrap().body.source_text()
+    });
+    assert_eq!(answer, "Here it is.");
+    let (done, finished) = keys(cx);
+    assert!(!done.contains(&Key::Notice(1)) && finished == 2);
+}
+
 #[gpui::test]
 fn scrolling_up_pauses_follow_and_the_final_block_replaces_the_stream(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);

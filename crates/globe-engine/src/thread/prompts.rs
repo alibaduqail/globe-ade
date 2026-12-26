@@ -40,7 +40,7 @@ impl Thread {
         message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
-        if self.can_queue() && !self.archived() && !self.held {
+        if self.can_queue() && !self.archived() && !self.held() {
             let id = id.map(|(id, _)| (id, Delivered::Queued));
             return self.enqueue_as(catalog, message, id);
         }
@@ -50,7 +50,7 @@ impl Thread {
         if self.busy() {
             return Err(Refusal::Busy);
         }
-        if self.held {
+        if self.held() {
             return Err(Refusal::Held);
         }
         if message.is_blank() {
@@ -89,6 +89,11 @@ impl Thread {
         }
         if let Some((id, asked)) = submission.id.take() {
             return self.record_delivery(id, asked, Purpose::Prompt(submission));
+        }
+        // On disk before the agent has it, or a crash would make Resume send it
+        // twice without a word.
+        if self.record.queue.sending && self.archive.is_some() {
+            return self.record_first(Purpose::Prompt(submission));
         }
         match self.in_workspace(Purpose::Prompt(submission))? {
             Some((cwd, Purpose::Prompt(submission))) => self.submit_in(catalog, cwd, submission),

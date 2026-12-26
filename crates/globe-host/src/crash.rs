@@ -1,6 +1,6 @@
 //! Writes down where Globe panicked. Nothing leaves the computer.
 
-use crate::saved_file;
+use globe_engine::saved_file;
 use std::{
     backtrace::Backtrace,
     fs, io,
@@ -11,14 +11,15 @@ use std::{
     thread,
 };
 
-pub(crate) const FILE: &str = "crash.log";
+/// In the data folder. The window and the host each add to it.
+pub const FILE: &str = "crash.log";
 /// About 20 crashes.
 const KEPT: usize = 256 << 10;
 const HEADING: &str = "== Globe ";
 
 /// Logs every panic from now on to a file in this folder, also one that a
 /// worker recovers from.
-pub(crate) fn log_to(folder: &Path) {
+pub fn log_to(folder: &Path) {
     let file = folder.join(FILE);
     let earlier = panic::take_hook();
     let one_at_a_time = Mutex::new(());
@@ -67,6 +68,7 @@ fn add(file: &Path, entry: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{FILE, HEADING, KEPT, add, log_to};
     use globe_core::process::{Leftovers, Limit, capture};
@@ -103,14 +105,14 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let (timeout, limit) = (Duration::from_secs(60), Limit::Complete(0));
-        capture(&mut command, timeout, limit, Leftovers::Stop, || false).unwrap();
+        capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).unwrap();
 
         let file = folder.path().join(FILE);
         let log = fs::read_to_string(&file).unwrap();
         assert_eq!(log.matches(HEADING).count(), 1);
         assert!(log.contains(env!("CARGO_PKG_VERSION")));
         assert!(log.contains("Thread: Claude Code\n"));
-        assert!(log.contains("Place: crates/globe/src/crash.rs:"));
+        assert!(log.contains("Place: crates/globe-host/src/crash.rs:"));
         assert!(!log.contains("secret"));
         let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0);

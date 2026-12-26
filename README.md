@@ -34,9 +34,7 @@ Then open **Globe ADE** from your apps. The script copies the program to `~/.loc
 
 Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 
-Drag across a sent prompt or reply to select text. Press **Ctrl+C** to copy, then click the message field and press **Ctrl+V** to paste. On macOS use Command+C and Command+V. Right-click a message and choose **Copy message** for the full original text, including Markdown.
-
-Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
+On GNOME, Globe opens its window through X11, because GNOME draws a title bar only there.
 
 <details>
 <summary>Build it yourself</summary>
@@ -149,7 +147,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project.
 
-While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
+While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
 
 A thread stays under **Running** while the agent has a command or a helper at work, also after its reply. The line above the composer names it and can stop it.
 
@@ -173,6 +171,7 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 
 - Steps such as commands and edits fold into one line. Click it to see them, and click a step for its input and output.
 - Click a path in a reply to open the file at that line.
+- Drag across a prompt or a reply to select text, and press **⌘C** to copy it. Right-click a message and choose **Copy message** for all of it, with its Markdown.
 - The strip at the right edge is a map of the conversation and its scroll bar. Click to jump, or drag to skim.
 - **⌘F** finds words in the thread. Page Up and Page Down scroll while you type.
 - **⌘+**, **⌘−** and **⌘0** change the size of the text in threads, Changes, Files and terminals.
@@ -235,9 +234,24 @@ You need a project on GitHub.com.
 
 The page then shows the checks and recent feedback. **Add to chat** copies feedback into your draft. Globe shows you a comment once more before it posts it.
 
+## Closing and quitting
+
+Agents run in a process of their own, `globe host`, which the window starts. A closed or crashed window stops no agent.
+
+- **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
+- **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
+- **While no window is open, a notification tells you** when a thread needs you, fails or finishes, unless you turned them off. A paired phone shows it too, and so does the next window.
+- With no window and phone access off, the host ends 10 minutes after the last work ended.
+- The terminal and the commands of **Run** belong to the window and end with it.
+- The computer has to be awake. Agents don't run while it sleeps.
+- After an update, the old host finishes its turns and takes no new prompts. What waits for your answer or runs in the background is stopped, because the new window can't reach it. Then the new host starts. **Stop them now** ends the turns at once.
+- If the host itself crashes, the next one first ends the agents it left behind. Turns that were running are interrupted.
+
+Its short log is `host.log` in Globe's data folder. It holds starts and stops, and no conversation.
+
 ## Use Globe from your phone
 
-**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. It works while Globe is open and the computer is awake.
+**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
 A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. It can’t change the permissions of a thread that has started, and its **Allow** is always for one request. While something is allowed for the session, the phone says that some steps run without asking. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. While Codex is signed out, a paired phone can sign it in to ChatGPT for all your spaces. **Phone access** then says which phone did it and when, until you quit Globe. Pair only phones that you control.
 
@@ -259,7 +273,7 @@ Good to know:
 
 - Globe uses port 8790 on your Tailscale network, through `tailscale serve`. It leaves your other ports alone and never replaces a handler that it didn't make. It won't use the port while Funnel is on for it.
 - Other devices on your Tailscale network can reach the port, but need a code or a key to get in.
-- Turning the switch off cuts off every phone and removes the handler. Quitting Globe does the same, and the phones connect again at the next start. After a crash the handler stays until then.
+- Turning the switch off cuts off every phone and removes the handler. **Stop All Agents and Quit** does the same, and the phones connect again at the next start. After a crash of the host the handler stays until then.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
 
@@ -302,7 +316,7 @@ Escape goes from a tool back to the chat, except in the terminal, where the prog
 
 - **An agent or tool isn't found.** Globe looks where your own terminal looks, including nvm, Homebrew and cargo installs. If it can't read your shell's setup, it looks in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.local/bin` and the PATH it was started with.
 - **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed are lost.
-- **Globe closed in the middle of a reply.** The reply is cut off, and what had arrived is kept. The next start ends any agent that was left running and opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
+- **Globe closed in the middle of a reply.** The agent works on. Open Globe again to see it. Only when the process that runs the agents ends, as when the computer restarts, is a reply cut off. What had arrived is kept, and any agent that was left running is ended first. After a crash Globe opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
 
 ## License
 

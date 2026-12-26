@@ -10,10 +10,7 @@ use globe_core::session::{Ask, Command, Decision, Grant, RequestId};
 impl Thread {
     /// What the running agent holds. Empty once its process is told to end.
     pub fn allowed(&self) -> &[Grant] {
-        self.agent
-            .as_ref()
-            .filter(|agent| agent.runtime.is_some())
-            .map_or(&[], |agent| &agent.allowed)
+        self.agent.as_ref().map_or(&[], |agent| &agent.allowed)
     }
 
     /// Allows the request, and what it offers, for as long as the process runs.
@@ -41,7 +38,10 @@ impl Thread {
 
     /// Notes what the agent has now been given.
     pub(super) fn remember_grants(&mut self, grants: &[Grant]) {
-        if let Some(agent) = &mut self.agent {
+        // One whose process was told to end holds nothing any more.
+        if let Some(agent) = &mut self.agent
+            && agent.runtime.is_some()
+        {
             for grant in grants {
                 if !agent.allowed.contains(grant) {
                     agent.allowed.push(grant.clone());

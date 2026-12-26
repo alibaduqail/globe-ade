@@ -7,7 +7,7 @@
 //! camera in a photo stay on this computer.
 use crate::{glyph, ui};
 use globe_core::session::Picture;
-use globe_engine::{saved_file, thread::counted};
+use globe_engine::thread::counted;
 use gpui::{prelude::*, *};
 use image::{
     DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, ImageResult, Limits, Rgba,
@@ -18,7 +18,7 @@ use image::{
 };
 use std::{
     fs,
-    io::{Cursor, Write},
+    io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -86,9 +86,12 @@ pub(crate) fn drawn(picture: DynamicImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 
-/// Saves a picture for an agent in `folder`. Slow for a large one. An error is
-/// for the user.
-pub(crate) fn add(folder: &Path, origin: Origin) -> Result<Picture, String> {
+/// Makes a picture ready for an agent, and has `save` keep the file under the
+/// name it gives. Slow for a large one. An error is for the user.
+pub(crate) fn add(
+    origin: Origin,
+    save: impl FnOnce(&str, Vec<u8>) -> Result<(), String>,
+) -> Result<Picture, String> {
     let (name, data) = match origin {
         Origin::Copied(data) => ("The copied picture".to_owned(), data),
         Origin::File(path) => {
@@ -128,12 +131,7 @@ pub(crate) fn add(folder: &Path, origin: Origin) -> Result<Picture, String> {
     let failed = |error: &dyn std::fmt::Display| format!("Couldn’t save {name}. {error}");
     let (data, kind) = pack(picture, format == ImageFormat::Jpeg).map_err(|e| failed(&e))?;
     let file = format!("{}.{kind}", Uuid::new_v4());
-    let saved = saved_file::prepare(folder, |file| file.write_all(&data));
-    let saved = saved.and_then(|new| {
-        new.as_file().sync_all()?;
-        Ok(new.persist(folder.join(&file))?)
-    });
-    saved.map_err(|e| failed(&e))?;
+    save(&file, data).map_err(|e| failed(&e))?;
     Ok(Picture {
         file,
         width,

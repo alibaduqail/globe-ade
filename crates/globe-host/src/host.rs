@@ -1,0 +1,326 @@
+//! The host's life: take the data folder, end what an earlier host left, serve
+//! windows, and know when to stop.
+
+use crate::{
+    Ask, Say, crash,
+    log::Log,
+    notify,
+    phone::{self, Phone, Setup},
+    socket::{same_user, socket_path},
+};
+use globe_core::login_shell;
+use globe_engine::{
+    archive::Worker,
+    engine::{Engine, Left},
+};
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    iterator::Signals,
+    low_level,
+};
+use std::{
+    fs::{self, File, Permissions},
+    io,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        net::UnixListener,
+    },
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How often the host looks whether it still has something to do.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// How long a host with no window waits after the last turn.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+
+pub struct Options {
+    /// Where threads are saved.
+    pub data: PathBuf,
+    /// Only a window of the same build may link. See [`crate::build_id`].
+    pub build: String,
+    /// How long the host stays with no window and nothing to do.
+    pub idle: Duration,
+    /// Runs this program in place of the installed CLIs.
+    #[cfg(feature = "test-support")]
+    pub program: Option<PathBuf>,
+    /// Stands in for `tailscale`, and the listener takes any free port. A test
+    /// never reaches the real program.
+    #[cfg(feature = "test-support")]
+    pub tailscale: PathBuf,
+    /// Takes a line for each notification, which a test never really shows.
+    #[cfg(feature = "test-support")]
+    pub shown: Option<PathBuf>,
+}
+
+/// `globe host <data>`: a host of this build over that data folder.
+pub fn main(data: PathBuf) -> ExitCode {
+    // The agents start here, so the host has to find what the user's terminal
+    // finds.
+    login_shell::learn();
+    run(Options {
+        data,
+        build: crate::build_id(),
+        idle: IDLE,
+        #[cfg(feature = "test-support")]
+        program: None,
+        #[cfg(feature = "test-support")]
+        tailscale: "/no-tailscale".into(),
+        #[cfg(feature = "test-support")]
+        shown: None,
+    })
+}
+
+/// Runs a host until it has nothing left to do, or is told to end.
+pub fn run(options: Options) -> ExitCode {
+    // Its own session, so that no terminal's Ctrl-C or closing reaches it. It
+    // fails for a host that was started by hand in a shell, which may stay.
+    let _ = rustix::process::setsid();
+    match serve(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // A window's host has no terminal. This is for one started by hand.
+            eprintln!("globe host: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether a host has this data folder. It asks for no more than to read, so a
+/// full disk doesn't hide one.
+pub fn taken(data: &Path) -> bool {
+    let lock = File::open(data.join("lock"));
+    lock.is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
+/// The lock that says whose threads these are. It is held while the file is open.
+fn lock(data: &Path) -> io::Result<File> {
+    #[allow(clippy::disallowed_methods)] // Holds no data, and only the owner reads it.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(data.join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::other(
+            "Another Globe host already has this data folder.",
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn serve(options: Options) -> io::Result<()> {
+    fs::create_dir_all(&options.data)?;
+    let data = options.data.canonicalize()?;
+    let _lock = lock(&data)?;
+    crash::log_to(&data);
+    let log = Log(data.join("host.log"));
+    log.line(&format!("start, process {}", std::process::id()));
+    // From here on one of these stops the agents and saves, and doesn't just end
+    // the process.
+    let signals = Signals::new([SIGINT, SIGTERM])?;
+
+    let socket = socket_path(&data)?;
+    // Only the holder of the lock may remove a socket: it is nobody's now.
+    match fs::remove_file(&socket) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
+
+    let worker = Worker::start(data.clone());
+    if worker.crashed {
+        log.line("the last host didn't stop in good order, and its agents were ended");
+    }
+    let engine = Engine::new(Some(worker));
+    #[cfg(feature = "test-support")]
+    if let Some(program) = options.program {
+        engine.use_program(program);
+    }
+
+    let setup = Setup::new(data.clone());
+    #[cfg(feature = "test-support")]
+    let setup = Setup {
+        program: Some(options.tailscale),
+        port: 0,
+        ..setup
+    };
+    let window = engine.clone();
+    let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
+        say(&window, &Say::Phone(status.clone()));
+    }));
+    let asked = phone.clone();
+    // Off until the first window says what the user chose.
+    let notify = Arc::new(AtomicBool::new(false));
+    let wanted = notify.clone();
+    let showing = Arc::new(AtomicBool::new(false));
+    let shows = showing.clone();
+    engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
+        Ok(Ask::Phone(ask)) => asked.ask(ask),
+        Ok(Ask::Notify(on)) => {
+            wanted.store(on, Ordering::Relaxed);
+            // The user is back. The system can take a while, and the window's next
+            // action comes in on this thread.
+            if showing.swap(false, Ordering::Relaxed) {
+                thread::spawn(notify::clear);
+            }
+        }
+        Err(_) => {}
+    });
+    let clicked = engine.clone();
+    let show = move |news| {
+        let engine = clicked.clone();
+        shows.store(true, Ordering::Relaxed);
+        notify::show(news, move |thread| match engine.has_window() {
+            true => say(&engine, &Say::Open(thread)),
+            false => drop(crate::open(&thread)),
+        });
+    };
+    #[cfg(feature = "test-support")]
+    let show = move |news: notify::Notification| match &options.shown {
+        Some(file) => write_down(file, &news),
+        None => show(news),
+    };
+    notify::follow(engine.clone(), notify.clone(), show)?;
+
+    let (left, gone) = mpsc::channel();
+    end_on(signals, left.clone())?;
+    accept(listener, engine.clone(), options.build, left, log.clone())?;
+    let why = wait(&engine, &phone, &gone, options.idle);
+    // First, so that a new window starts its own host and doesn't link here.
+    let _ = fs::remove_file(&socket);
+    log.line(&format!("stop: {why}"));
+    // Stopping cuts off every reply, which is no news.
+    notify.store(false, Ordering::Relaxed);
+    // Phones first, so that none asks a stopping engine for anything.
+    phone.shutdown();
+    engine.shutdown();
+    log.line("stopped");
+    Ok(())
+}
+
+fn say(window: &Engine, what: &Say) {
+    if let Ok(what) = serde_json::to_value(what) {
+        window.tell_window_of_host(what);
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[allow(clippy::disallowed_methods)] // Only a test has this file.
+fn write_down(file: &Path, news: &notify::Notification) {
+    let file = fs::OpenOptions::new().create(true).append(true).open(file);
+    if let Ok(mut file) = file {
+        let _ = io::Write::write_all(
+            &mut file,
+            format!("{} | {} | {}\n", news.thread, news.title, news.body).as_bytes(),
+        );
+    }
+}
+
+/// Ends the host as **Stop All Agents and Quit** does when the system asks it to
+/// end, as at a logout.
+fn end_on(mut signals: Signals, left: mpsc::Sender<Left>) -> io::Result<()> {
+    let ends = thread::Builder::new().name("signals".into());
+    ends.spawn(move || {
+        let mut again = false;
+        for signal in signals.forever() {
+            if again {
+                // Stopping got stuck, and whoever asks means it.
+                let _ = low_level::emulate_default_handler(signal);
+            }
+            again = true;
+            let _ = left.send(Left::End { now: true });
+        }
+    })?;
+    Ok(())
+}
+
+/// Serves each window on a thread of its own, and says how each one left.
+fn accept(
+    listener: UnixListener,
+    engine: Engine,
+    build: String,
+    left: mpsc::Sender<Left>,
+    log: Log,
+) -> io::Result<()> {
+    let accept = thread::Builder::new().name("windows".into());
+    accept.spawn(move || {
+        for stream in listener.incoming() {
+            let stream = match stream.and_then(|s| same_user(&s).map(|()| s)) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log.line(&format!("refused a connection: {}", error.kind()));
+                    thread::sleep(LOOK);
+                    continue;
+                }
+            };
+            let (engine, build, left) = (engine.clone(), build.clone(), left.clone());
+            let served = thread::Builder::new().name("window".into()).spawn(move || {
+                // Another build, or a second window, is told and nothing else.
+                if let Ok(how) = engine.serve(stream, &build) {
+                    let _ = left.send(how);
+                }
+            });
+            if let Err(error) = served {
+                log.line(&format!("couldn't serve a window: {}", error.kind()));
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Returns when the host is done, with the reason.
+fn wait(
+    engine: &Engine,
+    phone: &Phone,
+    gone: &mpsc::Receiver<Left>,
+    idle: Duration,
+) -> &'static str {
+    let mut since = Instant::now();
+    let mut draining = false;
+    loop {
+        let how = gone.recv_timeout(LOOK);
+        let working = engine.working() > 0;
+        if matches!(how, Ok(Left::Bye | Left::Lost)) {
+            // Nobody sees the code any more.
+            phone.ask(phone::Ask::CancelPairing);
+        }
+        match how {
+            Ok(Left::End { now: true }) => return "asked to",
+            Ok(Left::End { now: false }) => {
+                draining = true;
+                engine.drain();
+            }
+            // The window closed. With nothing to carry on, so does the host.
+            Ok(Left::Bye) if !working && !phone.on() && !engine.has_window() => {
+                return "the window closed";
+            }
+            // A window that crashed leaves the host to the idle time.
+            Ok(Left::Bye | Left::Lost) | Err(RecvTimeoutError::Timeout) => {}
+            // Nothing can reach it any more.
+            Err(RecvTimeoutError::Disconnected) => return "the socket failed",
+        }
+        // A new window can't answer this host's requests, so a turn that waits
+        // for one would keep it for ever.
+        if draining && !engine.progressing() {
+            return "replaced by another build";
+        }
+        // With phone access on, it stays until the user stops it.
+        if working || phone.on() || engine.has_window() {
+            since = Instant::now();
+        } else if since.elapsed() >= idle {
+            return "nothing to do";
+        }
+    }
+}

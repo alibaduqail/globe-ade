@@ -1,124 +1,33 @@
-//! Phone access: the switch, what it takes to reach this computer, pairing and
-//! the paired phones. The listener decides who gets in. Tailscale and the disk
-//! run off the window's thread.
+//! Phone access on screen: the switch, what stands in the way, pairing and the
+//! paired phones. It shows what [`globe_host::phone`] reports and asks it for
+//! changes. That runs in the host, or in this process when there is none.
 
 use crate::{
     press::{Fixed, Press},
-    saved_file,
     ui::{self, button},
 };
 use globe_engine::engine::Engine;
-use globe_remote::{CodexSignIn, Device, Listener, Options, Problem, Tailscale};
+use globe_host::phone::{Ask, CodexSignIn, Link, PORT, Pairing, Phone, Problem, Setup, Status};
 use gpui::{prelude::*, *};
-use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, Write},
     path::PathBuf,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
-/// The port on the Tailscale network, and the one the listener prefers here.
-/// Funnel can't open it to the internet.
-const PORT: u16 = 8790;
 /// The empty modules a reader needs around a code.
 const QUIET: usize = 4;
-/// How soon to look again after a trouble that can pass by itself, as when
-/// Tailscale comes up later than Globe after a restart of the computer.
-const AGAIN: Duration = Duration::from_secs(30);
-/// The longest that quitting waits for Tailscale.
-const QUIT: Duration = Duration::from_secs(3);
-
 /// A stand-in for `tailscale`. With one set, the listener takes any free port.
 #[cfg(test)]
 pub(super) struct Fake(pub PathBuf);
 #[cfg(test)]
 impl Global for Fake {}
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Saved {
-    on: bool,
-    /// The ports of ours that a Tailscale handler may still send to.
-    ports: Vec<u16>,
-}
-
-/// What is kept between runs, in the folder of the app's settings.
-pub(crate) struct Store {
-    folder: PathBuf,
-    on: AtomicBool,
-    ports: Mutex<Vec<u16>>,
-}
-
-impl Store {
-    const FILE: &str = "phone-access.json";
-
-    /// Off unless the file says that it is on.
-    pub fn read(folder: PathBuf) -> Self {
-        let saved: Saved = fs::read(folder.join(Self::FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self {
-            folder,
-            on: saved.on.into(),
-            ports: Mutex::new(saved.ports),
-        }
-    }
-
-    fn on(&self) -> bool {
-        self.on.load(Ordering::Relaxed)
-    }
-
-    fn ports(&self) -> MutexGuard<'_, Vec<u16>> {
-        self.ports.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Writes what is wanted now, whatever order the writes run in.
-    fn write(&self) -> io::Result<()> {
-        let ports = self.ports();
-        let saved = Saved {
-            on: self.on(),
-            ports: ports.clone(),
-        };
-        saved_file::prepare(&self.folder, |out| {
-            out.write_all(&serde_json::to_vec(&saved)?)
-        })?
-        .persist(self.folder.join(Self::FILE))?;
-        Ok(())
-    }
-}
-
-/// Where a phone would find this computer.
-enum Link {
-    Off,
-    Busy(&'static str),
-    /// The name and port that Tailscale serves.
-    Ready(SharedString),
-    Problem(Problem),
-    /// The listener did not start.
-    Broken(SharedString),
-}
-
-enum Pairing {
-    None,
-    Code {
-        code: String,
-        ends: SystemTime,
-        squares: Arc<Squares>,
-        /// Counts the time down.
-        _tick: Task<()>,
-    },
-    /// No phone can use the code any more.
-    Ended,
-    Paired(SharedString),
-}
+/// The phone access that the last shell of a test started.
+#[cfg(test)]
+pub(super) struct Running(pub Arc<Phone>);
+#[cfg(test)]
+impl Global for Running {}
 
 /// A QR code as its dark modules, with room for the quiet edge.
 struct Squares {
@@ -140,64 +49,29 @@ fn squares(text: &str) -> Option<Squares> {
     })
 }
 
+/// Where phone access runs.
+enum Control {
+    /// Globe has nowhere to save, so there is none.
+    Nowhere,
+    Here(Arc<Phone>),
+    /// In the host, across the link.
+    Host(Engine),
+}
+
 pub(super) struct PhoneAccess {
-    engine: Engine,
-    /// Absent when Globe has nowhere to save.
-    store: Option<Arc<Store>>,
-    /// Instead of the `tailscale` that is found.
-    program: Option<PathBuf>,
-    port: u16,
-    listener: Option<Arc<Listener>>,
-    link: Link,
-    /// Something that went wrong and does not change the state above.
-    notice: Option<SharedString>,
-    /// A phone signed Codex in. It stays until Globe quits, for whoever comes back.
-    codex: Option<CodexSignIn>,
-    pairing: Pairing,
-    devices: Vec<Device>,
+    control: Control,
+    /// What it last reported.
+    status: Status,
+    /// It has reported since the window last had to reach it.
+    known: bool,
+    /// The squares of the code on screen.
+    squares: Option<(String, Arc<Squares>)>,
     /// The device whose removal waits for a second click.
     removing: Option<String>,
-    /// The last of the jobs that have to run one after another.
-    work: Option<Task<()>>,
-    watching: Option<Task<()>>,
-    /// Waits to look for Tailscale again.
-    again: Option<Task<()>>,
-    /// The last check of a link that worked failed, so the next one decides.
-    doubted: bool,
-    /// Counts the switch, so that what an earlier setting started is dropped.
-    round: usize,
-    switched: bool,
-}
-
-/// What the phone calls this computer.
-fn computer_name() -> String {
-    let system = rustix::system::uname();
-    let name = system.nodename().to_string_lossy();
-    match name.strip_suffix(".local").unwrap_or(&name) {
-        "" => "Computer".into(),
-        name => name.into(),
-    }
-}
-
-fn tailscale(program: Option<PathBuf>) -> Result<Tailscale, Problem> {
-    program.map_or_else(Tailscale::find, |program| Ok(Tailscale::at(program)))
-}
-
-/// Takes down the handler that may send to one of our ports, if one may.
-fn remove_handler(store: &Store, program: Option<PathBuf>) -> Result<(), Problem> {
-    let ports = store.ports().clone();
-    if ports.is_empty() {
-        return Ok(());
-    }
-    match tailscale(program).and_then(|tailscale| tailscale.unpublish(PORT, &ports)) {
-        // Without Tailscale there is no handler.
-        Ok(()) | Err(Problem::NotInstalled) => {
-            store.ports().clear();
-            let _ = store.write();
-            Ok(())
-        }
-        Err(problem) => Err(problem),
-    }
+    /// Counts the code's time down.
+    tick: Option<Task<()>>,
+    /// Hears what phone access in this process reports.
+    _reports: Option<Task<()>>,
 }
 
 /// What is wrong, and the one thing to do about it.
@@ -284,367 +158,180 @@ fn code_view(squares: Arc<Squares>) -> Div {
 }
 
 impl PhoneAccess {
-    pub fn new(engine: Engine, store: Option<Arc<Store>>, cx: &mut Context<Self>) -> Self {
-        #[cfg(test)]
-        let (program, port) = {
-            // A test never reaches the real program.
-            let fake = cx.try_global::<Fake>().map(|fake| fake.0.clone());
-            (Some(fake.unwrap_or_else(|| "/no-tailscale".into())), 0)
-        };
-        #[cfg(not(test))]
-        let (program, port) = (None, PORT);
+    /// `folder` is where the settings are. With `apart`, phone access runs in
+    /// the host that `engine` links to.
+    pub fn new(
+        engine: Engine,
+        folder: Option<PathBuf>,
+        apart: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
-            engine,
-            store,
-            program,
-            port,
-            listener: None,
-            link: Link::Off,
-            notice: None,
-            codex: None,
-            pairing: Pairing::None,
-            devices: Vec::new(),
+            control: Control::Nowhere,
+            status: Status::default(),
+            known: !apart,
+            squares: None,
             removing: None,
-            work: None,
-            watching: None,
-            again: None,
-            doubted: false,
-            round: 0,
-            switched: false,
+            tick: None,
+            _reports: None,
         };
-        match &this.store {
-            Some(store) if store.on() => this.start(cx),
-            // A handler that could not be removed before.
-            Some(store) if !store.ports().is_empty() => this.unpublish(cx),
-            _ => {}
+        if apart {
+            this.control = Control::Host(engine);
+            return this;
         }
+        let Some(folder) = folder else {
+            return this;
+        };
+        let setup = Setup::new(folder);
+        // A test never reaches the real program.
+        #[cfg(test)]
+        let setup = {
+            let fake = cx.try_global::<Fake>().map(|fake| fake.0.clone());
+            Setup {
+                program: Some(fake.unwrap_or_else(|| "/no-tailscale".into())),
+                port: 0,
+                again: Duration::from_millis(100),
+                ..setup
+            }
+        };
+        let (tell, heard) = async_channel::unbounded();
+        let phone = Arc::new(Phone::start(engine, setup, move |status| {
+            let _ = tell.try_send(status.clone());
+        }));
+        #[cfg(test)]
+        cx.set_global(Running(phone.clone()));
+        this.status.on = phone.on();
+        this.control = Control::Here(phone);
+        this._reports = Some(cx.spawn(async move |this, cx| {
+            while let Ok(status) = heard.recv().await {
+                if this.update(cx, |this, cx| this.report(status, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
         this
     }
 
-    fn on(&self) -> bool {
-        self.store.as_ref().is_some_and(|store| store.on())
+    /// Shows how things are now.
+    pub fn report(&mut self, status: Status, cx: &mut Context<Self>) {
+        // The account decides which models Codex lists, here and on the phone. A
+        // window that opened since asks for them anyway.
+        if self.known && status.codex.is_some() && status.codex != self.status.codex {
+            crate::models::refresh(cx);
+        }
+        match (&status.pairing, &status.link) {
+            (Pairing::Code { code, .. }, Link::Ready(address)) => {
+                if self.squares.as_ref().is_none_or(|(shown, _)| shown != code) {
+                    // The code goes after `#`, which a browser sends to no server.
+                    let link = format!("https://{address}/pair#code={code}");
+                    self.squares = squares(&link).map(|s| (code.clone(), Arc::new(s)));
+                }
+                self.tick.get_or_insert_with(|| {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                });
+            }
+            _ => {
+                self.squares = None;
+                self.tick = None;
+            }
+        }
+        self.status = status;
+        self.known = true;
+        cx.notify();
+    }
+
+    /// The host can't be asked now, so nothing it said counts any more.
+    pub fn forget(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.control, Control::Host(_)) {
+            self.report(Status::default(), cx);
+            self.known = false;
+            self.removing = None;
+        }
+    }
+
+    fn ask(&self, ask: Ask) {
+        match &self.control {
+            Control::Nowhere => {}
+            Control::Here(phone) => phone.ask(ask),
+            Control::Host(engine) => {
+                if let Ok(ask) = serde_json::to_value(globe_host::Ask::Phone(ask)) {
+                    engine.ask_host(ask);
+                }
+            }
+        }
+    }
+
+    /// Has the host say how things are, as after linking to it.
+    pub fn report_again(&self) {
+        self.ask(Ask::Report);
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.status.on
     }
 
     fn switch(&mut self, on: bool, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        if on == store.on() {
+        if on == self.status.on || !self.known || matches!(self.control, Control::Nowhere) {
             return;
         }
-        store.on.store(on, Ordering::Relaxed);
-        self.switched = true;
-        self.notice = None;
-        cx.spawn(async move |this, cx| {
-            let saved = cx.background_spawn(async move { store.write() }).await;
-            if saved.is_err() {
-                let _ = this.update(cx, |this, cx| {
-                    this.notice =
-                        Some("Globe couldn’t save this setting, so a restart may undo it.".into());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-        if on {
-            self.start(cx);
-        } else {
-            self.close();
-            self.link = Link::Off;
-            self.unpublish(cx);
+        self.ask(Ask::Switch(on));
+        self.status.on = on;
+        if !on {
+            self.removing = None;
         }
         cx.notify();
     }
 
-    /// Cuts off every phone before it returns.
-    fn close(&mut self) {
-        self.round += 1;
-        self.watching = None;
-        self.again = None;
-        self.pairing = Pairing::None;
-        self.devices.clear();
-        self.removing = None;
-        if let Some(listener) = self.listener.take() {
-            listener.close();
-        }
-    }
-
-    /// Call it before the engine shuts down.
+    /// Call it before the engine shuts down. Phone access in the host goes on.
     pub fn shutdown(&mut self) {
-        self.close();
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        // The write that the switch started may not have run yet.
-        if self.switched {
-            let _ = store.write();
+        if let Control::Here(phone) = &self.control {
+            phone.shutdown();
         }
-        if store.ports().is_empty() {
-            return;
-        }
-        // While Globe is closed, any program may take its port, and a handler
-        // left behind would show that program to the Tailscale network.
-        let program = self.program.clone();
-        let (done, finished) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = remove_handler(&store, program);
-            let _ = done.send(());
-        });
-        let _ = finished.recv_timeout(QUIT);
-    }
-
-    /// Runs `job` in the background after the jobs before it, then `done`.
-    fn queue<T: Send + 'static>(
-        &mut self,
-        cx: &mut Context<Self>,
-        job: impl FnOnce() -> T + Send + 'static,
-        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-    ) {
-        let before = self.work.take();
-        self.work = Some(cx.spawn(async move |this, cx| {
-            if let Some(before) = before {
-                before.await;
-            }
-            let result = cx.background_spawn(async move { job() }).await;
-            let _ = this.update(cx, |this, cx| done(this, result, cx));
-        }));
-    }
-
-    fn start(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        self.round += 1;
-        let round = self.round;
-        self.link = Link::Busy("Starting…");
-        let (engine, folder, port) = (self.engine.clone(), store.folder.join("phone"), self.port);
-        let job = move || {
-            let listen = |port| {
-                let options = Options {
-                    folder: folder.clone(),
-                    name: computer_name(),
-                    port,
-                };
-                Listener::start(engine.clone(), options)
-            };
-            // Another program may hold the usual port. Any other one does.
-            listen(port).or_else(|_| listen(0))
-        };
-        self.queue(cx, job, move |this, started, cx| {
-            // A listener that is no longer wanted closes as it is dropped here.
-            if this.round != round {
-                return;
-            }
-            match started {
-                Ok(listener) => {
-                    this.listener = Some(Arc::new(listener));
-                    this.watch(cx);
-                    this.refresh(cx);
-                    this.link = Link::Busy("Checking Tailscale…");
-                    this.publish(cx);
-                }
-                Err(error) => {
-                    let why = format!("Globe couldn’t start phone access: {error}");
-                    this.link = Link::Broken(why.into());
-                }
-            }
-            cx.notify();
-        });
-    }
-
-    /// Has Tailscale bring phones to the listener, or says why it can't.
-    fn publish(&mut self, cx: &mut Context<Self>) {
-        let (Some(store), Some(listener)) = (self.store.clone(), &self.listener) else {
-            return;
-        };
-        let (program, local, round) = (self.program.clone(), listener.port(), self.round);
-        let job = move || {
-            let before = store.ports().clone();
-            // On disk before the handler exists, so that a crash leaves a trace.
-            let note = || {
-                if !before.contains(&local) {
-                    store.ports().push(local);
-                }
-                let _ = store.write();
-            };
-            let published = tailscale(program)
-                .and_then(|tailscale| tailscale.publish(PORT, local, &before, note));
-            if published.is_ok() {
-                *store.ports() = vec![local];
-                let _ = store.write();
-            }
-            published
-        };
-        self.queue(cx, job, move |this, published, cx| {
-            let Some(listener) = this.listener.as_ref().filter(|_| this.round == round) else {
-                return;
-            };
-            let passing = matches!(
-                published,
-                Err(Problem::NotRunning | Problem::NotSignedIn | Problem::Failed)
-            );
-            this.again = passing.then(|| {
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(AGAIN).await;
-                    let _ = this.update(cx, |this, cx| this.publish(cx));
-                })
-            });
-            // One slow answer from Tailscale must not shut out a phone that got in
-            // until now. Nobody may be at the computer to try again.
-            this.doubted = matches!(published, Err(Problem::Failed))
-                && matches!(this.link, Link::Ready(_))
-                && !this.doubted;
-            if this.doubted {
-                return;
-            }
-            match published {
-                Ok(name) => {
-                    listener.set_public_name(Some(&name));
-                    this.link = Link::Ready(format!("{name}:{PORT}").into());
-                }
-                Err(problem) => {
-                    listener.set_public_name(None);
-                    listener.cancel_code();
-                    this.pairing = Pairing::None;
-                    this.link = Link::Problem(problem);
-                }
-            }
-            cx.notify();
-        });
-    }
-
-    fn unpublish(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let (program, round) = (self.program.clone(), self.round);
-        let job = move || remove_handler(&store, program);
-        self.queue(cx, job, move |this, removed, cx| {
-            if this.round == round && removed.is_err() {
-                let why = format!(
-                    "Globe couldn’t remove its Tailscale handler. It tries again at its next \
-                     start. To remove it now, run `tailscale serve --https={PORT} \
-                     --set-path=/ off`."
-                );
-                this.notice = Some(why.into());
-                cx.notify();
-            }
-        });
     }
 
     /// Looks again, when the page is shown or the user asks.
     pub fn check(&mut self, cx: &mut Context<Self>) {
-        match self.link {
-            Link::Ready(_) => self.publish(cx),
-            Link::Problem(_) => {
-                self.link = Link::Busy("Checking Tailscale…");
-                self.publish(cx);
-            }
-            Link::Broken(_) if self.on() => self.start(cx),
-            _ => {}
-        }
-        self.refresh(cx);
-        cx.notify();
-    }
-
-    fn watch(&mut self, cx: &mut Context<Self>) {
-        let Some(listener) = &self.listener else {
-            return;
-        };
-        let changes = listener.changes();
-        self.watching = Some(cx.spawn(async move |this, cx| {
-            while changes.recv().await.is_ok() {
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// Reads the devices and whether the code on screen still works.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(listener) = &self.listener else {
-            return;
-        };
-        let devices = listener.devices();
-        if matches!(self.pairing, Pairing::Code { .. }) && listener.code().is_none() {
-            let known = |id: &str| self.devices.iter().any(|old| old.id == id);
-            self.pairing = match devices.iter().find(|device| !known(&device.id)) {
-                Some(device) => Pairing::Paired(device.name.clone().into()),
-                None => Pairing::Ended,
-            };
-        }
-        self.devices = devices;
-        let codex = listener.codex_sign_in();
-        if codex.is_some() && codex != self.codex {
-            self.codex = codex;
-            // The account decides which models Codex lists, here and on the phone.
-            crate::models::refresh(cx);
-        }
+        self.ask(Ask::Check);
         cx.notify();
     }
 
     fn pair(&mut self, cx: &mut Context<Self>) {
-        let (Some(listener), Link::Ready(address)) = (&self.listener, &self.link) else {
-            return;
-        };
-        let offer = listener.new_code();
-        // The code goes after `#`, which a browser sends to no server.
-        let link = format!("https://{address}/pair#code={}", offer.code);
-        let Some(squares) = squares(&link) else {
-            return;
-        };
-        let tick = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
-                    break;
-                }
-            }
-        });
-        self.pairing = Pairing::Code {
-            code: offer.code,
-            ends: offer.ends,
-            squares: Arc::new(squares),
-            _tick: tick,
-        };
+        self.ask(Ask::Pair);
         cx.notify();
     }
 
     /// The pairing part or the page closed, so no code stays behind.
     pub fn cancel_pairing(&mut self, cx: &mut Context<Self>) {
-        if let Some(listener) = &self.listener {
-            listener.cancel_code();
-        }
-        self.pairing = Pairing::None;
+        self.ask(Ask::CancelPairing);
+        self.status.pairing = Pairing::None;
+        self.squares = None;
+        self.tick = None;
         self.removing = None;
         cx.notify();
     }
 
     fn remove(&mut self, device: String, cx: &mut Context<Self>) {
-        let Some(listener) = self.listener.clone() else {
-            return;
-        };
         self.removing = None;
-        cx.spawn(async move |this, cx| {
-            let removed = cx
-                .background_spawn(async move { listener.remove_device(&device) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.notice = removed.err().map(SharedString::from);
-                this.refresh(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.ask(Ask::Remove(device));
         cx.notify();
     }
 
     fn switch_view(&self, cx: &mut Context<Self>) -> Div {
-        let on = self.on();
-        let state = match &self.link {
+        let on = self.status.on;
+        let state = match &self.status.link {
+            _ if !self.known => line(
+                "Globe can’t reach the process that lets phones in, so it can’t say or change this \
+                 now. Phones can still be connected.",
+            ),
             Link::Off => line("Off. Globe accepts no phones."),
-            Link::Busy(doing) => line(*doing),
+            Link::Busy(doing) => line(doing.clone()),
             Link::Ready(address) => line(format!("On. Phones connect to {address}.")),
             Link::Problem(problem) => warning(explain(*problem).0),
             Link::Broken(why) => warning(why.clone()),
@@ -676,12 +363,12 @@ impl PhoneAccess {
                     )
                     .child(state),
             )
-            .child(toggle)
+            .when(self.known, |row| row.child(toggle))
     }
 
     /// The one next step when something is in the way.
     fn problem_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let next = match &self.link {
+        let next = match &self.status.link {
             Link::Problem(problem) => Some(explain(*problem).1),
             Link::Broken(_) => None,
             _ => return None,
@@ -701,24 +388,20 @@ impl PhoneAccess {
     }
 
     fn pairing_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !matches!(self.link, Link::Ready(_)) {
+        if !matches!(self.status.link, Link::Ready(_)) {
             return None;
         }
         let pair = button("pair-phone", "Pair a phone")
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, _, cx| this.pair(cx)));
         let column = div().flex().flex_col().items_start().gap(px(10.));
-        Some(match &self.pairing {
+        Some(match &self.status.pairing {
             Pairing::None => column.child(pair),
             Pairing::Ended => column.child(line("That code no longer works.")).child(pair),
             Pairing::Paired(name) => column.child(line(format!("{name} is paired."))).child(pair),
-            Pairing::Code {
-                code,
-                ends,
-                squares,
-                ..
-            } => {
-                let Link::Ready(address) = &self.link else {
+            Pairing::Code { code, ends } => {
+                let (Link::Ready(address), Some((_, squares))) = (&self.status.link, &self.squares)
+                else {
                     return None;
                 };
                 let left = ends.duration_since(SystemTime::now()).unwrap_or_default();
@@ -772,14 +455,17 @@ impl PhoneAccess {
 
     fn devices_view(&self, cx: &mut Context<Self>) -> Div {
         let list = div().w_full().flex().flex_col();
-        if !self.on() {
+        if !self.known {
+            return list;
+        }
+        if !self.status.on {
             return list.child(line(
                 "No phone can connect while this is off. Turn it on to see or remove the phones \
                  you paired.",
             ));
         }
         // It is still starting, or could not.
-        if self.listener.is_none() {
+        if self.status.port.is_none() {
             return list;
         }
         let list = list.child(
@@ -787,62 +473,69 @@ impl PhoneAccess {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Paired phones"),
         );
-        if self.devices.is_empty() {
+        if self.status.devices.is_empty() {
             return list.child(line("None yet."));
         }
-        list.children(self.devices.iter().enumerate().map(|(index, device)| {
-            let id = device.id.clone();
-            let row = div()
-                .debug_selector(move || format!("phone-device-{index}"))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .py(px(12.))
-                .border_b_1()
-                .border_color(ui::BORDER);
-            let about = div().flex_1().min_w_0().flex().flex_col().gap(px(3.));
-            if self.removing.as_ref() == Some(&device.id) {
-                let question = format!(
-                    "Remove {}? It is cut off at once, and has to pair again.",
-                    device.name
-                );
-                let remove = button(("confirm-remove", index), "Remove")
-                    .danger()
-                    .acts_on(id.clone())
-                    .on_click(cx.listener(|this, id: &String, _, cx| this.remove(id.clone(), cx)));
-                let keep = button(("keep-phone", index), "Cancel")
-                    .acts_on(id)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.removing = None;
-                        cx.notify();
-                    }));
-                row.child(about.child(line(question).text_color(ui::STRONG)))
-                    .child(remove)
-                    .child(keep)
-            } else {
-                let remove = button(("remove-phone", index), "Remove")
-                    .name(format!("Remove {}", device.name))
-                    .acts_on(id)
-                    .on_click(cx.listener(|this, id: &String, _, cx| {
-                        this.removing = Some(id.clone());
-                        cx.notify();
-                    }));
-                let used = format!("Last used {}", ago(device.last_used));
-                row.child(
-                    about
-                        .child(div().truncate().child(device.name.clone()))
-                        .child(line(used).text_size(px(12.))),
-                )
-                .child(remove)
-            }
-        }))
+        list.children(
+            self.status
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(index, device)| {
+                    let id = device.id.clone();
+                    let row = div()
+                        .debug_selector(move || format!("phone-device-{index}"))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(ui::BORDER);
+                    let about = div().flex_1().min_w_0().flex().flex_col().gap(px(3.));
+                    if self.removing.as_ref() == Some(&device.id) {
+                        let question = format!(
+                            "Remove {}? It is cut off at once, and has to pair again.",
+                            device.name
+                        );
+                        let remove = button(("confirm-remove", index), "Remove")
+                            .danger()
+                            .acts_on(id.clone())
+                            .on_click(
+                                cx.listener(|this, id: &String, _, cx| this.remove(id.clone(), cx)),
+                            );
+                        let keep = button(("keep-phone", index), "Cancel")
+                            .acts_on(id)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.removing = None;
+                                cx.notify();
+                            }));
+                        row.child(about.child(line(question).text_color(ui::STRONG)))
+                            .child(remove)
+                            .child(keep)
+                    } else {
+                        let remove = button(("remove-phone", index), "Remove")
+                            .name(format!("Remove {}", device.name))
+                            .acts_on(id)
+                            .on_click(cx.listener(|this, id: &String, _, cx| {
+                                this.removing = Some(id.clone());
+                                cx.notify();
+                            }));
+                        let used = format!("Last used {}", ago(device.last_used));
+                        row.child(
+                            about
+                                .child(div().truncate().child(device.name.clone()))
+                                .child(line(used).text_size(px(12.))),
+                        )
+                        .child(remove)
+                    }
+                }),
+        )
     }
 }
 
 impl Render for PhoneAccess {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem = self.listener.as_ref().and_then(|l| l.problem());
         div()
             .debug_selector(|| "phone-access".into())
             .w_full()
@@ -856,14 +549,15 @@ impl Render for PhoneAccess {
             )
             .text_color(ui::STRONG))
             .child(line(
-                "Phones reach this computer over your private Tailscale network. This works while \
-                 Globe is open and this computer is awake.",
+                "Phones reach this computer over your private Tailscale network. They stay \
+                 connected when you close Globe’s window, and this computer has to be awake. To \
+                 end phone access, turn this off.",
             ))
             .child(self.switch_view(cx))
             .children(self.problem_view(cx))
-            .children(problem.map(|problem| warning(problem.to_owned())))
-            .children(self.notice.clone().map(warning))
-            .children(self.codex.as_ref().map(|CodexSignIn { phone, at }| {
+            .children(self.status.problem.clone().map(warning))
+            .children(self.status.notice.clone().map(warning))
+            .children(self.status.codex.as_ref().map(|CodexSignIn { phone, at }| {
                 line(format!("{phone} signed Codex in to ChatGPT {}.", ago(*at)))
                     .debug_selector(|| "phone-codex".into())
                     .text_color(ui::STRONG)

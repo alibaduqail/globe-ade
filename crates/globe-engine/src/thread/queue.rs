@@ -31,6 +31,16 @@ struct Waiting {
     prompt: Submission,
 }
 
+/// The part of a [`Queue`] that isn't saved, as a copy of the thread needs it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Course {
+    /// The number of each message.
+    numbers: Vec<usize>,
+    sending: bool,
+    paused: bool,
+    held: Option<usize>,
+}
+
 impl From<VecDeque<Submission>> for Queue {
     fn from(messages: VecDeque<Submission>) -> Self {
         let mut queue = Self {
@@ -61,6 +71,29 @@ impl Queue {
         }
     }
 
+    pub(super) fn course(&self) -> Course {
+        Course {
+            numbers: self.messages.iter().map(|waiting| waiting.number).collect(),
+            sending: self.sending,
+            paused: self.paused,
+            held: self.held,
+        }
+    }
+
+    pub(super) fn set_course(&mut self, course: Course) {
+        for (waiting, number) in self.messages.iter_mut().zip(course.numbers) {
+            waiting.number = number;
+        }
+        self.sending = course.sending;
+        self.paused = course.paused;
+        self.held = course.held;
+    }
+
+    pub(crate) fn same_prompts(&self, other: &Self) -> bool {
+        let mine = self.messages.iter().map(|waiting| &waiting.prompt);
+        mine.eq(other.messages.iter().map(|waiting| &waiting.prompt))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
@@ -76,6 +109,15 @@ impl Queue {
 
     pub fn paused(&self) -> bool {
         self.paused
+    }
+
+    /// Globe stopped as the next prompt went out, so the agent may have it.
+    pub fn may_have_gone(&self) -> bool {
+        !self.sending
+            && self
+                .messages
+                .front()
+                .is_some_and(|next| next.prompt.leaving)
     }
 
     /// The number and the first words of every waiting prompt, and what it shows.
@@ -166,6 +208,9 @@ impl Thread {
         message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
+        if self.retiring {
+            return Err(Refusal::Held);
+        }
         if let Some(refusal) = self.queue_refusal() {
             return Err(refusal);
         }
@@ -240,7 +285,7 @@ impl Thread {
             Some(Refusal::Busy)
         } else if self.archived() {
             Some(Refusal::Archived)
-        } else if self.held {
+        } else if self.held() {
             Some(Refusal::Held)
         } else if let Some(error) = &self.error {
             Some(Refusal::Failed(error.clone()))
@@ -257,6 +302,9 @@ impl Thread {
         }
         let next = next.clone();
         self.record.queue.sending = true;
+        if let Some(next) = self.record.queue.messages.front_mut() {
+            next.prompt.leaving = true;
+        }
         let sent = self.send_prompt(catalog, next);
         if !self.busy() {
             self.pause_queue();
@@ -265,8 +313,15 @@ impl Thread {
     }
 
     pub(super) fn pause_queue(&mut self) {
-        self.record.queue.paused = true;
-        self.record.queue.sending = false;
+        let queue = &mut self.record.queue;
+        queue.paused = true;
+        // The agent's writer says when it has a prompt, so this one didn't go.
+        if std::mem::take(&mut queue.sending)
+            && let Some(next) = queue.messages.front_mut()
+        {
+            next.prompt.leaving = false;
+            self.dirty = true;
+        }
     }
 
     pub(super) fn acknowledge_queued(&mut self, message: &Message) -> bool {
@@ -280,6 +335,7 @@ impl Thread {
         {
             self.record.queue.messages.pop_front();
             self.record.queue.sending = false;
+            self.dirty = true;
             return true;
         }
         false
@@ -300,6 +356,14 @@ impl Thread {
         }
         let _ = self.go_on(catalog);
         Ok(())
+    }
+
+    /// The window that was rewriting a message is gone. Its old words must not go
+    /// out by themselves.
+    pub(super) fn release_queued(&mut self) {
+        if self.record.queue.held.take().is_some() {
+            self.pause_queue();
+        }
     }
 
     /// Gives a message other words. It keeps its pictures and its place, and goes to the model,

@@ -7,25 +7,11 @@ Start non-trivial tasks with `$pstack`. Read `.agents/skills/pstack/SKILL.md`
 and follow the matching playbook. Skip this for simple lookups and trivial edits.
 For changes users can see or interact with, also follow `.claude/skills/verify-globe/SKILL.md`.
 
-## Build and test resource limits
-
-Run one build or check at a time to keep CPU and memory available for the desktop.
-Use the two build jobs and two test threads configured in `.cargo/config.toml`.
-For other tools, limit parallel workers to two where supported. Lower the limit
-to one under memory pressure. Only increase it if the owner asks.
-
-For Android, keep Gradle and Metro at two workers each. Use the Expo plugin
-in `mobile/plugins/withBuildLimits.cjs` for persistent Gradle settings because
-Expo regenerates `mobile/android/`. Pass `-j2` to direct Ninja builds.
-
 ## Clipboard and Linux release checks
 
 Keep sent prompts and replies selectable. Check copying selected text, copying
 a whole message with its Markdown, and pasting multiline text into the composer
 without submitting it. Preserve the terminal's Ctrl+Shift+C and Ctrl+Shift+V.
-
-Use the limits above for release builds too. Check available memory between
-builds. Keep the verified Debian installer in `dist/` when clearing `target/`.
 
 ## Rebuilds and Linux window controls
 

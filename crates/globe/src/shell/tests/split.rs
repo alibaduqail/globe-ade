@@ -162,7 +162,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     w.simulate_resize(size(px(1320.), px(840.)));
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), window, cx);
             s.preferences = Some(file.clone());
             s.open_folders(vec![path], window, cx);
         })
@@ -320,7 +320,7 @@ fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppCo
     w.simulate_input("New ");
     w.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.load_threads(0, w, cx);
             s.engine.finish_saving();
         })

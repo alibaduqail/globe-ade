@@ -22,6 +22,8 @@ enum Job {
 pub struct Archive {
     queue: Sender<Job>,
     root: PathBuf,
+    /// For a copy of a thread, which must write nothing.
+    reads_only: bool,
     /// Missing when its file couldn't be made. Agents then run unlisted.
     roster: Option<Roster>,
 }
@@ -41,6 +43,16 @@ impl Worker {
         let roster = Roster::open(&root)
             .inspect_err(|error| eprintln!("Couldn’t list agents in {}: {error}", root.display()))
             .ok();
+        Self::open(root, crashed, roster, false)
+    }
+
+    /// Lists the threads of a data folder that another process is in charge of.
+    /// It starts no agent, saves nothing and copies no old thread.
+    pub fn read_only(root: PathBuf) -> Self {
+        Self::open(root, false, None, true)
+    }
+
+    fn open(root: PathBuf, crashed: bool, roster: Option<Roster>, reads_only: bool) -> Self {
         let (tx, rx) = async_channel::unbounded();
         let history = History::new(root.clone());
         let handle = thread::spawn(move || {
@@ -48,7 +60,7 @@ impl Worker {
                 let job = match rx.try_recv() {
                     Ok(job) => job,
                     // Nothing waits, so there is time for older work.
-                    Err(TryRecvError::Empty) if history.convert_one() => continue,
+                    Err(TryRecvError::Empty) if !reads_only && history.convert_one() => continue,
                     Err(_) => match rx.recv_blocking() {
                         Ok(job) => job,
                         Err(_) => break,
@@ -84,6 +96,7 @@ impl Worker {
             archive: Archive {
                 queue: tx,
                 root,
+                reads_only,
                 roster,
             },
             crashed,
@@ -112,6 +125,15 @@ impl Drop for Worker {
 }
 
 impl Archive {
+    /// The same folders, for a holder that saves and creates nothing. The
+    /// engine is the only writer of saved threads.
+    pub(crate) fn read_only(&self) -> Self {
+        Self {
+            reads_only: true,
+            ..self.clone()
+        }
+    }
+
     /// Lists an agent that starts, until Globe quits.
     pub(crate) fn note_agent(&self) -> Started {
         roster::note(self.roster.clone())
@@ -156,15 +178,19 @@ impl Archive {
     /// Deletes a file that no record names any more, once every save before this
     /// has said so.
     pub(crate) fn delete(&self, file: PathBuf) {
-        let _ = self.queue.try_send(Job::Delete(file));
+        if !self.reads_only {
+            let _ = self.queue.try_send(Job::Delete(file));
+        }
     }
 
     /// Without every event since the last save, this writes the whole transcript.
     pub fn save(&self, record: &Record, rows: Vec<Row>) -> Receiver<Result<(), String>> {
         let (tx, rx) = async_channel::bounded(1);
-        let _ = self
-            .queue
-            .try_send(Job::Save(Box::new(record.clone()), rows, tx));
+        if !self.reads_only {
+            let _ = self
+                .queue
+                .try_send(Job::Save(Box::new(record.clone()), rows, tx));
+        }
         rx
     }
 }

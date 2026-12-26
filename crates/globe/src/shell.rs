@@ -20,6 +20,8 @@ use crate::{
 use globe_core::login_shell;
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
+pub(crate) use host::{At, Claim};
+pub(crate) use leave::close_all;
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
@@ -58,7 +60,8 @@ actions!(
         StopReply,
         TakeBack,
         ShowShortcuts,
-        Quit
+        Quit,
+        StopAndQuit
     ]
 );
 
@@ -85,6 +88,7 @@ pub(crate) fn terminal_keys(cx: &App) -> String {
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| leave::quit(cx));
+    cx.on_action(|_: &StopAndQuit, cx| leave::stop_and_quit(cx));
     use gpui_base::input::{Copy, Cut, Paste, SelectAll};
     cx.set_menus([
         Menu::new("globe").items([
@@ -108,6 +112,7 @@ pub(crate) fn register_menu(cx: &mut App) {
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Keyboard shortcuts", ShowShortcuts),
             MenuItem::separator(),
+            MenuItem::action("Stop All Agents and Quit", StopAndQuit),
             MenuItem::action("Quit Globe", Quit),
         ]),
         Menu::new("Edit").items([
@@ -205,8 +210,9 @@ pub struct Shell {
     /// The thread the user is dragging. It outlives the drag.
     lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
-    /// Owns every thread and what saves them.
+    /// Owns every thread and what saves them, or holds copies of the host's.
     engine: Engine,
+    host: host::Host,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
     placeholder: bool,
@@ -261,8 +267,14 @@ impl Shell {
             crashed,
             threads,
             phone,
+            host,
+            claim,
         } = startup;
-        let engine = Engine::new(worker);
+        let engine = match host {
+            Some(_) => Engine::linked(worker),
+            None => Engine::new(worker),
+        };
+        let host = host::Host::new(host, claim);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
             // shell. The second callback runs once the first frame is on screen.
@@ -283,8 +295,9 @@ impl Shell {
             finder: None,
             thread_menu: None,
             lifted: None,
-            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
+            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx)),
             engine,
+            host,
             preferences,
             grain: theme::dither(),
             welcome: None,
@@ -300,7 +313,7 @@ impl Shell {
             page_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
-            github_account: cx.new(|_| github_account::AccountView::default()),
+            github_account: cx.new(github_account::AccountView::new),
             swipe: Swipe::default(),
             answer_down: None,
             slide: None,
@@ -336,10 +349,11 @@ impl Shell {
         // Outside the settings, only a chat shows model names, and it draws itself.
         crate::models::share(&this.engine, cx);
         this.follow_engine(window, cx);
+        this.link(window, cx);
         this.follow_saves(cx);
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let asks = shell.update(cx, |shell, cx| shell.asks_to_quit(window, cx));
+            let asks = shell.update(cx, |shell, cx| shell.stays_open(window, cx));
             !asks.unwrap_or(false)
         });
         cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
@@ -417,6 +431,12 @@ impl Shell {
                         }
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
+                    Feed::Lost => shell.lost(window, cx),
+                    Feed::Host(said) => {
+                        if let Ok(status) = serde_json::from_value(said) {
+                            shell.phone.update(cx, |phone, cx| phone.report(status, cx));
+                        }
+                    }
                 });
                 if heard.is_err() {
                     break;
@@ -462,8 +482,9 @@ impl Shell {
 
     /// Gives a test shell somewhere to save.
     #[cfg(test)]
-    fn use_storage(&mut self, root: PathBuf, cx: &App) {
+    fn use_storage(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.engine = Engine::new(Some(crate::archive::Worker::start(root)));
+        self.follow_engine(window, cx);
         crate::models::share(&self.engine, cx);
     }
 
@@ -475,7 +496,16 @@ impl Shell {
         self.saver.finish();
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
-        self.engine.shutdown();
+        // A copy that is closed while it is linked closes the host's thread too,
+        // so the link goes first.
+        if self.host.apart() {
+            for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+                chat.update(cx, |chat, _| chat.leave_queue());
+            }
+            self.host.leave(&self.engine);
+        } else {
+            self.engine.shutdown();
+        }
         for space in &self.spaces {
             space.shutdown(cx);
         }
@@ -1357,6 +1387,7 @@ mod commands;
 mod dial;
 mod finder;
 mod github_account;
+mod host;
 mod imports;
 mod keyboard;
 mod leave;

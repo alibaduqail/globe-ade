@@ -164,16 +164,17 @@ impl Chat {
         if found.is_empty() {
             return;
         }
-        let Some(folder) = self.thread.read(Thread::pictures_folder) else {
+        if self.thread.read(Thread::pictures_folder).is_none() {
             self.pictures.note = Some("Globe can’t save files here, so it can’t add one.".into());
             return;
-        };
+        }
         self.pictures.adding += found.len();
+        let thread = self.thread.clone();
         let ready = cx.background_spawn(async move {
             // One after another, because each may take a lot of memory.
             let ready = found
                 .into_iter()
-                .map(|origin| pictures::add(&folder, origin));
+                .map(|origin| pictures::add(origin, |file, data| thread.save_picture(file, data)));
             ready.collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {

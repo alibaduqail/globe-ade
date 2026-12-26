@@ -71,7 +71,10 @@ impl Owner {
                         self.thread.opened(&self.catalog, read);
                     }
                     Effect::Sent(prompt) => self.sent.push(prompt.text),
-                    Effect::Record(_) => panic!("no remote client asked"),
+                    Effect::Record(reply) => {
+                        let saved = reply.recv_blocking().unwrap();
+                        self.thread.recorded(&self.catalog, saved);
+                    }
                     Effect::Changed
                     | Effect::Opened
                     | Effect::Taken { .. }
@@ -191,6 +194,45 @@ fn a_queued_prompt_goes_out_when_the_reply_ends() {
     // Only a prompt that never waited is reported as sent.
     assert_eq!(owner.sent, ["Reply with only the word: one."]);
     assert_eq!(owner.thread.state(), State::Done);
+}
+
+/// What a new process finds on disk of the thread.
+fn read_back(owner: &Owner) -> Thread {
+    let history = History::new(owner.dir.path().join("support"));
+    let record = history.load(owner.dir.path()).unwrap().remove(0);
+    Thread::new(record, None, Model::default())
+}
+
+#[test]
+fn a_crash_as_a_queued_prompt_goes_out_is_told_from_one_that_only_waited() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut owner = Owner::new(&replay(two, &[RESULT]));
+    owner.submit("Reply with only the word: one.");
+    owner.run_until(replying);
+    owner.submit("Reply with only the word: two.");
+    owner.thread.drain_saves();
+    let waited = read_back(&owner);
+    assert!(waited.queue().paused() && !waited.queue().may_have_gone());
+
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    // Stops before the thread's next effects, which lead to the agent.
+    while !owner.thread.queue().sending() {
+        owner.carry_out();
+        let update = owner.agent.as_ref().unwrap().1.recv_blocking().unwrap();
+        let _ = owner.thread.receive(&owner.catalog, [update]);
+    }
+    assert_eq!(owner.received().len(), 1, "it went out already");
+    owner.thread.drain_saves();
+    let crashed = read_back(&owner);
+    assert_eq!(crashed.queue().len(), 1);
+    assert!(crashed.queue().paused() && crashed.queue().may_have_gone());
+
+    // Quitting ends the agent first, so then it is certain.
+    owner.thread.shutdown();
+    owner.worker.finish();
+    let quit = read_back(&owner);
+    assert_eq!(quit.queue().len(), 1);
+    assert!(!quit.queue().may_have_gone());
 }
 
 /// Such as a tool that needs a worktree, or files that can't be listed.

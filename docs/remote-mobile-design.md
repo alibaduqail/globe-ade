@@ -1,6 +1,6 @@
 # Globe remote access and mobile clients
 
-**Status: partly built.** This is the proposal that phone access started from. Pairing, the listener and the phone app in [`mobile/`](../mobile) exist. The separate host process doesn't. [Globe's system design](../SYSTEM_DESIGN.md) says what is built and decided, in D23 to D25 of its decision log for phone access, and [the protocol](remote-protocol.md) says what the two sides send. Where this page differs, they are right.
+**Status: partly built.** This is the proposal that phone access started from. Pairing, the listener and the phone app in [`mobile/`](../mobile) exist. So does the separate host process on the same computer. [Globe's system design](../SYSTEM_DESIGN.md) says what is built and decided, in D23 to D25, D38 and D39 of its decision log, and [the protocol](remote-protocol.md) says what the two sides send. Where this page differs, they are right.
 
 ## Goal
 
@@ -10,9 +10,9 @@ The first version is for one user and one host. It uses a private network such a
 
 ## Current state
 
-Globe is a single-user desktop app. An engine inside its process owns the agents and the threads, and serves the window and paired phones at once. A phone reaches it through a listener on loopback (`crates/globe-remote`) and the user's Tailscale network, while the app is open. [System design §4.4](../SYSTEM_DESIGN.md#44-crash-safety) proposes a separate agent host to isolate running work from window crashes. That proposal and its durability targets are not yet implemented.
+Globe is a single-user desktop app. An engine in a process of its own, `globe host`, owns the agents and the threads, and serves the window and paired phones at once. A phone reaches it through a listener on loopback (`crates/globe-remote`) and the user's Tailscale network. [System design §4.4](../SYSTEM_DESIGN.md#44-crash-safety) describes it.
 
-Quitting Globe still ends its agents and phone access. A longer-lived host needs an explicit product decision.
+Closing the window leaves agents at work and phone access running. Quitting Globe ends both, after a question.
 
 ## Proposed architecture
 

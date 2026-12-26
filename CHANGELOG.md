@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+**Agents go on when the window closes or crashes.** They now run in a process of their own, `globe host`, which Globe starts and stops for you.
+
+- **Close the window** while an agent works and it goes on, as long as the computer is awake. The next window shows what happened, and a request that came meanwhile still waits for your answer.
+- **A crash of the window stops no agent.** Open Globe again and go on. Before, every reply that was running was cut off.
+- **Quit still stops everything.** Globe asks first while an agent is at work or phone access is on, and offers to close only the window. **Stop All Agents and Quit** is in the menu.
+- **Phones stay connected** when you close the window.
+- **After an update,** replies that are running finish before the new version takes over. A note in the sidebar says so and can stop them at once.
+- **A second window** says that Globe is already open, and changes nothing.
+- **A loss of power costs less text.** Globe saves a running reply after 1.5 seconds instead of two.
+
+**Also new:**
+
+- **Copy from a thread.** Prompts can be selected like replies, and a right click on a message offers **Copy message**, with its Markdown. The Mac has an Edit menu.
+- **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
+- **A title bar on Linux** that covers nothing, also where the desktop draws none.
+
+Good to know:
+
+- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends.
+- Quit the version you have now before you open this one. The two don't know of each other, and both would write your threads.
+- The terminal and the commands of **Run** still end with the window.
+
 ## 0.3.0
 
 - **Agents can follow a project's instructions.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get only the text, so a project still can't run a command by itself. An agent without a file of its own gets the other one's. Change your answer in **Edit space…**. A Codex thread keeps what it started with.

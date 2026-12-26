@@ -571,11 +571,17 @@ fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
     other.result("ping", Value::Null);
     // Longer than the largest message may take, which ends both: one is still
     // being written to, and the other has been silent.
-    computer
-        .listener()
-        .advance(Duration::from_secs(10 + 21 * 1024 / 32));
-    ended.recv_blocking().unwrap();
-    ended.recv_blocking().unwrap();
+    // Either can begin to wait only after the clock has moved, so it moves again.
+    let mut open = 2;
+    while open > 0 {
+        computer
+            .listener()
+            .advance(Duration::from_secs(10 + 21 * 1024 / 32));
+        std::thread::sleep(Duration::from_millis(20));
+        while ended.try_recv().is_ok() {
+            open -= 1;
+        }
+    }
     assert_eq!(computer.listener().connections(), 0);
 }
 

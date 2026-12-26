@@ -5,10 +5,9 @@
 //! owner calls its operations, then carries out what [`Thread::take_effects`]
 //! returns and feeds the results back.
 
-use crate::history::Delivery;
 use crate::{
     archive::Archive,
-    history::{Delivered, Record, Source},
+    history::{Delivered, Delivery, Record, Source},
     models::{Catalog, Model},
     store::{Row, Unopened},
 };
@@ -35,6 +34,7 @@ mod checkout;
 mod grants;
 mod log;
 mod message;
+mod mirror;
 mod permissions;
 mod prompts;
 mod queue;
@@ -49,12 +49,14 @@ pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
 pub(crate) use message::opening;
 pub use message::{Message, counted};
+pub(crate) use mirror::Live;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 use submission::Submission;
 
-/// The longest that text an agent sent stays only in memory.
-const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// The longest that text an agent sent stays only in memory. It leaves time for
+/// the save, so that a crash loses at most 2 s of it.
+const SAVE_EVERY: Duration = Duration::from_millis(1500);
 
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +272,8 @@ pub struct Thread {
     /// Whether the project was found in a Git repository.
     repository: bool,
     held: bool,
+    /// Its engine is being replaced, so it takes no new prompt.
+    retiring: bool,
     /// What went wrong with the agent, its folder or a prompt.
     error: Option<String>,
     /// The error that says the worktree is gone. See [`Thread::folder_gone`].
@@ -288,6 +292,8 @@ pub struct Thread {
     effects: Vec<Effect>,
     /// The provider refused to resume the session in the last source.
     lost: bool,
+    /// The events applied since a linked window last heard, while one does.
+    tap: Option<Vec<Event>>,
 }
 
 // An owner on any OS thread can hold one.
@@ -312,6 +318,7 @@ impl Thread {
             opening: false,
             preparing: None,
             held: false,
+            retiring: false,
             error: None,
             gone: None,
             no_commit: false,
@@ -326,6 +333,7 @@ impl Thread {
             flight: None,
             delivered: None,
             log: None,
+            tap: None,
         }
     }
 
@@ -461,8 +469,17 @@ impl Thread {
         self.held = held;
     }
 
+    pub(crate) fn default_model(&self) -> &Model {
+        &self.default_model
+    }
+
     pub(crate) fn held(&self) -> bool {
-        self.held
+        self.held || self.retiring
+    }
+
+    /// Refuses new prompts from now on, queued ones too.
+    pub(crate) fn retire(&mut self) {
+        self.retiring = true;
     }
 
     pub fn archived(&self) -> bool {
@@ -700,18 +717,23 @@ impl Thread {
     /// an open terminal. This skips the save, because the next
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
-        let idle = self.open()
+        let idle = self.would_settle(now_ms, in_use);
+        if idle {
+            self.settle();
+        }
+        idle
+    }
+
+    /// What [`Thread::settle_if_idle`] would do.
+    pub fn would_settle(&self, now_ms: u64, in_use: bool) -> bool {
+        self.open()
             && (self.record.bare() || self.record.idle(now_ms))
             && !self.at_work()
             && !self.record.unread
             && !self.record.unfinished()
             && !in_use
             && !self.record.has_draft()
-            && self.record.queue.is_empty();
-        if idle {
-            self.settle();
-        }
-        idle
+            && self.record.queue.is_empty()
     }
 
     fn settle(&mut self) {
@@ -844,6 +866,9 @@ impl Thread {
             .log
             .as_ref()
             .map(|_| log::Before::new(&event, &self.record.session));
+        if let Some(tap) = &mut self.tap {
+            tap.push(event.clone());
+        }
         if self.archive.is_some() {
             let seq = self.record.session.event_count();
             self.unsaved.push(Row::new(seq, event.clone()));
@@ -905,23 +930,31 @@ impl Thread {
         asked: Delivered,
         purpose: Purpose,
     ) -> Result<(), Refusal> {
-        let Some(archive) = &self.archive else {
+        if self.archive.is_none() {
             self.delivered = Some((id, Err(Refusal::Unsaved)));
+        } else {
+            self.record.deliveries.push(Delivery {
+                id: id.clone(),
+                turn: None,
+                asked,
+            });
+            self.flight = Some(Flight {
+                id,
+                asked,
+                handed: false,
+            });
+        }
+        self.record_first(purpose)
+    }
+
+    /// Saves the thread, and goes on with `purpose` once that is done.
+    fn record_first(&mut self, purpose: Purpose) -> Result<(), Refusal> {
+        let Some(archive) = &self.archive else {
             return Err(self.fail_folder("Globe storage is unavailable. Nothing was sent.".into()));
         };
-        self.record.deliveries.push(Delivery {
-            id: id.clone(),
-            turn: None,
-            asked,
-        });
         let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
         self.last_save = Instant::now();
         self.dirty = false;
-        self.flight = Some(Flight {
-            id,
-            asked,
-            handed: false,
-        });
         self.preparing = Some(Preparation::Recording(Some(purpose)));
         self.effects.push(Effect::Record(reply));
         self.changed();
@@ -991,7 +1024,9 @@ impl Thread {
 
     /// Ends the agent's process. What it already said can still be received.
     pub(crate) fn halt(&mut self) -> Option<Runtime> {
-        self.agent.as_mut()?.runtime.take()
+        let agent = self.agent.as_mut()?;
+        agent.allowed.clear();
+        agent.runtime.take()
     }
 
     /// Starts keeping recent events. Without a watcher nothing is kept.
@@ -1198,6 +1233,8 @@ impl Thread {
                 self.record_event(Event::ProcessExited { code: None }, &agent.model);
             }
         }
+        // The writer has ended, so a prompt it didn't report never went.
+        self.pause_queue();
         if self.dirty
             && let Some(archive) = &self.archive
         {

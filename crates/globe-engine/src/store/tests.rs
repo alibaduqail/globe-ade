@@ -380,6 +380,39 @@ fn a_file_of_an_earlier_build_is_copied_and_never_changed() {
     assert_eq!(fs::read(&old).unwrap(), original);
 }
 
+/// A build that was never released saved the queue in the file of `threads/v1`,
+/// under another name. Somebody used it every day.
+#[test]
+fn prompts_that_waited_in_an_unreleased_build_wait_on() {
+    let disk = Disk::new();
+    let mut record = Record::new("/a".into());
+    record.draft = "Unsent".into();
+    let file = disk.write_v1(&record, &[]);
+    let mut whole: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let model = serde_json::json!({"provider": "Claude", "id": "opus", "backend": null});
+    whole["queued"] = serde_json::json!([
+        {"leaving": true, "id": null, "chosen": null, "text": "And a tag?",
+         "model": model, "effort": "high", "permissions": "manual"},
+        {"id": ["change", "Queued"], "chosen": "low", "text": "And a branch?",
+         "model": model, "effort": "low", "permissions": "auto"},
+    ]);
+    fs::write(&file, whole.to_string()).unwrap();
+
+    let waits = |loaded: Record| {
+        let prompts = loaded.queue.prompts();
+        let prompts: Vec<_> = prompts.map(|(id, message)| (id, &*message.text)).collect();
+        let wanted = [(None, "And a tag?"), (Some("change"), "And a branch?")];
+        assert_eq!(prompts, wanted);
+        assert!(loaded.queue.paused());
+        assert!(loaded.queue.may_have_gone());
+        assert_eq!(loaded.draft, "Unsent");
+    };
+    waits(disk.only(&record));
+    start(&disk);
+    assert!(disk.file(&record, META).exists());
+    waits(disk.only(&record));
+}
+
 #[test]
 fn what_an_earlier_build_wrote_later_wins_and_the_copy_is_kept() {
     let disk = Disk::new();

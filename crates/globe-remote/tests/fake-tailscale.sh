@@ -4,12 +4,18 @@
 #   status.json    what `status --json` prints
 #   hangs          no command ever answers
 #   fail           every command fails with this on stderr
+#   fail-once      as `fail`, for the next command only
 #   serve-fails    `serve` fails with this on stderr, and changes nothing
 #   serve-ignored  `serve` changes nothing and reports success
 set -eu
 dir=$(dirname "$0")
 echo "$*" >> "$dir/calls"
 [ ! -f "$dir/hangs" ] || exec sleep 60
+if [ -f "$dir/fail-once" ]; then
+    cat "$dir/fail-once" >&2
+    rm "$dir/fail-once"
+    exit 1
+fi
 if [ -f "$dir/fail" ]; then
     cat "$dir/fail" >&2
     exit 1

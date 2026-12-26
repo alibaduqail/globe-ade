@@ -59,10 +59,9 @@ struct Meta<'a> {
 
 impl<'a> Meta<'a> {
     fn new(record: &'a Record) -> Self {
-        let outline = record.outline.clone();
         Self {
             record,
-            outline: outline.unwrap_or_else(|| Outline::of(&record.session)),
+            outline: record.outlined(),
         }
     }
 }
@@ -206,7 +205,7 @@ fn check(record: &Record, project: &Path, id: Option<&str>) -> io::Result<()> {
 }
 
 /// Gives an agent that a crash or a quit cut off its end.
-fn settle(session: &mut Session) {
+pub(crate) fn settle(session: &mut Session) {
     if session.process() == Process::Running {
         session.apply(Event::ProcessExited { code: None });
     }
@@ -499,6 +498,9 @@ impl History {
             }
         }
         listing.records = found.into_values().collect();
+        for record in &mut listing.records {
+            record.saved = true;
+        }
         listing.records.sort_unstable_by(|a, b| {
             let latest = b.updated_ms.cmp(&a.updated_ms);
             latest.then_with(|| a.id.cmp(&b.id))

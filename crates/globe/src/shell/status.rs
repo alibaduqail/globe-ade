@@ -94,7 +94,7 @@ fn need_you(count: usize) -> String {
 
 /// How long ago something was, in one unit. An hour is the finest, because the
 /// sidebar doesn't draw again just for this.
-fn age(then_ms: u64, now_ms: u64) -> Option<String> {
+pub(super) fn age(then_ms: u64, now_ms: u64) -> Option<String> {
     if then_ms == 0 {
         return None;
     }

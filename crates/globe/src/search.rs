@@ -18,6 +18,29 @@ impl Key {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Its longest word, which is the one least likely to be everywhere.
+    pub fn longest_word(&self) -> Self {
+        let words = self.0.split_whitespace();
+        Self(
+            words
+                .max_by_key(|word| word.len())
+                .unwrap_or_default()
+                .into(),
+        )
+    }
+
+    /// Each word on its own.
+    pub fn words(&self) -> Vec<Self> {
+        let words = self.0.split_whitespace();
+        words.map(|word| Self(word.into())).collect()
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Whether the texts together hold every word of the query.

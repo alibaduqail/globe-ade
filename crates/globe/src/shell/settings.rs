@@ -72,7 +72,7 @@ impl Panel {
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_read(window, cx);
-        if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
+        if self.profile.is_some() || self.overlaid() || self.finder.is_some() {
             return;
         }
         let space = &self.spaces[self.active];

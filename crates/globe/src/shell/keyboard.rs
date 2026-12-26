@@ -74,7 +74,7 @@ impl Shell {
         if self.welcome.is_some() {
             return;
         }
-        self.commands = None;
+        self.leave_overlays();
         if self.panel.is_some() {
             self.close_settings(window, cx);
         }

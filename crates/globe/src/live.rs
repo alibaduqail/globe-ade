@@ -29,7 +29,7 @@ use chunks::{Body, Rows};
 pub(crate) use colours::{Coloured, install as colour_code};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use find::Find;
-pub(crate) use find::Look;
+pub(crate) use find::{Look, Passage, Place, said};
 use globe_core::{
     readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
@@ -168,7 +168,7 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Key {
     /// What the prompt shows, above its words.
     Pictures(usize),

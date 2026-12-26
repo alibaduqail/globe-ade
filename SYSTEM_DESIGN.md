@@ -105,7 +105,7 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F8 | developer | see a map of how a project's files reference each other | Should | `index.rs`, `graph.rs` |
 | F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
 | F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
-| F11 | developer | search text across all threads | Could | Target only, see §6 |
+| F11 | developer | search what was said across all threads | Could | `shell/recall.rs`, `live/find.rs` |
 | F12 | developer | read a project's message board, post, reply and mention an agent | Must | Target only, see §4.5 |
 | F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
 
@@ -437,7 +437,7 @@ Cursor(thread -> Record.id, last_seen: seq)                      which posts an 
 | Resume a provider session | the first prompt after a process starts | `Record::resume` takes the last `Source` from the same provider | Same |
 | Add up tokens by day, model and project | each time Settings → Usage opens | Read all of `usage.jsonl` in the background, about 250 bytes for each model of a turn | Same |
 | Match a provider session id during an import | each import | Scan the project's records | Same, through `origin.native_ids` in `meta.json` |
-| Search text across threads | none yet | Not supported | A derived index, if F11 ships (§6) |
+| Search what was said across threads | now and then | Read every transcript once when the search opens, up to four at a time and the last used first, and keep only the words of prompts and replies until it closes | A derived index, once reading takes too long (§6) |
 | **Target:** open a board channel | each visit | Not built | Read the last 50 posts, then older pages on scroll |
 | **Target:** find an agent's unread mentions | at each turn end, and at each post with a mention | Not built | The host keeps unread mentions per agent in memory and rebuilds them from the log at startup |
 
@@ -485,7 +485,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 - **Phone access:** `phone-access.json` beside `spaces.json` holds whether it is on and which ports a Tailscale handler of Globe's may send to. A missing or unreadable file means off. The listener's files are in `phone/` beside it.
 - **Tokens:** `usage.jsonl` in the data dir, append-only, mode 0600. The archive worker adds a line for each model of a turn as the turn ends. It holds counts, the project's path and the thread's id, and no text. Nothing rewrites it, so removing a thread changes no total. A line that can't be read stays, and the page says how many there are. A turn whose agent is killed before its result is not counted.
 - **Secondary indexes:** none. The directory per project is the index for "the threads of a project".
-- **Full-text search:** none. If F11 ships, build an SQLite FTS5 index from the thread files, store it apart from them, and make it rebuildable by deleting it. That is the condition for adding `rusqlite`, and the index would be derived data only.
+- **Full-text search:** no index. The search reads the transcripts when it opens (D45). If that takes longer than people wait, build an SQLite FTS5 index from the thread files, store it apart from them, and make it rebuildable by deleting it. That is the condition for adding `rusqlite`, and the index would be derived data only.
 - **Vector search:** N/A. Globe has no semantic features.
 - **Analytics:** N/A. Globe has no analytics.
 - **Blobs:** none. Images and other files stay in the project and its worktrees.
@@ -623,7 +623,7 @@ N/A: Globe runs on one machine, with no server to replicate or shard.
 
 The local form of partitioning still applies.
 
-- Data is partitioned by project, with one directory each, and by thread, with one directory each. No query crosses partitions. A future search index would be the first.
+- Data is partitioned by project, with one directory each, and by thread, with one directory each. Only the search through all threads (§6) and the page of tokens cross partitions, and both only read.
 - Work is partitioned by agent. Each live agent has one runtime thread and one process group, and agents share nothing except the UI thread. In the target design they also share the message board.
 - The hot spot is one very large thread, up to 50 MB of transcript. Its save cost is proportional to the new events (§4.3, item 2).
 
@@ -751,6 +751,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D45 | 2026-12-26 | **Proposed, and built:** **Find in all threads** reads the transcripts when it opens and keeps no index. It searches prompts and replies, not commands and their output. | An SQLite index. Search the tool output too. Search only titles. | An index costs work on each save, can be out of date and holds every word a second time. A search is rare. Output repeats files, so almost every word would be found everywhere. **⌘F** finds it inside one thread. | Each opening reads the disk again. While the search is open, memory holds the text of all prompts and replies twice, once as it is compared, and up to four transcripts are parsed at once. Queued messages, drafts and what subagents wrote are left out. |
 | D44 | 2026-12-26 | **Proposed, and built:** **Plan first** is a fourth choice of permissions, for Claude Code. Agreeing to a plan sets the thread, its agent and what waits in the queue to **Manual**. | A switch beside the permissions. A mode for one message. Start a new agent once the plan is agreed to. | The CLI leaves its plan mode by itself when the user agrees, so the same agent goes on and knows what it read. On **Start and allow edits** the queue pauses, because its messages were written for a plan of their own. While an agent plans, the CLI has its own reviewer answer for commands (`useAutoModeDuringPlan`). Globe turns that off except on **Auto**, because an agent on **Manual** can begin to plan by itself. One button for what an agent may do is easier to read than two. | A build from before this can't read a thread that is still on **Plan first**, or that holds a message queued under it, and leaves it out until a newer one opens it. A command that the user's own settings allow runs without a question, also while the agent plans. A phone shows **Manual** for it. |
 | D43 | 2026-12-26 | **Requested:** the user's own skills work in Globe. **Built:** two switches for Claude Code, both off. The first brings skills, commands, agents, plugins, the user's `CLAUDE.md` and Claude Code's own memory (`--setting-sources user`, without `--safe-mode`). The second adds hooks and the MCP servers of the scope `user`. The choice counts like the permissions: a queued prompt waits if it has changed, and an idle agent with another one ends. This settles the first half of D15. | One switch for everything. On from the start. Pass skills as text. | Somebody who comes from the terminal finds their setup missing. Text and programs differ in risk and in cost: each agent starts every server again. A run with a hostile project showed that no choice brings in anything of the project's. | A skill can name tools that run without a question. The flags have to be checked after each CLI update, which `hostile_repository.rs` does. Prompts from MCP servers aren't in the `/` menu. |
 | D42 | 2026-12-26 | **Requested:** show how full a thread's context is and how much of the user's plan is used, and keep a history of tokens. **Built:** context size is an event of the session. Tokens go to a file of their own. Limits of the plan stay in memory. | Keep the tokens in each thread. Show costs in money. Ask the services directly. | A history has to outlive its threads (F10). Both CLIs already say all of it, so Globe needs no sign-in of its own. Money means little on a plan, and the kinds of tokens are enough to work it out later. | Counting starts with this version. The size of Claude's context is known only after the first reply. Claude Code's question about the plan is not documented, so an update can break it, and then the limits come with the next reply. |
@@ -810,7 +811,7 @@ Start here unless a section above gives a reason not to.
 | Concurrency | OS threads, `async_channel` and GPUI's executors, in two processes (§4.4) | Never add an async runtime such as tokio without a measured need. |
 | New provider | One module that turns the CLI's messages into `session::Event`, plus a variant in `Provider` | The enum stops fitting, and a design note says why. |
 | Communication between agents | The message board, with mentions | Never pass text between agents out of the user's sight. |
-| Search | None | F11 ships. |
+| Search | Reads the transcripts when asked | Reading them takes longer than people wait. |
 | Cache | None. The in-memory `Session` is the working copy. | A measurement shows a slow read. |
 | Long lists | Virtualized, with measured row heights | Never. |
 | Stream updates | Applied at most once per frame, in bounded blocks | Never. |

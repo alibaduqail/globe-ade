@@ -134,6 +134,22 @@ pub struct Summary<'a> {
     pub bypass: bool,
 }
 
+/// Where a search finds what was said in a thread.
+pub enum Transcript {
+    Here(Box<Session>),
+    Saved(Unopened),
+}
+
+impl Transcript {
+    /// Slow for a long one that is only on disk.
+    pub fn read(self) -> Result<Session, String> {
+        match self {
+            Self::Here(session) => Ok(*session),
+            Self::Saved(transcript) => transcript.peek(),
+        }
+    }
+}
+
 /// What is worth telling a user who looks elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alert {
@@ -375,6 +391,17 @@ impl Thread {
         };
         thread.plan_only_with_claude();
         thread
+    }
+
+    /// The transcript for a search, which changes nothing: what is here, or where
+    /// to read it.
+    pub fn transcript(&self) -> Transcript {
+        match &self.archive {
+            Some(archive) if !self.record.opened() => {
+                Transcript::Saved(archive.unopened(&self.record))
+            }
+            _ => Transcript::Here(Box::new(self.record.session.clone())),
+        }
     }
 
     /// Reads the transcript, unless it is here already.

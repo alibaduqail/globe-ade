@@ -812,7 +812,7 @@ impl Shell {
         let Some(open) = &self.recall else { return };
         let now = millis(SystemTime::now());
         let mut sources = Vec::new();
-        for space in &self.spaces {
+        for space in &self.spaces[..self.own_spaces()] {
             let space_name = space.project.name();
             for thread in &space.threads {
                 let chat = thread.read(cx);
@@ -830,7 +830,7 @@ impl Shell {
                     title,
                     around: around.join(" · ").into(),
                 };
-                sources.push((summary.used_ms, (source, chat.transcript())));
+                sources.push((summary.used_ms, (source, chat.search_transcript())));
             }
         }
         sources.sort_by_key(|(used, _)| std::cmp::Reverse(*used));

@@ -88,7 +88,7 @@ impl ThreadHandle {
             return refused(failed(match own {
                 true => "Globe can't find this thread's worktree.",
                 false => {
-                    "This thread works in the project's own folder. Globe shows the changes of threads that have a worktree."
+                    "This thread works in the project's own folder. Changes there are only available on its computer."
                 }
             }));
         };

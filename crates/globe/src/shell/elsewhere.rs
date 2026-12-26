@@ -537,6 +537,7 @@ fn profile(space: &engine::Space) -> Profile {
         name: space.name.clone(),
         symbol: space.symbol.clone(),
         model: space.model.clone(),
+        permissions: Default::default(),
         environment: Default::default(),
     }
 }

@@ -457,10 +457,6 @@ impl GlobeConnect {
             false => line(standing.text),
         };
         let toggle = switch("connect-switch", "Globe Connect", on)
-            .tab_index(0)
-            .border_1()
-            .border_color(rgba(0x00000000))
-            .focus_visible(|s| s.border_color(rgb(0xf2f1f7)))
             .acts_on(if on { "turn off" } else { "turn on" })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.status.state = if on { State::Off } else { State::Connecting };

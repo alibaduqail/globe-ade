@@ -15,8 +15,8 @@ use globe_engine::{
     archive::Worker,
     branch::No,
     engine::{
-        Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
-        Start, Status, ThreadHandle, ThreadWatch, Verdict,
+        Accepted, Answer, Cursor, Engine, Feed, ListChange, Organize, Pending, Rejection, Settings,
+        Space, Start, Status, ThreadHandle, ThreadWatch, Verdict,
     },
     history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
@@ -1823,6 +1823,21 @@ fn stopped(host: &Host, wait: Duration) -> ThreadHandle {
     assert!(thread.read(|t| t.queue().paused() && t.tries_again()));
     assert!(host.engine.goes_on_ms().is_some());
     thread
+}
+
+#[test]
+fn a_remote_resume_leaves_the_hosts_scheduled_queue_alone() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(60));
+    let at = thread.read(Thread::goes_on_ms);
+    let entry = thread.read(|thread| thread.queue().names().next().unwrap().to_owned());
+    let resume = host
+        .engine
+        .organize("continue-early", thread.id(), Organize::ResumeQueue(entry));
+    let refusal = resume.recv_blocking().unwrap();
+    assert!(matches!(refusal, Err(Rejection::Failed(_))));
+    assert_eq!(thread.read(Thread::goes_on_ms), at);
+    assert_eq!(thread.state(), State::Failed);
 }
 
 /// The messages that wait, and whether the thread is about to go on.

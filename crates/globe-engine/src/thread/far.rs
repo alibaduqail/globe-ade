@@ -153,8 +153,16 @@ impl Action {
             | Self::HoldQueued(_)
             | Self::RemoveQueued(_)
             | Self::StartFresh(_) => !(there && organize),
-            Self::ChangePermissionsAtTheComputer(_) => there,
-            Self::RewriteQueued { .. }
+            Self::ChangePermissionsAtTheComputer(permissions) => {
+                there || *permissions == Permissions::Plan
+            }
+            Self::NoteOutside(_)
+            | Self::CountOutside
+            | Self::GoOnAt { .. }
+            | Self::Stay
+            | Self::UseSelection
+            | Self::StartOn(_)
+            | Self::RewriteQueued { .. }
             | Self::AllowForSessionAtTheComputer { .. }
             | Self::AskAgain
             | Self::SetInstructions(_)
@@ -243,7 +251,7 @@ impl Thread {
                 self.picked_far(|far| far.effort_picked = true, wishes);
             }
             Action::ChangePermissionsAtTheComputer(permissions) => {
-                if self.exists_elsewhere() {
+                if self.exists_elsewhere() || permissions == Permissions::Plan {
                     return Err(Refusal::Elsewhere);
                 }
                 if self.busy() {
@@ -281,7 +289,13 @@ impl Thread {
             | Action::HoldQueued(Some(_))
             | Action::RemoveQueued(_)
             | Action::StartFresh(_) => return self.organize_far(action, line, wishes),
-            Action::RewriteQueued { .. }
+            Action::NoteOutside(_)
+            | Action::CountOutside
+            | Action::GoOnAt { .. }
+            | Action::Stay
+            | Action::UseSelection
+            | Action::StartOn(_)
+            | Action::RewriteQueued { .. }
             | Action::SetInstructions(_)
             | Action::AllowForSessionAtTheComputer { .. }
             | Action::AskAgain
@@ -486,6 +500,9 @@ impl Thread {
                     effort: effort(),
                     permissions: match self.record.permissions {
                         Permissions::Manual => protocol::Permissions::Manual,
+                        Permissions::Plan => {
+                            return Err("Plan first is only available at the computer.".into());
+                        }
                         Permissions::Auto => protocol::Permissions::Auto,
                         Permissions::Bypass => protocol::Permissions::Bypass,
                     },
@@ -537,7 +554,10 @@ impl Thread {
         let (answer, decision) = match reply {
             Reply::Deny { reason } => {
                 let reason = reason.filter(|reason| !reason.trim().is_empty());
-                let message = denial(reason.as_deref().unwrap_or_default());
+                let message = denial(
+                    reason.as_deref().unwrap_or_default(),
+                    open.ask.plan().is_some(),
+                );
                 let answer = protocol::Answer::Deny { message: reason };
                 (answer, Decision::Deny { message })
             }

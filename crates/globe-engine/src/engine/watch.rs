@@ -100,7 +100,7 @@ impl Status {
         Self {
             state: summary.state,
             error: thread.error().map(str::to_owned),
-            paused: thread.queue().paused(),
+            paused: thread.queue().paused() && thread.goes_on_ms().is_none(),
             queue: thread
                 .queue()
                 .names()

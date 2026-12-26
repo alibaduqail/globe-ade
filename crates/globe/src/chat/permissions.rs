@@ -114,7 +114,11 @@ impl Chat {
         let current = self.thread.read(|thread| thread.record().permissions);
         let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
-        let items = choices(provider).iter().map(|&choice| {
+        let choices = choices(provider)
+            .iter()
+            .copied()
+            .filter(|&choice| self.allows(&Action::ChangePermissionsAtTheComputer(choice)));
+        let items = choices.map(|choice| {
             let chat = chat.clone();
             let chosen = choice == current;
             // The menu's own check mark is an icon file, and Globe doesn't load those.

@@ -389,6 +389,11 @@ fn organize(inner: &mut Inner, catalog: &Catalog, what: Organize) -> Verdict {
     let thread = &mut inner.thread;
     match what {
         Organize::ResumeQueue(name) => {
+            if thread.goes_on_ms().is_some() {
+                return Err(Rejection::Failed(
+                    "Only the computer running this thread can continue it early.".into(),
+                ));
+            }
             if thread.queue().names().next() != Some(name.as_str()) {
                 return Err(Rejection::NotFound);
             }

@@ -1365,6 +1365,16 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
         },
         Action::AskAgain,
         Action::RecreateFolder,
+        Action::NoteOutside(1),
+        Action::CountOutside,
+        Action::GoOnAt {
+            at_ms: 1,
+            again: true,
+        },
+        Action::Stay,
+        Action::UseSelection,
+        Action::StartOn(Permissions::Manual),
+        Action::ChangePermissionsAtTheComputer(Permissions::Plan),
     ];
     let mut kinds: Vec<usize> = all.iter().map(kind).collect();
     kinds.dedup();
@@ -1372,7 +1382,7 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
     all
 }
 
-const KINDS: usize = 35;
+const KINDS: usize = 42;
 
 fn kind(action: &Action) -> usize {
     match action {
@@ -1398,6 +1408,7 @@ fn kind(action: &Action) -> usize {
         Action::SetModel(_) => 19,
         Action::SetEffort(_) => 20,
         Action::StartFresh(_) => 21,
+        Action::ChangePermissionsAtTheComputer(Permissions::Plan) => 41,
         Action::ChangePermissionsAtTheComputer(_) => 22,
         Action::OpenFolder => 23,
         Action::CreateWorktree { .. } => 24,
@@ -1411,6 +1422,12 @@ fn kind(action: &Action) -> usize {
         Action::AllowForSessionAtTheComputer { .. } => 32,
         Action::AskAgain => 33,
         Action::RecreateFolder => 34,
+        Action::NoteOutside(_) => 35,
+        Action::CountOutside => 36,
+        Action::GoOnAt { .. } => 37,
+        Action::Stay => 38,
+        Action::UseSelection => 39,
+        Action::StartOn(_) => 40,
     }
 }
 
@@ -1471,7 +1488,7 @@ fn no_action_of(features: &[&str]) {
                 let organizes = matches!(kind(&action), 1 | 9..=10 | 16..=18 | 21);
                 let offered = !features.is_empty() && thread.id() == known.id();
                 let kind = kind(&action);
-                let elsewhere = matches!(kind, 23 | 24 | 29 | 31..=34)
+                let elsewhere = matches!(kind, 23 | 24 | 29 | 31..=41)
                     || kind == 22 && thread.id() == known.id()
                     || organizes && !offered;
                 assert_eq!(allowed, !elsewhere, "{action:?}");

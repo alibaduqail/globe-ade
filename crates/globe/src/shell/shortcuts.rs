@@ -10,7 +10,8 @@ use super::{
     NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread,
     Quit, SettleThread, ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
     reading::{
-        EarlierPrompt, Find, FindNext, FindPrevious, LaterPrompt, PageBack, PageOn, ToEnd, ToStart,
+        EarlierPrompt, Find, FindEverywhere, FindNext, FindPrevious, LaterPrompt, PageBack, PageOn,
+        ToEnd, ToStart,
     },
 };
 use crate::text_size::{LargerText, SmallerText, UsualTextSize};
@@ -131,6 +132,12 @@ fn table(linux: bool) -> Vec<Shortcut> {
             &["secondary-f"],
             Box::new(Find),
         ),
+        entry(
+            reading,
+            "Find in all threads",
+            &["secondary-shift-f"],
+            Box::new(FindEverywhere),
+        ),
         entry(reading, "Next match", &["secondary-g"], Box::new(FindNext)),
         entry(
             reading,
@@ -247,6 +254,10 @@ pub(super) fn bind(cx: &mut App) {
         // `label` reads the last one.
         for keys in shortcut.keys.into_iter().rev() {
             let taken = TERMINAL.iter().find(|(taken, _)| linux && *taken == keys);
+            // In the terminal, the key stands in for another one.
+            let held = keys.replace("secondary-", "ctrl-");
+            let mut instead = TERMINAL.iter().filter_map(|(_, instead)| *instead);
+            let lent = linux && instead.any(|instead| instead == held);
             // Without Command or Control, a key is for the program on any system.
             let bare = !keys.contains("secondary-") && !keys.contains("ctrl-");
             let mut bind = |keys: &str, context| {
@@ -262,7 +273,8 @@ pub(super) fn bind(cx: &mut App) {
             if shortcut.section == "Reading" {
                 bind(keys, Some(composer.clone()));
             }
-            bind(keys, (bare || taken.is_some()).then(|| outside.clone()));
+            let elsewhere = bare || lent || taken.is_some();
+            bind(keys, elsewhere.then(|| outside.clone()));
         }
     }
     cx.bind_keys(bindings);

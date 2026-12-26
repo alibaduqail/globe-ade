@@ -103,6 +103,7 @@ pub(crate) fn register_menu(cx: &mut App) {
             MenuItem::action("Settle or reopen thread", SettleThread),
             MenuItem::action("Toggle terminal", ToggleTerminal),
             MenuItem::action("Find in thread…", reading::Find),
+            MenuItem::action("Find in all threads…", reading::FindEverywhere),
             MenuItem::action("Larger text", LargerText),
             MenuItem::action("Smaller text", SmallerText),
             MenuItem::action("Usual text size", UsualTextSize),
@@ -222,6 +223,8 @@ pub struct Shell {
     importing: Option<imports::Import>,
     panel: Option<Panel>,
     commands: Option<commands::Commands>,
+    /// The search through all threads.
+    recall: Option<recall::Open>,
     scan: Option<Task<()>>,
     picker: Option<imports::Picker>,
     profile: Option<profile::Editor>,
@@ -312,6 +315,7 @@ impl Shell {
             importing: None,
             panel: None,
             commands: None,
+            recall: None,
             scan: None,
             picker: None,
             profile: None,
@@ -838,7 +842,7 @@ impl Shell {
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commands.is_some() || self.question.is_some() || cx.has_active_drag() {
+        if self.overlaid() || self.question.is_some() || cx.has_active_drag() {
             return;
         }
         if self.sidebar_drag_offset.is_some() {
@@ -1271,15 +1275,15 @@ impl Shell {
         if !asking {
             root = root
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-                    this.commands = None;
+                    this.leave_overlays();
                     this.open_settings(w, cx)
                 }))
                 .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
-                    this.commands = None;
+                    this.leave_overlays();
                     this.open_panel(Panel::GitHub, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
-                    this.commands = None;
+                    this.leave_overlays();
                     this.open_panel(Panel::Shortcuts, w, cx);
                 }))
                 .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
@@ -1287,7 +1291,16 @@ impl Shell {
                     if this.panel.is_some() {
                         this.close_settings(w, cx);
                     }
+                    this.close_recall(w, cx);
                     this.toggle_commands(w, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &reading::FindEverywhere, w, cx| {
+                    cx.stop_propagation();
+                    if this.panel.is_some() {
+                        this.close_settings(w, cx);
+                    }
+                    this.close_commands(w, cx);
+                    this.toggle_recall(w, cx);
                 }));
             root = Self::undo_key(root, cx);
         }
@@ -1299,7 +1312,7 @@ impl Shell {
                 .child(self.title_bar(width, ink, cx))
                 .child(self.sidebar_handle(width, cx));
         }
-        if self.commands.is_none() && !asking {
+        if !self.overlaid() && !asking {
             root = root
                 .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
                     this.slide = None;
@@ -1399,6 +1412,7 @@ impl Shell {
             })
             .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
+            .children(self.recall_overlay(cx))
     }
 }
 
@@ -1418,6 +1432,7 @@ mod peek;
 mod phone;
 mod profile;
 mod reading;
+mod recall;
 mod settings;
 mod shortcuts;
 mod sidebar;

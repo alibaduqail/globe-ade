@@ -144,6 +144,10 @@ Click the project name to see every space, and type to find one. You can also sw
 
 **Run**, in the menu under a thread's name, keeps the commands that set up, build and launch your project. See [Run your project](#run-your-project).
 
+### Find something that was said
+
+Press **⇧⌘F** and type a few words of it. Globe looks through what you and your agents wrote in every thread, the last used first, and leaves out commands, their output, and messages you haven’t sent. Press Enter to open the thread at that place. Words that nobody wrote next to each other count too, if they are in one message.
+
 ## Work inside a thread
 
 ### Find the thread that needs you
@@ -307,6 +311,7 @@ Press **⌘/** to see this list in Globe.
 | Previous or next prompt | ⌥↑ or ⌥↓ | Alt+↑ or Alt+↓ |
 | Start or end of the thread | ⌘Home or ⌘End | Ctrl+Home or Ctrl+End |
 | Find in the thread | ⌘F | Ctrl+F |
+| Find in all threads | ⇧⌘F | Ctrl+Shift+F |
 | Pane on the right or left | ⌥⌘→ or ⌥⌘← | Ctrl+Alt+→ or Ctrl+Alt+← |
 | **Spaces** | | |
 | Next or previous space | ⌃Tab or ⌃⇧Tab | Ctrl+Tab or Ctrl+Shift+Tab |

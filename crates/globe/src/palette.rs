@@ -21,6 +21,8 @@ pub(crate) enum Pick {
     Cancel,
     Index(usize),
     File(PathBuf),
+    /// Nothing here has these words, so look for them in the threads.
+    Words(String),
 }
 
 struct Candidate {
@@ -184,6 +186,10 @@ impl Palette {
         cx.emit(pick);
     }
 
+    fn elsewhere(&self, cx: &App) -> Pick {
+        Pick::Words(self.search.read(cx).value().trim().to_owned())
+    }
+
     fn row(&self, i: usize, palette: Entity<Self>) -> Stateful<Div> {
         let (_, index) = self.results[i];
         let Candidate { entry, pick, .. } = &self.catalog[index];
@@ -272,6 +278,8 @@ impl Render for Palette {
                 cx.stop_propagation();
                 if let Some(&(_, index)) = this.results.get(this.cursor) {
                     this.choose(this.catalog[index].pick.clone(), cx);
+                } else {
+                    this.choose(this.elsewhere(cx), cx);
                 }
             }))
             .on_key_down(|e: &KeyDownEvent, _, cx| {
@@ -320,8 +328,21 @@ impl Render for Palette {
                                 div()
                                     .debug_selector(|| "palette-empty".into())
                                     .p(px(10.))
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(10.))
                                     .text_color(ui::MUTED)
-                                    .child("No matches"),
+                                    .child(
+                                        "No command, space, thread name or file has these words.",
+                                    )
+                                    .child(
+                                        button("palette-elsewhere", "Find them in all threads")
+                                            .acts_on(Fixed)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.choose(this.elsewhere(cx), cx);
+                                            })),
+                                    ),
                             )
                         },
                         |el| el.child(rows),
@@ -415,6 +436,8 @@ mod tests {
         cx.simulate_input(" missing");
         assert!(cx.debug_bounds("palette-empty").is_some());
         cx.simulate_keystrokes("up down enter escape");
+        let words = Pick::Words("TeRm debug missing".into());
+        assert_eq!(events.try_recv().unwrap(), words);
         assert_eq!(events.try_recv().unwrap(), Pick::Cancel);
         click(cx, "palette-cancel");
         assert_eq!(events.try_recv().unwrap(), Pick::Cancel);

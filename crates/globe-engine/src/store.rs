@@ -155,6 +155,12 @@ impl Unopened {
         }
     }
 
+    /// The transcript as it is on disk now, for a search. The thread stays as it
+    /// is, so whoever opens it later reads it again. Slow for a long one.
+    pub(crate) fn peek(self) -> Result<Session, String> {
+        self.read().map(|(session, _)| session)
+    }
+
     pub(crate) fn read(self) -> Result<(Session, Opened), String> {
         let (session, place) = read_transcript(&self.folder).map_err(|error| {
             let folder = self.folder.display();

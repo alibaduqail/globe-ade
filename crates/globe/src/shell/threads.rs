@@ -546,6 +546,7 @@ impl Shell {
         }
         let _ = self.spaces[i].settle_idle(cx);
         self.open_wanted(window, cx);
+        self.cover_all(cx);
         if redraw {
             cx.notify();
         }

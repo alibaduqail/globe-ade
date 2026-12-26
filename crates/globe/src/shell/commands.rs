@@ -1,6 +1,7 @@
 use super::{
     EditSpace, ImportProjects, NewThread, NextWaiting, OpenSettings, Page, SettleThread, Shell,
     ShowShortcuts, ToggleSidebar, ToggleTerminal,
+    reading::FindEverywhere,
     settings::Panel,
     shortcuts,
     status::{self, Mark},
@@ -19,6 +20,7 @@ enum Destination {
     Thread(Entity<Chat>),
     New,
     Waiting,
+    Recall,
     Add,
     Settings,
     Panel(Panel),
@@ -73,6 +75,8 @@ impl Shell {
             let title = "Next thread that needs you";
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }
+        let everywhere = keys(&FindEverywhere);
+        add("Find in all threads", &everywhere, Destination::Recall);
         add("Add project", "Action", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
@@ -220,6 +224,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether something covers the window that takes every key.
+    pub(super) fn overlaid(&self) -> bool {
+        self.commands.is_some() || self.recall.is_some()
+    }
+
+    /// For what takes the focus itself.
+    pub(super) fn leave_overlays(&mut self) {
+        self.commands = None;
+        self.recall = None;
+    }
+
+    pub(super) fn close_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commands.is_some() {
+            self.pick(&Pick::Cancel, window, cx);
+        }
+    }
+
     fn pick(&mut self, pick: &Pick, w: &mut Window, cx: &mut Context<Self>) {
         let Some(commands) = self.commands.take() else {
             return;
@@ -236,9 +257,11 @@ impl Shell {
             Pick::Cancel => return,
             Pick::Index(index) => commands.actions.get(*index),
             Pick::File(_) => None,
+            Pick::Words(words) => return self.recall_for(words, w, cx),
         };
         match action {
             Some(Destination::New) => self.new_thread(w, cx),
+            Some(Destination::Recall) => self.toggle_recall(w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),

@@ -368,7 +368,7 @@ The phone makes an X25519 pair for alerts and never uses its `channel` key for t
 | --- | --- |
 | `level` | `all`, or `needed` for only those where an agent needs the user |
 | `token` | The address that Apple gave this phone, in hex |
-| `sandbox` | `true` for an app that was built for development, which Apple serves from another host |
+| `sandbox` | `true` when the app uses a development provisioning profile, including a Release build signed for development |
 | `key` | The public key for alerts |
 | `sig` | The phone's Ed25519 key over `"globe-connect alerts v1\n" ‖ hash of the first entry ‖ "\n" ‖ key`, all as text |
 

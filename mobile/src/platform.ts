@@ -14,8 +14,8 @@ import type { Store } from './storage.ts';
 
 /**
  * The relay of Globe Connect, as `https://` and a host. While it is empty,
- * Globe Connect is not offered. A development build takes the one in
- * `EXPO_PUBLIC_GLOBE_RELAY`, such as `http://localhost:8787`.
+ * Globe Connect is not offered. Set `EXPO_PUBLIC_GLOBE_RELAY` at build time
+ * to use another relay. Development builds also accept local HTTP.
  */
 const RELAY_ADDRESS = '';
 
@@ -27,7 +27,7 @@ const HeaderSocket = WebSocket as unknown as new (
 ) => WebSocket;
 
 const relay: RelayDeps = {
-  address: (__DEV__ && process.env.EXPO_PUBLIC_GLOBE_RELAY) || RELAY_ADDRESS,
+  address: process.env.EXPO_PUBLIC_GLOBE_RELAY || RELAY_ADDRESS,
   open(url, headers, events) {
     const socket = new HeaderSocket(url, null, { headers });
     socket.binaryType = 'arraybuffer';

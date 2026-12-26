@@ -20,6 +20,8 @@ const group = (config) => `group.${config.ios.bundleIdentifier}.alerts`;
 const withGroup = (config) =>
   withEntitlementsPlist(config, (mod) => {
     mod.modResults[GROUPS] = [group(config)];
+    // Xcode takes the final push environment from the provisioning profile.
+    mod.modResults['aps-environment'] ??= 'development';
     return mod;
   });
 
@@ -37,7 +39,6 @@ const withFiles = (config) =>
 const withTarget = (config) =>
   withXcodeProject(config, (mod) => {
     const project = mod.modResults;
-    if (project.pbxTargetByName(`"${NAME}"`)) return mod;
     // Without these sections, the project can't say that the app needs the extension.
     project.hash.project.objects.PBXTargetDependency ??= {};
     project.hash.project.objects.PBXContainerItemProxy ??= {};
@@ -47,7 +48,23 @@ const withTarget = (config) =>
       lists[target.buildConfigurationList].buildConfigurations.map(
         ({ value }) => settings[value].buildSettings,
       );
-    const [app] = configurations(project.getFirstTarget().firstTarget);
+    const app = configurations(project.getFirstTarget().firstTarget);
+    const team = process.env.GLOBE_APPLE_TEAM;
+    if (team) {
+      for (const own of app) {
+        Object.assign(own, { DEVELOPMENT_TEAM: team, CODE_SIGN_STYLE: 'Automatic' });
+      }
+    }
+    const existing = project.pbxTargetByName(`"${NAME}"`);
+    if (existing) {
+      if (team) {
+        for (const own of configurations(existing)) {
+          Object.assign(own, { DEVELOPMENT_TEAM: team, CODE_SIGN_STYLE: 'Automatic' });
+        }
+      }
+      return mod;
+    }
+    const developmentTeam = team ?? app[0].DEVELOPMENT_TEAM;
     const id = `${config.ios.bundleIdentifier}.alerts`;
     const target = project.addTarget(NAME, 'app_extension', NAME, id);
     const files = project.addPbxGroup([...SOURCES, ...OTHERS], NAME, NAME);
@@ -65,7 +82,7 @@ const withTarget = (config) =>
         MARKETING_VERSION: config.version,
         SWIFT_VERSION: '5.0',
         TARGETED_DEVICE_FAMILY: '"1"',
-        ...(app.DEVELOPMENT_TEAM && { DEVELOPMENT_TEAM: app.DEVELOPMENT_TEAM }),
+        ...(developmentTeam && { DEVELOPMENT_TEAM: developmentTeam }),
       });
     }
     return mod;

@@ -56,7 +56,7 @@ Each project has a [message board](../docs/remote-protocol.md) with invented age
 
 ### Globe Connect
 
-The address of the relay is `RELAY_ADDRESS` in `src/platform.ts`. While it is empty, the app does not offer [Globe Connect](../docs/globe-connect.md). A development build can use another one, also over plain `http` on this computer.
+Set `EXPO_PUBLIC_GLOBE_RELAY` when bundling the app to choose a relay. The fallback is `RELAY_ADDRESS` in `src/platform.ts`. With neither set, the app does not offer [Globe Connect](../docs/globe-connect.md). A development build also accepts local `http`.
 
 `node scripts/practice-connect.ts` runs the real relay on this computer, with a stand-in for GitHub and two invented computers. Laptop can approve other devices. Box is a server. It needs `pnpm install` in `relay/` too, and keeps everything in a temporary folder.
 
@@ -114,9 +114,19 @@ npx expo run:ios --configuration Release
 
 The camera, key storage, haptics and clipboard are native parts. The simulator has no camera, so scan a QR code on a real phone.
 
+### Connected iPhone
+
+With Xcode, CocoaPods and the packages installed, connect one unlocked iPhone with Developer Mode enabled. From `mobile/`, run:
+
+```sh
+GLOBE_APPLE_TEAM=YOURTEAM EXPO_PUBLIC_GLOBE_RELAY=https://relay.example.com scripts/iphone.sh
+```
+
+Prebuild sets automatic signing for Globe and GlobeAlerts using that team. The script builds Release with Apple Development signing, then installs and opens Globe. Set up the signing assets in Xcode first. Pass `--register` only when you want Xcode to update provisioning in your Apple Developer account, which can register the bundle IDs.
+
 ### Alerts
 
-`plugins/alerts/` is a config plugin. `npx expo prebuild` puts it in `ios/` as a second target, `GlobeAlerts`, with the bundle id of the app and `.alerts` behind it. iOS starts it for each alert, and it opens what a computer sealed ("Alerts" in [docs/globe-connect.md](../docs/globe-connect.md)). The app leaves it a key of its own in a Keychain group that both share, `group.<bundle id>.alerts`. For an iPhone, both bundle ids need that App Group, and the app needs Push Notifications.
+`plugins/alerts/` is a config plugin. `npx expo prebuild` puts it in `ios/` as a second target, `GlobeAlerts`, with the bundle id of the app and `.alerts` behind it. iOS starts it for each alert, and it opens what a computer sealed ("Alerts" in [docs/globe-connect.md](../docs/globe-connect.md)). The app leaves it a key of its own in a Keychain group that both share, `group.<bundle id>.alerts`. For an iPhone, both bundle IDs need that App Group, which also grants access to the shared Keychain group. Enable Push Notifications for the app bundle ID. A development provisioning profile uses the APNs sandbox even in Release.
 
 `test/alert-opener.test.ts` runs the Swift that opens an alert, on a Mac. A simulator shows an alert like this:
 

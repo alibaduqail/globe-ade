@@ -46,6 +46,9 @@ impl Thread {
 
     /// Codex's decline has no field for a reason.
     pub fn decline_carries_reply(&self) -> bool {
+        if let Some(far) = &self.far {
+            return far.decline_carries_reply;
+        }
         match self.active_provider() {
             Provider::Claude => true,
             Provider::Codex => false,

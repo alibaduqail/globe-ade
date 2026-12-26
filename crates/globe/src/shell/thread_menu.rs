@@ -1,6 +1,7 @@
 //! The menu a right click opens on a thread in the sidebar.
 use super::Shell;
 use crate::chat::{Chat, Summary};
+use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -25,6 +26,10 @@ impl Shell {
             return;
         }
         let chat = thread.read(cx);
+        // A thread on another computer can do less.
+        let can_reopen = chat.allows(&Action::ToggleSettled);
+        let can_rename = chat.allows(&Action::Rename(String::new()));
+        let can_pin = chat.allows(&Action::TogglePin);
         let Summary {
             pinned,
             settled,
@@ -32,6 +37,10 @@ impl Shell {
             ..
         } = chat.summary();
         let parent = chat.begun_from().is_some();
+        let any = parent || can_rename || can_reopen || !settled;
+        if !any {
+            return;
+        }
         let grouped = space.project.groups.members(chat.id()).is_some();
         let current = &space.threads[space.selected];
         let can_split = current != thread && current.read(cx).summary().open();
@@ -56,8 +65,10 @@ impl Shell {
             let menu = menu.action_context(focus);
             if settled {
                 return menu
-                    .item(item("Reopen", settle).disabled(!can_settle))
-                    .item(item("Rename…", rename));
+                    .when(can_reopen, |menu| {
+                        menu.item(item("Reopen", settle).disabled(!can_settle))
+                    })
+                    .when(can_rename, |menu| menu.item(item("Rename…", rename)));
             }
             let menu = if grouped {
                 menu.item(item(
@@ -83,14 +94,18 @@ impl Shell {
                 )),
                 false => menu,
             };
-            menu.separator()
-                .item(item(
-                    if pinned { "Unpin" } else { "Pin" },
-                    |_, thread, _, cx| thread.update(cx, |chat, cx| chat.toggle_pin(cx)),
-                ))
-                .item(item("Rename…", rename))
-                .separator()
-                .item(item("Settle", settle).disabled(!can_settle))
+            menu.when(can_pin || can_rename, PopupMenu::separator)
+                .when(can_pin, |menu| {
+                    menu.item(item(
+                        if pinned { "Unpin" } else { "Pin" },
+                        |_, thread, _, cx| thread.update(cx, |chat, cx| chat.toggle_pin(cx)),
+                    ))
+                })
+                .when(can_rename, |menu| menu.item(item("Rename…", rename)))
+                .when(can_reopen, PopupMenu::separator)
+                .when(can_reopen, |menu| {
+                    menu.item(item("Settle", settle).disabled(!can_settle))
+                })
         });
         let closed = cx.subscribe_in(&view, window, |this, view, _: &DismissEvent, _, cx| {
             if this.thread_menu.as_ref().is_some_and(|m| &m.view == view) {

@@ -64,7 +64,7 @@ impl Tally {
 
     /// The first mark, or the number of threads that need the user when it is
     /// more than one.
-    pub fn badge(&self, cx: &App) -> Option<Div> {
+    pub fn badge(&self, known: bool, cx: &App) -> Option<Div> {
         let mark = self.first()?;
         let badge = div()
             .flex()
@@ -76,9 +76,11 @@ impl Tally {
             .rounded_full();
         let count = self.waiting();
         Some(match count {
-            0 | 1 => badge
-                .bg(rgb(0x272032))
-                .child(mark.icon(px(if count == 1 { 13. } else { 11. }), cx)),
+            0 | 1 => badge.bg(rgb(0x272032)).child(mark.icon(
+                px(if count == 1 { 13. } else { 11. }),
+                known,
+                cx,
+            )),
             _ => badge
                 .debug_selector(|| "needs-you-count".into())
                 .px(px(3.))
@@ -338,7 +340,8 @@ impl Mark {
         }
     }
 
-    pub fn icon(self, edge: Pixels, cx: &App) -> Svg {
+    /// `known` says that it is so now. What was so last neither moves nor glows.
+    pub fn icon(self, edge: Pixels, known: bool, cx: &App) -> Svg {
         let (art, color): (&[u8], _) = match self {
             Self::Waiting => (
                 include_bytes!("../../../../assets/status/waiting.svg"),
@@ -373,8 +376,9 @@ impl Mark {
             .data(art)
             .size(edge)
             .flex_shrink_0()
-            .text_color(rgb(color));
-        if self != Self::Running || reduce_motion(cx) {
+            .text_color(rgb(color))
+            .when(!known, |icon| icon.opacity(0.45));
+        if self != Self::Running || !known || reduce_motion(cx) {
             return icon;
         }
         // GPUI turns the icon in the finished frame, so nothing draws again.
@@ -396,11 +400,9 @@ impl Shell {
         tally
     }
 
-    /// How many threads need the user, in every space.
+    /// How many threads and posts need the user, in every space.
     pub(super) fn needing(&self, cx: &App) -> usize {
-        let threads = self.spaces.iter().flat_map(|space| &space.threads);
-        let waits = |chat: &&Entity<Chat>| chat.read(cx).with_summary(|c| c.needs_attention);
-        threads.filter(waits).count()
+        self.spaces.iter().map(|space| space.needs(cx)).sum()
     }
 
     /// With the sidebar hidden, this is all that shows a thread waits.
@@ -413,7 +415,7 @@ impl Shell {
                 .name(format!("{words}, open the next one"))
                 .tip(format!("Next thread that needs you  {keys}"))
                 .small()
-                .child(Mark::Waiting.icon(px(13.), cx))
+                .child(Mark::Waiting.icon(px(13.), true, cx))
                 .child(div().ml(px(5.)).child(words))
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.next_waiting(w, cx))),
@@ -422,9 +424,16 @@ impl Shell {
 }
 
 impl Space {
+    /// How many things in this space wait for the user, also on its board.
+    pub(super) fn needs(&self, cx: &App) -> usize {
+        let waits = |chat: &&Entity<Chat>| chat.read(cx).with_summary(|c| c.needs_attention);
+        self.glance.needs + self.threads.iter().filter(waits).count()
+    }
+
     /// What is going on in the space, and what ended that nobody has seen.
     pub(super) fn tally(&self, cx: &App) -> Tally {
         let mut tally = Tally::default();
+        tally.0[Mark::Waiting as usize] = self.glance.needs;
         for thread in &self.threads {
             let mark = thread.read(cx).with_summary(|chat| {
                 // Held messages wait for the user as long as they are there.

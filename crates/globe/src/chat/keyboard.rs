@@ -1,7 +1,7 @@
 //! What the shell asks of a chat for the Escape key and the command bar.
 use super::{Chat, Page, Tool};
 use crate::live::{Place, Way};
-use globe_engine::thread::{Thread, Transcript};
+use globe_engine::thread::{Action, Thread, Transcript};
 use gpui::{App, Context, Focusable, KeyDownEvent, Keystroke, Window};
 
 impl Chat {
@@ -150,7 +150,7 @@ impl Chat {
     }
 
     /// What was said here, for a search. It opens nothing.
-    pub(crate) fn transcript(&self) -> Transcript {
+    pub(crate) fn search_transcript(&self) -> Transcript {
         self.thread.read(Thread::transcript)
     }
 
@@ -181,7 +181,8 @@ impl Chat {
 
     /// Whether the name field can open.
     pub(crate) fn can_rename(&self) -> bool {
-        self.thread.preparing().is_none()
+        self.allows(&Action::Rename(String::new()))
+            && self.thread.preparing().is_none()
             && matches!(self.page, Page::Chat)
             && self.rename.is_none()
     }

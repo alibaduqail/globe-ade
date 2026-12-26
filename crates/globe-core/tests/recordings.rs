@@ -197,9 +197,8 @@ fn encoding_reproduces_every_recorded_stdin_line() {
                 Command::Interrupt => interrupts += 1,
             }
             let id = sent.interrupt_id.as_deref().unwrap_or_default();
-            let encoded: Value =
-                serde_json::from_str(&claude::encode(&sent.command, sent.pictures, id))
-                    .expect("encode writes JSON");
+            let line = claude::encode(&sent.command, None, sent.pictures, id);
+            let encoded: Value = serde_json::from_str(&line).expect("encode writes JSON");
             assert_eq!(encoded, record.msg, "{name}");
         }
     }
@@ -581,6 +580,12 @@ fn the_users_own_commands_are_listed_and_most_of_claudes_are_not() {
     assert_eq!(names, [("compact", "[how]"), ("bakery:bake", "<bread>")]);
 }
 
+fn settings(own: Own, permissions: Permissions, pasted: Option<&Path>) -> Value {
+    let mut settings = serde_json::Map::new();
+    claude::set(&mut settings, own, permissions, pasted);
+    settings.into()
+}
+
 #[test]
 fn only_the_highest_choice_starts_programs_of_the_user() {
     let pasted = Path::new("/a b/pasted");
@@ -589,14 +594,25 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
         (Own::Skills, false, false, false),
         (Own::All, false, true, true),
     ] {
-        let args = claude::args(own, Permissions::Manual, None);
-        // Nothing of a project's, whatever the choice.
-        assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
-        let has = |flag: &str| args.iter().any(|arg| arg == flag);
-        assert_eq!(has("--safe-mode"), safe, "{own:?}");
-        assert_eq!(!has("--strict-mcp-config"), servers, "{own:?}");
-        let off = args.iter().any(|a| a.contains(r#""disableAllHooks":true"#)) || safe;
-        assert_eq!(!off, hooks, "{own:?}");
+        let hooks_off = settings(own, Permissions::Manual, None)["disableAllHooks"] == true;
+        for tools in [false, true] {
+            let args = claude::args(own, tools);
+            let has = |flag: &str| args.contains(&flag);
+            // Nothing of a project's, whatever the choice. Safe mode would switch Globe's
+            // tools off as well, so without it not even the user's settings are read.
+            let safe = safe && !tools;
+            let sources = if own == Own::Nothing && tools {
+                ""
+            } else {
+                "user"
+            };
+            let sources = ["--setting-sources", sources];
+            assert!(args.windows(2).any(|a| a == sources), "{own:?}");
+            assert_eq!(has("--safe-mode"), safe, "{own:?}");
+            assert_eq!(!has("--strict-mcp-config"), servers, "{own:?}");
+            let off = hooks_off || safe || sources[1].is_empty();
+            assert_eq!(!off, hooks, "{own:?}");
+        }
         // While it plans, only Auto leaves what a command may do to a reviewer.
         for permissions in [
             Permissions::Plan,
@@ -605,20 +621,12 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
             Permissions::Auto,
             Permissions::Bypass,
         ] {
-            let args = claude::args(own, permissions, Some(pasted));
-            let settings = args.windows(2).filter(|a| a[0] == "--settings");
-            let settings: Vec<serde_json::Value> = settings
-                .map(|a| serde_json::from_str(&a[1]).unwrap())
-                .collect();
-            // The CLI takes only the last of several.
-            assert!(settings.len() <= 1);
-            let asks = settings
-                .iter()
-                .any(|s| s["useAutoModeDuringPlan"] == json!(false));
+            let settings = settings(own, permissions, Some(pasted));
+            let asks = settings["useAutoModeDuringPlan"] == json!(false);
             assert_eq!(asks, permissions != Permissions::Auto, "{own:?}");
             // Nor may an agent write what later sessions read. It reads what the user
             // pasted.
-            let rules = &settings[0]["permissions"];
+            let rules = &settings["permissions"];
             assert_eq!(rules["allow"], json!(["Read(//a b/pasted/**)"]));
             let answer = match (own, permissions) {
                 (Own::Nothing, _) => "deny",
@@ -637,8 +645,8 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
 #[test]
 fn a_folder_whose_name_is_a_pattern_gets_no_rule() {
     for folder in ["/a*/pasted", "/a)/pasted", "/{a,b}/pasted", "pasted"] {
-        let args = claude::args(Own::All, Permissions::Bypass, Some(Path::new(folder)));
-        assert!(!args.iter().any(|arg| arg.contains("allow")), "{folder}");
+        let settings = settings(Own::All, Permissions::Bypass, Some(Path::new(folder)));
+        assert!(settings["permissions"]["allow"].is_null(), "{folder}");
     }
 }
 
@@ -749,7 +757,7 @@ fn a_plan_can_begin_with_leave_to_edit() {
         input: input.clone(),
         grants: grants.clone(),
     };
-    let line = claude::encode(&Command::Answer { request, decision }, Vec::new(), "");
+    let line = claude::encode(&Command::Answer { request, decision }, None, Vec::new(), "");
     let line: Value = serde_json::from_str(&line).unwrap();
     let mode = json!([{"type":"setMode","mode":"acceptEdits","destination":"session"}]);
     assert_eq!(line["response"]["response"]["updatedPermissions"], mode);

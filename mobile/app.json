@@ -21,6 +21,7 @@
     },
     "plugins": [
       "expo-secure-store",
+      ["expo-sqlite", { "useSQLCipher": true }],
       [
         "expo-camera",
         {
@@ -28,7 +29,8 @@
           "microphonePermission": false,
           "recordAudioAndroid": false
         }
-      ]
+      ],
+      "./plugins/alerts/index.cjs"
     ]
   }
 }

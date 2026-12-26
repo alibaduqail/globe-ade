@@ -7,8 +7,9 @@
 //! ```
 //!
 //! Then pair with the link it prints. A prompt that says "permission",
-//! "question" or "slow" makes the reply do that. An Android emulator needs
-//! `adb reverse tcp:8787 tcp:8787` first.
+//! "question" or "slow" makes the reply do that. One that says "changes", in a
+//! new thread, leaves a short, a large and a binary file in its worktree. An
+//! Android emulator needs `adb reverse tcp:8787 tcp:8787` first.
 //!
 //! The engine runs this same program as its agent, in place of Claude Code.
 
@@ -23,7 +24,7 @@ use globe_engine::{
     history::Record,
     models::{Catalog, Entry, Group, Model, State},
 };
-use globe_remote::{Listener, Options};
+use globe_remote::{Connections, Listener, Options};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -154,6 +155,8 @@ fn host(port: u16) -> Result<(), Box<dyn Error>> {
         folder: folder.path().join("remote"),
         name: "Practice computer".into(),
         port,
+        connections: Connections::default(),
+        boards: None,
     };
     let listener = Listener::start(engine, options)?;
     let changes = listener.changes();
@@ -291,6 +294,13 @@ impl Turn<'_> {
             self.output(&call, "Answered.", false);
             let chosen = &answer["updatedInput"]["answers"];
             self.stream(&format!("You chose {chosen}."))
+        } else if asked.contains("changes") {
+            let write = |name, bytes: Vec<u8>| drop(fs::write(name, bytes));
+            write("notes.md", b"# Paper planes\n\nFold twice.\n".into());
+            let line = "One more line of a long file.\n";
+            write("large.txt", line.repeat(60_000).into());
+            write("icon.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".into());
+            self.stream("I changed three files.")
         } else if asked.contains("slow") {
             self.stream(&"Still working on it. Press Stop when you have seen enough. ".repeat(40))
         } else {

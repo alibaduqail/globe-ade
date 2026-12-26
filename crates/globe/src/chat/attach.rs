@@ -80,7 +80,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() || !self.has_folder() {
             return;
         }
         let folder = self.working_directory();
@@ -113,6 +113,9 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.has_folder() {
+            return false;
+        }
         // A copied file also offers its name as text, so it comes first.
         for entry in item.entries() {
             if let ClipboardEntry::ExternalPaths(paths) = entry {
@@ -190,6 +193,9 @@ impl Chat {
 
     /// Asks for files, for people who can't drag one.
     pub(crate) fn choose_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_folder() {
+            return;
+        }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,

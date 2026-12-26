@@ -32,6 +32,11 @@ function oneOf<const T extends readonly string[]>(...values: T): Check<T[number]
   return (value) => (values.includes(value as string) ? (value as T[number]) : fail());
 }
 
+/** A word that a newer computer may add to. One that this app doesn't know is `unknown`. */
+function word<const T extends readonly string[]>(...values: T): Check<T[number] | 'unknown'> {
+  return (value) => (values.includes(string(value)) ? (value as T[number]) : 'unknown');
+}
+
 function optional<T>(check: Check<T>): Check<T | undefined> {
   return (value) => (value === undefined ? undefined : check(value));
 }
@@ -177,13 +182,16 @@ const status = object({
   error: optional(string),
   queue: object({
     paused: boolean,
-    prompts: list(object({ id: optional(string), text: string, pictures: optional(count) })),
+    prompts: list(object({
+      id: optional(string), entry: optional(string), text: string, pictures: optional(count),
+    })),
   }),
   requests: list(request),
   settings,
   running_permissions: optional(oneOf('manual', 'auto', 'bypass')),
   allowed_for_session: optional(boolean),
   unread: boolean,
+  lost_session: optional(string),
 });
 
 const modelGroup = object({
@@ -201,11 +209,102 @@ const modelGroup = object({
   ),
 });
 
+const author = object({
+  kind: word('user', 'globe', 'main', 'task'),
+  name: string,
+  provider: optional(string),
+  model: optional(string),
+});
+const taskState = word('assigned', 'working', 'ready', 'blocked', 'done', 'dropped');
+const board = object({
+  space: string,
+  username: string,
+  paused: boolean,
+  main: object({
+    state: word('idle', 'running', 'waiting'),
+    thread: optional(string),
+    by: author,
+  }),
+  questions: list(
+    object({ id: count, by: author, text: string, options: list(string), at_ms: count }),
+  ),
+  mentions: list(
+    object({ id: count, task: optional(count), in_main: optional(boolean), by: author, text: string, at_ms: count }),
+  ),
+  tasks: list(
+    object({
+      id: count,
+      name: string,
+      seat: string,
+      title: string,
+      state: taskState,
+      running: boolean,
+      thread: optional(string),
+      branch: optional(string),
+      needs_attention: boolean,
+      by: author,
+      replies: count,
+    }),
+  ),
+});
+const postCases = {
+  text: nothing,
+  question: object({ options: list(string), choice: optional(count) }),
+  answer: object({ question: count, choice: count }),
+  task: object({ task: count, title: string }),
+  state: object({ state: taskState }),
+  note: nothing,
+  unknown: nothing,
+};
+const quotedPost = object({
+  id: count, task: optional(count), by: author, text: string, removed: boolean,
+});
+const postDetails = object({
+  task: optional(count),
+  to: optional(string),
+  for_you: optional(boolean),
+  pinned: optional(boolean),
+  reactions: optional(list(string)),
+  seen: optional(list(string)),
+  names: optional(list(object({ handle: string, name: string }))),
+  reply: optional(quotedPost),
+});
+const postKind = union('kind', postCases);
+const post = both(
+  object({
+    id: count,
+    at_ms: count,
+    by: author,
+    post_id: optional(string),
+    text: string,
+    removed: boolean,
+    details: optional(postDetails),
+  }),
+  /** A kind from a newer computer still has a text to show. */
+  (value) => {
+    const kind = string(record(value).kind);
+    return postKind(Object.hasOwn(postCases, kind) ? value : { kind: 'unknown' });
+  },
+);
+
 const hostError = object({
   code: string,
   message: string,
   update: optional(oneOf('app', 'computer')),
 });
+
+const changedFile = object({
+  id: string,
+  path: string,
+  from: optional(string),
+  // Words and not a fixed set, so that a new one from a newer computer can be shown.
+  area: string,
+  kind: string,
+  added: optional(count),
+  removed: optional(count),
+  binary: optional(boolean),
+});
+const changeDiff = object({ diff: string, cut: optional(boolean), binary: optional(boolean) });
 
 const plainCases = {
   done: nothing,
@@ -218,6 +317,9 @@ const plainCases = {
 };
 const result = union('kind', {
   ...plainCases,
+  change_list: object({ files: list(changedFile), total: count }),
+  change_diff: changeDiff,
+  earlier_posts: object({ posts: list(post), earlier: boolean }),
   // The first reply to a change, which is never itself an outcome.
   outcome: object({ result: optional(union('kind', plainCases)), error: optional(hostError) }),
 });
@@ -247,6 +349,11 @@ const hostCases = {
   changes: object({ watch: string, cursor, changes }),
   early_status: object({ watch: string, status }),
   status: object({ watch: string, status }),
+  boards: object({ watch: string, username: optional(string), boards: list(board) }),
+  put_board: object({ watch: string, board }),
+  remove_board: object({ watch: string, space: string }),
+  posts: object({ watch: string, posts: list(post), earlier: boolean }),
+  put_post: object({ watch: string, post }),
 };
 const hostMessage = union('type', hostCases);
 
@@ -269,11 +376,23 @@ export type Status = Infer<typeof status>;
 export type OpenRequest = Infer<typeof request>;
 export type Question = Infer<typeof question>;
 export type ModelGroup = Infer<typeof modelGroup>;
+export type ChangedFile = Infer<typeof changedFile>;
+export type ChangeDiff = Infer<typeof changeDiff>;
+export type Author = Infer<typeof author>;
+export type Board = Infer<typeof board>;
+export type BoardTask = Board['tasks'][number];
+export type TaskState = Infer<typeof taskState>;
+export type Post = Infer<typeof post>;
 
 export type Answer =
   | { kind: 'allow' }
   | { kind: 'deny'; message?: string }
   | { kind: 'choices'; choices: string[][] };
+
+export type PostMark =
+  | { op: 'react'; post: number; emoji: string; on: boolean }
+  | { op: 'pin_post'; post: number; on: boolean }
+  | { op: 'remove_post'; post: number };
 
 /** What the phone sends, without the id that every message also has. */
 export type Op =
@@ -290,8 +409,44 @@ export type Op =
   | { op: 'answer'; thread: string; request: string; answer: Answer }
   | { op: 'stop'; thread: string; turn: string }
   | { op: 'mark_read'; thread: string }
+  | { op: 'resume_queue'; thread: string; entry: string }
+  | { op: 'remove_queued'; thread: string; entry: string }
+  | { op: 'rename'; thread: string; title: string }
+  | { op: 'set_pinned'; thread: string; pinned: boolean }
+  | { op: 'set_settled'; thread: string; settled: boolean }
+  | { op: 'start_fresh'; thread: string; turn: string }
+  | { op: 'list_changes'; thread: string }
+  | { op: 'read_change'; thread: string; change: string }
+  | { op: 'watch_boards' }
+  | { op: 'watch_posts'; space: string; task?: number }
+  | { op: 'load_earlier_posts'; space: string; task?: number; before: number }
+  | { op: 'post'; space: string; task?: number; text: string; reply?: number }
+  | ({ space: string } & PostMark)
+  | { op: 'choose'; space: string; question: number; choice: number }
+  | { op: 'set_username'; username: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };
+
+type WithoutThread<O> = O extends { thread: string } ? Omit<O, 'thread'> : never;
+
+/** What a computer that offers `organize` does with a thread. */
+export type Organize = WithoutThread<
+  Extract<
+    Op,
+    {
+      op:
+        | 'resume_queue'
+        | 'remove_queued'
+        | 'rename'
+        | 'set_pinned'
+        | 'set_settled'
+        | 'start_fresh';
+    }
+  >
+>;
+
+/** The parts that a computer may have or not, as `hello` names them. */
+export type Feature = 'organize' | 'changes' | 'board';
 
 /** The protocol versions this app speaks. */
 export const PROTOCOL = { min: 1, max: 1 };
@@ -300,7 +455,9 @@ export const LIMITS = {
   messageBytes: 1024 * 1024,
   /** A prompt, or the text that goes with a denial. */
   textBytes: 200 * 1024,
+  postBytes: 16 * 1024,
   deviceNameChars: 64,
+  titleChars: 120,
 };
 
 export function byteLength(text: string): number {

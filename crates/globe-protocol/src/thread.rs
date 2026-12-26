@@ -1,7 +1,7 @@
 //! What the watches and the model list carry. It follows Globe's own model,
 //! and it is not the saved file format.
 
-use crate::{ItemId, MessageId, ModelWord, RequestId, RunId, SpaceId, ThreadId, TurnId};
+use crate::{ItemId, MessageId, ModelWord, QueuedId, RequestId, RunId, SpaceId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -221,11 +221,15 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allowed_for_session: bool,
     pub unread: bool,
+    /// The turn whose session the agent can no longer resume. The thread gets
+    /// no more replies until a fresh start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_session: Option<TurnId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queue {
-    /// Paused prompts wait for the user on the computer.
+    /// Paused prompts wait until the user resumes the queue.
     pub paused: bool,
     pub prompts: Vec<Queued>,
 }
@@ -235,6 +239,10 @@ pub struct Queued {
     /// The id of the message that sent it, if a phone sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<MessageId>,
+    /// Names the prompt for as long as it waits. A host with `organize` always
+    /// sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<QueuedId>,
     pub text: String,
     /// See [`TurnHeader::pictures`].
     #[serde(default, skip_serializing_if = "is_zero")]

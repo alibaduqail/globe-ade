@@ -80,13 +80,13 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 ### What it may do without asking
 
-The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Bypass permissions** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
+The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Full access** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
 
 - **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit until its process ends. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
 - **Allow edits** is like Manual, but Claude Code changes files in its folder without asking. It can delete some there too. It still asks before most commands, and before it writes anywhere else. In a thread with a copy, your project stays as it is until you add the work. Codex doesn't need this, because Manual lets it edit already.
 - **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
-- **Bypass permissions** never asks, except when the agent makes a plan by itself. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
+- **Full access** never asks, except when the agent makes a plan by itself, and the agent may merge and push. It can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
 
 A change applies from the next prompt. A reply that is running keeps its mode until it ends or you press **Stop**. After a change Globe restarts the agent, so what it left running in the background ends.
 
@@ -120,11 +120,12 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 - Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
 - With your own Claude Code setup on, your `CLAUDE.md`, the names and descriptions of your skills, and what Claude Code remembers of the project go to Anthropic with your messages.
+- Agents of one team read each other’s posts and the project memory, so with both providers in a team, each gets text that the other’s agents wrote.
 - Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command. Globe also asks GitHub by itself what became of the branches that were pushed, with the names of these branches and your `gh` account. It does that when you come back to its window, when a reply ends, and each minute while checks run.
 - Claude Code and Codex ask their own services how much of your plan is used, when Globe starts and when you open the list of models or **Settings → Usage**.
-- A phone gets your threads only after you [pair it](#use-globe-from-your-phone).
+- A phone or another computer gets your threads only after you [pair it](#use-globe-from-your-phone) or approve it in Globe Connect.
 
-Globe has no server and collects nothing. It keeps your chats on your computer, readable only by your account but not encrypted.
+Globe collects nothing. Its only server is that of Globe Connect, which you use only if you sign in to it. That server can't read your chats, but knows your account's name and your devices by name. Globe keeps your chats on your computer, readable only by your account but not encrypted.
 
 ## Make a space your own
 
@@ -158,7 +159,7 @@ Press **⇧⌘F** and type a few words of it. Globe looks through what you and y
 
 Threads that need you come first in the sidebar, the one that has waited longest at the top, then your drafts, the ones that are running, and under **To review** those that have finished work your project doesn't have yet. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. It also says how many messages are **queued** behind the reply, or **paused** until you press **Resume**. **⇧⌘A** opens the next one that needs you, in any project, and then goes through those that failed or finished since you looked. **⌘B** goes back to the thread you were in.
 
-While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A switch below it says whether Globe keeps the computer from going to sleep by itself while an agent works or a thread waits to continue. That is on, and works only with a plug in, and for a thread that continues within 12 hours. Closing the lid always sends a Mac to sleep. On Linux it can also refuse a suspend that you ask for until the agent is done. A copy started with `cargo run` shows no notifications on a Mac.
+While you are in another app, Globe shows a notification when a thread needs you, fails or finishes, and when an agent asks you something on the message board. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A switch below it says whether Globe keeps the computer from going to sleep by itself while an agent works or a thread waits to continue. That is on, and works only with a plug in, and for a thread that continues within 12 hours. Closing the lid always sends a Mac to sleep. On Linux it can also refuse a suspend that you ask for until the agent is done. A copy started with `cargo run` shows no notifications on a Mac.
 
 A thread stays under **Running** while the agent has a command or a helper at work, also after its reply. The line above the composer names it and can stop it.
 
@@ -243,6 +244,17 @@ Globe remembers which threads came from one another. The new thread says where i
 
 For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
 
+## Give work to a team
+
+Each space has a **Main Chat**. Open it with the button in front of the spaces, or press **⇧⌘M** (Ctrl+Shift+M on Linux). Tell the main agent what you want done. It gives tasks to the other agents of the team, and each task has its own thread and, with Git, its own worktree.
+
+- Set up the team in the space’s profile. Each sub-agent has a name, a model, an effort and permissions, and the board shows it with the logo of its provider: “Codex PR tester”. Without sub-agents, the main agent has nobody to give work to.
+- **Needs you** lists the questions, permission requests and mentions of all spaces. Set the name that agents mention you by under **Settings**, then **Your name**.
+- The **Project memory** in the profile is told to every new chat of the space. Agents can add to it.
+- The main agent asks you before it goes on after a number of turns that you set.
+- The phone app has **Main Chat** too, so you can answer and give work from there.
+- An iPhone can alert you when an agent needs you, or for every update. Choose it under **Alerts** in the app’s settings. Alerts need Globe Connect and [a relay with a push key](relay/README.md#5-alerts-on-iphones).
+
 ## Bring the work into your project
 
 A thread in a Git project works on a copy. Bring back what you like in one of three ways.
@@ -298,11 +310,28 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 
 Its short log is `host.log` in Globe's data folder. It holds starts and stops, and no conversation.
 
-## Use Globe from your phone
+## Use Globe on all your devices
 
-**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
+**Globe Connect** brings your computers, your phone and a server together. Sign in once on each. The projects of your other computers then appear below your own, and on your phone. You read, prompt, answer and stop there as if it ran here. The agents run on the computer that has the project, and go on when you close the window or the laptop that you look from.
 
-A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. It can’t change the permissions of a thread that has started, and its **Allow** is always for one request. While something is allowed for the session, the phone says that some steps run without asking. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. Pair only phones that you control.
+Globe Connect needs a small service of its own to find your devices, and there is no public one yet. [The relay](relay/README.md) says how to run yours and how to build Globe with its address. Until then, use a phone through Tailscale as described below.
+
+1. On a computer, open **Settings**, then **Phones and computers**, and sign in with GitHub or Apple in the browser. On a phone, the sign-in is under **Globe Connect** in the app's settings.
+2. Do the same on the next device. Both show six digits. Compare them, and approve the new device on the one that you already have.
+
+Good to know:
+
+- Your chats and prompts are encrypted from one device to the other. The service sees device names, sizes and times, and nothing of what you write. [How it works](docs/globe-connect.md) has the details.
+- Nobody gets in with your GitHub or Apple account alone. A device that you already have must approve each new one.
+- Any of your phones and computers can use the others with all that Globe can do there. If you lose one, remove it at once on the same page of another one. A server can be opened but can't open the others.
+- A computer has to be awake. For agents that never stop, [set up a server](#keep-agents-running-on-a-server).
+- On your phone, a thread's menu shows what the agent changed. Files, the terminal and Run work only on the computer that has the project.
+
+## Use your phone through Tailscale
+
+This works without Globe Connect. **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
+
+A paired phone can approve commands, and it can start threads on **Full access**, which never ask. It can’t change the permissions of a thread that has started, and its **Allow** is always for one request. While something is allowed for the session, the phone says that some steps run without asking. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. Pair only phones that you control.
 
 You need:
 
@@ -312,7 +341,7 @@ You need:
 
 Then:
 
-1. On the computer, open **Settings**, then **Phone access**, and turn it on. If something is in the way, the page says what to do.
+1. On the computer, open **Settings**, then **Phone access**, and turn it on. In a build with Globe Connect, it is under **Pair a phone over Tailscale** in **Phones and computers**. If something is in the way, the page says what to do.
 2. Click **Pair a phone**.
 3. In the phone app, scan the QR code, or type the address and the code. A code works once, for 5 minutes.
 
@@ -325,6 +354,10 @@ Good to know:
 - Turning the switch off cuts off every phone and removes the handler. **Stop All Agents and Quit** does the same, and the phones connect again at the next start. After a crash of the host the handler stays until then.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
+
+## Keep agents running on a server
+
+`globe-server` runs your agents on a Linux machine that is always on, without a window. Your phone and your computers reach it through Globe Connect. [Globe on a server](docs/server.md) says how to set it up.
 
 ## Keyboard shortcuts
 
@@ -350,6 +383,8 @@ Press **⌘/** to see this list in Globe.
 | Next or previous space | ⌃Tab or ⌃⇧Tab | Ctrl+Tab or Ctrl+Shift+Tab |
 | One of the first nine spaces | ⌘1 to ⌘9 | Ctrl+1 to Ctrl+9 |
 | Edit the space | ⇧⌘E | Ctrl+Shift+E |
+| Main Chat | ⇧⌘M | Ctrl+Shift+M |
+| Show or hide the space’s threads | ⇧⌘T | Ctrl+Shift+T |
 | Import projects | ⇧⌘I | Ctrl+Shift+I |
 | **Tools** | | |
 | Terminal | ⌘J | Ctrl+J |

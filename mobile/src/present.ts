@@ -54,14 +54,20 @@ export function providerName(provider: string): string {
   return visible(provider);
 }
 
-export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
+export type Section = {
+  title: 'Needs you' | 'Running' | 'Recent' | 'Settled';
+  data: Thread[];
+};
 
 /**
- * The main list in the plan's three groups, then the settled threads, which the
- * screen keeps folded. `space` narrows it to one space, and `find` to titles
- * and branches that contain it.
+ * The main list, followed by a folded Settled group that includes threads
+ * archived by an older host. Filter by space, title or branch.
  */
-export function sections(threads: Thread[], space: string | null, find = ''): Section[] {
+export function sections(
+  threads: Thread[],
+  space: string | null,
+  find = '',
+): Section[] {
   const wanted = find.trim().toLowerCase();
   const shown = threads.filter(
     (t) =>
@@ -69,16 +75,12 @@ export function sections(threads: Thread[], space: string | null, find = ''): Se
       `${t.title}\n${t.branch ?? ''}`.toLowerCase().includes(wanted),
   );
   const main = mainThreads(shown);
+  const latest = (a: Thread, b: Thread) => b.active_ms - a.active_ms;
   const groups: Section[] = [
     { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
     { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
     { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
-    {
-      title: 'Settled',
-      data: shown
-        .filter((t) => t.settled && !t.archived)
-        .sort((a, b) => b.active_ms - a.active_ms),
-    },
+    { title: 'Settled', data: shown.filter((t) => t.settled || t.archived).sort(latest) },
   ];
   return groups.filter((group) => group.data.length > 0);
 }
@@ -158,7 +160,7 @@ export function promptRows(
     if (message.op === 'start_thread') {
       return item.thread === thread ? firstPrompt(item, view) : [];
     }
-    if (message.thread !== thread) return [];
+    if (message.op !== 'send_prompt' || message.thread !== thread) return [];
     if (view?.turns.some((turn) => turn.prompt_id === item.id)) return [];
     const row = promptRow(item, connected);
     if (item.state !== 'queued' || !view?.live || !view.status) return [row];
@@ -221,7 +223,7 @@ export const TAKEN: Record<Answer['kind'], string> = {
 
 /** What to say while nobody knows yet whether it arrived. */
 export function lostNotice({ message }: Act): string {
-  const what = message.op === 'answer' ? 'your answer arrived' : 'the turn was stopped';
+  const what = message.op === 'stop' ? 'the turn was stopped' : 'your answer arrived';
   return `The connection dropped. Globe will check whether ${what}.`;
 }
 
@@ -355,8 +357,8 @@ export const PERMISSIONS = {
   manual: { label: 'Manual', meaning: 'You answer each request.' },
   auto: { label: 'Auto', meaning: 'The provider’s own reviewer answers.' },
   bypass: {
-    label: 'Bypass permissions',
-    meaning: 'Nothing is asked, even outside the project folder.',
+    label: 'Full access',
+    meaning: 'Never asks, and can do anything you can, even merge and push.',
   },
 } as const;
 

@@ -1,22 +1,23 @@
-mod chunks;
+pub(crate) mod chunks;
 mod colours;
 mod drift;
 mod find;
 mod globe;
-mod links;
+pub(crate) mod links;
+mod moved;
 mod output;
 mod paging;
 mod reveal;
-mod shown;
+pub(crate) mod shown;
 mod steps;
 
 use crate::{
     accounts::Provider,
+    computer::{self, Computer},
     flow::{Band, MAP_INSET},
     graph::Graph,
     history::Source,
     logo,
-    models::Catalog,
     motion::reduce_motion,
     pictures, plan,
     press::Fixed,
@@ -67,10 +68,21 @@ const GUTTER: f32 = 54.;
 /// The part of the gutter that reacts to the mouse.
 const MAP_WIDTH: f32 = 42.;
 
+/// The reader is near the top, and there are turns before the first one here.
+pub(crate) struct AtTop;
+impl EventEmitter<AtTop> for Live {}
+
+/// How near, in rows.
+const NEAR_TOP: usize = 5;
+
 pub(crate) struct Live {
     // Plain selectable text needs a focus target for the root's Copy action.
     focus: FocusHandle,
     list: ListState,
+    /// Where the thread is, unless it is on this computer.
+    computer: Option<Entity<Computer>>,
+    /// More turns can be had from there.
+    earlier: bool,
     /// The text size that the rows were laid out for.
     scale: f32,
     drift: Rc<RefCell<Drift>>,
@@ -592,6 +604,8 @@ impl Live {
         Self {
             focus: cx.focus_handle(),
             list,
+            computer: None,
+            earlier: false,
             scale: 1.,
             drift: Rc::default(),
             scrub: None,
@@ -619,6 +633,17 @@ impl Live {
             paged: false,
             find: None,
             prompt_menu: None,
+        }
+    }
+
+    pub(crate) fn of(mut self, computer: Option<Entity<Computer>>) -> Self {
+        self.computer = computer;
+        self
+    }
+
+    pub(crate) fn expect_earlier(&mut self, earlier: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.earlier, earlier) != earlier {
+            cx.notify();
         }
     }
 
@@ -699,6 +724,10 @@ impl Live {
         let folders = session.info().map(|info| Path::new(&info.cwd));
         let folders: Vec<_> = [folder].into_iter().chain(folders).collect();
         self.folders = folders.iter().map(|folder| folder.to_path_buf()).collect();
+        let moved = self.moved(session);
+        let place = moved.map(|by| self.start_over(by));
+        // A new copy of old text doesn't write itself again.
+        let arrived = arrived.filter(|_| moved != Some(None));
         if *self.folder != *folder {
             self.folder = folder.into();
         }
@@ -841,6 +870,9 @@ impl Live {
             self.list.remeasure_items(first_changed_row..common);
         }
         self.map_rows(first_changed_row.min(common)..old, count);
+        if let Some(place) = place {
+            self.return_to(place, cx);
+        }
         self.look_again(session, cx);
         cx.notify();
     }
@@ -1134,7 +1166,7 @@ impl Live {
                 let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
                     Some(source) => (
                         source.model.provider,
-                        cx.global::<Catalog>()
+                        computer::catalog(self.computer.as_ref(), cx)
                             .author(&source.model, &source.resolved),
                     ),
                     None => (Provider::Claude, Provider::Claude.name().into()),
@@ -1617,6 +1649,10 @@ impl Render for Live {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tail = None;
         self.advance(window, cx);
+        let top = self.list.logical_scroll_top().item_ix;
+        if self.earlier && top < NEAR_TOP {
+            cx.emit(AtTop);
+        }
         let page = Page {
             list: list(self.list.clone(), {
                 let (view, drift) = (cx.entity(), self.drift.clone());
@@ -1676,6 +1712,20 @@ impl Render for Live {
                                 cx.stop_propagation();
                             }),
                         ),
+                )
+            })
+            .when(self.earlier && top == 0, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "earlier".into())
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(4.))
+                        .text_center()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xaaa7b7))
+                        .child("Reading earlier messages…"),
                 )
             })
             .children(self.find_bar(cx))

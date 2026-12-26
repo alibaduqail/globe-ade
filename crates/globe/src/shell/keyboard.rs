@@ -2,7 +2,7 @@
 //! pane and the way back to the prompt.
 use super::{
     CloseWindow, LastThread, NextThread, NextWaiting, Page, PaneLeft, PaneRight, PreviousThread,
-    Shell, Space,
+    Shell, Space, board::Spot,
 };
 use crate::chat::Chat;
 use gpui::{prelude::*, *};
@@ -43,10 +43,15 @@ impl Shell {
         self.go_to(listed[next], window, cx);
     }
 
-    /// Opens the next thread that needs the user. Once none is left, it goes on with news
-    /// from any space, what failed first, and then with work that no project has yet.
+    /// Opens the next thread that needs the user, or else what the agents ask on their
+    /// boards. Once nothing is left, it goes on with news from any space, what failed
+    /// first, and then with work that no project has yet.
     pub(super) fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = self.next_of(Space::waiting, cx);
+        if waiting.is_none() && self.needing(cx) > 0 {
+            // A question or a mention on a board.
+            return self.open_needs(window, cx);
+        }
         let next = waiting.or_else(|| self.next_news(cx));
         if let Some(next) = next.or_else(|| self.next_to_review(cx)) {
             self.open_thread(&next, window, cx);
@@ -69,7 +74,8 @@ impl Shell {
         }
         let space = &self.spaces[self.active];
         let open = &space.threads[space.selected];
-        if space.page == Page::Chat
+        if self.talk.is_none()
+            && space.page == Page::Chat
             && let Some(at) = threads.iter().position(|thread| thread == open)
         {
             threads.rotate_left(at + 1);
@@ -96,6 +102,18 @@ impl Shell {
         if let Some(last) = last {
             self.open_thread(&last, window, cx);
         }
+    }
+
+    /// Opens the list of what waits for the user, wherever they are.
+    pub(super) fn open_needs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_some() {
+            return;
+        }
+        self.commands = None;
+        if self.panel.is_some() {
+            self.close_settings(window, cx);
+        }
+        self.show_talk(Spot::Needs, window, cx);
     }
 
     /// Goes to a thread of any space, wherever the user is.
@@ -133,7 +151,7 @@ impl Shell {
 
     fn step_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if space.page != Page::Chat {
+        if self.talk.is_some() || space.page != Page::Chat {
             return;
         }
         let panes = space.panes(cx);
@@ -164,7 +182,8 @@ impl Shell {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.finder.is_some() || self.thread_menu.is_some() {
+        let board = self.talk.is_some() || self.covered;
+        if board || self.finder.is_some() || self.thread_menu.is_some() {
             return;
         }
         if self.spaces[self.active].page == Page::Graph {

@@ -2,7 +2,6 @@
 //! rewritten in its place.
 use super::Chat;
 use crate::{
-    models::Catalog,
     press::{Fixed, Serial},
     ui::{self, button},
 };
@@ -36,6 +35,9 @@ impl Chat {
 
     /// Lets a paused queue go on.
     pub(crate) fn resume_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allows(&Action::ResumeQueue) {
+            return;
+        }
         self.hold();
         self.expect_same_models(cx);
         let idle = !self.thread.busy();
@@ -47,8 +49,8 @@ impl Chat {
     }
 
     pub(crate) fn can_resume_queue(&self, cx: &App) -> bool {
-        let catalog = cx.global::<Catalog>();
-        self.thread.read(|thread| thread.can_resume(catalog))
+        let catalog = self.catalog(cx);
+        self.allows(&Action::ResumeQueue) && self.thread.read(|thread| thread.can_resume(catalog))
     }
 
     /// The first message that is not on its way yet.
@@ -64,6 +66,12 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.computer.is_some() {
+            let _ = self.thread.desk(Action::HoldQueued(Some(number)));
+            self.hear(window, cx);
+            self.focus_draft(window, cx);
+            return;
+        }
         // Leaving one message for another keeps what was written in the first.
         self.keep_rewriting();
         let Some(message) = self.thread.queue().message(number).cloned() else {
@@ -200,9 +208,9 @@ impl Chat {
             Some(_) => None,
             None => self.later_button(false, cx),
         };
-        let catalog = cx.global::<Catalog>();
+        let catalog = self.catalog(cx);
         let other = |thread: &Thread| !thread.queue().sending() && !thread.all_match(catalog);
-        let other = self.thread.read(other);
+        let other = self.computer.is_none() && self.thread.read(other);
         let asks = |thread: &Thread| {
             matches!(
                 thread.record().permissions,
@@ -220,6 +228,13 @@ impl Chat {
             })
         } else if later.is_some() && self.thread.read(asks) {
             Some("The agent stops at its first question until you answer.".into())
+        } else if self.computer.is_some() && queue.paused() {
+            self.thread.read(|thread| {
+                let summary = thread.summary();
+                (summary.state == globe_engine::thread::State::Failed)
+                    .then(|| summary.note.map(|note| note.into_owned()))
+                    .flatten()
+            })
         } else {
             None
         };
@@ -252,8 +267,11 @@ impl Chat {
             })
             // As long as the limit is used up, that would only meet it again. A second
             // click on what was here before would do just that.
-            .when(self.can_resume_queue(cx) && !(later.is_some() && self.limited(cx)), |title| {
-                title.children(go_on).child(
+            .when_some(
+                self.first_queued().filter(|_| {
+                    self.can_resume_queue(cx) && !(later.is_some() && self.limited(cx))
+                }),
+                |title, first| title.children(go_on).child(
                     button(
                         "queue-resume",
                         if later.is_some() {
@@ -264,11 +282,15 @@ impl Chat {
                     )
                     .small()
                     .tip("Send these when the agent is free")
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, w, cx| this.resume_queue(w, cx))),
-                )
-            })
-            .when(later.is_some(), |title| {
+                    .acts_on(Serial(first))
+                    .on_click(cx.listener(|this, &Serial(first), w, cx| {
+                        if this.first_queued() == Some(first) {
+                            this.resume_queue(w, cx);
+                        }
+                    })),
+                ),
+            )
+            .when(later.is_some() && self.allows(&Action::Stay), |title| {
                 title.child(
                     button("queue-stay", "Don’t")
                         .small()
@@ -287,7 +309,7 @@ impl Chat {
                 Some(rewriting) if rewriting.number == number => self.rewriting_row(rewriting, cx),
                 _ => {
                     let sending = i == 0 && queue.sending();
-                    queue_row(number, preview, pictures.len(), sending, cx)
+                    queue_row(self, number, preview, pictures.len(), sending, cx)
                 }
             });
         waits.then(|| {
@@ -387,6 +409,7 @@ impl Chat {
 }
 
 fn queue_row(
+    chat: &Chat,
     number: usize,
     preview: &str,
     pictures: usize,
@@ -408,26 +431,34 @@ fn queue_row(
         .pl(px(8.))
         .child(div().min_w_0().flex_1().truncate().child(preview.clone()))
         .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
-        .when(!sending, |row| {
-            row.child(
-                button(("queue-edit", number), "Edit")
-                    .small()
-                    .quiet()
-                    .name(format!("Edit “{preview}”"))
-                    .acts_on(Serial(number))
-                    .on_click(cx.listener(|this, &Serial(number), w, cx| {
-                        this.rewrite_queued(number, w, cx);
-                    })),
-            )
-            .child(
-                button(("queue-remove", number), "Remove")
-                    .small()
-                    .quiet()
-                    .name(format!("Remove “{preview}”"))
-                    .acts_on(Serial(number))
-                    .on_click(
-                        cx.listener(|this, &Serial(number), _, cx| this.remove_queued(number, cx)),
-                    ),
-            )
-        })
+        .when(
+            !sending && chat.allows(&Action::HoldQueued(Some(number))),
+            |row| {
+                row.child(
+                    button(("queue-edit", number), "Edit")
+                        .small()
+                        .quiet()
+                        .name(format!("Edit “{preview}”"))
+                        .acts_on(Serial(number))
+                        .on_click(cx.listener(|this, &Serial(number), w, cx| {
+                            this.rewrite_queued(number, w, cx);
+                        })),
+                )
+            },
+        )
+        .when(
+            !sending && chat.allows(&Action::RemoveQueued(number)),
+            |row| {
+                row.child(
+                    button(("queue-remove", number), "Remove")
+                        .small()
+                        .quiet()
+                        .name(format!("Remove “{preview}”"))
+                        .acts_on(Serial(number))
+                        .on_click(cx.listener(|this, &Serial(number), _, cx| {
+                            this.remove_queued(number, cx)
+                        })),
+                )
+            },
+        )
 }

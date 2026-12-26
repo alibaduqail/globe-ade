@@ -20,8 +20,12 @@ pub(crate) struct OpenUsage;
 impl EventEmitter<OpenUsage> for Chat {}
 
 impl Chat {
-    /// Nothing, as long as there is nothing to say.
+    /// Nothing, as long as there is nothing to say. Another computer doesn't say,
+    /// and its agents can run on another plan.
     pub(super) fn usage_marks(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.computer.is_some() {
+            return None;
+        }
         let model = self.model(cx);
         let entry = cx.global::<Catalog>().find(&model);
         let runs = entry.map(|entry| entry.resolved.clone());

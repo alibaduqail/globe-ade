@@ -1,8 +1,8 @@
 //! What the computer sends.
 
 use crate::{
-    Change, Cursor, DeviceId, DeviceKey, Error, ErrorCode, HostId, MessageId, ModelGroup, Space,
-    SpaceId, Status, Thread, ThreadId, Turn, Versions,
+    Board, Change, ChangeDiff, ChangeList, Cursor, DeviceId, DeviceKey, Error, ErrorCode, HostId,
+    MessageId, ModelGroup, Post, Space, SpaceId, Status, Thread, ThreadId, Turn, Versions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,33 @@ pub enum HostMessage {
     Status {
         watch: MessageId,
         status: Status,
+    },
+    /// Every board, first on each watch of them and when the username changes.
+    Boards {
+        watch: MessageId,
+        /// Absent until the user chose one, or chose to go without.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        boards: Vec<Board>,
+    },
+    PutBoard {
+        watch: MessageId,
+        board: Board,
+    },
+    RemoveBoard {
+        watch: MessageId,
+        space: SpaceId,
+    },
+    /// The latest posts of a place, first on each watch of it.
+    Posts {
+        watch: MessageId,
+        posts: Vec<Post>,
+        /// Whether older posts can be loaded.
+        earlier: bool,
+    },
+    PutPost {
+        watch: MessageId,
+        post: Post,
     },
     /// A push from a newer host.
     #[serde(other)]
@@ -136,6 +163,12 @@ pub enum Response {
     Started,
     /// The prompt waits behind the running turn.
     Queued,
+    EarlierPosts {
+        posts: Vec<Post>,
+        earlier: bool,
+    },
+    ChangeList(ChangeList),
+    ChangeDiff(ChangeDiff),
     /// The first reply to the change that was asked about.
     Outcome {
         #[serde(flatten)]

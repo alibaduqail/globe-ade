@@ -1,6 +1,7 @@
 use super::{
-    EditSpace, ImportProjects, NewThread, NextWaiting, OpenSettings, Page, SettleThread, Shell,
-    ShowShortcuts, ToggleSidebar, ToggleTerminal,
+    EditSpace, ImportProjects, NewThread, NextWaiting, OpenMainChat, OpenSettings, Page,
+    SettleThread, Shell, ShowShortcuts, ToggleSidebar, ToggleTerminal, ToggleThreads,
+    board::{Place, Spot},
     reading::FindEverywhere,
     settings::Panel,
     shortcuts,
@@ -12,6 +13,7 @@ use crate::{
     palette::{Entry, Palette, Pick},
     press::{Fixed, Press},
 };
+use globe_engine::thread::Action as ThreadAction;
 use gpui::{prelude::*, *};
 use std::{cmp::Reverse, path::PathBuf, time::SystemTime};
 
@@ -19,6 +21,8 @@ enum Destination {
     Space(PathBuf),
     Thread(Entity<Chat>),
     New,
+    Talk(Spot),
+    Threads,
     Waiting,
     Recall,
     /// A project from nothing.
@@ -84,6 +88,14 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
+        if self.host.apart() {
+            let main = Destination::Talk(Spot::At(Place::Main));
+            add("Main Chat", &keys(&OpenMainChat), main);
+            if self.has_board(self.active) {
+                add("Threads", &keys(&ToggleThreads), Destination::Threads);
+            }
+            add("Needs you", "Every space", Destination::Talk(Spot::Needs));
+        }
         let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
         if self.needing(cx) > 0 || news || self.next_to_review(cx).is_some() {
             let title = "Next thread that needs you";
@@ -95,6 +107,9 @@ impl Shell {
         add("Open folder as project", "", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
+        if !self.spaces[self.active].is_elsewhere() {
+            add("Project graph", "", Destination::Graph);
+        }
         let pages = [
             (
                 Panel::Appearance,
@@ -110,7 +125,8 @@ impl Shell {
             (Panel::Shortcuts, keys(&ShowShortcuts)),
         ];
         for (panel, detail) in pages {
-            add(panel.title(), &detail, Destination::Panel(panel));
+            let title = panel.visible_title(self.connect.read(cx).is_set_up());
+            add(title, &detail, Destination::Panel(panel));
         }
         let skills = "Your own Claude Code setup";
         add(
@@ -119,7 +135,6 @@ impl Shell {
             Destination::Panel(Panel::Subscriptions),
         );
         add("Welcome to Globe", "", Destination::Welcome);
-        add("Project graph", "", Destination::Graph);
         add(
             "Toggle sidebar",
             &keys(&ToggleSidebar),
@@ -154,6 +169,9 @@ impl Shell {
                 add("Review changes", "Git", Destination::Changes);
             }
         }
+        if current.shows_changes() {
+            add("Review changes", "Git", Destination::Changes);
+        }
         if current.can_bring() {
             let detail = "What this thread changed";
             add("Add to project", detail, Destination::Bring);
@@ -166,7 +184,7 @@ impl Shell {
                 Destination::StartOver,
             );
         }
-        if facts.can_settle {
+        if current.can_settle() {
             let title = if facts.settled {
                 "Reopen thread"
             } else {
@@ -182,16 +200,32 @@ impl Shell {
             );
         }
         if let Some(number) = current.first_queued() {
-            let edit = Destination::EditQueued(number);
-            add("Edit queued message", "The next one", edit);
-            let remove = Destination::RemoveQueued(number);
-            add("Remove queued message", "The next one", remove);
+            if current.allows(&ThreadAction::HoldQueued(Some(number))) {
+                add(
+                    "Edit queued message",
+                    "The next one",
+                    Destination::EditQueued(number),
+                );
+            }
+            if current.allows(&ThreadAction::RemoveQueued(number)) {
+                add(
+                    "Remove queued message",
+                    "The next one",
+                    Destination::RemoveQueued(number),
+                );
+            }
         }
         if current.can_open_tool(cx) {
             add("Choose model", "", Destination::Model);
         }
         if current.can_change_permissions(cx) {
-            let modes = "Plan first, Manual, Allow edits, Auto or Bypass";
+            let modes = if current.allows(&ThreadAction::ChangePermissionsAtTheComputer(
+                globe_core::runtime::Permissions::Plan,
+            )) {
+                "Plan first, Manual, Allow edits, Auto or Full access"
+            } else {
+                "Manual, Auto or Full access"
+            };
             add("Choose permissions", modes, Destination::Permissions);
         }
         if current.can_open_tool(cx) {
@@ -199,7 +233,7 @@ impl Shell {
         }
         // An empty new thread has no row to pin.
         let preparing = matches!(facts.state, State::Preparing(_));
-        if facts.open() && !preparing && !facts.vacant {
+        if facts.open() && !preparing && !facts.vacant && current.allows(&ThreadAction::TogglePin) {
             let title = if facts.pinned { "Unpin" } else { "Pin" };
             add(&format!("{title} thread"), "", Destination::Pin);
         }
@@ -214,14 +248,18 @@ impl Shell {
             let space = &self.spaces[i];
             let twins = space.twins(cx);
             let name = space.project.name();
+            let place = space.computer_name(cx).map_or_else(
+                || crate::ui::path(&space.project.root),
+                |computer| computer.to_string(),
+            );
             add(
                 &name,
-                &format!("Space · {}", crate::ui::path(&space.project.root)),
+                &format!("Space · {place}"),
                 Destination::Space(space.project.root.clone()),
             );
             for (i, thread) in space.threads.iter().enumerate() {
                 let chat = thread.read(cx).summary();
-                if chat.vacant {
+                if chat.vacant || space.hides(thread.read(cx), cx) {
                     continue;
                 }
                 let kind = if chat.settled {
@@ -306,6 +344,8 @@ impl Shell {
                 self.slide = None;
                 self.welcome_step(super::welcome::Step::New, w, cx);
             }
+            Some(Destination::Talk(spot)) => self.show_talk(*spot, w, cx),
+            Some(Destination::Threads) => self.toggle_side(w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),

@@ -1,4 +1,4 @@
-// A prompt that is on its way: what became of it and what can be done.
+// A prompt or a post that is on its way: what became of it and what can be done.
 
 import { Alert, StyleSheet, Text, View } from 'react-native';
 import type { PromptAction, PromptRow } from '../present.ts';
@@ -13,14 +13,16 @@ const LABELS: Record<PromptAction, string> = {
 
 export function PromptCard({
   row,
+  what = 'prompt',
   act,
 }: {
   row: PromptRow;
+  what?: 'prompt' | 'post';
   act: (action: PromptAction, row: PromptRow) => void;
 }) {
   function press(action: PromptAction) {
     if (action !== 'discard') return act(action, row);
-    Alert.alert('Discard this prompt?', row.text.slice(0, 200), [
+    Alert.alert(`Discard this ${what}?`, row.text.slice(0, 200), [
       { text: 'Keep', style: 'cancel' },
       { text: 'Discard', style: 'destructive', onPress: () => act(action, row) },
     ]);

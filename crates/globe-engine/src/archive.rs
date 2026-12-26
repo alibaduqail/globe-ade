@@ -14,6 +14,9 @@ use std::{
 
 type Reply<T> = Sender<Result<T, String>>;
 
+/// Says when a record is on the disk, or why it isn't.
+pub type Saving = Receiver<Result<(), String>>;
+
 enum Job {
     /// With the thread to read the transcript of, if it is there.
     Load(PathBuf, Option<String>, Reply<Listing>),
@@ -225,7 +228,7 @@ impl Archive {
     }
 
     /// Without every event since the last save, this writes the whole transcript.
-    pub fn save(&self, record: &Record, rows: Vec<Row>) -> Receiver<Result<(), String>> {
+    pub fn save(&self, record: &Record, rows: Vec<Row>) -> Saving {
         let (tx, rx) = async_channel::bounded(1);
         if !self.reads_only {
             let _ = self

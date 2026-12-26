@@ -38,7 +38,9 @@ impl Store {
                     last_thread: None,
                     groups: Default::default(),
                     used_ms: 0,
+                    seen: 0,
                     instructions: None,
+                    drafts: Default::default(),
                 })
                 .collect(),
             active: 2,

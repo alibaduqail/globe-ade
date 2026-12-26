@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { diffRows, fileRows } from '../src/present-changes.ts';
 import { replay } from './replay.ts';
 import {
   HELLO,
@@ -170,6 +171,109 @@ const scenarios: Record<string, (lines: Line[]) => Promise<void>> = {
     assert.deepEqual(extra, []);
     assert.deepEqual(turns(r).at(-1), ['2', 'interrupted']);
     assert.equal((results.at(-1) as Json).error.code, 'turn_ended');
+  },
+  async organize(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.deepEqual(r.client.getState().computers[0]!.features, ['organize', 'changes']);
+    const [thread] = r.client.getState().threads;
+    assert.deepEqual(
+      [thread!.title, thread!.pinned, thread!.settled, thread!.archived],
+      ['Find the theme', true, true, false],
+    );
+    const refused = results.filter((result) => (result as Json | undefined)?.kind === 'error');
+    assert.deepEqual(refused.map((result) => (result as Json).error.code), ['failed']);
+  },
+  async changes(lines) {
+    const { results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    const [list, ...read] = results as Json[];
+    assert.equal(fileRows(list!.result.files).length, 5 + 3);
+    const shown = read.map((reply) => reply.result && diffRows(reply.result.diff).length);
+    assert.deepEqual(shown, [5, 4, 0, undefined]);
+    assert.equal(read.at(-1)!.error.code, 'not_found');
+  },
+  async boards(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra.map((message) => message.op), ['watch_threads']);
+    assert.deepEqual(r.client.getState().boards, []);
+    assert.equal(r.client.getState().computers[0]!.username, 'sami');
+    assert.ok(results.some((result) => result instanceof Map && result.get('main').kind === 'result'));
+    const { r: before } = await run(lines.slice(0, -1));
+    const [board] = before.client.getState().boards;
+    assert.deepEqual(
+      board!.tasks.map((task) => [task.by.name, task.state, task.replies]),
+      [
+        ['Claude builder', 'ready', 1],
+        ['Codex PR tester', 'working', 1],
+      ],
+    );
+  },
+  async 'board-posts'(lines) {
+    const { r, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    const { places } = r.client.getState();
+    assert.deepEqual(
+      places['space-1#main']!.posts.slice(0, 3).map((post) => [post.id, post.kind]),
+      [
+        [1, 'text'],
+        [4, 'task'],
+        [5, 'task'],
+      ],
+    );
+    assert.equal(places['space-1#main']!.earlier, false);
+    assert.equal(places['space-1#5']!.posts.at(-1)!.by.provider, 'codex');
+    assert.equal(places['space-1#99']!.error?.code, 'not_found');
+  },
+  async 'board-post'(lines) {
+    const { r, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.equal(r.client.getState().places['space-1#5']!.posts.at(-1)!.text, 'Yes, please.');
+    assert.deepEqual(r.client.getState().outbox, []);
+  },
+  async 'board-post-actions'(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    const post = r.client.getState().places['space-1#5']!.posts.at(-1)!;
+    assert.equal(post.removed, true);
+    assert.equal(post.text, '');
+    assert.ok(results.some((result) => (result as Json)?.kind === 'result'));
+  },
+  async 'board-repeated-post'(lines) {
+    // Here the connection ends before the phone hears that the post arrived.
+    const put = lines.findIndex((line) => line.message.type === 'put_post');
+    const { r, extra } = await run(lines.toSpliced(put - 1, 2));
+    assert.deepEqual(extra, []);
+    const { posts } = r.client.getState().places['space-1#5']!;
+    assert.equal(posts.filter((post) => post.text === 'Yes, please.').length, 1);
+    assert.deepEqual(r.client.getState().outbox, []);
+  },
+  async 'board-choice'(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra.map((message) => message.op), ['watch_threads']);
+    assert.equal((results.at(-1) as Json).kind, 'result');
+    assert.deepEqual(r.client.getState().boards[0]!.questions, []);
+    const { posts } = r.client.getState().places['space-1#main']!;
+    assert.deepEqual(posts.flatMap((post) => ('choice' in post ? [post.choice] : [])), [0, 0]);
+  },
+  async 'board-choice-late'(lines) {
+    const { results, extra } = await run(lines);
+    assert.deepEqual(extra.map((message) => message.op), ['watch_threads']);
+    assert.equal((results.at(-1) as Json).error.code, 'request_closed');
+  },
+  async 'paused-queue'(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.deepEqual(turns(r).at(-1), ['3', 'running']);
+    assert.deepEqual(thread(r).status?.queue, { paused: false, prompts: [] });
+    assert.equal((results.at(-1) as Json).error.code, 'not_found');
+  },
+  async 'start-fresh'(lines) {
+    const before = await run(lines.slice(0, lines.findIndex((l) => l.message.op === 'start_fresh')));
+    assert.equal(thread(before.r).status?.lost_session, '2');
+    const { r, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.equal(thread(r).status?.lost_session, undefined);
   },
   async 'settings-changed'(lines) {
     const { r, extra } = await run(lines);

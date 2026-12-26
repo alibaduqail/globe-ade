@@ -325,7 +325,8 @@ impl Review {
             _ => None,
         });
         let lines: Vec<_> = lines.collect();
-        self.comments.settle(&snapshot.changes.files, file, &lines);
+        let files = snapshot.files.local().map_or(&[][..], |all| &all.files);
+        self.comments.settle(files, file, &lines);
     }
 
     /// The cards of these comments, and the field in place of the one that is open.
@@ -376,10 +377,11 @@ impl Review {
 
     /// Comments on files that aren't in the list any more. The bar below has them.
     fn comments_elsewhere(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let Some(snapshot) = &self.snapshot else {
+        let changes = self.snapshot.as_ref().and_then(|s| s.files.local());
+        let Some(changes) = changes else {
             return Vec::new();
         };
-        let files = &snapshot.changes.files;
+        let files = &changes.files;
         let here = |spot: &Spot, _: bool, _: bool| !files.iter().any(|file| spot.is_in(file));
         let note = |spot: &Spot, _: bool| {
             let (file, text) = (name(&spot.path), spot.text.trim());

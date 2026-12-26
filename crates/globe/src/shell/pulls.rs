@@ -111,6 +111,10 @@ impl Shell {
     fn look_for_pulls_in(&mut self, index: usize, at_once: bool, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let space = &self.spaces[index];
+        // The repository of another computer's thread isn't here.
+        if space.computer.is_some() {
+            return;
+        }
         let project = space.project.root.clone();
         let threads = space.threads.iter().filter_map(|chat| {
             let chat = chat.read(cx);

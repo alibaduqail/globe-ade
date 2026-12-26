@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    // The MCP client's own types want those of a browser.
+    "skipLibCheck": true
+  },
+  "include": ["test", "../mobile/scripts/practice-connect.ts"]
+}

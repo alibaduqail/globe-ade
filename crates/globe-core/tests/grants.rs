@@ -62,7 +62,7 @@ fn sent(grants: Vec<Grant>) -> Value {
         },
     };
     let line: Value =
-        serde_json::from_str(&claude::encode(&command, Vec::new(), "")).expect("JSON");
+        serde_json::from_str(&claude::encode(&command, None, Vec::new(), "")).expect("JSON");
     line["response"]["response"]["updatedPermissions"].clone()
 }
 

@@ -79,6 +79,8 @@ test('a link may open the app as globe://, and a development build from Expo Go'
   assert.equal(parseAppLink(`globe://${local}`, true)?.url, 'ws://127.0.0.1:8787/ws');
   assert.equal(parseAppLink(`exp://127.0.0.1:8081/--/${local}`, true)?.url, 'ws://127.0.0.1:8787/ws');
   assert.equal(parseAppLink(`globe://${local}`), null);
+  // It only brings the app back from the browser.
+  assert.equal(parseAppLink('globe://signed-in', true), null);
   assert.equal(parseAppLink(`exp://127.0.0.1:8081/--/${HOST}/pair#code=${code}`), null);
   assert.equal(parseAppLink('globe://example.com/pair#code=ABCD2345EFGH'), null);
   assert.equal(parseAppLink('exp://127.0.0.1:8081', true), null);

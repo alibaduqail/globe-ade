@@ -261,6 +261,9 @@ impl Chat {
 
     /// The turn of the last prompt, if a new thread can begin there with files of its own.
     pub(crate) fn last_prompt(&self) -> Option<usize> {
+        if self.computer.is_some() {
+            return None;
+        }
         self.thread
             .read(|thread| {
                 let last = thread.record().session.turns().len().checked_sub(1)?;

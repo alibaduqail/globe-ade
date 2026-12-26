@@ -10,9 +10,11 @@
 
 #[path = "../../../globe-engine/tests/common/mod.rs"]
 mod agents;
-pub use agents::{RESULT, replay};
+pub use agents::{HALF, RESULT, replay, talker};
 
 use async_tungstenite::tungstenite::{self, Message, WebSocket};
+use futures_lite::FutureExt;
+use globe_connect::Sealed;
 use globe_core::{runtime::Permissions, session::TurnState};
 use globe_engine::{
     archive::Worker,
@@ -20,7 +22,7 @@ use globe_engine::{
     history::{History, Record},
     models::Model,
 };
-use globe_remote::{Listener, Options};
+use globe_remote::{Connections, Listener, Options, boards::Service};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -74,6 +76,8 @@ pub struct Keys {
 /// An engine and a listener over temporary folders, with one project.
 pub struct Computer {
     pub engine: Engine,
+    pub connections: Connections,
+    pub boards: Option<Service>,
     listener: Option<Listener>,
     dir: tempfile::TempDir,
 }
@@ -87,9 +91,12 @@ impl Computer {
         globe_testing::script(&dir.path().join("agent"), &script);
         let engine = Self::engine(dir.path());
         engine.loaded(&Self::project_of(dir.path()));
-        let listener = Self::listen(&engine, dir.path());
+        let connections = Connections::default();
+        let listener = Self::listen(&engine, dir.path(), &connections, &None);
         Self {
             engine,
+            connections,
+            boards: None,
             listener: Some(listener),
             dir,
         }
@@ -109,11 +116,18 @@ impl Computer {
         engine
     }
 
-    fn listen(engine: &Engine, dir: &Path) -> Listener {
+    fn listen(
+        engine: &Engine,
+        dir: &Path,
+        connections: &Connections,
+        boards: &Option<Service>,
+    ) -> Listener {
         let options = Options {
             folder: dir.join("remote"),
             name: "Test computer".into(),
             port: 0,
+            connections: connections.clone(),
+            boards: boards.clone(),
         };
         Listener::start(engine.clone(), options).unwrap()
     }
@@ -149,6 +163,23 @@ impl Computer {
         self.engine.adopt(record, Model::default())
     }
 
+    /// A thread with a worktree of its own, and where that is. The project has
+    /// to be a Git repository with a commit.
+    pub fn branched(&self, record: Record) -> (ThreadHandle, PathBuf) {
+        let archive = self.engine.archive().unwrap();
+        let root = archive.worktree_root(&record);
+        let tree = globe_core::git::create(
+            &record.project,
+            &root,
+            "globe/changes",
+            None,
+            &globe_core::git::Stop::default(),
+        )
+        .unwrap();
+        let record = record.in_worktree(tree);
+        (self.engine.adopt(record, Model::default()), root)
+    }
+
     pub fn stop_listening(&mut self) {
         self.listener = None;
     }
@@ -156,7 +187,12 @@ impl Computer {
     /// Only the listener starts again, as when the person turns it off and on.
     pub fn restart_listener(&mut self) {
         self.listener = None;
-        self.listener = Some(Self::listen(&self.engine, self.dir.path()));
+        self.listener = Some(Self::listen(
+            &self.engine,
+            self.dir.path(),
+            &self.connections,
+            &self.boards,
+        ));
     }
 
     /// Globe quits and starts again, with what was saved.
@@ -169,7 +205,12 @@ impl Computer {
             self.engine.adopt(record, Model::default());
         }
         self.engine.loaded(&self.project());
-        self.listener = Some(Self::listen(&self.engine, self.dir.path()));
+        self.listener = Some(Self::listen(
+            &self.engine,
+            self.dir.path(),
+            &self.connections,
+            &self.boards,
+        ));
     }
 
     pub fn connect(&self) -> Phone {
@@ -228,6 +269,24 @@ pub fn prompt(thread: &str, text: &str) -> Value {
     json!({"thread": thread, "text": text, "settings": settings(), "seen": settings()})
 }
 
+/// Streams 20 MB of reply, which no socket takes without being read.
+pub fn flood() -> String {
+    let lines: Vec<&str> = TEXT.lines().collect();
+    let first = lines.iter().position(|l| l.contains("text_delta")).unwrap();
+    let step: Value = serde_json::from_str(lines[first]).unwrap();
+    let mut delta = step["msg"].clone();
+    delta["event"]["delta"]["text"] = "BIG".into();
+    let delta = delta.to_string();
+    let (start, end) = delta.split_once("BIG").unwrap();
+    let before = replay(&lines[..first].join("\n"), &[]);
+    let after = replay(&lines[first..].join("\n"), &[]);
+    let after = after.strip_prefix("#!/bin/sh\nset -eu\n").unwrap();
+    format!(
+        "{before}big=$(printf '%010000d' 0)\ni=0\nwhile [ $i -lt 2000 ]; do\n\
+         printf '%s%s%s\\n' '{start}' \"$big\" '{end}'\ni=$((i+1))\ndone\n{after}"
+    )
+}
+
 /// Waits for the thread to finish every turn, without going through the listener.
 pub fn finish(thread: &ThreadHandle) {
     let watch = thread.watch(None).unwrap();
@@ -256,8 +315,14 @@ pub fn desk_settings() -> Settings {
 
 static IDS: AtomicU32 = AtomicU32::new(1);
 
+/// How a phone reached the computer.
+enum Socket {
+    Plain(Box<WebSocket<TcpStream>>),
+    Sealed(Box<Sealed>),
+}
+
 pub struct Phone {
-    socket: WebSocket<TcpStream>,
+    socket: Socket,
     pub hello: Value,
     /// Messages read while looking for another.
     kept: VecDeque<Value>,
@@ -270,6 +335,15 @@ impl Phone {
         stream.set_write_timeout(Some(PATIENCE)).unwrap();
         let address = format!("ws://127.0.0.1:{port}/ws");
         let (socket, _) = tungstenite::client(address, stream).unwrap();
+        Self::over(Socket::Plain(Box::new(socket)))
+    }
+
+    /// Goes on over a channel of Globe Connect.
+    pub fn sealed(channel: Sealed) -> Self {
+        Self::over(Socket::Sealed(Box::new(channel)))
+    }
+
+    fn over(socket: Socket) -> Self {
         let mut phone = Self {
             socket,
             hello: Value::Null,
@@ -281,37 +355,45 @@ impl Phone {
 
     /// The next message from the computer. `None` once the connection is over.
     pub fn read(&mut self) -> Option<Value> {
-        loop {
-            match self.socket.read() {
-                Ok(Message::Text(text)) => return Some(serde_json::from_str(&text).unwrap()),
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(error))
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    panic!("nothing from the computer in {PATIENCE:?}")
+        let read = self.read_within(PATIENCE);
+        read.unwrap_or_else(|| panic!("nothing from the computer in {PATIENCE:?}"))
+    }
+
+    /// Nothing when no message comes in this long.
+    fn read_within(&mut self, limit: Duration) -> Option<Option<Value>> {
+        let text = match &mut self.socket {
+            Socket::Sealed(channel) => async_io::block_on(
+                async { Some(channel.text().await.ok().flatten()) }.or(async {
+                    async_io::Timer::after(limit).await;
+                    None
+                }),
+            )?,
+            Socket::Plain(socket) => {
+                socket.get_ref().set_read_timeout(Some(limit)).unwrap();
+                loop {
+                    match socket.read() {
+                        Ok(Message::Text(text)) => break Some(text.to_string()),
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(error))
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            return None;
+                        }
+                        Err(_) => break None,
+                    }
                 }
-                Err(_) => return None,
             }
-        }
+        };
+        Some(text.map(|text| serde_json::from_str(&text).unwrap()))
     }
 
     /// The next message, or nothing when none comes in this long.
     pub fn heard(&mut self, within: Duration) -> Option<Value> {
-        if let Some(kept) = self.kept.pop_front() {
-            return Some(kept);
-        }
-        let stream = self.socket.get_ref();
-        stream.set_read_timeout(Some(within)).unwrap();
-        let message = match self.socket.read() {
-            Ok(Message::Text(text)) => Some(serde_json::from_str(&text).unwrap()),
-            _ => None,
-        };
-        let stream = self.socket.get_ref();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        message
+        let kept = self.kept.pop_front();
+        kept.or_else(|| self.read_within(within).flatten())
     }
 
     pub fn next(&mut self) -> Value {
@@ -337,24 +419,30 @@ impl Phone {
 
     pub fn send_text(&mut self, text: String) {
         // The computer may have closed already, which `read` reports.
-        let _ = self.socket.send(Message::text(text));
+        let _ = match &mut self.socket {
+            Socket::Plain(socket) => socket.send(Message::text(text)).ok(),
+            Socket::Sealed(channel) => async_io::block_on(channel.send(text)).ok(),
+        };
     }
 
     /// Sends messages in one go, so that the computer has them all at once.
     pub fn send_together(&mut self, messages: &[(&str, &str, Value)]) {
+        let Socket::Plain(socket) = &mut self.socket else {
+            panic!("batch sends require a WebSocket");
+        };
         for (id, op, fields) in messages {
             let mut message = fields.clone();
             message["id"] = (*id).into();
             message["op"] = (*op).into();
-            self.socket
-                .write(Message::text(message.to_string()))
-                .unwrap();
+            socket.write(Message::text(message.to_string())).unwrap();
         }
-        self.socket.flush().unwrap();
+        socket.flush().unwrap();
     }
 
     pub fn send_binary(&mut self, bytes: Vec<u8>) {
-        let _ = self.socket.send(Message::binary(bytes));
+        if let Socket::Plain(socket) = &mut self.socket {
+            let _ = socket.send(Message::binary(bytes));
+        }
     }
 
     pub fn send_as(&mut self, id: &str, op: &str, mut fields: Value) {

@@ -72,6 +72,24 @@ pub fn end(mut stream: UnixStream, now: bool) -> Result<(), LinkError> {
     Ok(())
 }
 
+/// Asks the process at the other end of `stream` for something, without linking
+/// to its engine, and returns what it answers for as long as it does. A window
+/// that links hands over its spaces and models, which a command line has none of.
+pub fn command(
+    mut stream: UnixStream,
+    ask: serde_json::Value,
+) -> Result<impl Iterator<Item = serde_json::Value>, LinkError> {
+    stream.set_write_timeout(Some(GREETING))?;
+    link::write(&mut stream, &Up::Command(ask))?;
+    let mut input = BufReader::new(stream);
+    Ok(std::iter::from_fn(move || {
+        match link::read::<Down>(&mut input) {
+            Ok(Some(Down::Host(answer))) => Some(answer),
+            _ => None,
+        }
+    }))
+}
+
 /// The engine's way to write to its window.
 pub(super) type Port = Wire<Down>;
 
@@ -147,6 +165,16 @@ impl Engine {
         let theirs = match link::greeting::<Up>(&mut input)? {
             Some(Up::Hello { build }) => build,
             Some(Up::End { now }) => return Ok(Left::End { now }),
+            Some(Up::Command(ask)) => {
+                let commands = lock(&self.0.commands).clone();
+                let mut out = &stream;
+                if let Some(commands) = commands {
+                    commands(ask, &stream, &mut |answer| {
+                        link::write(&mut out, &Down::Host(answer)).is_ok()
+                    });
+                }
+                return Ok(Left::Lost);
+            }
             _ => return Err(LinkError::Broken("no greeting".into())),
         };
         let (port, writer) = Wire::new(&stream, BACKLOG)?;
@@ -201,7 +229,9 @@ impl Engine {
         while let Some(line) = link::read::<Up>(input)? {
             port.catch_up(BEHIND);
             match line {
-                Up::Hello { .. } => return Err(LinkError::Broken("a second greeting".into())),
+                Up::Hello { .. } | Up::Command(_) => {
+                    return Err(LinkError::Broken("a second greeting".into()));
+                }
                 Up::Host(value) => {
                     let asks = lock(&self.0.asks).clone();
                     if let Some(asks) = asks {
@@ -227,7 +257,8 @@ impl Engine {
                     for space in spaces {
                         if !lock(&self.0.lists).loaded.contains(&space.root) {
                             // A project that can't be read stays unloaded,
-                            // which makes other clients wait.
+                            // which makes other clients wait. The window reads
+                            // it too, and says which files it couldn't.
                             let _ = self.load(&space.root, space.model);
                         }
                     }
@@ -354,6 +385,19 @@ impl Engine {
     /// Carries out what a window asks of the process that holds this engine.
     pub fn on_window_ask(&self, asks: impl Fn(serde_json::Value) + Send + Sync + 'static) {
         *lock(&self.0.asks) = Some(Arc::new(asks));
+    }
+
+    /// Carries out what the command line of that process asks, each on a thread of
+    /// its own. The answers go to the closure it gets, which says whether anybody
+    /// still reads them.
+    pub fn on_command(
+        &self,
+        commands: impl Fn(serde_json::Value, &UnixStream, &mut dyn FnMut(serde_json::Value) -> bool)
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *lock(&self.0.commands) = Some(Arc::new(commands));
     }
 
     /// Tells the window something of that process's, if one is linked.

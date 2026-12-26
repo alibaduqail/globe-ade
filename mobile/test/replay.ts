@@ -3,6 +3,7 @@
 // after a reconnect, or because the test does what a user would.
 
 import assert from 'node:assert/strict';
+import type { Organize, PostMark } from '../src/protocol.ts';
 import { HOST, URL_, settle, type FakeSocket, type Json, type Line, type Rig } from './support.ts';
 
 export async function replay(rig: Rig, lines: Line[]) {
@@ -25,7 +26,12 @@ export async function replay(rig: Rig, lines: Line[]) {
 
   const unused = () => rig.sockets.flatMap((s) => s.sent).filter((m) => !used.has(m));
   const find = (line: Json) =>
-    unused().find((m) => m.op === line.op && (line.op !== 'outcome' || m.of === translate(line.of)));
+    unused().find(
+      (m) =>
+        m.op === line.op &&
+        (line.op !== 'outcome' || m.of === translate(line.of)) &&
+        (line.op !== 'watch_posts' || m.task === line.task),
+    );
 
   function act(line: Json) {
     const { thread } = line;
@@ -37,6 +43,27 @@ export async function replay(rig: Rig, lines: Line[]) {
         const close = line.op === 'watch_threads' ? client.openList() : client.openThread(thread);
         return closers.set(rig.socket().last(line.op).id, close);
       }
+      case 'watch_boards':
+        return client.openList();
+      case 'watch_posts':
+        return client.openPlace(line.space, line.task);
+      case 'load_earlier_posts':
+        return client.loadEarlierPosts(line.space, line.task);
+      case 'post': {
+        const id = translate(line.id);
+        if (client.getState().outbox.some((item) => item.id === id)) return client.sendAgain(id);
+        return client.sendPost(line.space, line.task, line.text, line.reply);
+      }
+      case 'react':
+      case 'pin_post':
+      case 'remove_post': {
+        const { id: _, space, ...mark } = line;
+        return client.markPost(space, mark as PostMark);
+      }
+      case 'choose':
+        return client.choose(line.space, line.question, line.choice);
+      case 'set_username':
+        return client.setUsername(line.username);
       case 'unwatch':
         return closers.get(translate(line.watch))!();
       case 'send_prompt': {
@@ -56,6 +83,19 @@ export async function replay(rig: Rig, lines: Line[]) {
         return client.stopTurn(thread, line.turn);
       case 'mark_read':
         return client.markRead(thread);
+      case 'resume_queue':
+      case 'remove_queued':
+      case 'rename':
+      case 'set_pinned':
+      case 'set_settled':
+      case 'start_fresh': {
+        const { id: _, thread: on, ...what } = line;
+        return client.organize(on, what as Organize);
+      }
+      case 'list_changes':
+        return client.listChanges(thread);
+      case 'read_change':
+        return client.readChange(thread, line.change);
       case 'unpair':
         return client.unpair();
       case 'ping':

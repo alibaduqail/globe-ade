@@ -7,6 +7,7 @@ use globe_engine::{
     thread::{Action, Done, Thread},
 };
 use gpui::{prelude::*, *};
+use std::rc::Rc;
 
 /// The user's answer, which counts for the whole space.
 pub(crate) struct Instruct(pub bool);
@@ -38,68 +39,77 @@ impl Chat {
         if self.thread.read(Thread::instructions).is_some() || self.thread.request_id().is_some() {
             return None;
         }
-        let names = self.folders.instructions.join(" and ");
-        let mut text = "They tell an agent how to work here. Say yes if you trust who wrote them. \
-            Agents get only the text, so the project still can’t run commands by itself."
-            .to_owned();
-        if !self.unsent() {
-            text += match self.thread.choice().provider {
-                Provider::Claude => {
-                    " The agent hasn’t had them so far. Your answer counts from the next message."
-                }
-                Provider::Codex => {
-                    " The agent hasn’t had them so far. With Codex, your answer counts for new threads."
-                }
-            };
-        } else {
-            text += " Until you answer, it works without them.";
-        }
-        let answer = |id, label, answer: bool| {
-            button(id, label)
-                .small()
-                .acts_on(names.clone())
-                .on_click(cx.listener(move |chat, _: &String, window, cx| {
-                    cx.emit(Instruct(answer));
-                    chat.focus(window, cx);
-                }))
+        let note = match (self.unsent(), self.thread.choice().provider) {
+            (true, _) => " Until you answer, it works without them.",
+            (_, Provider::Claude) => {
+                " The agent hasn’t had them so far. Your answer counts from the next message."
+            }
+            (_, Provider::Codex) => {
+                " The agent hasn’t had them so far. With Codex, your answer counts for new threads."
+            }
         };
-        Some(
-            div()
-                .debug_selector(|| "instructions-bar".into())
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .gap(px(6.))
-                .px(px(14.))
-                .py(px(12.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(ui::BORDER)
-                .text_size(ui::pt(13.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Follow this project’s instructions in {names}?")),
-                )
-                .child(div().text_color(ui::MUTED).child(text))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(
-                            button("instructions-read", format!("Read {first}"))
-                                .small()
-                                .quiet()
-                                .acts_on(first.to_owned())
-                                .on_click(cx.listener(|chat, name: &String, window, cx| {
-                                    chat.open_file(name.into(), None, window, cx);
-                                })),
-                        )
-                        .child(answer("instructions-no", "Don’t follow", false))
-                        .child(answer("instructions-yes", "Follow", true).main()),
-                ),
-        )
+        let read = button("instructions-read", format!("Read {first}"))
+            .small()
+            .quiet()
+            .acts_on(first.to_owned())
+            .on_click(cx.listener(|chat, name: &String, window, cx| {
+                chat.open_file(name.into(), None, window, cx);
+            }));
+        let answer = cx.listener(|chat, answer: &bool, window, cx| {
+            cx.emit(Instruct(*answer));
+            chat.focus(window, cx);
+        });
+        let read = Some(read.into_any_element());
+        Some(question(&self.folders.instructions, note, read, answer))
     }
+}
+
+/// Asks whether agents may follow the project's `files`. `note` says from when.
+pub(crate) fn question(
+    files: &[&str],
+    note: &str,
+    read: Option<AnyElement>,
+    answer: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    let names = files.join(" and ");
+    let text = format!(
+        "They tell an agent how to work here. Say yes if you trust who wrote them. \
+         Agents get only the text, so the project still can’t run commands by itself.{note}"
+    );
+    let answer = Rc::new(answer);
+    let choice = |id, label, yes: bool| {
+        let answer = answer.clone();
+        button(id, label)
+            .small()
+            .acts_on(names.clone())
+            .on_click(move |_: &String, window, cx| answer(&yes, window, cx))
+    };
+    div()
+        .debug_selector(|| "instructions-bar".into())
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(6.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(ui::BORDER)
+        .text_size(ui::pt(13.))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("Follow this project’s instructions in {names}?")),
+        )
+        .child(div().text_color(ui::MUTED).child(text))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.))
+                .children(read)
+                .child(choice("instructions-no", "Don’t follow", false))
+                .child(choice("instructions-yes", "Follow", true).main()),
+        )
 }

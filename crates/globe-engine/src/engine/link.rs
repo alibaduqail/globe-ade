@@ -68,6 +68,9 @@ pub(super) enum Up {
     End {
         now: bool,
     },
+    /// For the process that holds the engine, from its command line instead of a
+    /// window. Only a first line. What comes back are [`Down::Host`] lines.
+    Command(serde_json::Value),
     Models(Catalog),
     Spaces(Vec<Space>),
     Hold(Box<Hold>),
@@ -228,9 +231,10 @@ impl Line for Up {
     fn limit(tag: &str) -> usize {
         match tag {
             "Hold" => 512 * MIB,
-            "Do" | "Picture" => 32 * MIB,
+            // A long post is refused by the board, with words, and not here.
+            "Do" | "Host" | "Picture" => 32 * MIB,
             "Models" | "Spaces" => 8 * MIB,
-            "Loaded" | "Close" | "Host" => 64 * KIB,
+            "Loaded" | "Close" => 64 * KIB,
             _ => 4 * KIB,
         }
     }
@@ -239,10 +243,9 @@ impl Line for Up {
 impl Line for Down {
     fn limit(tag: &str) -> usize {
         match tag {
-            "Thread" | "Created" => 512 * MIB,
+            // The host says a whole message board at once.
+            "Thread" | "Created" | "Host" => 512 * MIB,
             "Acted" => 32 * MIB,
-            // It lists every paired phone.
-            "Host" => MIB,
             "Limits" => 64 * KIB,
             _ => 4 * KIB,
         }

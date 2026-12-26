@@ -13,7 +13,7 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
-use globe_core::runtime::{Order, Permissions, Runtime, Settings, Update, start_codex};
+use globe_core::runtime::{Kit, Order, Permissions, Runtime, Settings, Tools, Update, start_codex};
 use globe_core::session::{
     Ask, BlockState, Command, Decision, Diagnostics, Event, Grant, ItemContent, Outcome, Picture,
     Session, ToolInput, TurnState,
@@ -41,6 +41,7 @@ fn real_codex_answers_in_a_temporary_project() {
         None,
         None,
         Settings::default(),
+        Default::default(),
         Box::new(|_| ()),
     );
     runtime
@@ -110,6 +111,17 @@ fn start_with_settings(
     body: &str,
     applied: Permissions,
 ) -> (Runtime, Receiver<Update>) {
+    start_with_kit(dir, session, settings, body, applied, Kit::default())
+}
+
+fn start_with_kit(
+    dir: &Path,
+    session: &Session,
+    settings: Settings,
+    body: &str,
+    applied: Permissions,
+    kit: Kit,
+) -> (Runtime, Receiver<Update>) {
     let [_, sandbox, approval, reviewer] = rules(applied);
     let program = dir.join("mock codex");
     let config = json!({
@@ -138,12 +150,125 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
         session.info().map(|i| i.id.clone()),
         Some("local".into()),
         settings,
+        kit,
         Box::new(|_| ()),
     );
     runtime
         .send(Command::Prompt("prompt\nwith newline".into()))
         .expect("send prompt");
     (runtime, updates)
+}
+
+/// What Codex is asked to open, for a new thread and then for the same one again.
+fn opened(kit: Kit) -> [Value; 2] {
+    let dir = tempdir().expect("project");
+    let mut session = Session::new();
+    ["thread/start", "thread/resume"].map(|method| {
+        let (_runtime, updates) = start_with_kit(
+            dir.path(),
+            &session,
+            Settings {
+                model: Some("model".into()),
+                ..Settings::default()
+            },
+            r#"echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'"#,
+            Permissions::Manual,
+            kit.clone(),
+        );
+        drain(&updates, &mut session, |_| ());
+        let mut line = received(dir.path()).swap_remove(2);
+        assert_eq!(line["method"], method);
+        // Whatever the kit has, the folder isn't trusted.
+        let config = line["params"]["config"].as_object_mut().expect("config");
+        assert!(config.remove("projects").is_some());
+        line["params"].take()
+    })
+}
+
+#[test]
+fn a_kit_reaches_codex_in_a_new_and_in_a_resumed_thread() {
+    for params in opened(Kit::default()) {
+        assert_eq!(params["config"], json!({}));
+        assert!(params.get("developerInstructions").is_none());
+    }
+    let delegates = Kit {
+        delegates: true,
+        ..Kit::default()
+    };
+    for params in opened(delegates.clone()) {
+        assert_eq!(params["config"], json!({"agents":{"enabled":false}}));
+    }
+    let full = Kit {
+        instructions: "project instructions".into(),
+        tools: Some(Tools {
+            program: "/bin/globe".into(),
+            args: vec!["board".into()],
+            env: vec![("GLOBE_BOARD_KEY".into(), "secret-value".into())],
+        }),
+        ..delegates
+    };
+    for params in opened(full) {
+        assert_eq!(params["developerInstructions"], "project instructions");
+        assert_eq!(
+            params["config"],
+            json!({
+                "agents":{"enabled":false},
+                "mcp_servers":{"globe":{
+                    "command":"/bin/globe", "args":["board"],
+                    "env":{"GLOBE_BOARD_KEY":"secret-value"},
+                    "default_tools_approval_mode":"approve"
+                }}
+            })
+        );
+    }
+}
+
+#[test]
+fn a_note_goes_to_codex_once_ahead_of_the_next_prompt_it_accepts() {
+    let dir = tempdir().expect("project");
+    let mut session = Session::new();
+    let done = r#"echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'"#;
+    let body = format!(
+        r#"{done}
+recv
+echo '{{"id":3,"error":{{"message":"busy"}}}}'
+recv
+echo '{{"id":4,"result":{{"turn":{{"id":"t"}}}}}}'
+{done}
+recv
+echo '{{"id":5,"result":{{"turn":{{"id":"t"}}}}}}'
+{done}
+"#
+    );
+    let (runtime, updates) = start(dir.path(), &session, "model", &body);
+    let mut prompts = ["refused", "accepted", "last"].into_iter();
+    drain(&updates, &mut session, |event| {
+        if !matches!(event, Event::TurnFinished { .. }) {
+            return;
+        }
+        let Some(prompt) = prompts.next() else { return };
+        if prompt == "refused" {
+            runtime.note("old memory".into());
+            runtime.note("new memory".into());
+        }
+        runtime.send(Command::Prompt(prompt.into())).expect("send");
+    });
+    let sent: Vec<_> = received(dir.path())[3..]
+        .iter()
+        .map(|line| line["params"]["input"].clone())
+        .collect();
+    let text = |text: &str| json!({"type":"text","text":text});
+    assert_eq!(
+        sent,
+        [
+            json!([text("prompt\nwith newline")]),
+            json!([text("new memory"), text("refused")]),
+            json!([text("new memory"), text("accepted")]),
+            json!([text("last")]),
+        ]
+    );
+    let shown = format!("{:?}", session.turns());
+    assert!(shown.contains("accepted") && !shown.contains("memory"));
 }
 
 fn received(dir: &Path) -> Vec<Value> {
@@ -605,6 +730,7 @@ echo '{"id":1,"error":{"code":-32600,"message":"no rollout found"}}'
         Some(globe_core::session::SessionId::new("gone")),
         None,
         Settings::default(),
+        Default::default(),
         Box::new(|_| ()),
     );
     let mut lost = false;

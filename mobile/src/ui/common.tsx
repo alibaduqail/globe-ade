@@ -11,8 +11,8 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import type { ClientState } from '../client.ts';
-import { canTryNow, spaceColors, timeLabel } from '../present.ts';
+import { spaceColors } from '../present.ts';
+import type { Line } from '../present-connect.ts';
 import type { Space } from '../protocol.ts';
 import { Icon, type IconName } from './Icon.tsx';
 import { CHROME_SCALE, colors, type } from './theme.ts';
@@ -100,6 +100,20 @@ export function IconButton({
       ]}
     >
       <Icon name={icon} size={size} color={color} />
+    </Pressable>
+  );
+}
+
+/** Floats over the end of a list that was scrolled away from its newest row. */
+export function JumpButton({ label, press }: { label: string; press: () => void }) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={press}
+      style={styles.jump}
+    >
+      <Icon name="chevron-down" size={20} color={colors.text} />
     </Pressable>
   );
 }
@@ -231,43 +245,48 @@ function useLate(waiting: boolean): boolean {
 
 /** Says that what is shown may be old, and since when. */
 export function ConnectionStrip({
-  state,
-  live,
+  line,
   patient = false,
   retry,
+  account,
 }: {
-  state: ClientState;
-  /** What this screen shows is up to date. */
-  live: boolean;
-  /** The screen already says that it is connecting, so this waits a moment first. */
+  /** What stands in the way. `null` if this screen is up to date. */
+  line: Line | null;
   patient?: boolean;
   retry: () => void;
+  /** Opens Globe Connect, where the person has something to do. */
+  account: () => void;
 }) {
-  const { connection, host, lastContact } = state;
-  const late = useLate(!live);
-  if (live || (patient && !late)) return null;
-  const name = host?.name ?? 'your computer';
-  const what = {
-    connecting: `Connecting to ${name}…`,
-    connected: 'Catching up…',
-    waiting: `Can’t reach ${name}. Trying again.`,
-    offline: 'This phone is offline.',
-    stopped: 'Not connected.',
-    refused: connection.phase === 'refused' ? connection.refusal.message : '',
-  }[connection.phase];
-  const coming = connection.phase === 'connected' || connection.phase === 'connecting';
-  const since =
-    lastContact && !coming ? ` Last contact ${timeLabel(lastContact, Date.now())}.` : '';
+  const late = useLate(!!line && patient);
+  if (!line || (patient && !late)) return null;
   return (
-    <Notice text={what + since} tone={coming ? 'plain' : 'warning'}>
-      {canTryNow(connection.phase, late) ? (
-        <Button label="Try now" tone="quiet" onPress={retry} style={styles.retry} />
+    <Notice text={line.text} tone={line.tone}>
+      {line.action ? (
+        <Button
+          label={line.action === 'retry' ? 'Try now' : 'Look'}
+          tone="quiet"
+          onPress={line.action === 'retry' ? retry : account}
+          style={styles.retry}
+        />
       ) : null}
     </Notice>
   );
 }
 
 const styles = StyleSheet.create({
+  jump: {
+    position: 'absolute',
+    alignSelf: 'center',
+    bottom: 10,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.floating,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#ffffff2e',
+  },
   find: {
     minHeight: 48,
     flexDirection: 'row',

@@ -64,7 +64,7 @@ impl ErrorCode {
                 update: Side::Computer,
             } => "Update Globe on your computer.",
             Self::NotFound => "Globe can't find that any more.",
-            Self::Archived => "This thread is archived. Restore it on your computer to continue.",
+            Self::Archived => "This thread is archived. Restore it to continue.",
             Self::SettingsChanged => {
                 "The model, effort or permissions changed. Check them and send again."
             }

@@ -19,18 +19,37 @@ pub(crate) fn mark(provider: Provider, size: impl Into<Length> + Clone) -> Svg {
 }
 
 /// The logo on a tile, coloured like the provider's own app icon.
-pub(crate) fn tile(provider: Provider) -> Div {
+pub(crate) fn tile(provider: Provider, size: Pixels) -> Div {
     let (background, logo) = match provider {
         Provider::Claude => (0xd97757, 0xffffff),
         Provider::Codex => (0xffffff, 0x0d0d0d),
     };
     div()
-        .size(px(40.))
+        .size(size)
         .flex_shrink_0()
-        .rounded(px(12.))
+        .rounded(size * 0.3)
         .flex()
         .items_center()
         .justify_center()
         .bg(rgb(background))
-        .child(shape(provider).size(px(25.)).text_color(rgb(logo)))
+        .child(shape(provider).size(size * 0.625).text_color(rgb(logo)))
+}
+
+/// Grok Bot uses a letter until the logo can be redistributed.
+pub(crate) fn cloud(maker: globe_engine::board::Maker, size: Pixels) -> Div {
+    match maker {
+        globe_engine::board::Maker::Chatgpt => tile(Provider::Codex, size),
+        globe_engine::board::Maker::Grok => div()
+            .size(size)
+            .flex_shrink_0()
+            .rounded(size * 0.3)
+            .bg(rgb(0xe9e6f2))
+            .text_color(rgb(0x0d0d0d))
+            .text_size(size * 0.55)
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child("G"),
+    }
 }

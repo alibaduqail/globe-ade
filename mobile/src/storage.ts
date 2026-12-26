@@ -18,6 +18,15 @@ export function memoryStore(entries = new Map<string, string>()): Store {
   };
 }
 
+/** A part of `store` in which every key starts with `prefix`. */
+export function scoped(store: Store, prefix: string): Store {
+  return {
+    get: (key) => store.get(prefix + key),
+    set: (key, value) => store.set(prefix + key, value),
+    delete: (key) => store.delete(prefix + key),
+  };
+}
+
 /** A missing or damaged entry reads as nothing. */
 export function readJson<T>(store: Store, key: string): T | null {
   try {
@@ -37,6 +46,12 @@ export type Pairing = {
 };
 
 export const PAIRING_KEY = 'globe.pairing';
+/** What the person said that agents should call them. */
+export const USERNAME_KEY = 'username.v1';
+/** The posts for the person that were on this screen, by space. */
+export const SEEN_KEY = 'seen.v1';
+/** The computers besides the first that have something saved. */
+export const COMPUTERS_KEY = 'computers.v1';
 
 export const CACHE_LIMITS = { threads: 20, threadChars: 500_000 };
 
@@ -63,7 +78,13 @@ export function createDrafts(store: Store) {
         // The text is still on screen.
       }
     },
-    clear: () => store.delete(DRAFTS),
+    /** Forgets the drafts that `which` says, or all. */
+    clear(which: (key: string) => boolean = () => true) {
+      const held = read();
+      const rest = held.filter(([key]) => !which(key));
+      if (rest.length === 0) store.delete(DRAFTS);
+      else if (rest.length < held.length) store.set(DRAFTS, JSON.stringify(rest));
+    },
   };
 }
 

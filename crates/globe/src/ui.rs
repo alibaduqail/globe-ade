@@ -52,6 +52,11 @@ pub(crate) const SELECTED: Shade = Shade::Space(0.15, 0);
 /// is close to [`DANGER`] or [`WARNING`].
 pub(crate) const ACCENT: Shade = Shade::Space(1., 0);
 pub(crate) const ON_ACCENT: Shade = Shade::Fixed(0x17171cff, 0x000000ff);
+pub(crate) const BOARD_MENTION: Shade = Shade::Fixed(0xf0b2321c, 0xf0b23245);
+pub(crate) const BOARD_AGENT: Shade = Shade::Fixed(0x325bc9ff, 0x2647a0ff);
+pub(crate) const BOARD_NAME: Shade = Shade::Fixed(0xbccdffff, 0xe0e8ffff);
+pub(crate) const BOARD_PILL: Shade = Shade::Fixed(0x3d6ae04d, 0x3d6ae075);
+
 /// Behind what the user said.
 pub(crate) const BUBBLE: Shade = Shade::Space(0.16, 0);
 /// Around what waits for an answer.

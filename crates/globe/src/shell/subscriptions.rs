@@ -1,7 +1,7 @@
 //! Provider sign-ins belong to the computer, not to a project or its settings file.
 use super::{Shell, settings::Panel, welcome::Step};
 use crate::{
-    accounts::{self, Provider, Status},
+    accounts::{self, Account, Provider},
     glyph, logo,
     models::{self, Catalog},
     press::Fixed,
@@ -44,7 +44,7 @@ enum State {
     #[default]
     Idle,
     Checking,
-    Ready(Status),
+    Ready(Account),
     SigningIn(Login),
     Incomplete,
 }
@@ -125,7 +125,7 @@ impl Subscriptions {
         let mut known = true;
         for state in [&self.claude, &self.codex] {
             match state {
-                State::Ready(Status::SignedIn(_) | Status::ApiKey) => return Some(true),
+                State::Ready(Account::SignedIn(_) | Account::ApiKey) => return Some(true),
                 State::Idle | State::Checking => known = false,
                 _ => {}
             }
@@ -139,7 +139,7 @@ impl Subscriptions {
         let providers = [Provider::Claude, Provider::Codex];
         let missing: Vec<_> = providers
             .into_iter()
-            .filter(|provider| matches!(self.state(*provider), State::Ready(Status::Missing)))
+            .filter(|provider| matches!(self.state(*provider), State::Ready(Account::Missing)))
             .collect();
         if missing.is_empty() || self.waiting.is_some() {
             return;
@@ -176,7 +176,7 @@ impl Subscriptions {
             let state = self.state(provider);
             let wanted = match state {
                 State::Checking | State::SigningIn(_) => false,
-                State::Ready(Status::Missing | Status::SignedOut) | State::Incomplete => true,
+                State::Ready(Account::Missing | Account::SignedOut) | State::Incomplete => true,
                 State::Idle | State::Ready(_) => !quietly,
             };
             if !wanted {
@@ -194,7 +194,7 @@ impl Subscriptions {
             if !cx.background_executor().is_test() {
                 cx.spawn(async move |this, cx| {
                     let status = cx
-                        .background_spawn(async move { accounts::status(provider) })
+                        .background_spawn(async move { accounts::account(provider) })
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         view.checked(provider, status, cx);
@@ -209,14 +209,14 @@ impl Subscriptions {
     }
 
     /// The answer to a check. A sign-in started since then outranks it.
-    pub(super) fn checked(&mut self, provider: Provider, status: Status, cx: &mut Context<Self>) {
+    pub(super) fn checked(&mut self, provider: Provider, status: Account, cx: &mut Context<Self>) {
         self.looking.remove(&provider);
         let state = self.state(provider);
         let news = match state {
             State::Idle | State::Checking => true,
             State::Ready(before) => *before != status,
             // Still signed out, so keep the command for Terminal on screen.
-            State::Incomplete => status != Status::SignedOut,
+            State::Incomplete => status != Account::SignedOut,
             State::SigningIn(_) => false,
         };
         if news {
@@ -228,8 +228,8 @@ impl Subscriptions {
 
     /// What a CLI lists can change with the sign-in, and the last list can be
     /// from before the CLI was there.
-    fn list_models(status: Status, cx: &mut App) {
-        if matches!(status, Status::SignedIn(_) | Status::ApiKey) {
+    fn list_models(status: Account, cx: &mut App) {
+        if matches!(status, Account::SignedIn(_) | Account::ApiKey) {
             models::refresh(cx);
         }
     }
@@ -237,7 +237,7 @@ impl Subscriptions {
     fn sign_in(&mut self, provider: Provider, cx: &mut Context<Self>) {
         if !matches!(
             self.state(provider),
-            State::Ready(Status::SignedOut) | State::Incomplete
+            State::Ready(Account::SignedOut) | State::Incomplete
         ) {
             return;
         }
@@ -262,7 +262,7 @@ impl Subscriptions {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 *view.state(provider) =
-                    if result == Status::SignedOut && !cancelled.load(Ordering::Relaxed) {
+                    if result == Account::SignedOut && !cancelled.load(Ordering::Relaxed) {
                         State::Incomplete
                     } else {
                         Self::list_models(result, cx);
@@ -338,12 +338,12 @@ impl Subscriptions {
             .gap(px(13.))
             .py(px(20.))
             .when(divided, |row| row.border_b_1().border_color(ui::BORDER))
-            .child(logo::tile(provider));
+            .child(logo::tile(provider, px(40.)));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
-            State::Ready(Status::SignedIn(plan)) => account(provider, *plan),
-            State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
-            State::Ready(Status::Missing) => match provider {
+            State::Ready(Account::SignedIn(plan)) => account(provider, *plan),
+            State::Ready(Account::ApiKey) => "Using an API key".to_owned(),
+            State::Ready(Account::Missing) => match provider {
                 Provider::Claude => {
                     "Not installed. Made by Anthropic, needs a paid Claude plan or an API account."
                         .to_owned()
@@ -352,8 +352,8 @@ impl Subscriptions {
                     "Not installed. Made by OpenAI, needs a ChatGPT or an API account.".to_owned()
                 }
             },
-            State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
-            State::Ready(Status::SignedOut) => "Signed out".to_owned(),
+            State::Ready(Account::Unknown) => "Couldn’t verify sign-in".to_owned(),
+            State::Ready(Account::SignedOut) => "Signed out".to_owned(),
             State::SigningIn(job) if job.cancel.load(Ordering::Relaxed) => "Cancelling…".to_owned(),
             State::SigningIn(_) => "Finish in your browser".to_owned(),
             State::Incomplete => "Sign-in didn’t finish".to_owned(),
@@ -375,7 +375,7 @@ impl Subscriptions {
         );
         match state {
             State::Idle | State::Checking => row,
-            State::Ready(Status::SignedIn(_)) => row.child(
+            State::Ready(Account::SignedIn(_)) => row.child(
                 div()
                     .debug_selector(move || format!("signed-in-{name}"))
                     .flex()
@@ -386,7 +386,7 @@ impl Subscriptions {
                     .child(div().size(px(7.)).rounded_full().bg(ui::GOOD))
                     .child("Signed in"),
             ),
-            State::Ready(Status::SignedOut) | State::Incomplete => row.child(
+            State::Ready(Account::SignedOut) | State::Incomplete => row.child(
                 button(format!("sign-in-{name}"), "Sign in")
                     .name(format!("Sign in to {name}"))
                     .acts_on(Fixed)
@@ -405,7 +405,7 @@ impl Subscriptions {
                 )
             }
             State::Ready(status) => {
-                let missing = *status == Status::Missing;
+                let missing = *status == Account::Missing;
                 let title = match missing {
                     true => "How to install",
                     false => "Sign-in help",
@@ -506,7 +506,7 @@ impl Render for Subscriptions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let none = [&self.claude, &self.codex]
             .iter()
-            .all(|state| matches!(state, State::Ready(Status::Missing)));
+            .all(|state| matches!(state, State::Ready(Account::Missing)));
         self.wait_for_install(cx);
         let description = if none {
             "Globe needs one of these agents to do the work. Each is a separate program, and needs an account with its maker. Open the Terminal app, paste the command of the one you want and press Return. Globe notices when it is there, and then you can sign in here."
@@ -526,11 +526,12 @@ impl Render for Subscriptions {
                 )
                 .child(text)
         };
-        let own_rules = (self.in_settings && !matches!(self.claude, State::Ready(Status::Missing)))
-            .then(|| Self::own_setup(cx));
+        let own_rules = (self.in_settings
+            && !matches!(self.claude, State::Ready(Account::Missing)))
+        .then(|| Self::own_setup(cx));
         let privacy = note(
             "What leaves this computer",
-            "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe has no server and collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone you connect gets a copy of your chats.",
+            "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone or computer you connect gets a copy of your chats. Globe Connect, if you sign in to it, passes them on sealed. Its server can’t read them, but knows your devices by name.",
         )
         .debug_selector(|| "what-leaves".into());
         let sources = [
@@ -608,6 +609,13 @@ impl Shell {
     /// Someone who left to install a CLI or to sign in finds the rows up to date.
     pub(super) fn follow_return(window: &mut Window, cx: &mut Context<Self>) {
         cx.observe_window_activation(window, |shell, window, cx| {
+            shell.look_at_board(window, cx);
+            if window.is_window_active() && shell.talk.is_some() {
+                // No chat is on screen to look after a `git init`.
+                let space = &shell.spaces[shell.active];
+                let chat = space.threads[space.selected].clone();
+                chat.update(cx, |chat, cx| chat.look_for_repository(cx));
+            }
             let on_screen =
                 shell.welcome == Some(Step::Accounts) || shell.panel == Some(Panel::Subscriptions);
             if window.is_window_active() && on_screen {
@@ -622,7 +630,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Status, Subscriptions};
+    use super::{Account, State, Subscriptions};
     use gpui::{Modifiers, MouseButton, TestAppContext};
     use std::sync::atomic::Ordering;
 
@@ -631,8 +639,8 @@ mod tests {
         let (accounts, cx) = cx.add_window_view(|_, cx| {
             crate::initialize(cx);
             let mut view = Subscriptions::new(cx);
-            view.claude = State::Ready(Status::SignedOut);
-            view.codex = State::Ready(Status::SignedIn(None));
+            view.claude = State::Ready(Account::SignedOut);
+            view.codex = State::Ready(Account::SignedIn(None));
             view
         });
         cx.run_until_parked();
@@ -646,7 +654,7 @@ mod tests {
             assert!(
                 matches!(&view.claude,State::SigningIn(job) if job.cancel.load(Ordering::Relaxed))
             );
-            assert!(matches!(view.codex, State::Ready(Status::SignedIn(None))));
+            assert!(matches!(view.codex, State::Ready(Account::SignedIn(None))));
         });
     }
 
@@ -655,7 +663,7 @@ mod tests {
         let (accounts, cx) = cx.add_window_view(|_, cx| {
             crate::initialize(cx);
             let mut view = Subscriptions::new(cx);
-            view.claude = State::Ready(Status::SignedOut);
+            view.claude = State::Ready(Account::SignedOut);
             view
         });
         cx.run_until_parked();

@@ -5,14 +5,17 @@ use crate::{
     history::{Listing, Record},
     live::Live,
     models::Catalog,
-    shell::Shell,
+    shell::{
+        Shell,
+        board::tests::{hear, open as open_boards, script, script::posted},
+    },
     work::{Part, count},
 };
 use globe_core::{
     git::github::{Checks, PullRequest, Stage},
     session::{BlockId, BlockKind, Command, Event},
 };
-use globe_engine::thread::Action;
+use globe_engine::{board::By, thread::Action};
 use gpui::{BorrowAppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::input::TextareaState;
 use std::{cell::Cell, rc::Rc};
@@ -258,4 +261,37 @@ fn github_saying_the_same_again_draws_nothing(cx: &mut TestAppContext) {
     assert!(sidebar(Checks::Running, cx) > 0);
     assert_eq!(sidebar(Checks::Running, cx), 0);
     assert!(sidebar(Checks::Passed, cx) > 0);
+}
+
+#[gpui::test]
+fn a_post_for_a_space_off_screen_draws_only_its_badge(cx: &mut TestAppContext) {
+    let (shell, cx) = open_boards(cx);
+    let mut script = script(&shell, cx, 0);
+    hear(&shell, cx, [script.board()]);
+    script.add(By::Main, posted("Nothing for you.", false));
+    let news = script.news();
+    assert_eq!(count(Part::Window, || hear(&shell, cx, news)), 0);
+
+    script.add(By::Main, posted("@sam look at this.", true));
+    let news = script.news();
+    let mut rows = 0;
+    let sidebar = count(Part::Sidebar, || {
+        rows = count(Part::ThreadRow, || hear(&shell, cx, news));
+    });
+    assert_eq!((sidebar, rows), (1, 0), "the switcher, and no thread");
+}
+
+#[gpui::test]
+fn a_long_board_builds_the_posts_in_view(cx: &mut TestAppContext) {
+    let (shell, cx) = open_boards(cx);
+    let mut script = script(&shell, cx, 1);
+    for i in 0..500 {
+        let by = if i % 2 == 0 { By::User } else { By::Main };
+        script.add(by, posted(&format!("Post {i}."), false));
+    }
+    hear(&shell, cx, [script.board()]);
+    let opened = count(Part::MessageRow, || click(cx, "talk"));
+    assert!((5..200).contains(&opened), "{opened} rows to open it");
+    let drawn = count(Part::MessageRow, || redraw(cx));
+    assert!((5..60).contains(&drawn), "{drawn} rows");
 }

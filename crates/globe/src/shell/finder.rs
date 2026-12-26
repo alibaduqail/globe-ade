@@ -1,9 +1,10 @@
 //! The list of every space, opened from the space name in the sidebar.
 use super::Shell;
 use crate::{
+    computer::Computer,
     press::{Fixed, Press},
     search::{self, Key},
-    ui,
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{
@@ -25,12 +26,18 @@ impl Shell {
         if self.finder.is_some() {
             return self.close_finder(window, cx);
         }
+        // It opens in the sidebar of the space.
+        self.talk = None;
         let mut order: Vec<_> = (0..self.spaces.len()).collect();
         order.sort_by_cached_key(|&i| {
             let space = &self.spaces[i];
             let mark = space.tally(cx).first();
             let used = Reverse(space.project.used_ms);
-            (i != self.active, mark.is_none(), mark, used)
+            let computers = &self.others.computers;
+            let computer = space.computer.as_ref();
+            // This computer comes first, and `None` before any place.
+            let computer = computer.map(|one| computers.iter().position(|known| known == one));
+            (computer, i != self.active, mark.is_none(), mark, used)
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a space"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
@@ -44,11 +51,14 @@ impl Shell {
         })
         .detach();
         search.focus_handle(cx).focus(window, cx);
+        let cursor = order.iter().position(|&i| i == self.active).unwrap_or(0);
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(cursor);
         self.finder = Some(Finder {
             search,
             order: order.into_iter().map(|i| self.spaces[i].id()).collect(),
-            cursor: 0,
-            scroll: ScrollHandle::new(),
+            cursor,
+            scroll,
         });
         cx.notify();
     }
@@ -69,8 +79,10 @@ impl Shell {
             .filter_map(|id| self.find(*id))
             .filter(|&i| {
                 let project = &self.spaces[i].project;
-                let folder = project.root.to_string_lossy();
-                let texts = [&Key::new(&project.name()), &Key::new(&folder)];
+                let place = self.spaces[i]
+                    .computer_name(cx)
+                    .map_or_else(|| ui::path(&project.root), |computer| computer.to_string());
+                let texts = [&Key::new(&project.name()), &Key::new(&place)];
                 search::matches(&query, &texts)
             })
             .collect()
@@ -103,8 +115,27 @@ impl Shell {
         let rows: Vec<_> = found
             .iter()
             .enumerate()
-            .map(|(at, &i)| self.finder_row(i, at == cursor, cx))
+            .map(|(at, &i)| {
+                let row = self.finder_row(i, at == cursor, cx);
+                let computer = &self.spaces[i].computer;
+                let same = at > 0 && self.spaces[found[at - 1]].computer == *computer;
+                // One child for each space, which is what the list scrolls to.
+                div()
+                    .when(!self.others.computers.is_empty() && !same, |s| {
+                        s.child(computer_heading(computer.as_ref(), at == 0, false, cx))
+                    })
+                    .child(row)
+            })
             .collect();
+        let searching = !finder.search.read(cx).value().trim().is_empty();
+        let bare = self.others.computers.iter().filter(|computer| {
+            let mut spaces = self.spaces.iter();
+            !searching && !spaces.any(|space| space.computer.as_ref() == Some(computer))
+        });
+        let bare: Vec<_> = bare
+            .map(|computer| computer_heading(Some(computer), false, true, cx))
+            .collect();
+        let elsewhere = self.spaces[self.active].is_elsewhere();
         div()
             .debug_selector(|| "finder".into())
             .flex_1()
@@ -148,7 +179,8 @@ impl Shell {
                                 .child("No spaces match"),
                         )
                     })
-                    .children(rows),
+                    .children(rows)
+                    .children(bare),
             )
             .child(
                 div()
@@ -172,13 +204,15 @@ impl Shell {
                                 this.choose_folder(window, cx);
                             })),
                     )
-                    .child(
-                        entry("profile", "Edit space…")
-                            .acts_on(self.spaces[self.active].id())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_profile(window, cx)),
-                            ),
-                    ),
+                    .when(!elsewhere, |s| {
+                        s.child(
+                            entry("profile", "Edit this space…")
+                                .acts_on(self.spaces[self.active].id())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_profile(window, cx);
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -215,10 +249,52 @@ impl Shell {
                     .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .child(space.project.name()),
             )
-            .children(tally.badge(cx))
+            .children(tally.badge(space.is_reached(cx), cx))
             .acts_on(id)
             .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }
+}
+
+/// The name of a computer above its spaces, and why they may be old. `bare` is
+/// one that shows no spaces.
+fn computer_heading(computer: Option<&Entity<Computer>>, first: bool, bare: bool, cx: &App) -> Div {
+    let known = computer.map(|computer| computer.read(cx));
+    let name = known.map_or("This computer".into(), |known| known.name.clone());
+    let line = known.and_then(Computer::line);
+    let retry = line.as_ref().is_some_and(|line| line.retry);
+    let text = match line {
+        Some(line) => Some(line.text),
+        None => bare.then(|| "It has no spaces yet.".into()),
+    };
+    div()
+        .debug_selector(|| "finder-computer".into())
+        .px(px(10.))
+        .pt(px(if first { 2. } else { 10. }))
+        .pb(px(4.))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(4.))
+        .text_size(px(12.))
+        .text_color(rgba(0xffffffc8))
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(name),
+        )
+        .children(text.map(|text| div().w_full().child(text)))
+        .children(computer.filter(|_| retry).map(|computer| {
+            button("finder-retry", "Try again now")
+                .h(px(24.))
+                .text_size(px(12.))
+                .acts_on(computer.entity_id())
+                .on_click({
+                    let computer = computer.clone();
+                    move |_, _, cx| computer.update(cx, Computer::try_again)
+                })
+        }))
 }
 
 fn entry(id: &'static str, title: &'static str) -> Stateful<Div> {

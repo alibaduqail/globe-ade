@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createClient } from '../src/client.ts';
+import type { RelayDeps } from '../src/connect/relay.ts';
 import type { SocketEvents } from '../src/connection.ts';
 import { PAIRING_KEY, memoryStore, type Store } from '../src/storage.ts';
 
@@ -124,12 +125,14 @@ export type Options = {
   random?: () => number;
   dev?: boolean;
   url?: string;
+  clock?: ReturnType<typeof fakeClock>;
+  relay?: RelayDeps;
 };
 
 let ids = 0;
 
 export function rig(options: Options = {}) {
-  const clock = fakeClock();
+  const clock = options.clock ?? fakeClock();
   const sockets: FakeSocket[] = [];
   const secrets = options.secrets ?? new Map<string, string>();
   const data = options.data ?? new Map<string, string>();
@@ -148,6 +151,7 @@ export function rig(options: Options = {}) {
     secrets: options.secretStore ?? memoryStore(secrets),
     data: options.dataStore ?? memoryStore(data),
     dev: options.dev,
+    relay: options.relay,
   });
   const socket = () => {
     const last = sockets.at(-1);

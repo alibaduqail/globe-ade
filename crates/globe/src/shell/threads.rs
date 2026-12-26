@@ -7,10 +7,11 @@ use super::{
 };
 use crate::{
     chat::{
-        Changed, Chat, Closing, Focused, Settled, Summary,
+        Changed, Chat, Closing, Focused, Home, Settled, Summary,
         again::{BranchOff, OpenParent, Published, ReviewNext, SettleOthers},
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
+        threads::{FoundRepository, ToggleThreads},
         usage::OpenUsage,
     },
     glyph,
@@ -163,12 +164,21 @@ fn fold(
 }
 
 impl Space {
+    /// Whether the board leads to this chat, so that lists leave it out. They
+    /// show the one of an earlier main agent, which nothing else leads to.
+    pub(super) fn hides(&self, chat: &Chat, cx: &App) -> bool {
+        chat.on_board() && !self.board.read(cx).replaced(chat.id())
+    }
+
     /// The sidebar rows by section. Groups share one row, and an empty new
     /// thread has none.
     fn sections(&self, cx: &App) -> [(Section, Vec<Row>); Section::ALL.len()] {
         let mut sections = Section::ALL.map(|section| (section, Vec::new()));
         for (i, thread) in self.threads.iter().enumerate() {
             let chat = thread.read(cx);
+            if self.hides(chat, cx) {
+                continue;
+            }
             let (place, row) = match self.project.groups.members(chat.id()) {
                 Some(group) if group.first().is_none_or(|first| first != chat.id()) => continue,
                 // A group goes where its most urgent thread belongs.
@@ -239,19 +249,22 @@ impl Space {
         }
     }
 
-    /// The threads that need the user, from top to bottom.
+    /// The threads that need the user, from top to bottom. Last are those of
+    /// agents, which only the board leads to.
     pub(super) fn waiting(&self, cx: &App) -> Vec<usize> {
         let [(_, rows), ..] = self.sections(cx);
         let rows = rows.into_iter().flat_map(|row| match row {
             Row::Thread(i) => vec![i],
             Row::Group(items) => items,
         });
+        let agents = 0..self.threads.len();
+        let agents = agents.filter(|&i| self.hides(self.threads[i].read(cx), cx));
         let waits = |i: &usize| {
             self.threads[*i]
                 .read(cx)
                 .with_summary(|c| c.needs_attention)
         };
-        rows.filter(waits).collect()
+        rows.chain(agents).filter(waits).collect()
     }
 
     /// Threads with news that nobody has seen: what failed first, then what finished.
@@ -284,7 +297,11 @@ impl Space {
             .into_iter()
             .partition::<Vec<_>, _>(|thread| {
                 let chat = thread.read(cx);
-                *thread == selected || !chat.summary().vacant || self.grouped(chat)
+                *thread == selected
+                    || !chat.summary().vacant
+                    || self.grouped(chat)
+                    // Globe is about to prompt it.
+                    || chat.on_board()
             });
         for thread in dropped {
             // The file can still hold a draft that was cleared a moment ago.
@@ -317,17 +334,22 @@ impl Shell {
         &self,
         record: Record,
         project: &crate::spaces::Project,
-        environment: Entity<crate::environment::Environment>,
-        graph: Entity<crate::graph::Graph>,
+        home: Home,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
+        let engine = home
+            .computer
+            .as_ref()
+            .map(|computer| computer.read(cx).engine.clone())
+            .unwrap_or_else(|| self.engine.clone());
         let chat = cx.new(|cx| {
             let default = project.profile.model.clone();
-            let mut chat = Chat::with_default(&self.engine, record, default, environment, graph);
-            if project.instructions.is_some() {
+            let local = home.computer.is_none();
+            let mut chat = Chat::with_default(&engine, record, default, home);
+            if local && project.instructions.is_some() {
                 chat.set_instructions(project.instructions, cx);
             }
             chat
@@ -421,6 +443,17 @@ impl Shell {
             shell.open_panel(super::Panel::Usage, window, cx);
         })
         .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &ToggleThreads, window, cx| {
+            shell.toggle_side(window, cx);
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, chat, _: &FoundRepository, cx| {
+            let mut own = shell.spaces[..shell.own_spaces()].iter();
+            if let Some(space) = own.find(|space| space.threads.contains(&chat)) {
+                space.board.update(cx, |board, _| board.link());
+            }
+        })
+        .detach();
         cx.subscribe(&chat, |shell, chat, Instruct(answer), cx| {
             let space = shell.spaces.iter().position(|s| s.threads.contains(&chat));
             if let Some(space) = space {
@@ -484,8 +517,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let from = &self.spaces[space];
-        let (environment, graph) = (from.environment.clone(), from.graph.clone());
-        let chat = self.chat(record, &from.project, environment, graph, window, cx);
+        let chat = self.chat(record, &from.project, from.home(), window, cx);
         self.spaces[space].threads.insert(0, chat.clone());
         self.spaces[space].selected += 1;
         cx.notify();
@@ -583,29 +615,51 @@ impl Shell {
         }
         // A space nobody has opened since this was recorded counts as used when
         // one of its threads was.
-        let used = records.iter().map(|record| record.updated_ms).max();
+        let used = records
+            .iter()
+            .map(|record| record.updated_ms)
+            .max()
+            .unwrap_or_default();
+        self.show_threads(i, records, used, window, cx);
+    }
+
+    /// Lists threads that the space doesn't have yet. `used` is when one of them
+    /// last was, in milliseconds since 1970.
+    pub(super) fn show_threads(
+        &mut self,
+        i: usize,
+        records: Vec<Record>,
+        used: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let elsewhere = self.spaces[i].is_elsewhere();
         let width = self.sidebar_size(window).width;
         let shown = self.shown_spaces(width, cx);
         let project = &mut self.spaces[i].project;
-        project.used_ms = project.used_ms.max(used.unwrap_or_default());
+        project.used_ms = project.used_ms.max(used);
         let switched = shown != self.shown_spaces(width, cx);
         let project = &self.spaces[i].project;
         let last = project.last_thread.as_deref();
-        let shows = |r: &Record| !r.bare() || project.groups.members(&r.id).is_some();
+        let grouped = |r: &Record| project.groups.members(&r.id).is_some();
+        // The turns of a thread elsewhere aren't here yet, so it only looks bare.
+        let shows = |r: &Record| elsewhere || !r.bare() || grouped(r);
         let newest = records
             .iter()
             .position(|r| shows(r) && !r.settled && Some(r.id.as_str()) == last)
-            .or_else(|| records.iter().position(|r| shows(r) && !r.settled));
+            // The chats of the space's agents open only when the user asks.
+            .or_else(|| {
+                let own = |r: &Record| shows(r) && !r.settled && r.seat.is_none();
+                records.iter().position(own)
+            });
         let project = &self.spaces[i].project;
         let chats = records
             .into_iter()
-            .map(|record| {
-                let environment = self.spaces[i].environment.clone();
-                let graph = self.spaces[i].graph.clone();
-                self.chat(record, project, environment, graph, window, cx)
-            })
+            .map(|record| self.chat(record, project, self.spaces[i].home(), window, cx))
             .collect::<Vec<_>>();
-        self.engine.loaded(&self.spaces[i].project.root);
+        if !elsewhere {
+            self.engine.loaded(&self.spaces[i].project.root);
+        }
         // The switcher shows what is going on in every space, but a thread read
         // from disk has no agent. The rest of a space only shows while it is
         // visible, unless its age brings it into the switcher.
@@ -628,6 +682,10 @@ impl Shell {
             if active_chat {
                 self.focus_page(window, cx);
             }
+        } else if elsewhere {
+            // Started there meanwhile, so they are the newest.
+            space.selected += chats.len();
+            space.threads.splice(0..0, chats);
         } else {
             space.threads.extend(chats);
             space.restore_groups(cx);
@@ -662,6 +720,7 @@ impl Shell {
         space.reveal_selected(cx);
         let id = space.threads[space.selected].read(cx).id().to_owned();
         space.project.last_thread = Some(id);
+        self.clear_lost(self.active, window, cx);
         self.save();
         self.watch_selected(cx);
         self.show(Page::Chat, window, cx);
@@ -680,8 +739,7 @@ impl Shell {
         let chat = self.chat(
             space.project.new_thread(),
             &space.project,
-            space.environment.clone(),
-            space.graph.clone(),
+            space.home(),
             window,
             cx,
         );
@@ -694,7 +752,8 @@ impl Shell {
     /// when the list is clear.
     fn leave_settled(&mut self, chat: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if space.page != Page::Chat || space.threads[space.selected] != *chat {
+        if self.talk.is_some() || space.page != Page::Chat || space.threads[space.selected] != *chat
+        {
             return;
         }
         let sections = space.sections(cx);
@@ -710,7 +769,8 @@ impl Shell {
     }
 
     pub(super) fn settle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces[self.active].page == Page::Chat && !self.just_took(cx) {
+        let shown = self.talk.is_none() && self.spaces[self.active].page == Page::Chat;
+        if shown && !self.just_took(cx) {
             self.focused_chat(window, cx)
                 .update(cx, |chat, cx| chat.toggle_settled(cx));
         }
@@ -748,7 +808,8 @@ impl Shell {
     pub(super) fn mark_read(&self, window: &Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
         let looking = window.is_window_active() && self.welcome.is_none();
-        if looking && self.panel.is_none() && space.page == Page::Chat {
+        let shown = self.panel.is_none() && self.talk.is_none() && !self.covered;
+        if looking && shown && space.page == Page::Chat {
             let mut panes = space.panes(cx);
             panes.retain(|i| !space.shows_one() || *i == space.selected);
             for i in panes {

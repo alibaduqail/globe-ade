@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, again::Published, tools::Opening};
-use crate::review::{Adding, Closed, Commented, Quote, Renamed, Review};
+use crate::review::{Adding, Closed, Commented, Quote, Renamed, Review, Source};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Message, Thread};
 use gpui::{prelude::*, *};
@@ -26,6 +26,7 @@ impl Chat {
     /// Looks again when the user comes back, for a repository created meanwhile.
     pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
         if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
+            cx.emit(super::threads::FoundRepository);
             cx.notify();
         }
         // They may have merged something, or taken it out.
@@ -137,6 +138,13 @@ impl Chat {
     /// Opens Changes once the folder is checked, so that a deleted one is said,
     /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.computer.is_some() {
+            if self.shows_changes() && matches!(self.page, Page::Chat) {
+                self.picker = None;
+                self.show_review(window, cx);
+            }
+            return;
+        }
         let ready = |t: &Thread| !t.busy() && t.reviewable();
         if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
             self.picker = None;
@@ -146,21 +154,27 @@ impl Chat {
     }
 
     pub(super) fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(place) = self.thread.read(Thread::workspace) else {
-            return;
+        let source = match &self.computer {
+            Some(computer) => Source::There(self.thread.clone(), computer.clone()),
+            None => {
+                let Some(target) = self.thread.read(Thread::workspace) else {
+                    return;
+                };
+                Source::Here(target)
+            }
         };
         let (adds, earlier) = (self.can_bring(), self.thread.read(Thread::look_back));
         let review = match &self.tools.review {
             Some(review) => {
                 review.update(cx, |review, cx| {
                     (review.adds, review.earlier) = (adds, earlier);
-                    review.reopen(place, window, cx);
+                    review.reopen(source, window, cx);
                 });
                 review.clone()
             }
             None => {
                 let review = cx.new(|cx| {
-                    let mut review = Review::new(place, window, cx);
+                    let mut review = Review::new(source, window, cx);
                     (review.adds, review.earlier) = (adds, earlier);
                     review
                 });

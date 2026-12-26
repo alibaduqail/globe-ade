@@ -20,6 +20,10 @@ pub(super) struct Submission {
     /// The change id of a remote client's prompt, until it is on record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<(String, Delivered)>,
+    /// Tells it from every other prompt, also from one with the same words.
+    /// Files from before it was kept get one as they are read.
+    #[serde(default = "new_name")]
+    pub name: String,
     /// It is the last prompt, which got no whole answer the first time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
@@ -39,6 +43,10 @@ pub(super) struct Submission {
     own: Own,
 }
 
+fn new_name() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// A prompt that still goes to the model, effort and permissions shown when it was submitted.
 pub(super) struct Confirmed {
     pub message: Message,
@@ -53,6 +61,7 @@ impl Submission {
             again: false,
             repeats: None,
             id: None,
+            name: new_name(),
             message,
             model: thread.model(catalog),
             chosen: thread.record.effort.clone(),
@@ -109,5 +118,23 @@ impl Submission {
             },
             model: self.model,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::Record;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    fn a_prompt_saved_before_prompts_had_names_gets_one() {
+        let thread = Thread::new(Record::new("/nowhere".into()), None, Model::default());
+        let next = Submission::new(&thread, &Catalog::loading(), "Next.".into());
+        let mut old = serde_json::to_value(&next).unwrap();
+        old.as_object_mut().unwrap().remove("name").unwrap();
+        let read: Submission = serde_json::from_value(old).unwrap();
+        assert!(!read.name.is_empty() && read.name != next.name);
+        assert_eq!(read.message, next.message);
     }
 }

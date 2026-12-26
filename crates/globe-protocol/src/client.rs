@@ -1,8 +1,8 @@
 //! What the phone sends.
 
 use crate::{
-    Cursor, DeviceId, DeviceKey, ErrorCode, HostMessage, MessageId, PairingCode, RequestId,
-    Settings, SpaceId, ThreadId, TurnId, VERSIONS, limits,
+    ChangeId, Cursor, DeviceId, DeviceKey, ErrorCode, HostMessage, MessageId, PairingCode,
+    QueuedId, RequestId, Settings, SpaceId, ThreadId, TurnId, VERSIONS, limits,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +75,102 @@ pub enum Op {
     MarkRead {
         thread: ThreadId,
     },
+    // The next seven are the feature `organize`.
+    /// Lets a paused queue go on, if this prompt is still the next one.
+    ResumeQueue {
+        thread: ThreadId,
+        entry: QueuedId,
+    },
+    /// Takes one waiting prompt out of the queue.
+    RemoveQueued {
+        thread: ThreadId,
+        entry: QueuedId,
+    },
+    Rename {
+        thread: ThreadId,
+        title: String,
+    },
+    SetPinned {
+        thread: ThreadId,
+        pinned: bool,
+    },
+    SetSettled {
+        thread: ThreadId,
+        settled: bool,
+    },
+    /// A legacy request. Hosts refuse it and point clients to Settle.
+    SetArchived {
+        thread: ThreadId,
+        archived: bool,
+    },
+    /// Goes on without the session of this turn. See [`Status::lost_session`].
+    ///
+    /// [`Status::lost_session`]: crate::Status::lost_session
+    StartFresh {
+        thread: ThreadId,
+        turn: TurnId,
+    },
+    // The next two are the feature `changes`. They only read.
+    /// Which files the agent changed in its worktree.
+    ListChanges {
+        thread: ThreadId,
+    },
+    /// The diff of one of them.
+    ReadChange {
+        thread: ThreadId,
+        change: ChangeId,
+    },
+    // Message boards. Post marks require `board_actions`.
+    WatchBoards,
+    /// The posts of one task, or of `#main-chat` without one.
+    WatchPosts {
+        space: SpaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+    },
+    LoadEarlierPosts {
+        space: SpaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+        /// The oldest post the app holds.
+        before: u64,
+    },
+    /// The user writes on a board.
+    Post {
+        space: SpaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<u64>,
+    },
+    React {
+        space: SpaceId,
+        post: u64,
+        emoji: String,
+        on: bool,
+    },
+    PinPost {
+        space: SpaceId,
+        post: u64,
+        on: bool,
+    },
+    RemovePost {
+        space: SpaceId,
+        post: u64,
+    },
+    /// The user answers a question of a board.
+    Choose {
+        space: SpaceId,
+        question: u64,
+        /// A place in its options.
+        choice: usize,
+    },
+    /// What agents call the user, on every board of this host.
+    SetUsername {
+        /// Empty to go without one.
+        username: String,
+    },
     /// Asks what became of an earlier change, after a lost connection.
     Outcome {
         of: MessageId,
@@ -83,7 +179,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 15] = [
+const OPS: [&str; 33] = [
     "pair",
     "sign_in",
     "unpair",
@@ -97,6 +193,24 @@ const OPS: [&str; 15] = [
     "answer",
     "stop",
     "mark_read",
+    "resume_queue",
+    "remove_queued",
+    "rename",
+    "set_pinned",
+    "set_settled",
+    "set_archived",
+    "start_fresh",
+    "list_changes",
+    "read_change",
+    "watch_boards",
+    "watch_posts",
+    "load_earlier_posts",
+    "post",
+    "react",
+    "pin_post",
+    "remove_post",
+    "choose",
+    "set_username",
     "outcome",
     "ping",
 ];
@@ -173,12 +287,14 @@ impl ClientMessage {
 impl Op {
     fn validate(&self) -> Result<(), ErrorCode> {
         match self {
-            Self::Pair { name, .. } => require(
-                !name.trim().is_empty()
-                    && name.chars().count() <= limits::DEVICE_NAME_CHARS
-                    && !name.chars().any(char::is_control),
-            ),
+            Self::Pair { name, .. } => require(line(name, limits::DEVICE_NAME_CHARS)),
+            Self::Rename { title, .. } => require(line(title, limits::TITLE_CHARS)),
             Self::StartThread { text, .. } | Self::SendPrompt { text, .. } => prompt(text),
+            Self::Post { text, .. } if text.len() > limits::POST_BYTES => Err(ErrorCode::TooLarge),
+            Self::Post { text, .. } => prompt(text),
+            Self::SetUsername { username } => {
+                require(username.is_empty() || line(username, limits::USERNAME_CHARS))
+            }
             Self::WatchThread {
                 after: Some(cursor),
                 ..
@@ -202,6 +318,11 @@ impl Op {
 
 fn require(holds: bool) -> Result<(), ErrorCode> {
     holds.then_some(()).ok_or(ErrorCode::InvalidMessage)
+}
+
+/// One line of text that a person typed as a name.
+fn line(text: &str, most: usize) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= most && !text.chars().any(char::is_control)
 }
 
 fn sized(text: &str) -> Result<(), ErrorCode> {

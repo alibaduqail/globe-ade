@@ -90,15 +90,28 @@ impl Chat {
 
     /// A reminder that anything is allowed.
     pub(super) fn allowed_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
-        let (grants, asking) = self.thread.read(|thread| {
+        let (grants, asking, has_grants) = self.thread.read(|thread| {
             let asking = thread.request_id().is_some();
-            (thread.allowed().to_vec(), asking)
+            (
+                thread.allowed().to_vec(),
+                asking,
+                thread.has_session_grants(),
+            )
         });
         // A request card needs the room more, so this waits until it is answered.
-        if grants.is_empty() || asking {
+        if !has_grants || asking {
             return None;
         }
         let provider = self.thread.read(Thread::active_provider).name();
+        if self.computer.is_some() {
+            return Some(
+                div()
+                    .debug_selector(|| "allowed".into())
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::MUTED)
+                    .child(format!("Allowed until {provider} restarts")),
+            );
+        }
         let working = self.thread.busy();
         let hint =
             format!("Restarts {provider} for your next message. Anything it left running stops");

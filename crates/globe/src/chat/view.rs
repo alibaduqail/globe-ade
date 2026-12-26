@@ -29,6 +29,11 @@ impl Chat {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
             );
+        let detail = || div().text_size(px(13.)).text_color(rgb(0xaaa7b7));
+        if let Some((space, computer)) = self.place(cx) {
+            let text = format!("The agent works on {computer}, in {space}.");
+            return heading.id("welcome-text").child(detail().child(text));
+        }
         let scratch = self.in_scratch(cx);
         let folder = SharedString::from(ui::path(&self.working_directory()));
         let notes = self.folder_notes(scratch).into_iter();
@@ -174,7 +179,14 @@ impl Chat {
                 (model, record.session.clone(), record.sources.clone())
             });
             let next = Source {
-                model,
+                // Another computer doesn't say which model wrote a reply.
+                model: match self.computer {
+                    Some(_) => crate::models::Model {
+                        provider: model.provider,
+                        ..Default::default()
+                    },
+                    None => model,
+                },
                 ..Source::default()
             };
             let folder = self.working_directory();
@@ -188,6 +200,13 @@ impl Chat {
             };
             live.update(cx, |live, cx| live.sync(update, cx));
             self.needs_sync = false;
+        }
+        if self.computer.is_some() {
+            let more = self
+                .thread
+                .read(|thread| thread.earlier() && thread.current());
+            self.live(window, cx)
+                .update(cx, |live, cx| live.expect_earlier(more, cx));
         }
         let inset = if window.viewport_size().width < px(900.) {
             px(14.)
@@ -215,11 +234,15 @@ impl Chat {
                     let outgoing = outgoing.flex_1().min_h_0().overflow_hidden();
                     outgoing.pt(px(26.)).into_any_element()
                 }
-                None => self.welcome(cx).into_any_element(),
+                None => self
+                    .reading(cx)
+                    .map(IntoElement::into_any_element)
+                    .unwrap_or_else(|| self.welcome(cx).into_any_element()),
             });
         } else {
             body = body.children(outgoing);
         }
+        body = body.children(self.computer_line(cx));
         if let Some(error) = self.thread.error() {
             body = body.child(
                 div()
@@ -312,12 +335,14 @@ impl Chat {
             .flex()
             .flex_col()
             .relative()
-            .group(CHAT)
             .on_key_down(cx.listener(Self::type_from_anywhere))
-            .on_drag_move(super::attach::feel)
-            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                this.attach(dropped.paths(), window, cx);
-            }))
+            .when(self.has_folder(), |chat| {
+                chat.group(CHAT)
+                    .on_drag_move(super::attach::feel)
+                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                        this.attach(dropped.paths(), window, cx);
+                    }))
+            })
             .child(self.header(show_tools, window, cx))
             .child(ui::reading(
                 div()

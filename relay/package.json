@@ -1,0 +1,32 @@
+{
+  "name": "globe-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.20.0",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "test": "node --test --test-force-exit --test-timeout=60000 --import ./test/resolve.ts \"test/**/*.test.ts\"",
+    "check": "pnpm typecheck && pnpm build && pnpm test"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.2",
+    "@noble/hashes": "2.5.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@noble/ciphers": "2.5.0",
+    "@types/node": "~24.12.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "~6.0.3",
+    "wrangler": "4.177.0",
+    "ws": "~8.23.4"
+  }
+}

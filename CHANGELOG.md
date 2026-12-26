@@ -13,9 +13,30 @@
 - **A second window** says that Globe is already open, and changes nothing.
 - **A loss of power costs less text.** Globe saves a running reply after 1.5 seconds instead of two.
 
+### A main agent and its team
+
+**Main Chat** gives each project a main agent that you talk to. It splits the work, hands it to sub-agents and tells you how it goes.
+
+- **Who does what** is up to you: each local agent has a name, a model, an effort and permissions. Every post shows the agent’s name and the logo of its provider.
+- **Follow the work** in one timeline. Main Chat shows task conversations, progress updates and why a task was dropped. Open a task from its assignment. Reply, react, pin a post for later, or see which agents received it.
+- **Keep the team current.** The main agent gets the latest list of seats each time its chat continues. A Full access seat can push its own branch and open a pull request when the task calls for it.
+- **Needs you** collects what waits for you, from every project. An agent that needs you writes your name after an `@`.
+- **Cloud assistants** can take a seat in a project. Add a ChatGPT dot or Grok Bot in the space’s profile with Globe Connect. It reads its own tasks and reports to the board. Use **Copy instructions** on a connected ChatGPT dot to ask it to start work when tasks arrive. The relay and the assistant’s maker can read its task text and posts.
+- **Project memory** is kept for each project, and every new chat there starts with it.
+- **On an iPhone,** Main Chat follows the same task conversations. Long-press a post to reply, react, copy, pin or remove your own post. With Globe Connect it can alert you, for every update or only when an agent needs you. Nobody between your devices can read an alert.
+
+### Phones and other computers
+
+**Globe Connect** lets you reach your agents from a phone or another computer. Sign in once and approve each new device from one you already use.
+
+- **Phones and computers** in Settings lists your devices and lets you remove ones you no longer use.
+- **Other computers** appear with their spaces in the same window. Open their chats, answer requests and read Changes while the work stays on the computer that runs the agent.
+- **globe-server** can keep agents working on a Linux machine with no window.
+
 ### Safety
 
 - **A crash is fixed.** Globe’s window closed when you opened it while an agent replied and then clicked in that thread. The agent went on.
+- **Two agents that start together** in one project no longer trip over each other. Now and then one of them failed with a message about `commondir`.
 - **Agents no longer write Claude Code's memory without a question.** Later sessions read it, also in a terminal, so a text hidden in a project could have planted something there.
 - **Add to project** lists every file that goes in, and warns about files that usually hold passwords or keys, also if a commit of the thread had one and a later one deleted it. **Merge** and **Push** warn as well. After a conflict, one click writes the request that asks the agent to resolve it.
 - **Add to project** also warns when a thread wrote a file that Git runs by itself, such as a hook in `.husky`, or one that a hook of yours starts, such as `scripts/check.sh` or the scripts in `package.json`. When Globe saves a thread’s work, it runs the hooks as your project has them, and not as the agent changed them.

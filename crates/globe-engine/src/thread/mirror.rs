@@ -10,7 +10,7 @@ use crate::{
 };
 use globe_core::{
     runtime::{Permissions, Settings},
-    session::{Command, Event, Grant, Passing},
+    session::{Command, Event, Grant, Passing, Request},
 };
 use serde::{Deserialize, Serialize};
 
@@ -78,9 +78,12 @@ impl Thread {
             last_save: _,
             retiring: _,
             executable: _,
+            outfit: _,
+            given: _,
             effects: _,
             lost,
             tap: _,
+            far: _,
             kept: _,
             keeping: _,
             keep_later: _,
@@ -198,6 +201,11 @@ impl Thread {
     pub(crate) fn mirror_passing(&mut self, passing: Passing) {
         let session = std::mem::take(&mut self.record.session);
         self.record.session = session.with_passing(passing);
+    }
+
+    pub(crate) fn mirror_requests(&mut self, requests: Vec<Request>) {
+        let session = std::mem::take(&mut self.record.session);
+        self.record.session = session.with_requests(requests);
     }
 
     /// Writes out what a gone window left unsaved.

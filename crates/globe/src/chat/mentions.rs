@@ -166,6 +166,10 @@ fn starts_after(before: char) -> bool {
 
 impl Chat {
     fn mention_token(&self, cx: &App) -> Option<Token> {
+        // Files and commands of another computer aren't known here.
+        if !self.has_folder() {
+            return None;
+        }
         let input = self.draft_field()?.read(cx);
         let value = input.value();
         let end = input.cursor();

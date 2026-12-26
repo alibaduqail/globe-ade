@@ -15,7 +15,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 const SMALL: f32 = 30.;
 /// Space kept between the menu and the window's edge.
 const MARGIN: Pixels = px(8.);
-const WARNING: u32 = 0xffcc81;
+pub(crate) const WARNING: u32 = 0xffcc81;
 
 /// The most careful first.
 pub(crate) fn choices(provider: Provider) -> &'static [Permissions] {
@@ -37,7 +37,7 @@ pub(crate) fn name(permissions: Permissions) -> &'static str {
         Permissions::Manual => "Manual",
         Permissions::Edits => "Allow edits",
         Permissions::Auto => "Auto",
-        Permissions::Bypass => "Bypass permissions",
+        Permissions::Bypass => "Full access",
     }
 }
 
@@ -49,11 +49,11 @@ pub(crate) fn detail(permissions: Permissions, provider: Provider) -> &'static s
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",
         (Permissions::Auto, Provider::Claude) => "Claude Code checks risky steps for you",
         (Permissions::Auto, Provider::Codex) => "Codex reviews its own requests for you",
-        (Permissions::Bypass, _) => "Never asks, and can do anything you can",
+        (Permissions::Bypass, _) => "Never asks, and can do anything you can, even push",
     }
 }
 
-fn mark(permissions: Permissions) -> Svg {
+pub(crate) fn mark(permissions: Permissions) -> Svg {
     let (icon, color) = match permissions {
         Permissions::Plan => (glyph::PLAN, 0xbdb8cb),
         Permissions::Manual => (glyph::ASKS, 0xbdb8cb),
@@ -71,7 +71,8 @@ pub(crate) fn never_asks(size: Pixels) -> Svg {
 
 impl Chat {
     pub(crate) fn can_change_permissions(&self, cx: &App) -> bool {
-        self.can_open_tool(cx) && self.thread.read(Thread::can_change_permissions)
+        (self.can_open_tool(cx) || self.computer.is_some() && self.is_reached(cx))
+            && self.thread.read(Thread::can_change_permissions)
     }
 
     /// Opens the menu from the command bar.
@@ -89,15 +90,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let draft = self.draft(window, cx).focus_handle(cx);
-        let room = window.viewport_size().width - MARGIN * 2.;
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            // Closing the menu gives the focus back.
-            let menu = menu
-                .action_context(draft)
-                .accessibility_label(label)
-                .max_w(room);
-            items.into_iter().fold(menu, PopupMenu::item)
-        });
+        let menu = menu(label, items, draft, window, cx);
         cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
             if matches!(&this.picker, Some(Picker::Permissions(open)) if *open == menu) {
                 this.close_picker(cx);
@@ -116,20 +109,14 @@ impl Chat {
         let current = self.thread.read(|thread| thread.record().permissions);
         let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
-        let roomy = window.viewport_size().height > ui::pt(400.).to_pixels(window.rem_size());
-        let items = choices(provider).iter().map(|&choice| {
-            let chat = chat.clone();
-            let chosen = choice == current;
-            // The menu's own check mark is an icon file, and Globe doesn't load those.
-            let label = if chosen { ", selected" } else { "" };
-            let detail = roomy.then(|| detail(choice, provider));
-            PopupMenuItem::element(move |_, _| row(choice, detail, chosen))
-                .accessibility_label(format!("{}{label}", name(choice)))
-                .on_click(move |_, window, cx| {
-                    let _ = chat.update(cx, |chat, cx| chat.pick_permissions(choice, window, cx));
-                })
+        let all = choices(provider)
+            .iter()
+            .copied()
+            .filter(|&choice| self.allows(&Action::ChangePermissionsAtTheComputer(choice)));
+        let items = items(all, current, provider, window, move |choice, window, cx| {
+            let _ = chat.update(cx, |chat, cx| chat.pick_permissions(choice, window, cx));
         });
-        self.permissions_menu("Permissions", items.collect(), window, cx);
+        self.permissions_menu("Permissions", items, window, cx);
     }
 
     fn pick_permissions(
@@ -172,9 +159,9 @@ impl Chat {
             .disabled(true),
             PopupMenuItem::element(|_, _| {
                 let mark = mark(Permissions::Bypass);
-                answer("bypass-yes", "Turn on Bypass permissions", mark)
+                answer("bypass-yes", "Turn on Full access", mark)
             })
-            .accessibility_label("Turn on Bypass permissions")
+            .accessibility_label("Turn on Full access")
             .on_click(move |_, _, cx| {
                 let _ = chat.update(cx, |chat, cx| {
                     chat.bypass_agreed = true;
@@ -188,7 +175,7 @@ impl Chat {
             })
             .accessibility_label("Keep asking me"),
         ];
-        self.permissions_menu("Turn on Bypass permissions?", items, window, cx);
+        self.permissions_menu("Turn on Full access?", items, window, cx);
     }
 
     /// The space starts its threads on something else now. See [`Thread::start_on`].
@@ -295,6 +282,46 @@ impl Chat {
     }
 }
 
+/// A row for each of `choices` in a menu.
+pub(crate) fn items(
+    choices: impl Iterator<Item = Permissions>,
+    current: Permissions,
+    provider: Provider,
+    window: &Window,
+    pick: impl Fn(Permissions, &mut Window, &mut App) + Clone + 'static,
+) -> Vec<PopupMenuItem> {
+    let roomy = window.viewport_size().height > ui::pt(400.).to_pixels(window.rem_size());
+    let items = choices.map(|choice| {
+        let pick = pick.clone();
+        let chosen = choice == current;
+        // The menu's own check mark is an icon file, and Globe doesn't load those.
+        let label = if chosen { ", selected" } else { "" };
+        let detail = roomy.then(|| detail(choice, provider));
+        PopupMenuItem::element(move |_, _| row(choice, detail, chosen))
+            .accessibility_label(format!("{}{label}", name(choice)))
+            .on_click(move |_, window, cx| pick(choice, window, cx))
+    });
+    items.collect()
+}
+
+/// A menu of `items`. Closing it gives the focus to `back`.
+pub(crate) fn menu(
+    label: &'static str,
+    items: Vec<PopupMenuItem>,
+    back: FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<PopupMenu> {
+    let room = window.viewport_size().width - MARGIN * 2.;
+    PopupMenu::build(window, cx, |menu, _, _| {
+        let menu = menu
+            .action_context(back)
+            .accessibility_label(label)
+            .max_w(room);
+        items.into_iter().fold(menu, PopupMenu::item)
+    })
+}
+
 /// Without its `detail`, all of them fit into a low window.
 fn row(permissions: Permissions, detail: Option<&'static str>, chosen: bool) -> Div {
     div()
@@ -352,7 +379,7 @@ fn answer(id: &'static str, text: &'static str, mark: Svg) -> Div {
 }
 
 /// Opens `menu` above the element this is added to, which must be `relative`.
-fn above(menu: &Entity<PopupMenu>, window: &Window) -> Div {
+pub(crate) fn above(menu: &Entity<PopupMenu>, window: &Window) -> Div {
     let room = window.viewport_size();
     // The layer keeps the press that closes the menu from also reaching what is under it.
     let layer = anchored()

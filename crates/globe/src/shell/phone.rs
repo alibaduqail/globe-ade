@@ -7,6 +7,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_engine::engine::Engine;
+use globe_host::Asked;
 use globe_host::phone::{Ask, Link, PORT, Pairing, Phone, Problem, Setup, Status};
 use gpui::{prelude::*, *};
 use std::{
@@ -121,14 +122,14 @@ fn ago(then: SystemTime) -> String {
     }
 }
 
-fn line(text: impl Into<SharedString>) -> Div {
+pub(super) fn line(text: impl Into<SharedString>) -> Div {
     div()
         .line_height(px(20.))
         .text_color(ui::MUTED)
         .child(text.into())
 }
 
-fn warning(text: impl Into<SharedString>) -> Div {
+pub(super) fn warning(text: impl Into<SharedString>) -> Div {
     line(text).text_color(ui::DANGER)
 }
 
@@ -256,7 +257,7 @@ impl PhoneAccess {
             Control::Nowhere => {}
             Control::Here(phone) => phone.ask(ask),
             Control::Host(engine) => {
-                if let Ok(ask) = serde_json::to_value(globe_host::Ask::Phone(ask)) {
+                if let Ok(ask) = serde_json::to_value(Asked::Phone(ask)) {
                     engine.ask_host(ask);
                 }
             }
@@ -270,6 +271,11 @@ impl PhoneAccess {
 
     pub fn is_on(&self) -> bool {
         self.status.on
+    }
+
+    /// Whether a phone uses it or could.
+    pub fn in_use(&self) -> bool {
+        self.status.on || !self.status.devices.is_empty()
     }
 
     fn switch(&mut self, on: bool, cx: &mut Context<Self>) {

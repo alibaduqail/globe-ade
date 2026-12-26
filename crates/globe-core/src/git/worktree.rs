@@ -1043,6 +1043,26 @@ pub fn merge(
     said: Option<&str>,
     stop: &Stop,
 ) -> Result<Option<Merged>, String> {
+    merge_as(target, reviewed, said, false, stop)
+}
+
+/// The same while files are open in the copy that nobody asked to bring along.
+pub(super) fn merge_beside(
+    target: &Target,
+    reviewed: &Changes,
+    said: Option<&str>,
+    stop: &Stop,
+) -> Result<Option<Merged>, String> {
+    merge_as(target, reviewed, said, true, stop)
+}
+
+fn merge_as(
+    target: &Target,
+    reviewed: &Changes,
+    said: Option<&str>,
+    leaves: bool,
+    stop: &Stop,
+) -> Result<Option<Merged>, String> {
     let base = target.tree.base.as_deref().ok_or(
         "This thread started from a commit without a branch, so there is no branch to merge into.",
     )?;
@@ -1061,7 +1081,7 @@ pub fn merge(
         if incoming != reviewed.head || Some(&branch) != reviewed.branch.as_ref() {
             return Err("Thread commits changed. Review the updated diff before merging.".into());
         }
-        if dirty(&place.root)? {
+        if !leaves && dirty(&place.root)? {
             return Err("This thread has changes that aren’t committed. Commit or discard them, then merge.".into());
         }
         let checkout = Checkout::open(root)?;

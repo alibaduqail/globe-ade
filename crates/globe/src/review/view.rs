@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, MoveDown, MoveUp, Textarea},
     scroll::ScrollableElement,
 };
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 /// The height of every row of the list, also of a heading.
 const ROW: f32 = 42.;
@@ -129,7 +129,7 @@ impl Review {
     /// All of the work, or the answer to what was said last.
     fn views(&self, cx: &Context<Self>) -> Option<Div> {
         self.earlier.as_ref()?;
-        let view = |id: &'static str, title: &'static str, recent: bool| {
+        let view = |id: &'static str, title: String, recent: bool| {
             self.act(
                 button(id, title)
                     .small()
@@ -141,12 +141,19 @@ impl Review {
             )
         };
         let note = "To stage, commit or merge, go back to Everything.";
+        let since = self.since().replacen('s', "S", 1);
+        let older = self
+            .earlier
+            .as_ref()
+            .is_some_and(|then| then.said.is_some());
         let row = bar()
             .h(ui::pt(38.))
             .gap(px(4.))
             .border_b_1()
-            .child(view("git-everything", "Everything", false))
-            .child(view("git-since", "Since your last message", true));
+            .child(view("git-everything", "Everything".into(), false))
+            .child(view("git-since", since, true).when(older, |view| {
+                view.tip("The replies after that message were stopped, or changed nothing")
+            }));
         Some(match self.recent {
             true => row.child(label(note).pl(px(6.)).text_color(ui::MUTED)),
             false => row,
@@ -192,7 +199,10 @@ impl Review {
                     .items_baseline()
                     .gap(px(8.))
                     .text_color(ui::MUTED)
-                    .child(count(files.len()))
+                    // One can be in two parts of the list.
+                    .child(count(
+                        files.iter().map(|f| &f.path).collect::<HashSet<_>>().len(),
+                    ))
                     .child(counts(total(files), cx))
             }))
             .child(match &self.phase {
@@ -282,7 +292,10 @@ impl Review {
                         Part::Conflict => ui::DANGER,
                         _ => ui::STRONG,
                     })
-                    .child(part.title()),
+                    .child(match part {
+                        Part::Since => self.since().replacen('s', "S", 1),
+                        _ => part.title().to_owned(),
+                    }),
             )
             .child(div().text_color(ui::MUTED).child(many))
             .child(div().flex_1())
@@ -479,9 +492,9 @@ impl Review {
                 .justify_center()
                 .text_color(ui::MUTED)
                 .child(match copy(&self.place) {
-                    Some(_) if self.recent => "Nothing has changed since your last message.",
-                    Some(_) => "Nothing has changed in this thread’s folder.",
-                    None => "Everything in your project is committed.",
+                    Some(_) if self.recent => format!("Nothing has changed {}.", self.since()),
+                    Some(_) => "Nothing has changed in this thread’s folder.".into(),
+                    None => "Everything in your project is committed.".into(),
                 });
         }
         let body = body

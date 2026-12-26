@@ -1402,13 +1402,14 @@ fn a_deleted_folder_comes_back_with_the_newest_files_that_were_kept_or_none() {
     };
     for (i, prompt) in ["First", "Second"].into_iter().enumerate() {
         // After the first message, everything is new since then.
-        assert!(thread.read(|t| t.before_last_message().is_none()));
+        assert!(thread.read(|t| t.look_back().is_none()));
         submit(&thread, prompt);
         replied(&thread, i + 1);
     }
-    let (kept, stores) = thread.read(Thread::before_last_message).unwrap();
+    let then = thread.read(Thread::look_back).unwrap();
+    assert_eq!(then.said, None);
     let copy = thread.read(Thread::target).unwrap();
-    let since = git::since(&copy, &kept, &stores, &Stop::default()).unwrap();
+    let since = git::since(&copy, &then.kept, &then.stores, &Stop::default()).unwrap();
     let notes = since.iter().find(|file| file.path == Path::new("notes"));
     let notes = notes.unwrap().lines.unwrap();
     assert_eq!(
@@ -1887,6 +1888,8 @@ fn stopped(host: &Host, wait: Duration) -> ThreadHandle {
     assert_eq!(thread.read(|t| t.goes_on_ms()), Some(at_ms));
     assert!(thread.read(|t| t.queue().paused() && t.tries_again()));
     assert!(host.engine.goes_on_ms().is_some());
+    // The row says when it goes on, and not that there is something to read.
+    assert!(!thread.read(|t| t.summary().unread));
     thread
 }
 
@@ -2374,11 +2377,15 @@ fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
     assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
     until(&thread, |t| t.outside() == 2);
     assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
-    // Nothing can come from a copy that somebody deleted.
-    fs::remove_dir_all(thread.read(|t| t.working_directory())).unwrap();
+    // Globe can bring back what was in a copy that somebody deleted, so that counts too,
+    // until the user has seen it and says otherwise.
+    let copy = thread.read(|t| t.working_directory());
+    fs::rename(&copy, copy.with_extension("gone")).unwrap();
     thread.desk(Action::LookForRepository).unwrap();
-    until(&thread, |t| t.outside() == 0);
-    assert_eq!(thread.desk(settle), Ok(Done::Yes));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(thread.read(Thread::outside), 2);
+    assert_eq!(thread.desk(settle), Ok(Done::No));
+    thread.desk(Action::ToggleSettled).unwrap();
 }
 
 /// Setup can leave a file in the copy of a thread that nobody writes in.
@@ -2489,4 +2496,74 @@ fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
     replied(&thread, 1);
     thread.desk(Action::OpenFolder).unwrap();
     until(&thread, Thread::kept_last_reply);
+}
+
+/// Whoever asks something, or stops a reply and says it in other words, hasn't read what
+/// was done before that.
+#[test]
+fn reading_goes_on_from_the_last_message_whose_answer_was_whole_and_changed_something() {
+    let host = in_git(
+        "[ -e ../quiet ] || echo x >> notes\nif [ -e ../fails ]; then rm ../fails; exit 1; fi",
+    );
+    let project = host.project();
+    fs::write(project.join(".gitignore"), "received\n").unwrap();
+    git(&project, &["add", "."]);
+    git(
+        &project,
+        &["commit", "-m", "Leave the notes of the test out"],
+    );
+    let thread = host.thread();
+    let say = |thread: &ThreadHandle, text: &str| {
+        let turns = |t: &Thread| t.record().session.turns().len();
+        let before = thread.read(turns);
+        submit(thread, text);
+        until(thread, |t| {
+            turns(t) == before + 1 && !t.busy() && t.kept_last_reply()
+        });
+    };
+    let since = |thread: &ThreadHandle| thread.read(|t| t.look_back().map(|then| then.said));
+    for text in ["First", "Second", "Third"] {
+        say(&thread, text);
+    }
+    assert_eq!(since(&thread), Some(None));
+    let copy = thread.read(|t| t.working_directory());
+    let outside = |name: &str| copy.with_file_name(name);
+    fs::write(outside("quiet"), "").unwrap();
+    say(&thread, "How does it work?");
+    assert_eq!(since(&thread), Some(Some("Third".into())));
+    // It changes something and ends before it says anything. The one after it changes more.
+    fs::remove_file(outside("quiet")).unwrap();
+    fs::write(outside("fails"), "").unwrap();
+    say(&thread, "Now the footer");
+    assert_ne!(thread.state(), State::Done);
+    say(&thread, "No, the header");
+    assert_eq!(since(&thread), Some(Some("How does it work?".into())));
+    say(&thread, "And the logo");
+    assert_eq!(since(&thread), Some(None));
+
+    // A thread that was begun from there has the work of the other one already.
+    let new = go_back(&host, &thread, 2);
+    let new = host.engine.adopt(new, Model::default());
+    assert_eq!(since(&new), None);
+    say(&new, "Another way");
+    assert_eq!(since(&new), Some(None));
+}
+
+/// Nobody would look for it, and a week later the thread would be put away.
+#[test]
+fn work_that_was_never_committed_still_counts_once_its_folder_is_gone() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    until(&thread, |t| t.kept_last_reply() && t.outside() > 0);
+    let files = thread.read(Thread::outside);
+    let copy = thread.read(|t| t.working_directory());
+    fs::rename(&copy, copy.with_extension("gone")).unwrap();
+    thread.desk(Action::CountOutside).unwrap();
+    // It has looked once the folder is known to be gone, which a message finds out.
+    let _ = thread.desk(Action::Submit("Go on".to_owned().into()));
+    until(&thread, Thread::folder_gone);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(thread.read(Thread::outside), files);
 }

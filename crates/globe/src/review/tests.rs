@@ -1,4 +1,4 @@
-use super::{Job, Review};
+use super::{Job, LookBack, Review};
 use globe_core::{
     git::{self, Changes, Stop, Target, Workspace},
     process::{Leftovers, Limit, capture},
@@ -871,10 +871,15 @@ fn what_came_after_the_last_message_can_be_read_alone(cx: &mut TestAppContext) {
     write("file", &[&["first"][..], &far, &["second"]].concat());
     click(cx, "git-refresh");
     assert!(cx.debug_bounds("git-since").is_none(), "nobody knows then");
+    let earlier = |kept, said: Option<&str>| LookBack {
+        kept,
+        stores: stores.clone(),
+        said: said.map(str::to_owned),
+    };
     let page = page(cx);
     cx.update(|_, cx| {
         page.update(cx, |page, cx| {
-            page.earlier = Some((then, stores.clone()));
+            page.earlier = Some(earlier(then, None));
             cx.notify();
         })
     });
@@ -892,6 +897,9 @@ fn what_came_after_the_last_message_can_be_read_alone(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(files(cx), [1]);
+    // What was said about another part of the file is above its text.
+    let first = cx.debug_bounds("git-comment-1").expect("in view");
+    assert!(first.bottom() <= cx.debug_bounds("git-line-0").expect("text").top());
     // A row for what was left out, three lines, and the new one. Nothing here can be staged
     // or committed.
     assert!(cx.debug_bounds("git-line-4").is_some());
@@ -922,9 +930,37 @@ fn what_came_after_the_last_message_can_be_read_alone(cx: &mut TestAppContext) {
 
     // Without an answer since then, that is what it says.
     let then = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
-    cx.update(|_, cx| page.update(cx, |page, _| page.earlier = Some((then, stores.clone()))));
+    cx.update(|_, cx| {
+        page.update(cx, |page, _| {
+            page.earlier = Some(earlier(then, Some("Fix it")))
+        })
+    });
     click(cx, "git-since");
     assert!(cx.debug_bounds("git-empty").is_some());
+    page.read_with(cx, |page, _| assert_eq!(page.since(), "since “Fix it”"));
     click(cx, "git-everything");
     assert!(cx.debug_bounds("git-stage").is_some());
+}
+
+/// In the list, letters stage files and begin a commit.
+#[gpui::test]
+fn whoever_comes_back_goes_on_with_the_comment(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    fs::write(checkout.root.join("file"), "new\n").expect("edit");
+    click(cx, "git-refresh");
+    comment(cx, "git-line-1", "git-comment-on-1", "this line");
+    // As the chat does it when the user returns from another thread.
+    let review = page(cx);
+    cx.update(|window, cx| {
+        window.blur(cx);
+        let focus = review.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input(" should close");
+    cx.run_until_parked();
+    assert!(git(&checkout.root, &["diff", "--cached"]).is_empty());
+    let said = review.read_with(cx, |review, cx| review.comments.said(cx).join(""));
+    assert!(said.ends_with("this line should close"), "{said}");
 }

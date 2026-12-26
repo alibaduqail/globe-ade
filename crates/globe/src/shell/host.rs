@@ -314,11 +314,8 @@ impl Shell {
                 "Globe’s engine keeps stopping.".into(),
                 Some(("try-host", "Try again")),
             ),
-            Says::Kept(1) => ("1 agent went on while Globe was closed.".into(), None),
-            Says::Kept(count) => (
-                format!("{count} agents went on while Globe was closed."),
-                None,
-            ),
+            // Only those that still work are counted, and others can have finished.
+            Says::Kept(_) => ("Agents went on while Globe was closed.".into(), None),
         };
         let says = self.host.says;
         // The others stay in sight until they are over.

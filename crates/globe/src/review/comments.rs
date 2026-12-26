@@ -89,6 +89,8 @@ struct Comment {
     spot: Spot,
     /// No line of the file is like this any more.
     gone: bool,
+    /// Only a part of the file is on screen, without this line.
+    away: bool,
     words: String,
 }
 
@@ -96,6 +98,7 @@ struct Comment {
 struct Writing {
     spot: Spot,
     gone: bool,
+    away: bool,
     /// The comment that these words are for, if it is an old one.
     id: Option<usize>,
     field: Entity<TextareaState>,
@@ -129,9 +132,10 @@ impl Comments {
     /// all that changed, and `lines` those of `file`, which is on screen.
     fn settle(&mut self, files: &[Change], file: &Change, lines: &[Spot]) {
         let writing = self.writing.as_mut();
-        let writing = writing.map(|open| (&mut open.spot, &mut open.gone));
-        let list = self.list.iter_mut().map(|c| (&mut c.spot, &mut c.gone));
-        for (spot, gone) in list.chain(writing) {
+        let writing = writing.map(|open| (&mut open.spot, &mut open.gone, &mut open.away));
+        let list = self.list.iter_mut();
+        let list = list.map(|c| (&mut c.spot, &mut c.gone, &mut c.away));
+        for (spot, gone, away) in list.chain(writing) {
             let own = |file: &Change| spot.is_in(file) && file.area == spot.area;
             // The other half of the file has it, if there is one.
             if !spot.is_in(file) || !own(file) && files.iter().any(own) {
@@ -144,7 +148,8 @@ impl Comments {
             // isn't there can be as it was.
             let halves = || files.iter().filter(|file| spot.is_in(file)).count();
             let part = file.area == Area::Since || spot.area == Area::Since && halves() > 1;
-            if near.is_none() && part {
+            *away = near.is_none() && part;
+            if *away {
                 continue;
             }
             *gone = near.is_none();
@@ -153,6 +158,11 @@ impl Comments {
                 None => spot.area = file.area,
             }
         }
+    }
+
+    /// The one that is open.
+    pub fn field(&self) -> Option<&Entity<TextareaState>> {
+        self.writing.as_ref().map(|writing| &writing.field)
     }
 
     pub fn writes(&self, window: &Window, cx: &App) -> bool {
@@ -179,6 +189,7 @@ impl Review {
         let old = self.comments.list.iter().find(|old| old.spot == *spot);
         let id = old.map(|old| old.id);
         let gone = old.is_some_and(|old| old.gone);
+        let away = old.is_some_and(|old| old.away);
         let words = old.map(|old| old.words.clone()).unwrap_or_default();
         let field = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -205,6 +216,7 @@ impl Review {
         self.comments.writing = Some(Writing {
             spot: spot.clone(),
             gone,
+            away,
             id,
             field,
         });
@@ -216,6 +228,7 @@ impl Review {
         let Some(Writing {
             spot,
             gone,
+            away,
             id,
             field,
         }) = self.comments.writing.take()
@@ -235,6 +248,7 @@ impl Review {
                     id,
                     spot,
                     gone,
+                    away,
                     words,
                 });
             }
@@ -300,35 +314,45 @@ impl Review {
     /// The cards of these comments, and the field in place of the one that is open.
     fn cards(
         &self,
-        here: impl Fn(&Spot, bool) -> bool,
-        note: impl Fn(&Spot) -> Option<String>,
+        here: impl Fn(&Spot, bool, bool) -> bool,
+        note: impl Fn(&Spot, bool) -> Option<String>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let writing = self.comments.writing.as_ref();
-        let writing = writing.filter(|open| here(&open.spot, open.gone));
+        let writing = writing.filter(|open| here(&open.spot, open.gone, open.away));
         let edited = writing.and_then(|open| open.id);
         let list = self.comments.list.iter();
-        let list = list.filter(|c| Some(c.id) != edited && here(&c.spot, c.gone));
-        let cards = list.map(|c| self.comment_card(c, note(&c.spot), cx));
-        let field = writing.map(|open| self.comment_field(open, note(&open.spot), cx));
+        let list = list.filter(|c| Some(c.id) != edited && here(&c.spot, c.gone, c.away));
+        let cards = list.map(|c| self.comment_card(c, note(&c.spot, c.away), cx));
+        let field = writing.map(|open| self.comment_field(open, note(&open.spot, open.away), cx));
         cards.chain(field).collect()
     }
 
     /// What was said about this line, and the field if it is open here.
     pub(super) fn comments_at(&self, spot: &Spot, cx: &Context<Self>) -> Vec<AnyElement> {
-        self.cards(|other, gone| !gone && other == spot, |_| None, cx)
+        self.cards(
+            |other, gone, away| !gone && !away && other == spot,
+            |_, _| None,
+            cx,
+        )
     }
 
-    /// Comments on this file whose line isn't there any more. They are above its text.
+    /// Comments on this file whose line isn't there any more, or not in the part that is on
+    /// screen. They are above its text.
     pub(super) fn comments_left_over(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let file = self.snapshot.as_ref().and_then(|snapshot| snapshot.file());
         let Some(file) = file else {
             return Vec::new();
         };
-        let here = |spot: &Spot, gone: bool| gone && spot.is_in(file) && spot.area == file.area;
-        let note = |spot: &Spot| {
-            let text = spot.text.trim();
-            Some(format!("Line {} has changed since: {text}", spot.number))
+        let here = |spot: &Spot, gone: bool, away: bool| {
+            spot.is_in(file) && (away || gone && spot.area == file.area)
+        };
+        let note = |spot: &Spot, away: bool| {
+            let (number, text) = (spot.number, spot.text.trim());
+            Some(match away {
+                true => format!("Line {number}: {text}"),
+                false => format!("Line {number} has changed since: {text}"),
+            })
         };
         self.cards(here, note, cx)
     }
@@ -339,8 +363,8 @@ impl Review {
             return Vec::new();
         };
         let files = &snapshot.changes.files;
-        let here = |spot: &Spot, _: bool| !files.iter().any(|file| spot.is_in(file));
-        let note = |spot: &Spot| {
+        let here = |spot: &Spot, _: bool, _: bool| !files.iter().any(|file| spot.is_in(file));
+        let note = |spot: &Spot, _: bool| {
             let (file, text) = (name(&spot.path), spot.text.trim());
             Some(match self.recent {
                 true => format!("{file}: {text}"),

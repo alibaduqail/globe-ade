@@ -320,6 +320,11 @@ impl Live {
         self.find.is_some()
     }
 
+    /// Whether the keyboard is in the conversation.
+    pub(crate) fn focused(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
     pub(crate) fn find_focused(&self, window: &Window, cx: &App) -> bool {
         let field = self.find.as_ref().map(|find| find.field.focus_handle(cx));
         field.is_some_and(|field| field.is_focused(window))

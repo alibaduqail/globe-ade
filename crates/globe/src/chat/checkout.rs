@@ -149,10 +149,7 @@ impl Chat {
         let Some(place) = self.thread.read(Thread::workspace) else {
             return;
         };
-        let (adds, earlier) = (
-            self.can_bring(),
-            self.thread.read(Thread::before_last_message),
-        );
+        let (adds, earlier) = (self.can_bring(), self.thread.read(Thread::look_back));
         let review = match &self.tools.review {
             Some(review) => {
                 review.update(cx, |review, cx| {
@@ -231,12 +228,14 @@ impl Chat {
     pub(super) fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.draft(window, cx).update(cx, |draft, cx| {
             let value = draft.value();
-            let before = value.get(..draft.cursor()).unwrap_or_default();
-            let gap = match before {
+            let gap = match value.as_ref() {
                 "" => "",
-                before if before.ends_with('\n') => "\n",
+                text if text.ends_with('\n') => "\n",
                 _ => "\n\n",
             };
+            // The caret can be in the middle of a sentence.
+            let end = value.len();
+            draft.set_selected_range(end..end, cx);
             draft.insert(format!("{gap}{quote}\n"), window, cx);
         });
         self.back_to_chat(window, cx);

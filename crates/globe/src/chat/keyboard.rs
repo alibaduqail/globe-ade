@@ -2,7 +2,7 @@
 use super::{Chat, Page, Tool};
 use crate::live::{Place, Way};
 use globe_engine::thread::{Thread, Transcript};
-use gpui::{App, Context, Focusable, Window};
+use gpui::{App, Context, Focusable, KeyDownEvent, Keystroke, Window};
 
 impl Chat {
     /// Returns from a tool to the prompt, and says whether it did. A tool
@@ -33,6 +33,35 @@ impl Chat {
             self.hide_tool(window, cx);
         }
         true
+    }
+
+    /// A click on a reply gives it the keyboard, to copy from it. Whoever types then means
+    /// the message.
+    pub(super) fn type_from_anywhere(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Keystroke {
+            modifiers,
+            key_char,
+            ..
+        } = &event.keystroke;
+        let typed = key_char.as_deref().unwrap_or_default();
+        let is_text = !typed.is_empty() && !typed.contains(|c: char| c.is_control() || c == ' ');
+        if !is_text || modifiers.control || modifiers.platform || modifiers.function {
+            return;
+        }
+        let Some(shown) = &self.shown else { return };
+        let live = shown.live.read(cx);
+        let reads = live.focused(window, cx) && !live.find_focused(window, cx);
+        if reads || shown.focus.is_focused(window) {
+            let draft = shown.draft.clone();
+            draft.focus_handle(cx).focus(window, cx);
+            draft.update(cx, |draft, cx| draft.insert(typed.to_owned(), window, cx));
+            cx.stop_propagation();
+        }
     }
 
     /// Whether the conversation is on screen, with something in it.

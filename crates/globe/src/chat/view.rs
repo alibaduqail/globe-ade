@@ -313,6 +313,7 @@ impl Chat {
             .flex_col()
             .relative()
             .group(CHAT)
+            .on_key_down(cx.listener(Self::type_from_anywhere))
             .on_drag_move(super::attach::feel)
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
                 this.attach(dropped.paths(), window, cx);

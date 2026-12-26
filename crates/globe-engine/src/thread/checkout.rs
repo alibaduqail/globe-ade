@@ -1,12 +1,13 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
 use super::{Effect, Refusal, Thread, submission::Submission};
-use crate::{archive::Archive, models::Catalog};
+use crate::{archive::Archive, history::named_after, models::Catalog};
 use globe_core::{
     git::{
         self, Again, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree,
         github::PullRequest,
     },
     login_shell,
+    session::{Outcome, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -168,6 +169,16 @@ pub(crate) fn branch_name(id: &str, words: &str) -> String {
         slug if slug.is_empty() => format!("globe/{}", &id[..8]),
         slug => format!("globe/{slug}{}", &id[..4]),
     }
+}
+
+/// See [`Thread::look_back`].
+#[derive(Clone, Debug)]
+pub struct LookBack {
+    /// How the copy was then, and the folder that has it.
+    pub kept: Kept,
+    pub stores: PathBuf,
+    /// The words of the message that this was before, unless it is the last one.
+    pub said: Option<String>,
 }
 
 impl Thread {
@@ -481,15 +492,38 @@ impl Thread {
         last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW))
     }
 
-    /// How the copy was before the last message, and the folder that has it. Nothing if that
-    /// isn't known, or if it was the first message here, so that all of the work is since then.
-    pub fn before_last_message(&self) -> Option<(Kept, PathBuf)> {
-        let own = self.record.parent().map_or(0, |parent| parent.turn);
-        let mut own = self.record.sources.range(own..);
-        let (_, last) = own.next_back()?;
-        own.next_back()?;
-        let stores = self.archive.as_ref()?.kept_folder();
-        Some((last.kept.clone()?, stores))
+    /// Where somebody who read everything up to their last message goes on. Nothing if that
+    /// isn't known, or if all of the work is since then.
+    pub fn look_back(&self) -> Option<LookBack> {
+        let parent = self.record.parent();
+        let own = self.record.sources.range(parent.map_or(0, |p| p.turn)..);
+        let own: Vec<_> = own.collect();
+        let turns = self.record.session.turns();
+        // An agent that ended before it said anything has no source.
+        let whole = |from: usize, to: usize| {
+            let mut between = turns.iter().take(to).skip(from);
+            between.all(|turn| turn.state == TurnState::Finished(Outcome::Completed))
+        };
+        let last = own.len().checked_sub(1)?;
+        let mut at = last;
+        // A question changes nothing, and whoever stops a reply hasn't read what it did.
+        while at > 0 {
+            let quiet = own[at].1.kept.is_some() && own[at].1.kept == own[last].1.after;
+            if whole(*own[at - 1].0, *own[at].0) && !quiet {
+                break;
+            }
+            at -= 1;
+        }
+        if at == 0 && parent.is_none() {
+            return None;
+        }
+        let (turn, source) = own[at];
+        let said = turns.get(*turn).and_then(|turn| turn.prompt.as_deref());
+        Some(LookBack {
+            kept: source.kept.clone()?,
+            stores: self.archive.as_ref()?.kept_folder(),
+            said: said.filter(|_| at < last).map(named_after),
+        })
     }
 
     /// Whether [`Self::last_kept`] has the last reply too.

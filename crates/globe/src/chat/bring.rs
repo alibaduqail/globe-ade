@@ -72,6 +72,8 @@ struct Added {
     page: Option<PathBuf>,
     /// Nothing if the project went on from there at once.
     merged: Option<Merged>,
+    /// What a hook wrote meanwhile, which stays in the copy.
+    left: Vec<PathBuf>,
 }
 
 struct Question {
@@ -379,7 +381,8 @@ impl Chat {
     /// Whether the bar offers to add the thread's work.
     pub(crate) fn can_bring(&self) -> bool {
         let missing = self.folders.outside;
-        matches!(self.folders.step, Step::Idle)
+        // After one that failed, the reason is in view, and the way to another try.
+        matches!(self.folders.step, Step::Idle | Step::Failed(_, None))
             && !self.thread.busy()
             && missing.is_some_and(|missing| missing.files > 0 && !missing.taken_out)
     }
@@ -482,10 +485,11 @@ impl Chat {
                 // Other threads can have the same work.
                 let _ = chat.thread.desk(Action::CountOutside);
                 let step = match result {
-                    Ok(merged) => Step::Done(Added {
+                    Ok(git::Brought { merged, left }) => Step::Done(Added {
                         files: count,
                         page,
                         merged,
+                        left,
                     }),
                     Err(why) => Step::Failed(why, None),
                 };
@@ -718,6 +722,7 @@ impl Chat {
                 files,
                 page,
                 merged,
+                left: by_a_hook,
             }) => {
                 let project = self.thread.read(|thread| thread.record().project.clone());
                 // The tries that lost would ask to be added for good.
@@ -758,8 +763,15 @@ impl Chat {
                     1 => " 1 more thread has work to review.".into(),
                     n => format!(" {n} more threads have work to review."),
                 };
+                let hook = match by_a_hook[..] {
+                    [] => String::new(),
+                    _ => format!(
+                        " A hook of your project wrote {} meanwhile, which isn’t added.",
+                        names(by_a_hook.iter())
+                    ),
+                };
                 bar.child(
-                    says(format!("Added {} to your project.{more}", count(*files)))
+                    says(format!("Added {} to your project.{hook}{more}", count(*files)))
                         .text_color(ui::GOOD),
                 )
                 .children(show(page.clone()))
@@ -803,6 +815,12 @@ impl Chat {
                     Some(_) => undo(),
                     None => review(),
                 })
+                .children((added.is_none() && self.can_bring()).then(|| {
+                    button("bring-ask", "Try again…")
+                        .small()
+                        .acts_on(serial)
+                        .on_click(cx.listener(|this, _, w, cx| this.ask_to_bring(w, cx)))
+                }))
                 .child(close("Close")),
         })
     }

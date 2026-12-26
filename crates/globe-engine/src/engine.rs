@@ -1183,20 +1183,31 @@ impl ThreadHandle {
     fn count(&self, target: &Target) {
         // Asked first, so that a merge in between is counted the next time.
         let base = git::base_tip(target).ok();
-        let work = match git::changes(target) {
-            Ok(work) => work,
-            Err(_) if !target.root.exists() => {
-                let files = git::outside_on_branch(target).unwrap_or_default();
-                self.act(By::Engine, |inner| {
-                    inner.thread.note_outside(files, base);
-                });
-                return;
-            }
-            Err(_) => return,
+        let work = git::changes(target);
+        let missing = work.as_ref().map(|work| git::outside(target, work));
+        // Somebody can have deleted the folder while Git read it.
+        if !target.root.exists() {
+            let committed = git::outside_on_branch(target).unwrap_or_default();
+            self.act(By::Engine, |inner| {
+                // What wasn't committed can come back too, and only the last count knows
+                // of it.
+                let kept = inner.thread.last_kept();
+                let open = kept.is_some_and(|kept| kept.has_open_files());
+                let known = inner.thread.outside().max(usize::from(open));
+                let files = if open {
+                    committed.max(known)
+                } else {
+                    committed
+                };
+                inner.thread.note_outside(files, base);
+            });
+            return;
+        }
+        let (Ok(work), Ok(missing)) = (&work, missing) else {
+            return;
         };
-        let missing = git::outside(target, &work);
         let head = self.read(Thread::pull_head);
-        let beyond = head.map(|head| (!git::all_in(target, &work, &head), head));
+        let beyond = head.map(|head| (!git::all_in(target, work, &head), head));
         self.act(By::Engine, |inner| {
             if let Ok(missing) = missing {
                 inner.thread.note_outside(missing.files, base);

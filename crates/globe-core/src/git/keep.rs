@@ -178,6 +178,11 @@ fn store_with(
 }
 
 impl Kept {
+    /// Whether something wasn't committed then.
+    pub fn has_open_files(&self) -> bool {
+        self.files.is_some()
+    }
+
     /// Every file as it was, by a name that Git knows.
     pub(super) fn tree(&self) -> String {
         let committed = || format!("{}^{{tree}}", self.head);

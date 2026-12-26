@@ -7,6 +7,7 @@ use super::{
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Settled, Summary,
+        again::BranchOff,
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
@@ -360,6 +361,10 @@ impl Shell {
             shell.select_panel(super::Panel::Subscriptions, window, cx);
         })
         .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, BranchOff(turn), window, cx| {
+            shell.branch_off(chat, *turn, window, cx);
+        })
+        .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenUsage, window, cx| {
             shell.open_panel(super::Panel::Usage, window, cx);
         })
@@ -408,18 +413,25 @@ impl Shell {
             return;
         }
         // The engine has it already, so the chat takes it from there.
-        let chat = self.chat(
-            record,
-            &space.project,
-            space.environment.clone(),
-            space.graph.clone(),
-            window,
-            cx,
-        );
-        self.spaces[i].threads.insert(0, chat);
-        self.spaces[i].selected += 1;
+        self.list_first(i, record, window, cx);
         self.open_wanted(window, cx);
+    }
+
+    /// Puts a thread above the others of its space.
+    pub(super) fn list_first(
+        &mut self,
+        space: usize,
+        record: Record,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Chat> {
+        let from = &self.spaces[space];
+        let (environment, graph) = (from.environment.clone(), from.graph.clone());
+        let chat = self.chat(record, &from.project, environment, graph, window, cx);
+        self.spaces[space].threads.insert(0, chat.clone());
+        self.spaces[space].selected += 1;
         cx.notify();
+        chat
     }
 
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

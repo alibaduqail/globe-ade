@@ -15,7 +15,7 @@ use crate::{
 };
 use checkout::Purpose;
 use globe_core::{
-    git::{Checked, Workspace, Worktree},
+    git::{Checked, Kept, Workspace, Worktree},
     readable,
     runtime::{ACCOUNTS, Runtime, Settings, Update},
     session::{
@@ -262,8 +262,11 @@ pub enum Effect {
     Open(Archive, Unopened),
     /// The transcript is here now, or an error says why not.
     Opened,
-    /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
-    Check(Workspace),
+    /// Run [`Workspace::check`] off the owner's thread, and then [`git::keep`] under
+    /// this name if there is one. Then call [`Thread::checked`].
+    ///
+    /// [`git::keep`]: globe_core::git::keep
+    Check(Workspace, Option<String>),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
     Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
@@ -349,6 +352,8 @@ pub struct Thread {
     lost: bool,
     /// The events applied since a linked window last heard, while one does.
     tap: Option<Vec<Event>>,
+    /// How the copy was before the prompt that is on its way.
+    kept: Option<Kept>,
 }
 
 // An owner on any OS thread can hold one.
@@ -389,6 +394,7 @@ impl Thread {
             delivered: None,
             log: None,
             tap: None,
+            kept: None,
         };
         thread.plan_only_with_claude();
         thread
@@ -403,6 +409,10 @@ impl Thread {
             }
             _ => Transcript::Here(Box::new(self.record.session.clone())),
         }
+    }
+
+    pub(crate) fn archive(&self) -> Option<&Archive> {
+        self.archive.as_ref()
     }
 
     /// Reads the transcript, unless it is here already.
@@ -876,12 +886,17 @@ impl Thread {
                 .iter()
                 .position(|turn| !matches!(turn.state, TurnState::Finished(_)))
                 .unwrap_or(self.record.session.turns().len());
+            // The CLI can say twice that a turn begins.
+            let before = self.record.sources.remove(&index).unwrap_or_default();
             self.record.sources.insert(
                 index,
                 Source {
                     model: model.clone(),
                     session: Some(session.clone()),
                     resolved: resolved.clone(),
+                    at_ms: before.at_ms.or(Some(millis(SystemTime::now()))),
+                    reached: before.reached,
+                    kept: self.kept.take().or(before.kept),
                 },
             );
         }
@@ -1122,6 +1137,12 @@ impl Thread {
                     continue;
                 }
                 Update::Event(event) => event,
+                Update::Reached(place) => {
+                    if let Some(source) = self.record.sources.values_mut().next_back() {
+                        source.reached = Some(place);
+                    }
+                    continue;
+                }
                 // Neither is about this thread, so nothing in it needs drawing.
                 Update::Spent(spent) => {
                     self.count(spent, &model);

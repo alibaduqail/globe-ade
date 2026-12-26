@@ -190,6 +190,49 @@ pub fn create(
     stop: &Stop,
 ) -> Result<Worktree, String> {
     let checkout = Checkout::open(project)?;
+    let (base, start) = match base {
+        Some(name) => {
+            let start = tip(project, name)?.ok_or("Select an existing local base branch.")?;
+            (Some(name.to_owned()), start)
+        }
+        None => (checkout.branch.clone(), checkout.head()?),
+    };
+    let tree = Worktree {
+        branch: branch_name.to_owned(),
+        base,
+        subdir: checkout.subdir.clone(),
+        start: start.clone(),
+    };
+    make(project, &checkout, root, tree, &start, stop)
+}
+
+/// [`create`] for a thread that goes on from where another one was, at `head`. It
+/// has the same base, so what the other one had committed by then is its work too.
+pub(super) fn from_kept(
+    old: &Target,
+    root: &Path,
+    branch: &str,
+    head: &str,
+    stop: &Stop,
+) -> Result<Worktree, String> {
+    let tree = Worktree {
+        branch: branch.to_owned(),
+        ..old.tree.clone()
+    };
+    let checkout = Checkout::open(&old.project)?;
+    make(&old.project, &checkout, root, tree, head, stop)
+}
+
+/// Makes the folder and the branch of `tree`, at the commit `head`.
+fn make(
+    project: &Path,
+    checkout: &Checkout,
+    root: &Path,
+    tree: Worktree,
+    head: &str,
+    stop: &Stop,
+) -> Result<Worktree, String> {
+    let branch_name = tree.branch.as_str();
     if !root.is_absolute() || root.is_symlink() {
         return Err("Expected an absolute worktree path without a symlink.".into());
     }
@@ -203,17 +246,9 @@ pub fn create(
     {
         return Err("Git doesn’t allow this branch name. Leave out spaces, two dots in a row and signs such as ~ ^ : ? and *.".into());
     }
-    let (base, start) = match base {
-        Some(name) => {
-            let start = tip(project, name)?.ok_or("Select an existing local base branch.")?;
-            (Some(name.to_owned()), start)
-        }
-        None => (checkout.branch.clone(), checkout.head()?),
-    };
-    let subdir = checkout.subdir;
-    if !subdir.as_os_str().is_empty() {
-        let mut object = std::ffi::OsString::from(format!("{start}:"));
-        object.push(&subdir);
+    if !tree.subdir.as_os_str().is_empty() {
+        let mut object = std::ffi::OsString::from(format!("{head}:"));
+        object.push(&tree.subdir);
         if text(project, &["cat-file".as_ref(), "-t".as_ref(), &object]).as_deref() != Ok("tree") {
             return Err("The project folder is missing from the selected commit.".into());
         }
@@ -223,7 +258,7 @@ pub fn create(
         && !root
             .read_dir()
             .is_ok_and(|mut entries| entries.next().is_none())
-        && !clear_unused(project, root, &start)?
+        && !clear_unused(project, root, head)?
     {
         return Err(format!(
             "Something is already in {}, where this thread’s copy goes. Move it away, then try again.",
@@ -238,14 +273,14 @@ pub fn create(
         project,
         root,
         &["--no-track", "-b", &branch_name],
-        &start,
+        head,
         stop,
     )
     .inspect_err(|_| {
         // Git makes the branch before the folder, and a branch left behind
         // would fail every later try. This removes it only as Git made it.
         if !taken {
-            delete_branch(project, &branch_name, &start);
+            delete_branch(project, &branch_name, head);
         }
     })
     .map_err(|why| {
@@ -265,9 +300,7 @@ pub fn create(
         root: root.to_owned(),
         tree: Worktree {
             branch: branch_name,
-            base,
-            start,
-            subdir,
+            ..tree
         },
     };
     validate(&target)?;

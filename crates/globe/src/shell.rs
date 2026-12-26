@@ -1424,6 +1424,7 @@ impl Shell {
 }
 
 mod answer_keys;
+mod branch;
 mod commands;
 mod dial;
 mod finder;

@@ -37,7 +37,7 @@ fn start(program: PathBuf, cwd: Checked, session: &Session) -> (Runtime, Receive
         program,
         cwd,
         session,
-        resume,
+        resume.map(Into::into),
         Settings::default(),
         Box::new(|_| ()),
     )
@@ -66,7 +66,7 @@ fn event(updates: &Receiver<Update>) -> Event {
         match next(updates) {
             Update::Event(event) => return event,
             Update::Error(error) => panic!("{error}"),
-            Update::Spent(_) | Update::Limits(_) => {}
+            Update::Spent(_) | Update::Limits(_) | Update::Reached(_) => {}
         }
     }
 }
@@ -226,7 +226,7 @@ fn an_agent_that_declines_the_instructions_ends_and_says_so() {
         match next(&updates) {
             Update::Error(error) => break error,
             Update::Event(event) => assert_ne!(event, Event::ProcessExited { code: Some(0) }),
-            Update::Spent(_) | Update::Limits(_) => {}
+            Update::Spent(_) | Update::Limits(_) | Update::Reached(_) => {}
         }
     };
     assert!(

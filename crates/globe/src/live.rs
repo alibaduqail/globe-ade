@@ -40,7 +40,7 @@ use globe_core::{
 use globe_engine::thread::said_against;
 use gpui::{prelude::*, *};
 use gpui_base::{SelectableText, TextSelection};
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 pub(crate) use links::OpenFile;
 use links::{Asked, Target};
@@ -116,7 +116,11 @@ pub(crate) struct Live {
     /// The last key went down a page, maybe to the end.
     paged: bool,
     find: Option<Find>,
+    /// Adds what the chat offers for the prompt of a turn to its menu.
+    pub(crate) prompt_menu: Option<PromptMenu>,
 }
+
+type PromptMenu = Rc<dyn Fn(usize, PopupMenu, &App) -> PopupMenu>;
 
 /// What a chat shows, for [`Live::sync`].
 pub(crate) struct Update<'a> {
@@ -614,6 +618,7 @@ impl Live {
             jump: None,
             paged: false,
             find: None,
+            prompt_menu: None,
         }
     }
 
@@ -1366,6 +1371,9 @@ impl Live {
                             view.sections.get(section_ix).filter(|s| s.key == key)
                         {
                             menu = menu.item(copy_item("Copy message", section.body.source_text()));
+                            if let (Key::Prompt(turn), Some(more)) = (key, &view.prompt_menu) {
+                                menu = more(turn, menu, cx);
+                            }
                         }
                     }
                     menu

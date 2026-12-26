@@ -33,7 +33,7 @@ use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
-    git::{Checked, Workspace},
+    git::{self, Checked, Workspace},
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
@@ -833,9 +833,9 @@ impl ThreadHandle {
                     inner.pump = Some(thread::spawn(move || handle.follow(agent, updates)));
                     continue;
                 }
-                Effect::Check(workspace) => {
+                Effect::Check(workspace, keep) => {
                     let handle = self.clone();
-                    thread::spawn(move || handle.check(workspace));
+                    thread::spawn(move || handle.check(workspace, keep));
                     continue;
                 }
                 Effect::Create(make) => {
@@ -944,13 +944,20 @@ impl ThreadHandle {
         opened
     }
 
-    fn check(&self, workspace: Workspace) {
+    fn check(&self, workspace: Workspace, keep: Option<String>) {
         self.engine.wait_while_held();
         // The agent may be in a folder that only the user's shell knows.
         login_shell::wait();
         let result = workspace.check();
+        let kept = match (&workspace, keep) {
+            // Going back is a convenience, so a failure doesn't hold the prompt up.
+            (Workspace::Worktree(target), Some(name)) if result.is_ok() => {
+                git::keep(target, &name).ok()
+            }
+            _ => None,
+        };
         self.act(By::Engine, |inner| {
-            inner.thread.checked(&self.engine.catalog(), result)
+            inner.thread.checked(&self.engine.catalog(), result, kept)
         });
     }
 

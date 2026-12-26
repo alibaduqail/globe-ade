@@ -55,6 +55,26 @@ pub enum Update {
     /// How much of the user's plan is used. It is about the account, not about
     /// this agent.
     Limits(Limits),
+    /// The provider's name for the newest place that a session can go on from.
+    Reached(String),
+}
+
+/// A session of the provider that an agent goes on with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub session: SessionId,
+    /// Goes on after this place only, in a session of its own. The other one stays
+    /// as it is. Only Claude Code can do this.
+    pub from: Option<String>,
+}
+
+impl From<SessionId> for Resume {
+    fn from(session: SessionId) -> Self {
+        Self {
+            session,
+            from: None,
+        }
+    }
 }
 
 /// What the agent may do without asking the user.
@@ -115,7 +135,7 @@ enum Protocol {
     Claude {
         decoder: Decoder,
         settings: Settings,
-        resume: Option<SessionId>,
+        resume: Option<Resume>,
     },
     Codex(CodexLaunch),
 }
@@ -207,7 +227,7 @@ pub fn start_claude(
     executable: PathBuf,
     cwd: Checked,
     session: &Session,
-    resume: Option<SessionId>,
+    resume: Option<Resume>,
     settings: Settings,
     started: Started,
 ) -> (Runtime, Receiver<Update>) {
@@ -434,15 +454,22 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     ] {
         process.env_remove(name);
     }
-    if let Some(id) = resume {
-        let id = id.as_str();
-        if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace) {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "Invalid saved session ID.",
-            ));
+    if let Some(Resume { session, from }) = resume {
+        for id in [Some(session.as_str()), from.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace) {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "Invalid saved session ID.",
+                ));
+            }
         }
-        process.args(["--resume", id]);
+        process.args(["--resume", session.as_str()]);
+        if let Some(from) = from {
+            process.args(["--fork-session", "--resume-session-at", from]);
+        }
     }
     process.spawn()
 }
@@ -787,6 +814,9 @@ async fn exchange(
         }
         if let Some(stop) = &mut stopping {
             stop.answered |= line.answers() == Some(&stop.id);
+        }
+        if let Some(place) = line.reached() {
+            tell(output, Update::Reached(place.to_owned())).await?;
         }
         if let Some(limits) = line.limits() {
             tell(output, Update::Limits(limits)).await?;

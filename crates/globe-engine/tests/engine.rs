@@ -6,12 +6,14 @@ mod common;
 
 use common::{RESULT, offering, replay};
 use globe_core::{
+    git::Stop,
     runtime::{ACCOUNTS, Own, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
     accounts::Provider,
     archive::Worker,
+    branch::No,
     engine::{
         Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
         Start, Status, ThreadHandle, ThreadWatch, Verdict,
@@ -1434,4 +1436,92 @@ fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() 
     host.release("release");
     client.until(|c| c.status.running_permissions.is_none());
     assert_eq!(thread.agent(), None);
+}
+
+/// How often the agent has run in the folder of a thread.
+fn runs(thread: &ThreadHandle) -> usize {
+    let folder = thread.read(|t| t.working_directory());
+    let notes = fs::read_to_string(folder.join("notes")).unwrap();
+    notes.lines().count()
+}
+
+/// Makes a thread that goes on from there, and reads it as the desktop does.
+fn go_back(host: &Host, from: &ThreadHandle, turn: usize) -> Record {
+    let branch = from.read(|t| t.branch_off(turn, "Again".into())).unwrap();
+    let id = branch.make(&Stop::default()).unwrap();
+    let archive = host.engine.archive().unwrap();
+    let listing = archive.load(host.project(), Some(id.clone()));
+    let records = listing.recv_blocking().unwrap().unwrap().records;
+    records.into_iter().find(|record| record.id == id).unwrap()
+}
+
+/// The CLI is asked to go on from there in a session of its own, once.
+#[test]
+fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
+    let mut host = in_git("echo x >> notes; { printf '%s ' \"$@\"; echo; } >> ../launches");
+    let old = host.thread();
+    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
+        submit(&old, prompt);
+        replied(&old, i + 1);
+    }
+    let (id, session) = (old.id().to_owned(), old.record().session);
+    drop(old);
+    host.restart();
+    let old = host.engine.thread(&id).unwrap();
+    // Nothing of it has been read yet.
+    assert_eq!(old.read(|t| t.can_branch_off(1)), Err(No::NotHere));
+    old.opened().recv_blocking().unwrap_err();
+    let from = old.record();
+    let launches = from.worktree().map(|_| {
+        let folder = old.read(|t| t.working_directory());
+        folder.with_file_name("launches")
+    });
+    let launches = || fs::read_to_string(launches.as_ref().unwrap()).unwrap();
+
+    let record = go_back(&host, &old, 1);
+    assert_eq!((&*record.title, &*record.draft), ("Again", "Second"));
+    assert_eq!(record.session.turns(), &session.turns()[..1]);
+    let new = host.engine.adopt(record, Model::default());
+    assert_ne!(branch(&new), branch(&old));
+    assert_eq!((runs(&new), runs(&old)), (1, 3));
+    submit(&new, "Something else");
+    replied(&new, 2);
+    let source = &from.sources[&0];
+    let resumed = format!("--resume {}", source.session.as_ref().unwrap().as_str());
+    let place = source.reached.as_deref().unwrap();
+    let forked = format!("{resumed} --fork-session --resume-session-at {place}");
+    let said = launches();
+    assert!(said.lines().last().unwrap().contains(&forked), "{said}");
+    // From here on it is like any other.
+    submit(&new, "More");
+    replied(&new, 3);
+    let said = launches();
+    let last = said.lines().last().unwrap();
+    assert!(
+        last.contains(&resumed) && !last.contains("--fork"),
+        "{last}"
+    );
+    assert_eq!((runs(&new), runs(&old)), (3, 3));
+    assert_eq!(old.record().session.turns(), session.turns());
+
+    // Before the first prompt there is nothing to go on from.
+    let fresh = go_back(&host, &old, 0);
+    assert!(fresh.unsent() && fresh.worktree().is_none());
+    assert_eq!(fresh.heading(), "First");
+}
+
+/// The files of the time are gone, so the conversation would talk about others.
+#[test]
+fn no_thread_begins_where_the_files_of_the_copy_were_not_kept() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    submit(&thread, "Second");
+    replied(&thread, 2);
+    assert_eq!(thread.read(|t| t.can_branch_off(1)), Ok(()));
+    assert_eq!(thread.read(|t| t.can_branch_off(2)), Err(No::NotHere));
+    thread.desk_with(|t| t.record_mut().sources.get_mut(&1).unwrap().kept = None);
+    assert_eq!(thread.read(|t| t.can_branch_off(1)), Err(No::NothingKept));
+    assert!(thread.read(|t| t.branch_off(1, "Again".into())).is_none());
 }

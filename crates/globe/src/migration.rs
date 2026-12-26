@@ -319,6 +319,7 @@ impl Thread {
                     model,
                     session,
                     resolved,
+                    ..Source::default()
                 },
             );
         }
@@ -415,6 +416,7 @@ mod tests {
             saved
                 .resume(saved.model.as_ref().unwrap())
                 .unwrap()
+                .session
                 .as_str(),
             SESSION
         );

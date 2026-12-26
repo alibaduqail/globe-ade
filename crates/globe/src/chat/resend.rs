@@ -56,7 +56,7 @@ fn silent(turn: &Turn) -> bool {
 }
 
 /// The prompt of a turn, with its pictures.
-fn prompt(turn: &Turn) -> Option<Message> {
+pub(super) fn prompt(turn: &Turn) -> Option<Message> {
     Some(Message {
         text: turn.prompt.clone()?,
         pictures: turn.pictures.clone(),
@@ -91,7 +91,12 @@ impl Chat {
     }
 
     /// Puts a prompt back in the composer, before anything typed since.
-    fn give_back(&mut self, mut prompt: Message, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn give_back(
+        &mut self,
+        mut prompt: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut draft = self.draft_message(cx);
         draft.pictures.retain(|p| !prompt.pictures.contains(p));
         if draft.text.starts_with(&prompt.text) {

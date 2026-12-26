@@ -666,6 +666,7 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
             model: Default::default(),
             session: Some(SessionId::new(id)),
             resolved: "sonnet".into(),
+            ..Source::default()
         },
     );
     let claude = agent(temp.path());
@@ -731,6 +732,7 @@ fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppCo
                 "00000000-1111-4222-8333-444444444444",
             )),
             resolved: "sonnet".into(),
+            ..Source::default()
         },
     );
     let (chat, w) = open(cx, record, &worker);

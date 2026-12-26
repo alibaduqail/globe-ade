@@ -163,7 +163,7 @@ impl Thread {
                     program,
                     cwd,
                     &self.record.session,
-                    resume,
+                    resume.map(|resume| resume.session),
                     model.backend.clone(),
                     settings.clone(),
                     started,

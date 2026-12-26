@@ -736,6 +736,24 @@ impl Session {
         Self::default()
     }
 
+    /// What was said before a turn, for a thread that goes on from there. Nothing
+    /// runs in it, and its blocks keep their numbers.
+    pub fn before(&self, turn: usize) -> Self {
+        let mut turns = Turns {
+            list: self.turns.list.iter().take(turn).cloned().collect(),
+            first_open: 0,
+            last_block: self.turns.last_block,
+        };
+        turns.skip_finished();
+        Self {
+            next_seq: self.next_seq,
+            info: self.info.clone(),
+            process: Process::Exited { code: None },
+            turns,
+            ..Self::default()
+        }
+    }
+
     pub fn apply(&mut self, event: Event) -> Seq {
         let seq = Seq(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);

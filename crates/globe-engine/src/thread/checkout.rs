@@ -2,7 +2,7 @@
 use super::{Effect, Refusal, Thread, submission::Submission};
 use crate::models::Catalog;
 use globe_core::{
-    git::{self, Checked, Stop, Target, Unusable, Workspace, Worktree},
+    git::{self, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
     login_shell,
 };
 use serde::{Deserialize, Serialize};
@@ -432,14 +432,23 @@ impl Thread {
         if self.save_error {
             return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
+        // Each prompt has a name of its own. An agent can change the files in its
+        // own time while it works, so only the state between two turns is kept.
+        let prompt = matches!(purpose, Purpose::Prompt(_)) && !self.replying();
+        let keep = prompt.then(|| self.record.session.turns().len().to_string());
         self.preparing = Some(Preparation::Checking(Some(purpose)));
         self.changed();
-        self.effects.push(Effect::Check(workspace));
+        self.effects.push(Effect::Check(workspace, keep));
         Ok(())
     }
 
     /// The result of an [`Effect::Check`].
-    pub fn checked(&mut self, catalog: &Catalog, result: Result<Checked, Unusable>) {
+    pub fn checked(
+        &mut self,
+        catalog: &Catalog,
+        result: Result<Checked, Unusable>,
+        kept: Option<Kept>,
+    ) {
         let Some(Preparation::Checking(purpose)) = self.preparing.take() else {
             return;
         };
@@ -449,6 +458,7 @@ impl Thread {
         match (result, purpose) {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
+                self.kept = kept;
                 // A failure shows in `error`.
                 let _ = self.submit_in(catalog, cwd, submission);
             }

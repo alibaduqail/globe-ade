@@ -54,7 +54,8 @@ impl Chat {
         } else {
             line.child(name("Works directly in your project folder".into()))
         };
-        let step = self.thread.preparing();
+        let making = self.branching.then_some("Making the new thread…");
+        let step = self.thread.preparing().or(making);
         Some(line.when_some(step, |line, step| {
             line.child(div().debug_selector(|| "preparing".into()).child(step))
         }))

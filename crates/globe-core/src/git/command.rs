@@ -57,15 +57,26 @@ fn program() -> PathBuf {
 }
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, None)
+    run_until(dir, args, None, None)
+}
+
+/// [`text`] with an index of its own, so that what is staged stays as it is.
+pub(super) fn with_index(dir: &Path, args: &[&OsStr], index: &Path) -> Result<String, String> {
+    let output = run_until(dir, args, None, Some(index))?;
+    line(succeeded(output, args)?)
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, Some(stop))
+    run_until(dir, args, Some(stop), None)
 }
 
-fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output, String> {
+fn run_until(
+    dir: &Path,
+    args: &[&OsStr],
+    stop: Option<&Stop>,
+    index: Option<&Path>,
+) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore")) {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
@@ -106,6 +117,13 @@ fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output,
     }
     if matches!(command, Some("commit" | "merge")) {
         cmd.args(stand_in(dir));
+    }
+    if command == Some("commit-tree") {
+        // Globe keeps this for itself, and nobody signs or reads it.
+        cmd.args(["-c", "user.name=Globe", "-c", "user.email=globe@localhost"]);
+    }
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
     }
     cmd.args(args);
     match stop {
@@ -305,7 +323,11 @@ fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn text(dir: &Path, args: &[&OsStr]) -> Result<String, String> {
-    let mut bytes = git(dir, args)?;
+    line(git(dir, args)?)
+}
+
+/// What a command that answers with one line said.
+fn line(mut bytes: Vec<u8>) -> Result<String, String> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }

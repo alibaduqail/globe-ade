@@ -6,7 +6,10 @@ use crate::{
 };
 use async_channel::{Receiver, Sender, TryRecvError};
 use globe_core::{runtime::Started, session::Session};
-use std::{path::PathBuf, thread};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+};
 
 type Reply<T> = Sender<Result<T, String>>;
 
@@ -149,6 +152,10 @@ impl Archive {
     /// Lists an agent that starts, until Globe quits.
     pub(crate) fn note_agent(&self) -> Started {
         roster::note(self.roster.clone())
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn worktree_root(&self, record: &Record) -> PathBuf {

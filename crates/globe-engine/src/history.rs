@@ -5,8 +5,8 @@ use crate::{
     thread::{Message, Queue, opening},
 };
 use globe_core::{
-    git::Worktree,
-    runtime::Permissions,
+    git::{Kept, Worktree},
+    runtime::{Permissions, Resume},
     session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
@@ -132,11 +132,21 @@ fn named_after(prompt: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What answered a turn, and what it takes to go back to it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
     pub resolved: String,
+    /// When it began, in milliseconds since 1970. Older builds didn't note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// The place in the provider's session that it ended at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<String>,
+    /// How the thread's copy was before the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
 }
 
 /// A change that a remote client asked for, kept so that asking again does not
@@ -260,6 +270,10 @@ pub struct Record {
     pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    /// So many turns are from the thread that this one was branched off. The
+    /// provider's session of those is still that thread's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branched: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// When the file of an earlier build was written that this is a copy of.
@@ -292,18 +306,25 @@ impl Record {
             effort: None,
             permissions: Permissions::default(),
             sources: BTreeMap::new(),
+            branched: None,
             deliveries: Vec::new(),
             copied_ms: None,
             saved: false,
         }
     }
 
-    pub fn resume(&self, model: &Model) -> Option<SessionId> {
-        self.sources
-            .values()
-            .next_back()
-            .filter(|source| source.model.same_provider(model))
-            .and_then(|source| source.session.clone())
+    pub fn resume(&self, model: &Model) -> Option<Resume> {
+        let (&turn, source) = self.sources.last_key_value()?;
+        let session = source.session.clone()?;
+        if !source.model.same_provider(model) {
+            return None;
+        }
+        // The first turn of its own gives it a session of its own.
+        let from = match self.branched {
+            Some(turns) if turn < turns => Some(source.reached.clone()?),
+            _ => None,
+        };
+        Some(Resume { session, from })
     }
 
     pub fn worktree(&self) -> Option<&Worktree> {
@@ -494,6 +515,7 @@ impl Record {
             effort,
             permissions,
             sources,
+            branched,
             deliveries,
             copied_ms,
             saved: _,
@@ -515,6 +537,7 @@ impl Record {
             && *effort == other.effort
             && *permissions == other.permissions
             && *sources == other.sources
+            && *branched == other.branched
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
     }

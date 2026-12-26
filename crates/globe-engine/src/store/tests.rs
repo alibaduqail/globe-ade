@@ -504,13 +504,15 @@ fn a_thread_that_an_earlier_version_archived_is_settled() {
     let mut record = Record::new("/a".into());
     record.title = "Put away".into();
     record.archived = true;
+    // Nothing showed that, so nobody can have cleared it.
+    record.unread = true;
     let old = Disk::new();
     old.write_v1(&record, &[]);
     let new = Disk::new();
     new.open().save(&record).unwrap();
     for disk in [old, new] {
         let mut loaded = disk.only(&record);
-        assert!(loaded.settled && !loaded.archived);
+        assert!(loaded.settled && !loaded.archived && !loaded.unread);
         loaded.touch();
         disk.open().save(&loaded).unwrap();
         assert!(!disk.only(&record).settled);

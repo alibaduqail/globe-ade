@@ -411,9 +411,13 @@ impl Record {
         self.title = named_after(prompt);
     }
 
-    /// Earlier versions could archive a thread as well as settle it.
+    /// Earlier versions could archive a thread as well as settle it. They kept its
+    /// mark for an unread reply and didn't show it.
     pub(crate) fn settle_archived(&mut self) {
-        self.settled |= std::mem::take(&mut self.archived);
+        if std::mem::take(&mut self.archived) {
+            self.settled = true;
+            self.unread = false;
+        }
     }
 
     /// Records activity, which also reopens a settled thread.

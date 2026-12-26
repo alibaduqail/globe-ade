@@ -501,7 +501,7 @@ impl Shell {
         let shows = |r: &Record| !r.bare() || project.groups.members(&r.id).is_some();
         let newest = records
             .iter()
-            .position(|r| shows(r) && Some(r.id.as_str()) == last)
+            .position(|r| shows(r) && !r.settled && Some(r.id.as_str()) == last)
             .or_else(|| records.iter().position(|r| shows(r) && !r.settled));
         let project = &self.spaces[i].project;
         let chats = records

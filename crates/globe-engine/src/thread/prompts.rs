@@ -66,6 +66,8 @@ impl Thread {
         if self.record.unsent() || self.choice().id.is_none() {
             self.record.model = Some(model);
         }
+        // Should it fail on its way, the thread is where the user looks for it.
+        self.record.settled = false;
         self.effects.push(Effect::Taken { queued: false });
         let mut submission = Submission::new(self, catalog, message);
         submission.id = id;

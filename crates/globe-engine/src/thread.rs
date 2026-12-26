@@ -205,7 +205,7 @@ pub enum Refusal {
     /// The first queued prompt is on its way.
     Sending,
     Paused,
-    /// The thread has no prompts yet.
+    /// There is nothing in the thread, not even text.
     Unsent,
     /// The thread has started, and only the computer changes this now.
     Sent,

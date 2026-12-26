@@ -656,6 +656,22 @@ fn leaving_right_after_clearing_a_draft_forgets_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn globe_does_not_open_on_a_settled_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut put_away = saved.record("Put away", 0);
+    put_away.settled = true;
+    let current = saved.record("Current", 1000);
+    for record in [&put_away, &current] {
+        saved.history().save(record).unwrap();
+    }
+    let (shell, w) = window(cx);
+    saved.open_on(Some(&put_away), &shell, w);
+    let title = selected(&shell, w).read_with(w, |chat, _| chat.summary().title.into_owned());
+    assert_eq!(title, "Current");
+}
+
+#[gpui::test]
 fn a_settled_draft_loses_its_highlight_until_it_is_edited(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     w.simulate_input("Later");

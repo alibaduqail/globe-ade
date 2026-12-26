@@ -982,6 +982,8 @@ fn a_reply_that_nobody_saw_is_unread_in_the_next_window_and_after_a_restart() {
     let copy = again.engine.adopt(record, Model::default());
     copy.drain_saves();
     let owner = host.engine.thread(copy.id()).unwrap();
+    // The copy came with its transcript, so the engine reads its own.
+    assert!(owner.opened().recv_blocking().is_err());
     assert!(unread(&copy) && unread(&owner));
     copy.desk(Action::MarkRead).unwrap();
     same(&copy, &owner);

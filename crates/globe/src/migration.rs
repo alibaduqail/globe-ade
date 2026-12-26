@@ -370,6 +370,22 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_that_was_archived_elsewhere_comes_settled() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let history = History::new(temp.path().into());
+        let mut data = fixture(&project);
+        data.threads.truncate(1);
+        data.threads[0].archived = true;
+        let projects = std::slice::from_ref(&project);
+        assert_eq!(
+            persist(data, &history, projects, Options::default()).imported,
+            1
+        );
+        assert!(history.load(&project).unwrap()[0].settled);
+    }
+
+    #[test]
     fn overlapping_histories_keep_one_private_snapshot_and_preserve_local_edits() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().canonicalize().unwrap();

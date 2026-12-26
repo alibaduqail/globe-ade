@@ -264,7 +264,10 @@ impl Chat {
                     .text_center()
                     .text_color(ui::MUTED)
                     .text_size(ui::pt(13.))
-                    .child("Settled · Your next message reopens this thread."),
+                    .child(match empty {
+                        true => "Settled · It reopens when you edit or send this text.",
+                        false => "Settled · Your next message reopens this thread.",
+                    }),
             );
         }
         body = body

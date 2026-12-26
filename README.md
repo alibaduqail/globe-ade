@@ -254,6 +254,8 @@ A thread whose work isn't in your project says so in the sidebar, such as **2 fi
 
 Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line and choose **Quote in chat** to ask the agent about it. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
 
+A thread that works right in your project folder, as an imported chat does, has **Changes** too. There it lists everything that isn't committed, your own edits included, and leaves merging and pushing to you.
+
 It works from the keyboard too: ↑ ↓ choose a file, S stages or unstages it, Space scrolls, C goes to the message, ⌘↩ commits and Escape goes back.
 
 A thread follows its folder. If the agent switches or renames the branch, Globe shows the new one.

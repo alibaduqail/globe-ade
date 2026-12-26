@@ -697,6 +697,18 @@ pub(super) fn validate(target: &Target) -> Result<Place, Unusable> {
     })
 }
 
+/// The checkout that the user works in themself.
+pub(super) fn project_place(project: &Path) -> Result<Place, String> {
+    let (root, ..) = repository_of(project)?;
+    let checkout = Checkout::open(&root)?;
+    Ok(Place {
+        root,
+        cwd: canonical(project)?,
+        branch: checkout.branch,
+        head: checkout.head,
+    })
+}
+
 /// The root of a project's checkout, the repository it belongs to, and where
 /// the project is in it. The usual project has its repository in `.git`, which
 /// needs no Git process to find.
@@ -1064,6 +1076,46 @@ fn lock(checkout: &Checkout) -> Result<fs::File, String> {
     lock.lock()
         .map_err(|e| format!("Cannot lock the project for merge. {e}"))?;
     Ok(lock)
+}
+
+/// The same, for what the user does by hand. They needn't wait for a merge whose hooks
+/// can take minutes.
+pub(super) fn lock_now(project: &Path) -> Result<fs::File, String> {
+    let checkout = Checkout::open(project)?;
+    let lock = fs::File::open(&checkout.git_dir).map_err(|e| e.to_string())?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(
+            "Globe is changing this project for another thread right now. Try again in a moment."
+                .into(),
+        ),
+        Err(fs::TryLockError::Error(why)) => Err(why.to_string()),
+    }
+}
+
+/// Refuses a commit in the user's own checkout that would finish something they began
+/// there, or that no branch would have.
+pub(super) fn refuse_unfinished(project: &Path) -> Result<(), String> {
+    let checkout = Checkout::open(project)?;
+    let began = [
+        ("MERGE_HEAD", "a merge"),
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+    ];
+    let open = began
+        .iter()
+        .find(|(name, _)| checkout.git_dir.join(name).exists());
+    if let Some((_, what)) = open {
+        return Err(format!(
+            "You are in the middle of {what} in your project, and this commit would become a part of it. Finish that first, or commit in Terminal."
+        ));
+    }
+    if checkout.branch.is_none() {
+        return Err("Your project isn’t on a branch right now, so this commit would be lost once you switch to one. Switch first, or commit in Terminal.".into());
+    }
+    Ok(())
 }
 
 /// Puts the project's folder back to how it was before a merge. The thread keeps its

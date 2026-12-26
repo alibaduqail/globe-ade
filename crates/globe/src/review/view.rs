@@ -1,5 +1,5 @@
 use super::{
-    Body, Closed, Job, LINE, Part, Phase, Quote, Review, Row, Snapshot, count, name,
+    Body, Closed, Job, LINE, Part, Phase, Quote, Review, Row, Snapshot, copy, count, name,
     patch::{self, Line},
     total,
 };
@@ -123,7 +123,7 @@ impl Review {
                 let branch = snapshot.changes.branch.clone();
                 branch.unwrap_or_else(|| "Not on a branch right now".into())
             }
-            None => self.target.tree.branch.clone(),
+            None => copy(&self.place).map_or_else(String::new, |copy| copy.tree.branch.clone()),
         };
         let files = self.snapshot.as_ref().map(|s| &s.changes.files);
         let files = files.filter(|files| !files.is_empty());
@@ -432,7 +432,10 @@ impl Review {
                 .items_center()
                 .justify_center()
                 .text_color(ui::MUTED)
-                .child("Nothing has changed in this thread’s folder.");
+                .child(match copy(&self.place) {
+                    Some(_) => "Nothing has changed in this thread’s folder.",
+                    None => "Everything in your project is committed.",
+                });
         }
         let body = body
             .when(narrow, |s| s.flex_col())
@@ -548,12 +551,23 @@ impl Review {
         let staged = staged.count();
         let conflicts = snapshot.in_conflict().count();
         let commits = changes.commits;
-        let base = self.target.tree.base.as_deref();
-        let summary = format!(
-            "{commits} {}  ·  {}",
-            if commits == 1 { "commit" } else { "commits" },
-            base.map_or_else(|| "No base branch".into(), |b| format!("Base  {b}"))
-        );
+        let copy = copy(&self.place);
+        let base = copy.and_then(|copy| copy.tree.base.as_deref());
+        let summary = match copy {
+            None => match &snapshot.around {
+                Some(name) => {
+                    format!(
+                        "All of {name}, the repository around this project, with your own edits"
+                    )
+                }
+                None => "Your project folder, with your own edits in it".to_owned(),
+            },
+            Some(_) => format!(
+                "{commits} {}  ·  {}",
+                if commits == 1 { "commit" } else { "commits" },
+                base.map_or_else(|| "No base branch".into(), |b| format!("Base  {b}"))
+            ),
+        };
         let nothing = if changes.branch.is_none() {
             Some("This folder isn’t on a branch right now")
         } else {
@@ -611,33 +625,38 @@ impl Review {
                         )
                     })
                     .child(label(summary).text_color(ui::MUTED))
-                    .child(self.command(
-                        button(
-                            "git-merge",
-                            if changes.merged { "Merged" } else { "Merge…" },
-                        ),
-                        if changes.merged {
-                            Some("The base branch has every commit of this one")
-                        } else if base.is_none() {
-                            Some("This branch has no base branch to merge into")
-                        } else if conflicts > 0 {
-                            Some("Resolve the conflict first")
-                        } else {
-                            nothing
-                        },
-                        Job::Merge(changes.clone()),
-                        cx,
-                    ))
-                    .child(self.command(
-                        button("git-push", "Push…"),
-                        if changes.has_origin {
-                            nothing
-                        } else {
-                            Some("This project has no remote repository named origin")
-                        },
-                        Job::Push(changes.clone()),
-                        cx,
-                    )),
+                    // What happens to the user's own branch is up to them.
+                    .children(copy.map(|_| {
+                        self.command(
+                            button(
+                                "git-merge",
+                                if changes.merged { "Merged" } else { "Merge…" },
+                            ),
+                            if changes.merged {
+                                Some("The base branch has every commit of this one")
+                            } else if base.is_none() {
+                                Some("This branch has no base branch to merge into")
+                            } else if conflicts > 0 {
+                                Some("Resolve the conflict first")
+                            } else {
+                                nothing
+                            },
+                            Job::Merge(changes.clone()),
+                            cx,
+                        )
+                    }))
+                    .children(copy.map(|_| {
+                        self.command(
+                            button("git-push", "Push…"),
+                            if changes.has_origin {
+                                nothing
+                            } else {
+                                Some("This project has no remote repository named origin")
+                            },
+                            Job::Push(changes.clone()),
+                            cx,
+                        )
+                    })),
             )
     }
 }

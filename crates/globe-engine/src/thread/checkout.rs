@@ -293,6 +293,15 @@ impl Thread {
         }
     }
 
+    /// Whether Git can tell what changed where the thread works.
+    pub fn reviewable(&self) -> bool {
+        match self.record.worktree() {
+            Some(_) => self.archive.is_some(),
+            // Before the first prompt, only the user can have changed something.
+            None => self.repository && !self.record.unsent(),
+        }
+    }
+
     pub fn working_directory(&self) -> PathBuf {
         self.workspace()
             .map_or_else(|| self.record.project.clone(), |place| place.path())

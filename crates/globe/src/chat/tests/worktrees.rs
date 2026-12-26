@@ -275,6 +275,30 @@ fn changes_can_be_left_and_keeps_the_message_and_the_place(cx: &mut TestAppConte
     });
 }
 
+/// As every imported chat does.
+#[gpui::test]
+fn a_thread_in_the_project_folder_shows_what_changed_there(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let mut record = Record::new(root.clone());
+    let (_, w) = open(cx, record.clone(), &worker);
+    assert!(w.debug_bounds("git-changes").is_none(), "nothing was sent");
+    record
+        .session
+        .import_exchange("Previous question".into(), "Previous answer".into());
+    let (chat, w) = open(cx, record, &worker);
+    click(w, "git-changes");
+    wait_for(w, "Changes", |w| w.debug_bounds("git-file-0").is_some());
+    let place = chat.read_with(w, |chat, cx| {
+        chat.tools.review.as_ref().unwrap().read(cx).place(cx).0
+    });
+    assert_eq!(place, "Not staged module");
+    assert!(w.debug_bounds("git-merge").is_none());
+}
+
 #[gpui::test]
 fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAppContext) {
     cx.update(crate::initialize);

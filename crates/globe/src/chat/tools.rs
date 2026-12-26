@@ -283,6 +283,11 @@ impl Chat {
         })
     }
 
+    /// Whether Changes has something to look at.
+    pub(crate) fn reviewable(&self) -> bool {
+        self.thread.read(Thread::reviewable)
+    }
+
     pub(crate) fn can_open_tool(&self, cx: &App) -> bool {
         self.thread.preparing().is_none()
             && (matches!(self.page, Page::Chat) || self.reviewing(cx))

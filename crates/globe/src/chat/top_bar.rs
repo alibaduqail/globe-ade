@@ -315,7 +315,7 @@ impl Chat {
     fn changes_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let shown = self
             .thread
-            .read(|thread| thread.record().worktree().is_some() && !thread.busy());
+            .read(|thread| thread.reviewable() && !thread.busy());
         shown.then(|| {
             button("git-changes", "Changes")
                 .small()

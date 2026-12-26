@@ -280,13 +280,17 @@ struct Script(TcpListener);
 impl Script {
     /// The computer of the fixtures, with their list.
     fn new() -> (Self, Globe) {
+        Self::with_device(Kind::Computer, "computer")
+    }
+
+    fn with_device(kind: Kind, device: &str) -> (Self, Globe) {
         let (script, relay) = Self::alone();
         let mut globe = Globe::new(None, Kind::Computer, "Test computer", "#!/bin/sh\n");
         let folder = globe.folder.join("connect");
         let (account, who) = ("account".into(), "octocat".into());
-        let keys = testing::known("computer").keys;
+        let keys = testing::known(device).keys;
         Members::join(&folder, keys, account, who, testing::household()).unwrap();
-        globe.again(relay, Kind::Computer);
+        globe.again(relay, kind);
         (script, globe)
     }
 
@@ -475,39 +479,49 @@ fn leaving_takes_along_what_still_waited() {
 }
 
 #[test]
-fn a_computer_that_saw_two_lists_stays_stopped_until_it_leaves() {
-    let (script, mut globe) = Script::new();
-    let stopped = |s: &Status| {
-        let fix = Fix::JoinAgain;
-        matches!(&s.state, State::Trouble { fix: found, .. } if *found == fix)
-    };
-    let list = testing::household();
-    let server = Change::Remove(vec![testing::known("server").device.id]);
-    let (one, _) = and_then(&list, server, "phone");
-    let (two, _) = and_then(&list, Change::Add(testing::known("tablet").device), "phone");
-    let mut line = script.line();
-    line.list(&one);
-    globe.until(|s| s.state == State::On && s.devices.len() == 2);
-    line.list(&two);
-    globe.until(stopped);
+fn a_computer_or_server_that_saw_two_lists_stays_stopped_until_it_leaves() {
+    for (kind, device) in [(Kind::Computer, "computer"), (Kind::Server, "server")] {
+        let (script, mut globe) = Script::with_device(kind, device);
+        let stopped = |s: &Status| {
+            matches!(
+                &s.state,
+                State::Trouble {
+                    fix: Fix::JoinAgain,
+                    ..
+                }
+            )
+        };
+        let list = testing::household();
+        let (one, _) = and_then(&list, Change::Add(testing::known("tablet").device), "phone");
+        let (two, _) = and_then(
+            &list,
+            Change::Remove(vec![testing::known("phone").device.id]),
+            "computer",
+        );
+        let mut line = script.line();
+        line.list(&one);
+        globe.until(|s| s.state == State::On && s.devices.len() == 4);
+        line.list(&two);
+        globe.until(stopped);
 
-    let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
-    globe.again(Arc::new(relay.unwrap()), Kind::Computer);
-    globe.until(stopped);
-    globe.connect.ask(Ask::Switch(false));
-    globe.until(|s| s.state == State::Off);
-    globe.connect.ask(Ask::Switch(true));
-    globe.until(stopped);
-    assert!(!globe.members().serves());
-    // It didn't even call the relay.
-    script.0.set_nonblocking(true).unwrap();
-    assert!(script.0.accept().is_err());
-    script.0.set_nonblocking(false).unwrap();
+        let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
+        globe.again(Arc::new(relay.unwrap()), kind);
+        globe.until(stopped);
+        globe.connect.ask(Ask::Switch(false));
+        let off = globe.until(|s| s.state == State::Off);
+        assert!(notice(&off, "Two different device lists"));
+        globe.connect.ask(Ask::Switch(true));
+        globe.until(stopped);
+        assert!(!globe.members().serves());
 
-    globe.connect.ask(Ask::Leave);
-    drop(script);
-    globe.until(|s| s.state == State::SignedOut);
-    assert!(!globe.folder.join("connect/device.json").exists());
+        globe.connect.ask(Ask::Leave);
+        globe.until(|s| s.state == State::SignedOut);
+        assert!(!globe.folder.join("connect/device.json").exists());
+
+        // Restarting, switching back on and leaving did not call the relay.
+        script.0.set_nonblocking(true).unwrap();
+        assert!(script.0.accept().is_err());
+    }
 }
 
 #[test]

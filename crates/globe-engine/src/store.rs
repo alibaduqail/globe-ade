@@ -282,6 +282,12 @@ impl History {
         self.directory("v2", &record.project).join(&record.id)
     }
 
+    /// Whether a thread of this project was saved under this id.
+    pub(crate) fn has(&self, project: &Path, id: &str) -> bool {
+        let folder = self.directory("v2", project).join(id);
+        folder.join(META).exists()
+    }
+
     /// Where the files of a thread's pictures are. The transcript only names them.
     pub(crate) fn pictures_folder(&self, record: &Record) -> PathBuf {
         self.folder(record).join("pictures")

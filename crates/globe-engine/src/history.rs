@@ -159,6 +159,8 @@ pub struct Source {
 pub struct Fork {
     /// How many turns are from the other thread.
     pub turns: usize,
+    /// How many of these the session has. The last ones can have been stopped.
+    pub known: usize,
     pub session: SessionId,
     /// See [`Source::reached`].
     pub from: String,
@@ -339,6 +341,14 @@ impl Record {
             session: fork.session.clone(),
             from: Some(fork.from.clone()),
         })
+    }
+
+    /// Whether the agent will go on without knowing the last of what the thread shows.
+    pub fn forgets(&self) -> bool {
+        let last = self.sources.last_key_value();
+        let own = |fork: &&Fork| last.is_some_and(|(turn, _)| *turn < fork.turns);
+        let fork = self.fork.as_ref().filter(own);
+        fork.is_some_and(|fork| fork.known < fork.turns)
     }
 
     pub fn worktree(&self) -> Option<&Worktree> {

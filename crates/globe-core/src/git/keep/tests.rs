@@ -39,18 +39,18 @@ fn thread(temp: &Path) -> Target {
     }
 }
 
-/// Globe's own folder for what it keeps of the thread.
-fn store(old: &Target) -> PathBuf {
-    old.root.with_file_name("kept: \"store\"")
+/// Globe's own folder for what it keeps of the threads.
+fn stores(old: &Target) -> PathBuf {
+    old.root.with_file_name("kept: \"stores\"")
 }
 
 fn keep(old: &Target) -> Result<Kept, String> {
-    super::keep(old, &store(old), &Stop::default())
+    super::keep(old, &stores(old), "thread", &Stop::default())
 }
 
 fn go_back(old: &Target, kept: &Kept, name: &str) -> Result<Target, String> {
     let root = old.root.with_file_name(name);
-    let tree = create_from(old, kept, &store(old), &root, name, &Stop::default())?;
+    let tree = create_from(old, kept, &stores(old), &root, name, &Stop::default())?;
     Ok(Target {
         project: old.project.clone(),
         root,
@@ -125,7 +125,7 @@ fn a_copy_comes_back_as_it_was_and_the_old_one_stays_as_it_is() {
         ["new/file é", "old", "page", "staged"].map(PathBuf::from)
     );
     // Nothing there needs what only Globe has.
-    fs::remove_dir_all(store(&old)).expect("delete");
+    fs::remove_dir_all(stores(&old)).expect("delete");
     git(&new.root, &["add", "-A"]);
     git(&new.root, &["commit", "-qm", "Another way"]);
     git(&new.root, &["fsck"]);
@@ -144,7 +144,7 @@ fn a_clean_copy_comes_back_too_and_what_is_gone_is_said() {
 
     write(&old.root, "page", "edited");
     let kept = keep(&old).expect("keep");
-    fs::remove_dir_all(store(&old)).expect("delete");
+    fs::remove_dir_all(stores(&old)).expect("delete");
     let why = go_back(&old, &kept, "later").expect_err("gone");
     assert!(why.contains("no longer has the files"), "{why}");
     assert!(!old.root.with_file_name("later").exists());
@@ -221,7 +221,7 @@ fn what_can_not_be_kept_says_why() {
 
     let stop = Stop::default();
     stop.now();
-    let why = super::keep(&old, &store(&old), &stop).expect_err("stopped");
+    let why = super::keep(&old, &stores(&old), "thread", &stop).expect_err("stopped");
     assert_eq!(why, "Stopped.");
 
     git(&old.root, &["init", "-q", "nested"]);
@@ -239,6 +239,49 @@ fn what_can_not_be_kept_says_why() {
             "x",
         ],
     );
-    let why = keep(&old).expect_err("a repository in the copy");
+    let nested = |old: &Target| {
+        let why = keep(old).expect_err("a repository in the copy");
+        assert!(why.contains("Another Git repository"), "{why}");
+    };
+    nested(&old);
+    // Then Git knows it, but not what is in it.
+    git(&old.root, &["add", "nested"]);
+    nested(&old);
+    git(&old.root, &["rm", "-rqf", "--cached", "nested"]);
+    fs::remove_dir_all(old.root.join("nested")).expect("delete");
+    keep(&old).expect("keep");
+
+    git(&old.root, &["config", "core.sparseCheckout", "true"]);
+    let why = keep(&old).expect_err("a part");
+    assert!(why.contains("Only a part"), "{why}");
+}
+
+/// Git then wants to change the files of submodules too, in a folder that has none.
+#[test]
+fn a_project_with_submodules_can_go_back_while_they_are_left_alone() {
+    let temp = tempdir().expect("temp");
+    let old = thread(temp.path());
+    let library = old.root.with_file_name("library");
+    git(
+        &old.project,
+        &["clone", "-q", ".", library.to_str().expect("path")],
+    );
+    let allow = ["-c", "protocol.file.allow=always"];
+    let add = [
+        "submodule",
+        "add",
+        "-q",
+        library.to_str().expect("path"),
+        "sub",
+    ];
+    git(&old.root, &[&allow[..], &add].concat());
+    git(&old.root, &["commit", "-qm", "Library"]);
+    git(&old.project, &["config", "submodule.recurse", "true"]);
+    write(&old.root, "page", "edited");
+    let kept = keep(&old).expect("keep");
+    let new = go_back(&old, &kept, "again").expect("go back");
+    assert_eq!(read(&new.root, "page").as_deref(), Some("edited"));
+    write(&old.root, "sub/page", "edited in there");
+    let why = keep(&old).expect_err("work in the submodule");
     assert!(why.contains("Another Git repository"), "{why}");
 }

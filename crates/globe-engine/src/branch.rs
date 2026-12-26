@@ -4,23 +4,28 @@ use crate::{
     accounts::Provider,
     archive::Archive,
     history::{Fork, History, Record},
+    saved_file,
     thread::{Thread, branch_name},
 };
 use globe_core::{
-    git::{self, Kept, Stop, Target},
+    git::{self, Kept, Stop, Target, Worktree},
     runtime::Permissions,
-    session::{Outcome, TurnState},
+    session::{Outcome, Turn, TurnState},
 };
+use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
+    sync::Arc,
+    thread,
 };
 
 /// Everything it takes to make the thread. [`Branch::make`] does it.
 pub struct Branch {
     record: Record,
     /// The copy to begin from. A thread without one works in the project's folder.
-    files: Option<(Target, Kept, PathBuf)>,
+    files: Option<(Target, Kept)>,
     /// The folder of the pictures that the conversation shows.
     pictures: PathBuf,
     archive: Archive,
@@ -34,6 +39,35 @@ pub enum No {
     /// There is a copy, and nothing was kept of how it was then. The reason is there
     /// if Globe tried.
     NothingKept(Option<String>),
+}
+
+impl Record {
+    /// Where the provider's session can go on for a thread that begins before this
+    /// turn: at the end of the last one that ended well. Only Claude Code can do that,
+    /// and it doesn't know what was stopped or failed after that.
+    fn fork_at(&self, turn: usize) -> Option<Fork> {
+        let turns = self.session.turns().get(..turn)?;
+        let whole =
+            |turn: &Arc<Turn>| matches!(turn.state, TurnState::Finished(Outcome::Completed));
+        let last = turns.iter().rposition(whole)?;
+        let source = self.sources.get(&last)?;
+        let newest = self.sources.range(..turn).next_back()?.1;
+        if newest.model.provider != Provider::Claude || !newest.model.same_provider(&source.model) {
+            return None;
+        }
+        // A thread that was branched off itself went on in the session of another one.
+        let inherited = self.fork.as_ref().filter(|fork| fork.known == last + 1);
+        let session = source
+            .session
+            .as_ref()
+            .or(inherited.map(|fork| &fork.session));
+        Some(Fork {
+            turns: turn,
+            known: last + 1,
+            session: session?.clone(),
+            from: source.reached.clone()?,
+        })
+    }
 }
 
 /// "Fix the login" gives "Fix the login (2)" if there is such a thread already, or
@@ -83,39 +117,16 @@ impl Thread {
         record.session = old.session.before(turn);
         let sources = old.sources.range(..turn);
         record.sources = sources.map(|(at, from)| (*at, from.clone())).collect();
-        // Claude Code can go on from the end of a turn. Otherwise the session stays
-        // behind, and the user can hand over the last exchange.
-        let ended = turn
-            .checked_sub(1)
-            .and_then(|last| old.session.turns().get(last));
-        let ended =
-            ended.is_some_and(|turn| matches!(turn.state, TurnState::Finished(Outcome::Completed)));
+        record.fork = old.fork_at(turn);
         if let Some(mut last) = record.sources.last_entry() {
-            let last = last.get_mut();
-            // A thread that was branched off and got no reply yet has none of its own.
-            let inherited = old.fork.as_ref().filter(|fork| fork.turns == turn);
-            let session = last.session.take();
-            let session = session.or_else(|| Some(inherited?.session.clone()));
-            let goes_on = ended && last.model.provider == Provider::Claude;
-            record.fork = session.filter(|_| goes_on).and_then(|session| {
-                let from = last.reached.clone()?;
-                Some(Fork {
-                    turns: turn,
-                    session,
-                    from,
-                })
-            });
+            last.get_mut().session = None;
         }
         record.draft = prompt.to_owned();
         record.draft_pictures = asked.pictures.clone();
         record.touch();
         let kept = old.sources.get(&turn).and_then(|from| from.kept.clone());
-        let store = self.archive()?.kept_folder(old);
         Some(Branch {
-            files: self
-                .target()
-                .zip(kept)
-                .map(|(target, kept)| (target, kept, store)),
+            files: self.target().zip(kept),
             pictures: self.pictures_folder()?,
             archive: self.archive()?.clone(),
             record,
@@ -133,33 +144,91 @@ impl Branch {
             pictures,
             archive,
         } = self;
-        let mut made = None;
-        if let Some((old, kept, store)) = files {
-            let root = archive.worktree_root(&record);
-            let name = match record.untitled() {
-                true => &record.draft,
-                false => &record.title,
-            };
-            let branch = branch_name(&record.id, name);
-            let tree = git::create_from(&old, &kept, &store, &root, &branch, stop)?;
-            let project = record.project.clone();
-            record = record.in_worktree(tree.clone());
-            made = Some((
-                Target {
-                    project,
-                    root,
-                    tree,
-                },
-                kept,
-            ));
-        }
-        let saved = save(&record, &pictures, &archive, stop);
-        if saved.is_err()
-            && let Some((target, kept)) = made
+        let Some((old, kept)) = files else {
+            save(&record, &pictures, &archive, stop)?;
+            return Ok(record.id);
+        };
+        let name = match record.untitled() {
+            true => &record.draft,
+            false => &record.title,
+        };
+        let making = Making {
+            project: record.project.clone(),
+            root: archive.worktree_root(&record),
+            branch: branch_name(&record.id, name),
+            kept,
+        };
+        let note = making.note(archive.root(), &record.id);
+        let note = note.map_err(|why| format!("Couldn’t save the new thread. {why}"))?;
+        let made = making.make(&old, &archive, stop).and_then(|tree| {
+            record = record.clone().in_worktree(tree);
+            save(&record, &pictures, &archive, stop).inspect_err(|_| making.remove())
+        });
+        // Until now, the next Globe would have removed what this one left.
+        let _ = fs::remove_file(note.path);
+        made.map(|()| record.id)
+    }
+}
+
+/// A copy that no thread has yet.
+#[derive(Serialize, Deserialize)]
+struct Making {
+    project: PathBuf,
+    root: PathBuf,
+    branch: String,
+    kept: Kept,
+}
+
+/// A [`Making`] on disk. The lock says that its Globe still runs.
+struct Note {
+    path: PathBuf,
+    _lock: File,
+}
+
+const NOTES: &str = "making";
+
+impl Making {
+    fn note(&self, data: &Path, id: &str) -> io::Result<Note> {
+        let folder = data.join(NOTES);
+        let path = folder.join(format!("{id}.json"));
+        let note = saved_file::prepare(&folder, |file| Ok(serde_json::to_writer(file, self)?))?;
+        note.as_file().lock()?;
+        let lock = note.persist(&path)?;
+        Ok(Note { path, _lock: lock })
+    }
+
+    fn make(&self, old: &Target, archive: &Archive, stop: &Stop) -> Result<Worktree, String> {
+        let stores = archive.kept_folder();
+        git::create_from(old, &self.kept, &stores, &self.root, &self.branch, stop)
+    }
+
+    fn remove(&self) {
+        git::remove_unused(&self.project, &self.root, &self.branch, &self.kept);
+    }
+}
+
+/// Removes the copies that a Globe was making when it ended, and that no thread has.
+/// Does not wait.
+pub(crate) fn clear_unfinished(data: &Path) {
+    let Ok(notes) = fs::read_dir(data.join(NOTES)) else {
+        return;
+    };
+    let notes: Vec<_> = notes.flatten().map(|note| note.path()).collect();
+    let history = History::new(data.to_owned());
+    let clear = move |path: &Path| -> io::Result<()> {
+        let file = File::open(path)?;
+        // Another process still makes this one.
+        file.try_lock()?;
+        if let Ok(making) = serde_json::from_reader::<_, Making>(&file)
+            && let Some(id) = path.file_stem().and_then(|id| id.to_str())
+            && !history.has(&making.project, id)
         {
-            git::remove_unused(&target, &kept);
+            making.remove();
         }
-        saved.map(|()| record.id)
+        fs::remove_file(path)
+    };
+    if !notes.is_empty() {
+        thread::spawn(move || notes.iter().for_each(|path| drop(clear(path))));
     }
 }
 

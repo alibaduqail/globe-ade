@@ -263,7 +263,7 @@ pub enum Effect {
     Open(Archive, Unopened),
     /// The transcript is here now, or an error says why not.
     Opened,
-    /// Off the owner's thread, run [`git::keep`] with this folder if there is one, and
+    /// Off the owner's thread, run [`git::keep`] with these stores if there are any, and
     /// then [`Workspace::check`], because a program starts there next. Then call
     /// [`Thread::checked`].
     ///

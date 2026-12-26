@@ -308,29 +308,45 @@ fn make(
         },
     };
     let filled = match files {
-        Some((files, store)) => fill(root, files, store, stop),
+        Some((files, store)) => fill(&target, files, store, stop),
         None => Ok(()),
     };
     let made = filled.and_then(|()| validate(&target).map_err(|why| why.to_string()));
-    made.inspect_err(|_| remove_new(&target, head))?;
+    made.inspect_err(|_| remove_new(project, root, &target.tree.branch, head))?;
     Ok(target.tree)
 }
 
 /// Puts the files of a tree into an empty worktree. None of them is staged.
-fn fill(root: &Path, files: &str, store: &Store, stop: &Stop) -> Result<(), String> {
-    let read = ["read-tree", "--reset", "-u", files].map(OsStr::new);
-    git_with(root, &read, Some(store), stop, LONG)?;
-    // Until here the index names what only the store has. The repository's own commit
-    // takes its place.
+fn fill(target: &Target, files: &str, store: &Store, stop: &Stop) -> Result<(), String> {
+    let root = &target.root;
+    // Until the commit takes its place, the index names what only the store has. An
+    // index like that in the repository would keep `git gc` from working there if
+    // Globe ended now. So it is beside the store until it is done.
+    let store = store.with_new_index(root.file_name().unwrap_or_default());
+    let read = [
+        "read-tree",
+        "--reset",
+        "-u",
+        "--no-sparse-checkout",
+        "--no-recurse-submodules",
+        files,
+    ];
+    git_with(root, &read.map(OsStr::new), Some(&store), stop, LONG)?;
     let reset = ["reset", "--mixed", "--quiet"].map(OsStr::new);
-    git_with(root, &reset, Some(store), stop, LONG).map(drop)
+    git_with(root, &reset, Some(&store), stop, LONG)?;
+    let index = ["rev-parse", "--git-path", "index"].map(OsStr::new);
+    store.move_index(&root.join(text(root, &index)?))
 }
 
-/// Removes a folder that was made a moment ago, with its branch, because nothing
-/// came of it.
-pub(super) fn remove_new(made: &Target, head: &str) {
-    unregister(&made.project, &made.root);
-    delete_branch(&made.project, &made.tree.branch, head);
+/// Removes a folder that was made for a new thread, with its branch, because nothing
+/// came of it. A branch that has moved on since stays.
+pub(super) fn remove_new(project: &Path, root: &Path, branch: &str, head: &str) {
+    // It can have got another name, to stay out of the way of one that was there.
+    let entry = registration(project, root).ok().flatten();
+    let entry = entry.as_deref().and_then(|entry| field(entry, BRANCH));
+    let branch = entry.unwrap_or(branch).to_owned();
+    unregister(project, root);
+    delete_branch(project, &branch, head);
 }
 
 /// Makes the folder of a thread again after somebody deleted it, on the branch

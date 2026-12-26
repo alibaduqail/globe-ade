@@ -126,7 +126,8 @@ impl Thread {
     /// The last exchange, as text for a session that will not have heard it.
     pub fn handoff(&self) -> Option<String> {
         let (&index, _) = self.record.sources.last_key_value()?;
-        if self.busy() || self.record.resume(self.choice()).is_some() {
+        let goes_on = self.record.resume(self.choice()).is_some();
+        if self.busy() || goes_on && !self.record.forgets() {
             return None;
         }
         // A summary was for the session that is left behind.

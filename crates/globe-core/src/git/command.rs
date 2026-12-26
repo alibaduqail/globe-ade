@@ -80,6 +80,33 @@ impl Store {
         })
     }
 
+    /// The same store with an index of this name, which isn't there yet.
+    pub fn with_new_index(&self, name: &OsStr) -> Self {
+        let mut index = OsString::from("index-");
+        index.push(name);
+        let index = self.objects.with_file_name(index);
+        // One that was left behind would be read.
+        let _ = fs::remove_file(&index);
+        Self {
+            objects: self.objects.clone(),
+            lent: self.lent.clone(),
+            index: Some(index),
+        }
+    }
+
+    /// Puts the index into its place, which can be on another disk.
+    pub fn move_index(&self, place: &Path) -> Result<(), String> {
+        let Some(index) = &self.index else {
+            return Ok(());
+        };
+        let near = place.with_file_name("index.globe");
+        fs::copy(index, &near)
+            .and_then(|_| fs::rename(&near, place))
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(index);
+        Ok(())
+    }
+
     /// Uses a copy of this index, so that Git reads only the files that changed and
     /// what is staged stays as it is.
     pub fn with_index(mut self, original: &Path) -> Result<Self, String> {

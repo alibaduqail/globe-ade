@@ -804,6 +804,8 @@ fn the_menu_of_a_prompt_writes_it_again_or_begins_a_new_thread_there(cx: &mut Te
     saved.history().save(&record).unwrap();
     let (shell, w) = window(cx);
     saved.open(&shell, w);
+    // Over a link, the transcript comes a moment later.
+    super::safety::wait_for(w, "live-prompt");
     let old = selected(&shell, w);
     let draft = |chat: &Entity<Chat>, w: &VisualTestContext| {
         chat.read_with(w, |chat, cx| chat.draft_text(cx).unwrap())

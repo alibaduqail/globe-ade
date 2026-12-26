@@ -1,6 +1,6 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
 use super::{Effect, Refusal, Thread, submission::Submission};
-use crate::models::Catalog;
+use crate::{archive::Archive, models::Catalog};
 use globe_core::{
     git::{self, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
     login_shell,
@@ -443,8 +443,13 @@ impl Thread {
         // a state to go back to.
         let prompt = matches!(purpose, Purpose::Prompt(_)) && !self.replying();
         let stop = Stop::default();
-        let store = self.archive.as_ref().map(|a| a.kept_folder(&self.record));
-        let keep = store.filter(|_| prompt).map(|store| (store, stop.clone()));
+        let stores = self.archive.as_ref().map(Archive::kept_folder);
+        // What took too long once would hold up every prompt.
+        let last = self.record.sources.values().next_back();
+        let slow = last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW));
+        let keep = stores.filter(|_| prompt && !slow);
+        let keep = keep.map(|stores| (stores, stop.clone()));
+        self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));
         self.preparing = Some(Preparation::Checking(Some(purpose), stop));
         self.changed();
         self.effects.push(Effect::Check(workspace, keep));
@@ -467,7 +472,7 @@ impl Thread {
         match (result, purpose) {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
-                self.kept = kept;
+                self.kept = kept.or(self.kept.take());
                 // A failure shows in `error`.
                 let _ = self.submit_in(catalog, cwd, submission);
             }

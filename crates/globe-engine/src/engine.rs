@@ -950,8 +950,8 @@ impl ThreadHandle {
         login_shell::wait();
         let kept = match (&workspace, keep) {
             // A prompt goes out also if this fails.
-            (Workspace::Worktree(target), Some((store, stop))) => {
-                Some(git::keep(target, &store, &stop))
+            (Workspace::Worktree(target), Some((stores, stop))) => {
+                Some(git::keep(target, &stores, &self.slot.id, &stop))
             }
             _ => None,
         };

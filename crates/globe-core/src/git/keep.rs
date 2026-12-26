@@ -29,6 +29,9 @@ const MOST_BYTES: u64 = 64 * 1024 * 1024;
 const MOST_FILES: usize = 5_000;
 /// All steps together. A prompt waits for them.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// Why nothing was kept in that time. The next prompt would wait as long.
+pub const TOO_SLOW: &str = "It took too long.";
+const NESTED: &str = "Another Git repository is in the copy.";
 /// A store that has grown to this size starts again, without what it had.
 const MOST_STORED: u64 = 1024 * 1024 * 1024;
 
@@ -36,26 +39,35 @@ const MOST_STORED: u64 = 1024 * 1024 * 1024;
 /// wasn't committed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
+    /// The name of the store. A thread that goes on from another one has prompts whose
+    /// files are in the store of that one.
+    store: String,
     head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<String>,
 }
 
-/// Writes down every file that Git would commit, in the folder `store`. It changes
-/// no file, nothing about what is staged and nothing in the repository. An error is
-/// the reason why nothing was kept, for a menu.
-pub fn keep(target: &Target, store: &Path, stop: &Stop) -> Result<Kept, String> {
+/// Writes down every file that Git would commit, in the folder `name` of `stores`. It
+/// changes no file, nothing about what is staged and nothing in the repository. An
+/// error is the reason why nothing was kept, for a menu.
+pub fn keep(target: &Target, stores: &Path, name: &str, stop: &Stop) -> Result<Kept, String> {
     let until = Instant::now() + PATIENCE;
+    let store = &stores.join(name);
     let place = validate(target).map_err(|why| why.to_string())?;
     let (root, head) = (&place.root, place.head()?);
     let run = |args: &[&str], store: Option<&Store>| -> Result<Vec<u8>, String> {
         let args: Vec<_> = args.iter().map(OsStr::new).collect();
         let left = until.saturating_duration_since(Instant::now());
-        git_with(root, &args, store, stop, left).map_err(|why| match left.is_zero() {
-            true => "It took too long.".into(),
-            false => why,
+        git_with(root, &args, store, stop, left).map_err(|why| {
+            let late = !stop.stopped() && Instant::now() >= until;
+            if late { TOO_SLOW.into() } else { why }
         })
     };
+    // Git would leave out what is outside of the part that is checked out.
+    let sparse = ["config", "--type=bool", "--get", "core.sparseCheckout"];
+    if run(&sparse, None).is_ok_and(|set| set.starts_with(b"true")) {
+        return Err("Only a part of the project is checked out.".into());
+    }
     let line = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim_end().to_owned();
     let changed = [
         "ls-files",
@@ -79,7 +91,31 @@ pub fn keep(target: &Target, store: &Path, stop: &Stop) -> Result<Kept, String> 
     }
     let files = line(run(&["write-tree"], Some(&own))?);
     let committed = line(run(&["rev-parse", &format!("{head}^{{tree}}")], None)?);
+    // A repository in this one is only a number in the tree. What was done there would
+    // be missing without a word.
+    let nested = |changes: Vec<u8>, side: usize| {
+        let mut entries = changes
+            .split(|b| *b == 0)
+            .filter(|entry| entry.starts_with(b":"));
+        entries.any(|entry| entry[1..].split(|b| *b == b' ').nth(side) == Some(b"160000"))
+    };
+    let between = [
+        "diff-tree",
+        "-r",
+        "--raw",
+        "-z",
+        "--no-renames",
+        &committed,
+        &files,
+    ];
+    let own_changes = ["diff-files", "--raw", "-z", "--ignore-submodules=none"];
+    if files != committed && nested(run(&between, Some(&own))?, 1)
+        || root.join(".gitmodules").exists() && nested(run(&own_changes, None)?, 0)
+    {
+        return Err(NESTED.into());
+    }
     Ok(Kept {
+        store: name.to_owned(),
         head,
         files: (files != committed).then_some(files),
     })
@@ -90,7 +126,7 @@ fn small_enough(root: &Path, names: &[u8]) -> Result<(), String> {
     let names: BTreeSet<_> = names.collect();
     // Git would write down a repository in the copy as nothing but a number.
     if names.iter().any(|name| name.ends_with(b"/")) {
-        return Err("Another Git repository is in the copy.".into());
+        return Err(NESTED.into());
     }
     let size = |name: &&[u8]| {
         let path = root.join(OsStr::from_bytes(name));
@@ -118,12 +154,15 @@ fn stored(objects: &Path) -> u64 {
 pub fn create_from(
     old: &Target,
     kept: &Kept,
-    store: &Path,
+    stores: &Path,
     root: &Path,
     branch: &str,
     stop: &Stop,
 ) -> Result<Worktree, String> {
     let gone = "Git no longer has the files as they were then.";
+    // It is read from a file, and must not lead out of the folder.
+    let plain = Path::new(&kept.store).file_name() == Some(OsStr::new(&kept.store));
+    let store = &stores.join(plain.then_some(&kept.store).ok_or(gone)?);
     let commit = format!("{}^{{commit}}", kept.head);
     let known = ["cat-file", "-e", &commit].map(OsStr::new);
     text(&old.project, &known).map_err(|_| gone)?;
@@ -136,8 +175,7 @@ pub fn create_from(
     create_at(old, root, branch, &kept.head, stop, Some((files, &own)))
 }
 
-/// Takes back what [`create_from`] has just made, because the thread it was for
-/// couldn't be saved.
-pub fn remove_unused(made: &Target, kept: &Kept) {
-    remove_new(made, &kept.head);
+/// Takes back what [`create_from`] made or was making, because no thread came of it.
+pub fn remove_unused(project: &Path, root: &Path, branch: &str, kept: &Kept) {
+    remove_new(project, root, branch, &kept.head);
 }

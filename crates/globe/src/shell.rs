@@ -1579,8 +1579,8 @@ impl Shell {
             })
             .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
-            .child(self.asking.clone())
             .children(self.recall_overlay(cx))
+            .child(self.asking.clone())
     }
 }
 

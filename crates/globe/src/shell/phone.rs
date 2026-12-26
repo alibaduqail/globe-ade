@@ -256,7 +256,7 @@ impl PhoneAccess {
             Control::Nowhere => {}
             Control::Here(phone) => phone.ask(ask),
             Control::Host(engine) => {
-                if let Ok(ask) = serde_json::to_value(ask) {
+                if let Ok(ask) = serde_json::to_value(globe_host::Ask::Phone(ask)) {
                     engine.ask_host(ask);
                 }
             }

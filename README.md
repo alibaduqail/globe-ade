@@ -147,7 +147,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project.
 
-While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
+While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. It also does while its window is closed and agents go on. Click one to open its thread. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
 
 A thread stays under **Running** while the agent has a command or a helper at work, also after its reply. The line above the composer names it and can stop it.
 
@@ -240,7 +240,7 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 
 - **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
 - **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
-- **While no window is open, this computer doesn't tell you** when an agent waits for an answer or is done. A paired phone shows it, and so does the next window.
+- **While no window is open, a notification tells you** when a thread needs you, fails or finishes, unless you turned them off. A paired phone shows it too, and so does the next window.
 - With no window and phone access off, the host ends 10 minutes after the last work ended.
 - The terminal and the commands of **Run** belong to the window and end with it.
 - The computer has to be awake. Agents don't run while it sleeps.

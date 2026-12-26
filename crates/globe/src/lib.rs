@@ -185,10 +185,11 @@ fn wants_x11(variable: impl Fn(&str) -> Option<String>) -> bool {
         && variable("GPUI_HEADLESS").is_none()
 }
 
-/// Starts the app and blocks until it quits.
-pub fn run() {
+/// Starts the app and blocks until it quits. It opens on `thread` if there is one.
+pub fn run(thread: Option<String>) {
     let started = std::time::Instant::now();
     let (startup, already_open) = begin();
+    let resumes = startup.resumes();
     #[cfg(target_os = "linux")]
     let app = if wants_x11(|name| std::env::var(name).ok()) {
         gpui_platform::linux(WindowingModes::X11)
@@ -199,6 +200,7 @@ pub fn run() {
     let app = gpui_platform::application();
     app.run(move |cx: &mut App| {
         initialize(cx);
+        shell::expect_click(thread, resumes, cx);
         quit_on_signals(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let (bounds, display_id) = placement::choose(startup.placement(), cx);

@@ -410,6 +410,7 @@ impl Shell {
         );
         self.spaces[i].threads.insert(0, chat);
         self.spaces[i].selected += 1;
+        self.open_wanted(window, cx);
         cx.notify();
     }
 
@@ -555,6 +556,7 @@ impl Shell {
             space.restore_groups(cx);
         }
         let _ = self.spaces[i].settle_idle(cx);
+        self.open_wanted(window, cx);
         if redraw {
             cx.notify();
         }

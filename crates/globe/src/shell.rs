@@ -19,9 +19,11 @@ use crate::{
 };
 use globe_core::login_shell;
 use globe_engine::engine::{Engine, Feed};
+use globe_host::Say;
 use gpui::{prelude::*, *};
 pub(crate) use host::{At, Claim};
 pub(crate) use leave::close_all;
+pub(crate) use notify::expect_click;
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
@@ -393,6 +395,7 @@ impl Shell {
             this.activate(window, cx);
             this.open_folders(paths, window, cx);
         }
+        this.open_clicked(window, cx);
         this
     }
 
@@ -432,11 +435,17 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
-                    Feed::Host(said) => {
-                        if let Ok(status) = serde_json::from_value(said) {
+                    Feed::Host(said) => match serde_json::from_value(said) {
+                        Ok(Say::Phone(status)) => {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
-                    }
+                        Ok(Say::Open(thread)) => {
+                            cx.activate(true);
+                            window.activate_window();
+                            shell.open_told(thread, window, cx);
+                        }
+                        Err(_) => {}
+                    },
                 });
                 if heard.is_err() {
                     break;

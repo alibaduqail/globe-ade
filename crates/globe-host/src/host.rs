@@ -2,9 +2,10 @@
 //! windows, and know when to stop.
 
 use crate::{
-    crash,
+    Ask, Say, crash,
     log::Log,
-    phone::{Ask, Phone, Setup},
+    notify,
+    phone::{self, Phone, Setup},
     socket::{same_user, socket_path},
 };
 use globe_core::login_shell;
@@ -28,6 +29,7 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -54,6 +56,9 @@ pub struct Options {
     /// never reaches the real program.
     #[cfg(feature = "test-support")]
     pub tailscale: PathBuf,
+    /// Takes a line for each notification, which a test never really shows.
+    #[cfg(feature = "test-support")]
+    pub shown: Option<PathBuf>,
 }
 
 /// `globe host <data>`: a host of this build over that data folder.
@@ -69,6 +74,8 @@ pub fn main(data: PathBuf) -> ExitCode {
         program: None,
         #[cfg(feature = "test-support")]
         tailscale: "/no-tailscale".into(),
+        #[cfg(feature = "test-support")]
+        shown: None,
     })
 }
 
@@ -151,16 +158,41 @@ fn serve(options: Options) -> io::Result<()> {
     };
     let window = engine.clone();
     let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
-        if let Ok(status) = serde_json::to_value(status) {
-            window.tell_window_of_host(status);
-        }
+        say(&window, &Say::Phone(status.clone()));
     }));
     let asked = phone.clone();
-    engine.on_window_ask(move |ask| {
-        if let Ok(ask) = serde_json::from_value::<Ask>(ask) {
-            asked.ask(ask);
+    // Off until the first window says what the user chose.
+    let notify = Arc::new(AtomicBool::new(false));
+    let wanted = notify.clone();
+    let showing = Arc::new(AtomicBool::new(false));
+    let shows = showing.clone();
+    engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
+        Ok(Ask::Phone(ask)) => asked.ask(ask),
+        Ok(Ask::Notify(on)) => {
+            wanted.store(on, Ordering::Relaxed);
+            // The user is back. The system can take a while, and the window's next
+            // action comes in on this thread.
+            if showing.swap(false, Ordering::Relaxed) {
+                thread::spawn(notify::clear);
+            }
         }
+        Err(_) => {}
     });
+    let clicked = engine.clone();
+    let show = move |news| {
+        let engine = clicked.clone();
+        shows.store(true, Ordering::Relaxed);
+        notify::show(news, move |thread| match engine.has_window() {
+            true => say(&engine, &Say::Open(thread)),
+            false => drop(crate::open(&thread)),
+        });
+    };
+    #[cfg(feature = "test-support")]
+    let show = move |news: notify::Notification| match &options.shown {
+        Some(file) => write_down(file, &news),
+        None => show(news),
+    };
+    notify::follow(engine.clone(), notify.clone(), show)?;
 
     let (left, gone) = mpsc::channel();
     end_on(signals, left.clone())?;
@@ -169,11 +201,31 @@ fn serve(options: Options) -> io::Result<()> {
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
+    // Stopping cuts off every reply, which is no news.
+    notify.store(false, Ordering::Relaxed);
     // Phones first, so that none asks a stopping engine for anything.
     phone.shutdown();
     engine.shutdown();
     log.line("stopped");
     Ok(())
+}
+
+fn say(window: &Engine, what: &Say) {
+    if let Ok(what) = serde_json::to_value(what) {
+        window.tell_window_of_host(what);
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[allow(clippy::disallowed_methods)] // Only a test has this file.
+fn write_down(file: &Path, news: &notify::Notification) {
+    let file = fs::OpenOptions::new().create(true).append(true).open(file);
+    if let Ok(mut file) = file {
+        let _ = io::Write::write_all(
+            &mut file,
+            format!("{} | {} | {}\n", news.thread, news.title, news.body).as_bytes(),
+        );
+    }
 }
 
 /// Ends the host as **Stop All Agents and Quit** does when the system asks it to
@@ -242,7 +294,7 @@ fn wait(
         let working = engine.working() > 0;
         if matches!(how, Ok(Left::Bye | Left::Lost)) {
             // Nobody sees the code any more.
-            phone.ask(Ask::CancelPairing);
+            phone.ask(phone::Ask::CancelPairing);
         }
         match how {
             Ok(Left::End { now: true }) => return "asked to",

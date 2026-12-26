@@ -132,7 +132,43 @@ pub struct Summary<'a> {
     pub bypass: bool,
 }
 
+/// What is worth telling a user who looks elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    Waiting,
+    Failed,
+    CutOff,
+    Done,
+}
+
+impl Alert {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Needs you",
+            Self::Failed => "Failed",
+            Self::CutOff => "Cut off",
+            Self::Done => "Finished",
+        }
+    }
+}
+
 impl Summary<'_> {
+    /// What to say about a thread that was like `before`, if anything.
+    pub fn alert(&self, before: &Summary) -> Option<Alert> {
+        if self.needs_attention {
+            return (!before.needs_attention).then_some(Alert::Waiting);
+        }
+        if !before.at_work || self.at_work || !self.unread {
+            return None;
+        }
+        match self.state {
+            State::Error | State::Failed => Some(Alert::Failed),
+            State::CutOff => Some(Alert::CutOff),
+            State::Done => Some(Alert::Done),
+            _ => None,
+        }
+    }
+
     /// Neither settled nor archived.
     pub fn open(&self) -> bool {
         !self.settled && !self.archived

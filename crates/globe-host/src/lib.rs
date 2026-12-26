@@ -13,6 +13,7 @@
 pub mod crash;
 mod host;
 mod log;
+mod notify;
 pub mod phone;
 mod socket;
 
@@ -20,6 +21,7 @@ pub use host::{Options, main, run, taken};
 pub use socket::{connect, socket_path};
 
 use globe_core::login_shell;
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     os::unix::fs::MetadataExt,
@@ -27,6 +29,23 @@ use std::{
     process::{Command, Stdio},
     thread,
 };
+
+/// What a window asks of the host itself, beyond its threads.
+#[derive(Serialize, Deserialize)]
+pub enum Ask {
+    Phone(phone::Ask),
+    /// Whether to tell the user about threads once this window is gone. Until
+    /// then the window does.
+    Notify(bool),
+}
+
+/// What the host tells its window.
+#[derive(Serialize, Deserialize)]
+pub enum Say {
+    Phone(phone::Status),
+    /// The user clicked the notification about this thread.
+    Open(String),
+}
 
 /// Tells this build of Globe from any other, so that a window never links to a
 /// host that reads the link differently. Read it at the start, before an update
@@ -37,20 +56,33 @@ pub fn build_id() -> String {
     format!("{} {}", env!("CARGO_PKG_VERSION"), file.unwrap_or_default())
 }
 
+/// The option that names the thread a window opens on.
+pub const THREAD: &str = "--thread=";
+
+/// Opens a window on this thread, as a click on its notification does.
+fn open(thread: &str) -> io::Result<()> {
+    let mut window = Command::new(std::env::current_exe()?);
+    window.arg(format!("{THREAD}{thread}"));
+    start(window)
+}
+
 /// Starts `program host data` on its own: no terminal, none of this process's
 /// pipes, and a session of its own, which it makes first thing. So closing the
 /// terminal that started Globe, or Ctrl-C there, doesn't end it.
 pub fn spawn(program: &Path, data: &Path) -> io::Result<()> {
     let mut host = Command::new(program);
-    host.arg("host")
-        .arg(data)
-        .current_dir(data)
+    host.arg("host").arg(data).current_dir(data);
+    login_shell::pass_on(&mut host);
+    start(host)
+}
+
+fn start(mut program: Command) -> io::Result<()> {
+    program
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    login_shell::pass_on(&mut host);
-    let mut host = host.spawn()?;
+    let mut started = program.spawn()?;
     // Reaps it, should it end while this process runs.
-    thread::spawn(move || host.wait());
+    thread::spawn(move || started.wait());
     Ok(())
 }

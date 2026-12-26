@@ -16,7 +16,10 @@ use globe_engine::{
     models::Model,
     thread::{Action, State},
 };
-use globe_host::phone::{Ask, Link, Pairing, Status};
+use globe_host::{
+    Say,
+    phone::{Ask, Link, Pairing, Status},
+};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -34,6 +37,8 @@ const AGENT: &str = "GLOBE_TEST_HOST_AGENT";
 const IDLE: &str = "GLOBE_TEST_HOST_IDLE_MS";
 const TAILSCALE: &str = "GLOBE_TEST_HOST_TAILSCALE";
 const WINDOW: &str = "GLOBE_TEST_WINDOW_DATA";
+/// Where a host notes what it would show the user.
+const SHOWN: &str = "shown";
 
 /// The host process. Does nothing when run as a test.
 #[test]
@@ -41,9 +46,11 @@ fn host_process() -> ExitCode {
     let Some(data) = env::var_os(DATA) else {
         return ExitCode::SUCCESS;
     };
+    let data = PathBuf::from(data);
     let idle = env::var(IDLE).map_or(600_000, |ms| ms.parse().unwrap());
     globe_host::run(globe_host::Options {
-        data: data.into(),
+        shown: Some(data.join(SHOWN)),
+        data,
         build: BUILD.into(),
         idle: Duration::from_millis(idle),
         program: env::var_os(AGENT).map(PathBuf::from),
@@ -579,6 +586,79 @@ fn a_replaced_host_waits_for_no_answer_and_keeps_what_was_queued() {
     next.leave(Left::End { now: true });
 }
 
+fn ask(window: &Engine, ask: globe_host::Ask) {
+    window.ask_host(serde_json::to_value(ask).unwrap());
+}
+
+/// What the host would have shown: a thread's title, and what it says.
+fn shown(data: &Path) -> Vec<String> {
+    let shown = fs::read_to_string(data.join(SHOWN)).unwrap_or_default();
+    let lines = shown.lines().map(|line| line.split_once(" | ").unwrap().1);
+    lines.map(str::to_owned).collect()
+}
+
+/// A thread whose agent asks for permission once `asks` is called.
+fn about_to_ask(window: &Engine, data: &Path) -> ThreadHandle {
+    let thread = window.adopt(Record::new(project(data)), Model::default());
+    let prompt = Action::Submit("Create hello.txt".into());
+    thread.desk(prompt).unwrap();
+    until("the turn", || {
+        !thread.read(|t| t.record().session.turns().is_empty())
+    });
+    thread
+}
+
+fn asks(data: &Path) {
+    fs::write(project(data).join("ask"), "").unwrap();
+}
+
+fn asking_agent() -> String {
+    let asks = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+    replay(asks, &[("can_use_tool", "ask")])
+}
+
+#[test]
+fn with_no_window_the_host_says_that_a_thread_needs_the_user() {
+    let mut fixture = Fixture::new(Some(&asking_agent()));
+    let data = fixture.data.clone();
+    let host = fixture.host();
+    let first = window(&data);
+    ask(&first, globe_host::Ask::Notify(true));
+    about_to_ask(&first, &data);
+    first.leave(Left::Bye);
+    asks(&data);
+    until("the notification", || !shown(&data).is_empty());
+    fixture.end(true);
+    assert!(fixture.ended(host));
+    // Stopping cuts the reply off, which is no news.
+    assert_eq!(shown(&data), ["Create hello.txt | Needs you · project"]);
+}
+
+#[test]
+fn the_host_is_quiet_beside_a_window_and_when_the_user_wants_nothing() {
+    for (wanted, open) in [(true, true), (false, false)] {
+        let mut fixture = Fixture::new(Some(&asking_agent()));
+        let data = fixture.data.clone();
+        fixture.host();
+        let first = window(&data);
+        ask(&first, globe_host::Ask::Notify(wanted));
+        let mut thread = about_to_ask(&first, &data);
+        if !open {
+            first.leave(Left::Bye);
+        }
+        asks(&data);
+        let next = (!open).then(|| window(&data));
+        if let Some(next) = &next {
+            let record = thread.read(|t| t.record().clone());
+            thread = next.adopt(record, Model::default());
+        }
+        until("the request", || thread.read(|t| t.request_id().is_some()));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(shown(&data), [""; 0], "wanted {wanted}, open {open}");
+        next.unwrap_or(first).leave(Left::End { now: true });
+    }
+}
+
 /// The next status of phone access that `wanted` takes.
 #[track_caller]
 fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) -> Status {
@@ -587,11 +667,11 @@ fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) 
     // the time spent in the original check and in publishing the listener.
     until_for("status of phone access", Duration::from_secs(50), || {
         while let Ok(heard) = feed.try_recv() {
-            if let Feed::Host(value) = heard {
-                let status: Status = serde_json::from_value(value).unwrap();
-                if wanted(&status) {
-                    found = Some(status);
-                }
+            if let Feed::Host(value) = heard
+                && let Say::Phone(status) = serde_json::from_value(value).unwrap()
+                && wanted(&status)
+            {
+                found = Some(status);
             }
         }
         found.is_some()
@@ -646,7 +726,7 @@ fn a_window_hears_that_phone_access_is_off() {
     for _ in 0..2 {
         let window = window(&fixture.data);
         let feed = window.feed();
-        window.ask_host(serde_json::to_value(Ask::Report).unwrap());
+        ask(&window, globe_host::Ask::Phone(Ask::Report));
         assert_eq!(told(&feed, |_| true), Status::default());
         window.shutdown();
     }
@@ -666,7 +746,7 @@ fn phone_on(fixture: &mut Fixture) -> (usize, Phone, u16, String) {
     let host = fixture.host();
     let first = window(&data);
     let feed = first.feed();
-    let ask = |ask: Ask| first.ask_host(serde_json::to_value(ask).unwrap());
+    let ask = |what: Ask| ask(&first, globe_host::Ask::Phone(what));
     ask(Ask::Switch(true));
     let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
     let port = ready.port.unwrap();

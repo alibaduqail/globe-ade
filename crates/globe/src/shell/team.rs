@@ -1,5 +1,6 @@
 //! Who works in a space, in its profile: the main agent, the seats it can give
-//! work to, and how far it goes by itself. Nothing applies before Save.
+//! work to, and how far it goes by itself. Only cloud assistants apply before
+//! Save.
 use super::board::Board;
 use crate::{
     chat::{permissions, scratch::OpenAccounts},
@@ -14,7 +15,7 @@ use crate::{
 };
 use globe_core::runtime::Permissions;
 use globe_engine::accounts::Provider;
-use globe_engine::board::{Seat, Team};
+use globe_engine::board::{CloudSeat, Seat, Team};
 use gpui::{prelude::*, *};
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -35,6 +36,11 @@ const TURN_STEP: usize = 10;
 /// The memory was saved, so the profile can close.
 pub(super) struct Kept;
 impl EventEmitter<Kept> for TeamEditor {}
+
+/// The cloud assistants as they are now. They connect outside Globe while the
+/// page is open, so they don't wait for Save.
+pub(super) struct Seated(pub Vec<CloudSeat>);
+impl EventEmitter<Seated> for TeamEditor {}
 impl EventEmitter<OpenAccounts> for TeamEditor {}
 
 /// Which agent a control belongs to: the main one, or a seat by its key.

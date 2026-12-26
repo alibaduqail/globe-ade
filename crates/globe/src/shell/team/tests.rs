@@ -250,16 +250,18 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
     click(cx, "chatgpt");
     cx.simulate_input("Research");
     let calls = said(&shell, cx, 1);
-    let Some(Say::Cloud {
-        ask: CloudAsk::Add {
-            assistant,
-            maker: Maker::Chatgpt,
-        },
-        ..
-    }) = calls.last()
-    else {
-        panic!("got {calls:?}");
-    };
+    let added = calls.iter().find_map(|say| match say {
+        Say::Cloud {
+            ask:
+                CloudAsk::Add {
+                    assistant,
+                    maker: Maker::Chatgpt,
+                },
+            ..
+        } => Some(assistant),
+        _ => None,
+    });
+    let assistant = added.unwrap_or_else(|| panic!("got {calls:?}"));
     click(cx, format!("{assistant}-address").leak());
     assert_eq!(
         cx.read_from_clipboard()
@@ -293,17 +295,24 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
             .as_deref(),
         Some("KRX37WNQ")
     );
-    click(cx, "profile-save");
+    // It is connected by now, so leaving the page any way keeps its seat.
+    click(cx, "add-seat");
+    click(cx, "profile-cancel");
     let team = shell.read_with(cx, |shell, _| shell.spaces[1].project.team());
     assert!(team.seats.is_empty());
+    assert!(matches!(calls.last(), Some(Say::Team { team: sent, .. }) if *sent == team));
     assert_eq!(team.cloud[0].assistant, *assistant);
     assert_eq!(team.cloud[0].title, "Research");
     edit(&shell, cx);
     click(cx, format!("{assistant}-remove").leak());
-    assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
+    assert!(
+        said(&shell, cx, 1)
+            .iter()
+            .any(|say| matches!(say, Say::Cloud {
         ask: CloudAsk::Remove { assistant: removed }, ..
-    }) if removed == assistant));
-    click(cx, "profile-save");
+    } if removed == assistant))
+    );
+    click(cx, "profile-cancel");
     assert!(shell.read_with(cx, |shell, _| {
         shell.spaces[1].project.team().cloud.is_empty()
     }));

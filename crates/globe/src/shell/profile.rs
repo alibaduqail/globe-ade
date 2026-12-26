@@ -1,6 +1,6 @@
 use super::{
     Panel, Project, Shell, Theme,
-    team::{Kept, Saved, TeamEditor},
+    team::{Kept, Saved, Seated, TeamEditor},
 };
 use crate::{
     chat::scratch::OpenAccounts,
@@ -10,6 +10,7 @@ use crate::{
     press::{Fixed, Press},
     ui::{self, Tip, button},
 };
+use globe_engine::board::CloudSeat;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -136,6 +137,10 @@ impl Shell {
                 this.finish_profile(true, window, cx);
             })
             .detach();
+            cx.subscribe(team, |this, _, Seated(cloud), cx| {
+                this.seat_cloud(cloud, cx)
+            })
+            .detach();
             cx.subscribe_in(team, window, |this, _, _: &OpenAccounts, window, cx| {
                 this.select_panel(Panel::Subscriptions, window, cx);
             })
@@ -151,6 +156,18 @@ impl Shell {
             from_sidebar,
         });
         cx.notify();
+    }
+
+    fn seat_cloud(&mut self, cloud: &[CloudSeat], cx: &mut Context<Self>) {
+        let project = &mut self.spaces[self.active].project;
+        let mut team = project.team();
+        team.cloud = cloud.to_vec();
+        // The page says what is wrong with a name.
+        if team.check(self.username.text()).is_ok() {
+            project.profile.team = Some(team);
+            self.save();
+            self.share_teams(cx);
+        }
     }
 
     fn finish_profile(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {

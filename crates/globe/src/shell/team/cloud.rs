@@ -1,6 +1,8 @@
 //! Connection and seat controls in a space's team editor.
 
-use super::{Context, Entity, Input, InputState, TeamEditor, Window, button, name_input};
+use super::{
+    Context, Entity, Input, InputEvent, InputState, Seated, TeamEditor, Window, button, name_input,
+};
 use crate::{logo, press::Fixed, ui};
 use globe_engine::board::{CloudAsk, CloudSeat, CloudStatus, Maker};
 use gpui::{ClipboardItem, Div, Focusable, SharedString, div, prelude::*, px};
@@ -14,6 +16,12 @@ pub(super) struct Row {
 impl Row {
     pub fn new(seat: CloudSeat, window: &mut Window, cx: &mut Context<TeamEditor>) -> Self {
         let name = name_input(&seat.title, window, cx);
+        cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.seat_cloud(cx);
+            }
+        })
+        .detach();
         Self {
             seat,
             name,
@@ -43,6 +51,10 @@ impl Row {
 impl TeamEditor {
     pub(super) fn cloud_ask(&self, ask: CloudAsk, cx: &mut Context<Self>) {
         self.board.update(cx, |board, _| board.ask_cloud(ask));
+    }
+
+    fn seat_cloud(&self, cx: &mut Context<Self>) {
+        cx.emit(Seated(self.cloud.iter().map(|row| row.seat(cx)).collect()));
     }
 
     fn add_cloud(
@@ -85,6 +97,7 @@ impl TeamEditor {
             .update(cx, |field, cx| field.select_all(window, cx));
         row.name.focus_handle(cx).focus(window, cx);
         self.cloud.push(row);
+        self.seat_cloud(cx);
         self.adding_cloud = false;
         cx.notify();
     }
@@ -183,6 +196,7 @@ impl TeamEditor {
                         cx,
                     );
                     this.cloud.retain(|row| row.seat.assistant != remove);
+                    this.seat_cloud(cx);
                     cx.notify();
                 })),
             );

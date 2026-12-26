@@ -211,7 +211,8 @@ fn work_that_changed_or_would_meet_the_users_own_edits_stays_out() {
 /// Adds all of a thread's work, and says how to take it back.
 pub(in crate::git) fn add(target: &Target, message: &str) -> Option<Merged> {
     let work = changes(target).unwrap();
-    bring_home(target, &work, message, &Stop::default()).unwrap()
+    let brought = bring_home(target, &work, message, &Stop::default());
+    brought.unwrap().merged
 }
 
 /// Why it can't be taken back. The project has to stay as it is.
@@ -507,4 +508,28 @@ fn the_words_for_a_change_are_kept_when_the_agent_committed_already() {
     fs::write(target.root.join("about.html"), "x").unwrap();
     add(&target, "Log every order, too").unwrap();
     assert_eq!(last(), "Log every order, too");
+}
+
+/// Such as a report of the tests, or a file that a formatter changed without staging it.
+#[test]
+fn a_file_that_a_hook_writes_stays_out_and_holds_nothing_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let hooks = project.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    globe_testing::script(
+        &hooks.join("pre-commit"),
+        "#!/bin/sh\necho ran >> report.txt\n",
+    );
+    for (round, text) in ["new", "newer"].into_iter().enumerate() {
+        fs::write(target.root.join("index.html"), text).unwrap();
+        let work = changes(&target).unwrap();
+        let brought = bring_home(&target, &work, "New look", &Stop::default()).unwrap();
+        assert!(brought.merged.is_some());
+        assert_eq!(brought.left, [Path::new("report.txt")]);
+        let page = fs::read_to_string(project.join("index.html")).unwrap();
+        assert_eq!(page, text);
+        // The user is asked about the first report with the second round.
+        assert_eq!(project.join("report.txt").exists(), round > 0);
+    }
 }

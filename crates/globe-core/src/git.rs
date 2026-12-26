@@ -14,6 +14,7 @@ mod guard;
 mod hooks;
 mod keep;
 mod project;
+mod since;
 mod worktree;
 
 pub use changes::{
@@ -25,7 +26,8 @@ pub use files::{Tracked, Untracked, tracked, untracked};
 pub use guard::guarded;
 pub use hooks::Started;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
-pub use project::{Standing, bring_home, init, installed, standing};
+pub use project::{Brought, Standing, bring_home, init, installed, standing};
+pub use since::since;
 pub use worktree::{
     Again, Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate,
     take_back,
@@ -210,6 +212,9 @@ pub enum Area {
     Working,
     Staged,
     Committed,
+    /// It isn't as it was at an earlier moment, wherever that change is now. Nothing can be
+    /// staged or thrown away here, because the file can also have changes from before.
+    Since,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +271,8 @@ enum Seen {
     Index(String, String),
     /// The two commits that differ.
     Commits(Arc<(String, String)>),
+    /// The files at an earlier moment, and now.
+    Since(Arc<since::Since>),
 }
 
 /// A change as it is now, with its text.

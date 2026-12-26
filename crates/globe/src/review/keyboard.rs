@@ -77,7 +77,7 @@ impl Review {
             "pagedown" => self.turn_page(true, cx),
             "pageup" => self.turn_page(false, cx),
             "s" if !held => self.stage_selected(window, cx),
-            "c" if !held && matches!(self.source, Source::Here(_)) => {
+            "c" if !held && !self.recent && matches!(self.source, Source::Here(_)) => {
                 self.message.focus_handle(cx).focus(window, cx)
             }
             "/" if !held => self.filter.focus_handle(cx).focus(window, cx),
@@ -129,7 +129,7 @@ impl Review {
         let job = match file.area {
             Area::Working => Job::Stage(vec![file]),
             Area::Staged => Job::Unstage(vec![file]),
-            Area::Committed => return,
+            Area::Committed | Area::Since => return,
         };
         self.start(job, window, cx);
     }

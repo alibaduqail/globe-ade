@@ -125,8 +125,24 @@ fn summary(prompt: &str) -> String {
     }
 }
 
-fn named_after(prompt: &str) -> String {
-    match summary(opening(prompt)) {
+pub(crate) fn named_after(prompt: &str) -> String {
+    let opening = opening(prompt);
+    // A comment on a change begins with its place and the line.
+    let place = |line: &str| {
+        let line = line.split_once(" (").map_or(line, |(place, _)| place);
+        let number = line.rsplit_once(':').map(|(_, number)| number);
+        !line.contains(' ') && number.is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    let said = opening
+        .lines()
+        .filter(|line| !line.starts_with('>') && !place(line));
+    let said = said.collect::<Vec<_>>().join("\n");
+    let said = if said.trim().is_empty() {
+        opening
+    } else {
+        &said
+    };
+    match summary(said) {
         name if name.is_empty() => WORDLESS.into(),
         name => name,
     }
@@ -496,7 +512,9 @@ impl Record {
     }
 
     pub fn drafted(&self) -> bool {
-        self.unsent() && self.has_draft()
+        // A slash or an at sign alone is the start of a choice in a menu, and no name.
+        let says = self.draft.chars().any(char::is_alphanumeric);
+        self.unsent() && self.has_draft() && (says || !self.draft_pictures.is_empty())
     }
 
     /// Something in the composer waits to be sent.
@@ -521,7 +539,7 @@ impl Record {
     /// permissions it started with. Choosing a model does not count.
     pub fn bare(&self) -> bool {
         self.unsent()
-            && !self.drafted()
+            && !self.has_draft()
             && self.queue.is_empty()
             && self.untitled()
             && self.origin.is_none()
@@ -676,7 +694,38 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::summary;
+    use super::{Record, summary};
+
+    #[test]
+    fn a_sign_that_opens_a_menu_is_no_name() {
+        let mut record = Record::new("/project".into());
+        let title = record.heading().into_owned();
+        for (draft, named) in [("/", false), (" @", false), ("/c", true), ("é", true)] {
+            record.draft = draft.into();
+            assert_eq!(record.drafted(), named, "{draft}");
+            assert_eq!(record.heading() != title, named, "{draft}");
+            assert!(!record.bare(), "{draft} is text that somebody typed");
+        }
+    }
+
+    #[test]
+    fn a_comment_names_a_thread_after_what_it_says() {
+        for (prompt, name) in [
+            (
+                "src/hours.ts:2\n> return day;\nSaturday is missing",
+                "Saturday is missing",
+            ),
+            (
+                "a.rs:7 (before the change)\nWhy did this go?",
+                "Why did this go?",
+            ),
+            // Nothing else was said.
+            ("src/hours.ts:2", "src/hours.ts:2"),
+            ("Meet at 12:30", "Meet at 12:30"),
+        ] {
+            assert_eq!(super::named_after(prompt), name);
+        }
+    }
 
     #[test]
     fn a_name_starts_where_the_prompt_says_something_and_ends_with_a_word() {

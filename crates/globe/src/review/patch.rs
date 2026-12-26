@@ -1,8 +1,11 @@
 //! Turns a unified diff into rows that are each short enough to draw alone.
-use crate::readable::{Side, inside};
+use crate::{
+    live::{CodeSide, Ink},
+    readable::{Side, inside},
+};
 use globe_core::readable::{changed_words, written_out};
 use gpui::SharedString;
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 /// A row of a minified file has no more than this.
 const BYTES: usize = 2048;
@@ -28,6 +31,8 @@ pub(super) struct Line {
     pub words: Vec<Range<usize>>,
     /// What was written out because nobody could see it.
     pub odd: Vec<Range<usize>>,
+    /// The parts that have a colour in the language of the file.
+    pub code: Vec<(Range<usize>, Ink)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,6 +50,7 @@ struct Whole {
     text: String,
     words: Vec<Range<usize>>,
     odd: Vec<Range<usize>>,
+    code: Vec<(Range<usize>, Ink)>,
 }
 
 enum Part {
@@ -62,9 +68,10 @@ impl Part {
 }
 
 impl Patch {
-    pub fn new(diff: &str) -> Self {
+    pub fn new(path: &Path, diff: &str) -> Self {
         let mut parts = read(diff);
         mark(&mut parts);
+        colour(path, &mut parts);
         let mut rows = Vec::with_capacity(parts.len());
         let mut last = 0;
         for part in parts {
@@ -96,6 +103,14 @@ impl Whole {
                 text: self.text[start..end].to_owned().into(),
                 words: inside(&self.words, start..end),
                 odd: inside(&self.odd, start..end),
+                code: self
+                    .code
+                    .iter()
+                    .filter_map(|(at, ink)| {
+                        let (from, to) = (at.start.max(start), at.end.min(end));
+                        (from < to).then(|| (from - start..to - start, *ink))
+                    })
+                    .collect(),
             }));
             if end == self.text.len() {
                 break;
@@ -147,6 +162,7 @@ fn read(diff: &str) -> Vec<Part> {
                 text: text.to_owned(),
                 words: Vec::new(),
                 odd: Vec::new(),
+                code: Vec::new(),
             }));
         } else if let Some(([(first, removed), (second, added)], name)) = hunk(line) {
             if first > 1 || second > 1 || !name.is_empty() {
@@ -220,10 +236,105 @@ fn mark(parts: &mut [Part]) {
     }
 }
 
+/// Colours the code. What was there and what is there now are two texts, so a comment that
+/// was opened in a removed line doesn't go on in the lines that stay.
+fn colour(path: &Path, parts: &mut [Part]) {
+    let (Some(mut old), Some(mut new)) = (CodeSide::of(path), CodeSide::of(path)) else {
+        return;
+    };
+    for part in parts {
+        match part {
+            Part::Row(Row::Gap(_)) => {
+                old.skip();
+                new.skip();
+            }
+            Part::Row(_) => {}
+            Part::Line(line) => {
+                line.code = match line.side {
+                    Side::Removed => old.line(&line.text),
+                    Side::Added => new.line(&line.text),
+                    Side::Same => {
+                        old.line(&line.text);
+                        new.line(&line.text)
+                    }
+                };
+                line.code = apart(std::mem::take(&mut line.code), &line.words);
+            }
+        }
+    }
+}
+
+/// The coloured parts without the words that changed. Those have a ground of their own, on
+/// which only the colour of plain text can be read.
+fn apart(code: Vec<(Range<usize>, Ink)>, words: &[Range<usize>]) -> Vec<(Range<usize>, Ink)> {
+    let mut left = Vec::with_capacity(code.len());
+    for (mut at, ink) in code {
+        for word in words {
+            if word.end <= at.start || word.start >= at.end {
+                continue;
+            }
+            if at.start < word.start {
+                left.push((at.start..word.start, ink));
+            }
+            at.start = word.end.min(at.end);
+        }
+        if at.start < at.end {
+            left.push((at, ink));
+        }
+    }
+    left
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Patch, Row};
-    use crate::readable::Side;
+    use super::Row;
+    use crate::{live::Ink, readable::Side};
+    use std::path::Path;
+
+    struct Patch;
+
+    impl Patch {
+        /// Most tests are about lines and not about a language.
+        #[expect(clippy::new_ret_no_self)]
+        fn new(diff: &str) -> super::Patch {
+            super::Patch::new(Path::new("notes"), diff)
+        }
+    }
+
+    #[test]
+    fn code_has_colours_and_each_side_goes_on_with_its_own() {
+        let diff = "@@ -1,4 +1,3 @@\n fn bake() {\n-    /* old\n-    still old */\n\
+            +    let n = 1;\n }\n@@ -40,0 +39,1 @@\n+// \u{202e}more\n";
+        let rows = super::Patch::new(Path::new("src/a.rs"), diff).rows;
+        let inks = |row: &Row| match row {
+            Row::Line(line) => {
+                let code = line.code.iter();
+                code.map(|(at, ink)| (line.text[at.clone()].to_owned(), *ink))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let ink = |text: &str, ink| (text.to_owned(), ink);
+        let drawn: Vec<_> = rows.iter().map(inks).collect();
+        assert_eq!(
+            drawn,
+            [
+                vec![ink("fn", Ink::Word), ink("bake", Ink::Call)],
+                vec![ink("/* old", Ink::Comment)],
+                vec![ink("    still old */", Ink::Comment)],
+                vec![ink("let", Ink::Word), ink("1", Ink::Number)],
+                vec![],
+                vec![],
+                vec![ink("// \\u{202e}more", Ink::Comment)],
+            ]
+        );
+        // The words that changed keep the colour of plain text.
+        let diff = "@@ -1 +1 @@\n-let loaf = \"rye bread\";\n+let loaf = \"oat bread\";\n";
+        let rows = super::Patch::new(Path::new("a.rs"), diff).rows;
+        let text = |text: &str| ink(text, Ink::Text);
+        let own = vec![ink("let", Ink::Word), text("\""), text(" bread\"")];
+        assert_eq!([inks(&rows[0]), inks(&rows[1])], [own.clone(), own]);
+    }
 
     /// Each row as a person sees it, with brackets around the marked words.
     fn drawn(diff: &str) -> Vec<String> {

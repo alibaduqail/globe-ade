@@ -1,4 +1,4 @@
-use super::{Body, Job, Review, Source, patch};
+use super::{Body, Job, LookBack, Review, Source, patch};
 use globe_core::{
     git::{self, Changes, Stop, Target, Workspace},
     process::{Leftovers, Limit, capture},
@@ -670,6 +670,11 @@ fn added_and_removed_lines_stay_apart_without_red_and_green() {
         assert!(apart(grounds[0], grounds[1]) > 0.15, "{grounds:?}");
         let words = [ui::REMOVED_WORDS, ui::ADDED_WORDS];
         for (ground, words) in grounds.into_iter().zip(words) {
+            for ink in crate::live::Ink::ALL {
+                let color = ink.on_a_change().color.expect("a colour").into();
+                let contrast = ui::tests::contrast(color, ground);
+                assert!(contrast > 4.5, "{contrast} for {ink:?} on {ground:?}");
+            }
             for ground in [ground, ground.blend(words.into())] {
                 let contrast = ui::tests::contrast(ui::TEXT.into(), ground);
                 assert!(contrast > 4.5, "{contrast} on {ground:?}");
@@ -885,4 +890,195 @@ fn changes_opens_at_what_is_new_since_the_last_look(cx: &mut TestAppContext) {
     assert_eq!(again(cx), "Staged a", "nothing is new");
     fs::write(checkout.root.join("file"), "newer\n").expect("edit");
     assert_eq!(again(cx), "Not staged file");
+}
+
+/// Whoever sent work back reads the answer first, and not all of the work again.
+#[gpui::test]
+fn what_came_after_the_last_message_can_be_read_alone(cx: &mut TestAppContext) {
+    let (dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    let write = |name: &str, lines: &[&str]| {
+        fs::write(checkout.root.join(name), lines.join("\n") + "\n").expect("edit");
+    };
+    let far: Vec<_> = (0..20).map(|line| line.to_string()).collect();
+    let far: Vec<_> = far.iter().map(String::as_str).collect();
+    write("file", &[&["first"][..], &far].concat());
+    write("other", &["else"]);
+    let stores = dir.path().join("kept");
+    let then = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
+    write("file", &[&["first"][..], &far, &["second"]].concat());
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-since").is_none(), "nobody knows then");
+    let earlier = |kept, said: Option<&str>| LookBack {
+        kept,
+        stores: stores.clone(),
+        said: said.map(str::to_owned),
+    };
+    let page = page(cx);
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.earlier = Some(earlier(then, None));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    // The line that is gone is the first one.
+    comment(cx, "git-line-1", "git-comment-on-1", "A better name");
+    press(cx, "enter");
+
+    click(cx, "git-since");
+    let files = |cx: &VisualTestContext| {
+        page.read_with(cx, |page, _| {
+            let snapshot = page.snapshot.as_ref().unwrap();
+            let files = snapshot.files.iter();
+            files.map(|f| f.lines.unwrap().added).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(files(cx), [1]);
+    // What was said about another part of the file is above its text.
+    let first = cx.debug_bounds("git-comment-1").expect("in view");
+    assert!(first.bottom() <= cx.debug_bounds("git-line-0").expect("text").top());
+    // A row for what was left out, three lines, and the new one. Nothing here can be staged
+    // or committed.
+    assert!(cx.debug_bounds("git-line-4").is_some());
+    assert!(cx.debug_bounds("git-line-5").is_none());
+    for button in ["git-stage", "git-discard", "git-commit", "git-merge"] {
+        assert!(cx.debug_bounds(button).is_none(), "{button}");
+    }
+    press(cx, "s");
+    assert!(git(&checkout.root, &["diff", "--cached"]).is_empty());
+    comment(cx, "git-line-4", "git-comment-on-4", "Why this?");
+    press(cx, "enter");
+
+    // Both comments are at their lines in the whole change, and neither line is said to be
+    // another one now.
+    click(cx, "git-everything");
+    assert_eq!(files(cx), [22, 1]);
+    assert!(cx.debug_bounds("git-comment-1").is_some());
+    assert!(cx.debug_bounds("git-comment-2").is_some());
+    page.read_with(cx, |page, cx| {
+        let said = page.comments.said(cx).join("\n");
+        assert!(!said.contains("has changed"), "{said}");
+        assert!(
+            said.contains("file:1") && said.contains("file:22"),
+            "{said}"
+        );
+    });
+    assert_eq!(fs::read_dir(&stores).expect("stores").count(), 1);
+
+    // Without an answer since then, that is what it says.
+    let then = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
+    cx.update(|_, cx| {
+        page.update(cx, |page, _| {
+            page.earlier = Some(earlier(then, Some("Fix it")))
+        })
+    });
+    click(cx, "git-since");
+    assert!(cx.debug_bounds("git-empty").is_some());
+    page.read_with(cx, |page, _| assert_eq!(page.since(), "since “Fix it”"));
+    click(cx, "git-everything");
+    assert!(cx.debug_bounds("git-stage").is_some());
+}
+
+/// In the list, letters stage files and begin a commit.
+#[gpui::test]
+fn whoever_comes_back_goes_on_with_the_comment(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    fs::write(checkout.root.join("file"), "new\n").expect("edit");
+    click(cx, "git-refresh");
+    comment(cx, "git-line-1", "git-comment-on-1", "this line");
+    // As the chat does it when the user returns from another thread.
+    let review = page(cx);
+    cx.update(|window, cx| {
+        window.blur(cx);
+        let focus = review.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input(" should close");
+    cx.run_until_parked();
+    assert!(git(&checkout.root, &["diff", "--cached"]).is_empty());
+    let said = review.read_with(cx, |review, cx| review.comments.said(cx).join(""));
+    assert!(said.ends_with("this line should close"), "{said}");
+
+    // Also if the agent wrote another file meanwhile, which would be selected otherwise.
+    fs::write(checkout.root.join("another"), "z\n").expect("new file");
+    let place: Workspace = (&checkout).into();
+    let back = |cx: &mut VisualTestContext| {
+        let place = place.clone();
+        cx.update(|window, cx| {
+            window.blur(cx);
+            review.update(cx, |review, cx| {
+                review.reopen(Source::Here(place), window, cx)
+            });
+            let focus = review.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+    };
+    back(cx);
+    assert!(cx.debug_bounds("git-comment-field").is_some());
+    cx.simulate_input(" at six");
+    cx.run_until_parked();
+    let said = review.read_with(cx, |review, cx| review.comments.said(cx).join(""));
+    assert!(said.ends_with("should close at six"), "{said}");
+    // Without one, the new file comes first, and the keys are for the list.
+    press(cx, "enter");
+    fs::write(checkout.root.join("aaa"), "z\n").expect("new file");
+    back(cx);
+    assert_eq!(selected(cx), "Not staged aaa");
+}
+
+/// Nothing changes on disk when somebody looks at the other view.
+#[gpui::test]
+fn a_comment_stays_at_its_line_while_the_views_change(cx: &mut TestAppContext) {
+    let (dir, checkout, cx) = open(cx);
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    let far = "x\n".repeat(30);
+    let first = format!("fn a() {{\n    one();\n}}\n{far}");
+    fs::write(checkout.root.join("file"), &first).expect("edit");
+    let stores = dir.path().join("kept");
+    let kept = git::keep(&checkout, &stores, "thread", true, &Stop::default()).expect("kept");
+    let second = format!("{first}fn b() {{\n    two();\n}}\n");
+    fs::write(checkout.root.join("file"), second).expect("edit");
+    let review = page(cx);
+    let said = None;
+    let then = LookBack { kept, stores, said };
+    cx.update(|_, cx| review.update(cx, |page, _| page.earlier = Some(then)));
+    click(cx, "git-refresh");
+    // The line that is gone is the first one, and this is the first closing bracket.
+    comment(cx, "git-line-3", "git-comment-on-3", "Why?");
+    press(cx, "enter");
+    let said = |cx: &mut VisualTestContext| {
+        page(cx).read_with(cx, |page, cx| page.comments.said(cx).join(""))
+    };
+    assert!(said(cx).starts_with("file:3\n"), "{}", said(cx));
+    for view in ["git-since", "git-everything", "git-since"] {
+        click(cx, view);
+        assert!(said(cx).starts_with("file:3\n"), "{view} {}", said(cx));
+        assert!(cx.debug_bounds("git-comment-1").is_some(), "{view}");
+    }
+}
+
+/// The way to the project is the button that matters there.
+#[gpui::test]
+fn every_button_at_the_top_is_in_view_in_a_narrow_pane(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    for file in 0..13 {
+        fs::write(checkout.root.join(format!("file-{file}")), "x\n").expect("file");
+    }
+    page(cx).update(cx, |page, _| page.adds = true);
+    click(cx, "git-refresh");
+    for width in [368., 424., 700.] {
+        cx.simulate_resize(size(px(width), px(484.)));
+        cx.run_until_parked();
+        for button in ["git-back", "git-refresh", "git-add"] {
+            let bounds = cx.debug_bounds(button).expect(button);
+            assert!(
+                bounds.right() <= px(width),
+                "{button} {bounds:?} in {width}"
+            );
+        }
+    }
 }

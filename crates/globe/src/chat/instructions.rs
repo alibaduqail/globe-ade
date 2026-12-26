@@ -40,9 +40,13 @@ impl Chat {
             return None;
         }
         let note = match (self.unsent(), self.thread.choice().provider) {
-            (true, _) => "",
-            (_, Provider::Claude) => " Your answer counts from the next message.",
-            (_, Provider::Codex) => " With Codex, your answer counts for new threads.",
+            (true, _) => " Until you answer, it works without them.",
+            (_, Provider::Claude) => {
+                " The agent hasn’t had them so far. Your answer counts from the next message."
+            }
+            (_, Provider::Codex) => {
+                " The agent hasn’t had them so far. With Codex, your answer counts for new threads."
+            }
         };
         let read = button("instructions-read", format!("Read {first}"))
             .small()

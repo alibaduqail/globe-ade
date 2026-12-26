@@ -978,7 +978,7 @@ impl Render for ModelPicker {
             .rounded(CORNER)
             .border_1()
             .border_color(rgba(0xffffff1f))
-            .bg(rgb(0x232329))
+            .bg(ui::FLOATING)
             .shadow_lg()
             .text_color(rgb(0xf0edf7))
             .text_size(px(13.5))

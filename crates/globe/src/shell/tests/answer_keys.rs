@@ -715,10 +715,19 @@ fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
     let first = send(&shell, cx, &[bash("ls")]);
     cx.simulate_keystrokes("secondary-n");
     let id = first.chat.entity_id();
-    // Narrow enough that the two panes scroll.
-    cx.simulate_resize(size(px(900.), px(700.)));
+    // Three panes are wider than this window, so they scroll.
+    cx.simulate_resize(size(px(1200.), px(700.)));
+    cx.simulate_input("second");
+    let second = shell.read_with(cx, |s, _| {
+        let space = &s.spaces[s.active];
+        space.threads[space.selected].entity_id()
+    });
+    cx.simulate_keystrokes("secondary-n");
     cx.update(|window, cx| {
-        shell.update(cx, |s, cx| s.split_with_current(id, window, cx));
+        shell.update(cx, |s, cx| {
+            s.split_with_current(second, window, cx);
+            s.split_with_current(id, window, cx);
+        });
     });
     cx.run_until_parked();
     frame(cx);
@@ -739,26 +748,17 @@ fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
+    let card = cx.debug_bounds("card").unwrap();
     let shown = cx.debug_bounds("request").unwrap();
-    scroll(
-        cx,
-        if shown.left() < px(400.) {
-            -4000.
-        } else {
-            4000.
-        },
-    );
+    let away = match shown.center().x < card.center().x {
+        true => -4000.,
+        false => 4000.,
+    };
+    scroll(cx, away);
     pass(cx, SETTLED);
     allow(cx);
     assert_eq!(first.state(cx), State::Waiting);
-    scroll(
-        cx,
-        if shown.left() < px(400.) {
-            4000.
-        } else {
-            -4000.
-        },
-    );
+    scroll(cx, -away);
     pass(cx, SETTLED);
     allow(cx);
     told(&first, cx, &["r1 allow"]);

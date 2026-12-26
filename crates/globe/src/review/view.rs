@@ -1,5 +1,5 @@
 use super::{
-    Body, Closed, Files, Job, LINE, Part, Phase, Review, Row, Snapshot, Source,
+    Adding, Body, Closed, Files, Job, LINE, Part, Phase, Review, Row, Snapshot, Source,
     comments::Spot,
     copy, count,
     files::File,
@@ -19,7 +19,7 @@ use gpui_component::{
     input::{Input, MoveDown, MoveUp, Textarea},
     scroll::ScrollableElement,
 };
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 /// The height of every row of the list, also of a heading.
 const ROW: f32 = 42.;
@@ -121,6 +121,46 @@ impl Review {
         )
     }
 
+    fn can_add(&self) -> bool {
+        let copied = matches!(&self.source, Source::Here(place) if copy(place).is_some());
+        let snapshot = self.snapshot.as_ref();
+        self.adds && copied && snapshot.is_some_and(|s| s.unmerged)
+    }
+
+    /// All of the work, or the answer to what was said last.
+    fn views(&self, cx: &Context<Self>) -> Option<Div> {
+        self.earlier.as_ref()?;
+        let view = |id: &'static str, title: String, recent: bool| {
+            self.act(
+                button(id, title)
+                    .small()
+                    .quiet()
+                    .selected(self.recent == recent),
+                self.waiting(),
+                cx,
+                move |this, window, cx| this.look_at(recent, window, cx),
+            )
+        };
+        let note = "To stage, commit or merge, go back to Everything.";
+        let since = self.since().replacen('s', "S", 1);
+        let older = self
+            .earlier
+            .as_ref()
+            .is_some_and(|then| then.said.is_some());
+        let row = bar()
+            .h(ui::pt(38.))
+            .gap(px(4.))
+            .border_b_1()
+            .child(view("git-everything", "Everything".into(), false))
+            .child(view("git-since", since, true).when(older, |view| {
+                view.tip("The replies after that message were stopped, or changed nothing")
+            }));
+        Some(match self.recent {
+            true => row.child(label(note).pl(px(6.)).text_color(ui::MUTED)),
+            false => row,
+        })
+    }
+
     /// An answer from another computer can take long, so nobody has to wait for
     /// it before asking for something else.
     pub(super) fn takes_jobs(&self) -> bool {
@@ -163,7 +203,10 @@ impl Review {
             .map(|s| &s.files)
             .filter(|files| files.len() > 0);
         bar()
-            .h(ui::HEADER)
+            .min_h(ui::HEADER)
+            // In a narrow pane the buttons take a line of their own.
+            .flex_wrap()
+            .py(px(6.))
             .border_b_1()
             .on_mouse_down(MouseButton::Left, |e, w, _| {
                 if e.click_count == 2 {
@@ -182,7 +225,12 @@ impl Review {
                 ),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(branch).text_ellipsis_middle().text_color(ui::MUTED))
+            .child(
+                label(branch)
+                    .min_w(px(60.))
+                    .text_ellipsis_middle()
+                    .text_color(ui::MUTED),
+            )
             .children(files.map(|files| {
                 div()
                     .debug_selector(|| "git-total".into())
@@ -191,7 +239,11 @@ impl Review {
                     .items_baseline()
                     .gap(px(8.))
                     .text_color(ui::MUTED)
-                    .child(count(files.len()))
+                    // One can be in two parts of the list.
+                    .child(count(files.local().map_or(files.len(), |changes| {
+                        let paths = changes.files.iter().map(|file| &file.path);
+                        paths.collect::<HashSet<_>>().len()
+                    })))
                     .child(counts(total(files.iter()), cx))
             }))
             .child(match &self.phase {
@@ -222,6 +274,14 @@ impl Review {
                     cx,
                 ),
             })
+            .children(self.can_add().then(|| {
+                self.act(
+                    button("git-add", "Add to project…").small().main(),
+                    self.waiting(),
+                    cx,
+                    |_, _, cx| cx.emit(Adding),
+                )
+            }))
     }
 
     fn heading(&self, part: Part, cx: &Context<Self>) -> Div {
@@ -248,6 +308,7 @@ impl Review {
             Part::Unstaged => "git-unstaged",
             Part::Staged => "git-staged",
             Part::Committed => "git-committed",
+            Part::Since => "git-recent",
         };
         // One file has its own button. Only local changes can be staged.
         let button = snapshot
@@ -299,7 +360,10 @@ impl Review {
                         Part::Conflict => ui::DANGER,
                         _ => ui::STRONG,
                     })
-                    .child(part.title()),
+                    .child(match part {
+                        Part::Since => self.since().replacen('s', "S", 1),
+                        _ => part.title().to_owned(),
+                    }),
             )
             .child(div().text_color(ui::MUTED).child(many))
             .child(div().flex_1())
@@ -486,6 +550,7 @@ impl Review {
                 header.child(self.command(unstage, reading, job, cx))
             }
             Area::Committed => header.child(div().text_color(ui::MUTED).child("Committed")),
+            Area::Since => header,
         }
     }
 
@@ -499,9 +564,10 @@ impl Review {
                 .text_color(ui::MUTED)
                 .child(match &self.source {
                     Source::Here(Workspace::Project(_)) => {
-                        "Everything in your project is committed."
+                        "Everything in your project is committed.".into()
                     }
-                    _ => "Nothing has changed in this thread’s folder.",
+                    _ if self.recent => format!("Nothing has changed {}.", self.since()),
+                    _ => "Nothing has changed in this thread’s folder.".into(),
                 });
         }
         let body = body
@@ -828,6 +894,7 @@ impl Review {
             text,
             words,
             odd,
+            code,
         } = line;
         let number = |number: &Option<u32>| {
             div()
@@ -845,7 +912,21 @@ impl Review {
             let marks = marks.iter();
             marks.map(|r| r.start + shift..r.end + shift).collect()
         };
-        let shown = side.text(from_left(text), &shifted(words), &shifted(odd), &[]);
+        let code = code.iter();
+        let code = code.map(|(at, ink)| {
+            let style = match side {
+                Side::Same => ink.style(),
+                Side::Added | Side::Removed => ink.on_a_change(),
+            };
+            (at.start + shift..at.end + shift, style)
+        });
+        let shown = side.text(
+            from_left(text),
+            &shifted(words),
+            &shifted(odd),
+            code.collect(),
+            &[],
+        );
         let spot = snapshot.file().and_then(|file| Spot::of(file, line));
         let said = spot.as_ref().map(|spot| self.comments_at(spot, cx));
         let row = row
@@ -881,7 +962,6 @@ impl Review {
                             .h(ui::pt(LINE))
                             .bg(ui::RAISED)
                             .font_family(".SystemUIFont")
-                            .tip("Tell the agent something about this line")
                             .acts_on(spot)
                             .on_click(cx.listener(|this, spot: &Spot, w, cx| {
                                 this.comment_on(spot, w, cx);
@@ -912,6 +992,7 @@ impl Render for Review {
             .flex_col()
             .text_size(ui::pt(13.))
             .child(self.header(cx))
+            .children(self.views(cx).map(ui::reading))
             // Without a list something else has to hear the keys.
             .when(empty, |card| card.child(div().track_focus(&self.focus)));
         if let Some(snapshot) = &self.snapshot {
@@ -961,6 +1042,7 @@ impl Render for Review {
         if let Some(footer) = self
             .snapshot
             .as_ref()
+            .filter(|_| !self.recent)
             .and_then(|snapshot| self.footer(snapshot, cx))
         {
             card = card.child(ui::reading(footer));

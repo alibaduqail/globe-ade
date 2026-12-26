@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, again::Published, tools::Opening};
-use crate::review::{Closed, Commented, Quote, Renamed, Review, Source};
+use crate::review::{Adding, Closed, Commented, Quote, Renamed, Review, Source};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Message, Thread};
 use gpui::{prelude::*, *};
@@ -163,15 +163,27 @@ impl Chat {
                 Source::Here(target)
             }
         };
+        let (adds, earlier) = (self.can_bring(), self.thread.read(Thread::look_back));
         let review = match &self.tools.review {
             Some(review) => {
-                review.update(cx, |review, cx| review.reopen(source, window, cx));
+                review.update(cx, |review, cx| {
+                    (review.adds, review.earlier) = (adds, earlier);
+                    review.reopen(source, window, cx);
+                });
                 review.clone()
             }
             None => {
-                let review = cx.new(|cx| Review::new(source, window, cx));
+                let review = cx.new(|cx| {
+                    let mut review = Review::new(source, window, cx);
+                    (review.adds, review.earlier) = (adds, earlier);
+                    review
+                });
                 cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
                     this.back_to_chat(w, cx)
+                })
+                .detach();
+                cx.subscribe_in(&review, window, |this, _, _: &Adding, w, cx| {
+                    this.ask_to_bring(w, cx)
                 })
                 .detach();
                 cx.subscribe_in(&review, window, |this, _, event: &Quote, w, cx| {
@@ -230,12 +242,14 @@ impl Chat {
     pub(super) fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.draft(window, cx).update(cx, |draft, cx| {
             let value = draft.value();
-            let before = value.get(..draft.cursor()).unwrap_or_default();
-            let gap = match before {
+            let gap = match value.as_ref() {
                 "" => "",
-                before if before.ends_with('\n') => "\n",
+                text if text.ends_with('\n') => "\n",
                 _ => "\n\n",
             };
+            // The caret can be in the middle of a sentence.
+            let end = value.len();
+            draft.set_selected_range(end..end, cx);
             draft.insert(format!("{gap}{quote}\n"), window, cx);
         });
         self.back_to_chat(window, cx);

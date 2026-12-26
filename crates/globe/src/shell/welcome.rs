@@ -21,6 +21,12 @@ pub(super) const THEME: Theme = Theme {
 };
 
 impl Shell {
+    /// The form for a new project was opened from the app, and not on the way in.
+    pub(super) fn makes_another(&self) -> bool {
+        let form = self.new_project.as_ref();
+        self.welcome == Some(Step::New) && form.is_some_and(|form| form.within)
+    }
+
     pub(super) fn welcome_view(
         &self,
         step: Step,
@@ -166,6 +172,13 @@ impl Shell {
             }
         };
 
+        // Somebody who has been here is not welcomed again. It stays their own app, with one
+        // question in it.
+        let another = self.makes_another();
+        let theme = match another {
+            true => self.spaces[self.active].project.theme,
+            false => THEME,
+        };
         div()
             .debug_selector(|| "welcome".into())
             .size_full()
@@ -173,16 +186,20 @@ impl Shell {
             .flex()
             .justify_center()
             .bg(rgb(0x19182c))
-            .child(THEME.backdrop(&self.grain, None))
+            .child(theme.backdrop(&self.grain, None))
             .child(
                 div()
                     .relative()
                     .w(width)
                     .h_full()
-                    .pr(margin)
                     .flex()
                     .items_center()
-                    .child(brand(step, ready == Some(true), artwork))
+                    .map(|page| match another {
+                        true => page.justify_center(),
+                        false => page
+                            .pr(margin)
+                            .child(brand(step, ready == Some(true), artwork)),
+                    })
                     .child(card.child(body).child(footer)),
             )
     }
@@ -312,6 +329,7 @@ fn brand(step: Step, ready: bool, width: Pixels) -> Div {
                 .mt(width * 0.06)
                 .text_size((width * 0.083).clamp(px(23.), px(42.)))
                 .font_weight(FontWeight::SEMIBOLD)
+                .debug_selector(|| "welcome-brand".into())
                 .child("Welcome to Globe"),
         )
         .child(

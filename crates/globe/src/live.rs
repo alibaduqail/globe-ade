@@ -27,7 +27,7 @@ use crate::{
     work::{self, Part},
 };
 use chunks::{Body, Rows};
-pub(crate) use colours::{Coloured, install as colour_code};
+pub(crate) use colours::{Coloured, Ink, Side as CodeSide, install as colour_code};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use find::Find;
 pub(crate) use find::{Look, Passage, Place, said};
@@ -1179,7 +1179,7 @@ impl Live {
                     .child(logo::mark(provider, ui::pt(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
-            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(rgb(0xffbf9f)).child(
+            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(ui::DANGER).child(
                 SelectableText::new(("notice", index), section.body.part(part))
                     .highlights(highlights(&found)),
             ),

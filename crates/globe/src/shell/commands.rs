@@ -79,7 +79,7 @@ impl Shell {
         let facts = current.summary();
         let mut items = vec![];
         let mut actions = vec![];
-        let keys = |action: &dyn Action| format!("Action · {}", shortcuts::label(action, cx));
+        let keys = |action: &dyn Action| shortcuts::label(action, cx);
         let mut add = |title: &str, detail: &str, action: Destination| {
             items.push(Entry {
                 title: title.into(),
@@ -94,11 +94,7 @@ impl Shell {
             if self.has_board(self.active) {
                 add("Threads", &keys(&ToggleThreads), Destination::Threads);
             }
-            add(
-                "Needs you",
-                "Action · Every space",
-                Destination::Talk(Spot::Needs),
-            );
+            add("Needs you", "Every space", Destination::Talk(Spot::Needs));
         }
         let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
         if self.needing(cx) > 0 || news || self.next_to_review(cx).is_some() {
@@ -107,40 +103,45 @@ impl Shell {
         }
         let everywhere = keys(&FindEverywhere);
         add("Find in all threads", &everywhere, Destination::Recall);
-        add("New project", "Action", Destination::Make);
-        add("Open folder as project", "Action", Destination::Add);
+        add("New project", "", Destination::Make);
+        add("Open folder as project", "", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
         if !self.spaces[self.active].is_elsewhere() {
-            add("Project graph", "Action", Destination::Graph);
+            add("Project graph", "", Destination::Graph);
         }
         let pages = [
-            (Panel::Spaces, "Action · Settings".to_owned()),
+            (
+                Panel::Appearance,
+                "Colors, theme, text size and motion".to_owned(),
+            ),
+            (Panel::GitHub, "Settings".to_owned()),
+            (Panel::Spaces, "Settings".to_owned()),
             (Panel::Import, keys(&ImportProjects)),
-            (Panel::Subscriptions, "Action · Settings".to_owned()),
-            (Panel::Phone, "Action · Settings".to_owned()),
-            (Panel::Usage, "Action · Settings".to_owned()),
-            (Panel::Notifications, "Action · Settings".to_owned()),
+            (Panel::Subscriptions, "Settings".to_owned()),
+            (Panel::Phone, "Settings".to_owned()),
+            (Panel::Usage, "Settings".to_owned()),
+            (Panel::Notifications, "Settings".to_owned()),
             (Panel::Shortcuts, keys(&ShowShortcuts)),
         ];
         for (panel, detail) in pages {
             let title = panel.visible_title(self.connect.read(cx).is_set_up());
             add(title, &detail, Destination::Panel(panel));
         }
-        let skills = "Action · Your own Claude Code setup";
+        let skills = "Your own Claude Code setup";
         add(
             "Skills and commands",
             skills,
             Destination::Panel(Panel::Subscriptions),
         );
-        add("Welcome to Globe", "Action", Destination::Welcome);
+        add("Welcome to Globe", "", Destination::Welcome);
         add(
             "Toggle sidebar",
             &keys(&ToggleSidebar),
             Destination::Sidebar,
         );
         if current.tool_open(cx) || self.spaces[self.active].page == Page::Graph {
-            add("Back to chat", "Action", Destination::Back);
+            add("Back to chat", "", Destination::Back);
         }
         let cwd = current
             .can_open_tool(cx)
@@ -153,30 +154,30 @@ impl Shell {
             );
             add(
                 "Run commands",
-                "Action · Setup, build and launch",
+                "Setup, build and launch",
                 Destination::Open(Tool::Run),
             );
-            add("Browse files", "Action", Destination::Open(Tool::Files));
+            add("Browse files", "", Destination::Open(Tool::Files));
             if current.supports_github() {
                 add(
                     "GitHub pull request",
-                    "Action · CI checks and review comments",
+                    "CI checks and review comments",
                     Destination::Open(Tool::GitHub),
                 );
             }
             if current.reviewable() && !facts.busy && !current.reviewing(cx) {
-                add("Review changes", "Action · Git", Destination::Changes);
+                add("Review changes", "Git", Destination::Changes);
             }
         }
         if current.shows_changes() {
-            add("Review changes", "Action · Git", Destination::Changes);
+            add("Review changes", "Git", Destination::Changes);
         }
         if current.can_bring() {
-            let detail = "Action · What this thread changed";
+            let detail = "What this thread changed";
             add("Add to project", detail, Destination::Bring);
         }
         if current.last_prompt().is_some() {
-            let detail = "Action · Same as a right click on it";
+            let detail = "Same as a right click on it";
             add(
                 "New thread from the last message",
                 detail,
@@ -194,7 +195,7 @@ impl Shell {
         if current.can_resume_queue(cx) {
             add(
                 "Resume queue",
-                "Action · Messages that wait",
+                "Messages that wait",
                 Destination::ResumeQueue,
             );
         }
@@ -202,42 +203,42 @@ impl Shell {
             if current.allows(&ThreadAction::HoldQueued(Some(number))) {
                 add(
                     "Edit queued message",
-                    "Action · The next one",
+                    "The next one",
                     Destination::EditQueued(number),
                 );
             }
             if current.allows(&ThreadAction::RemoveQueued(number)) {
                 add(
                     "Remove queued message",
-                    "Action · The next one",
+                    "The next one",
                     Destination::RemoveQueued(number),
                 );
             }
         }
         if current.can_open_tool(cx) {
-            add("Choose model", "Action", Destination::Model);
+            add("Choose model", "", Destination::Model);
         }
         if current.can_change_permissions(cx) {
             let modes = if current.allows(&ThreadAction::ChangePermissionsAtTheComputer(
                 globe_core::runtime::Permissions::Plan,
             )) {
-                "Action · Plan first, Manual, Allow edits, Auto or Bypass"
+                "Plan first, Manual, Allow edits, Auto or Full access"
             } else {
-                "Action · Manual, Auto or Bypass"
+                "Manual, Auto or Full access"
             };
             add("Choose permissions", modes, Destination::Permissions);
         }
         if current.can_open_tool(cx) {
-            add("Add pictures or files", "Action", Destination::Pictures);
+            add("Add pictures or files", "", Destination::Pictures);
         }
         // An empty new thread has no row to pin.
         let preparing = matches!(facts.state, State::Preparing(_));
         if facts.open() && !preparing && !facts.vacant && current.allows(&ThreadAction::TogglePin) {
             let title = if facts.pinned { "Unpin" } else { "Pin" };
-            add(&format!("{title} thread"), "Action", Destination::Pin);
+            add(&format!("{title} thread"), "", Destination::Pin);
         }
         if current.can_rename() {
-            add("Rename thread", "Action", Destination::Rename);
+            add("Rename thread", "", Destination::Rename);
         }
         let now = millis(SystemTime::now());
         // Equal matches keep this order: the space on screen, then the ones used last.

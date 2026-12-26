@@ -51,6 +51,7 @@ mod selection;
 mod submission;
 
 pub use action::{Acted, Action, Done};
+pub use checkout::LookBack;
 use checkout::Preparation;
 pub(crate) use checkout::branch_name;
 #[cfg(feature = "test-support")]

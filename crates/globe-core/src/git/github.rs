@@ -68,7 +68,9 @@ pub fn comment(target: &Target, reviewed: &Snapshot, body: &str) -> Result<(), S
     Gh::find()?.comment(target, reviewed, body)
 }
 
-const ORIGIN: &str = "Set origin to a GitHub.com repository using HTTPS or SSH.";
+/// Why there is nothing to show for a project that is somewhere else, or only here.
+pub const ORIGIN: &str =
+    "This project isn’t on GitHub yet. Its origin has to be a repository on GitHub.com.";
 const STALE: &str = "The repository, branch or pull request changed. Refresh before continuing.";
 const INVALID: &str = "Unexpected response from GitHub. Refresh to check the pull request.";
 

@@ -223,7 +223,8 @@ fn later(chat: &Summary, cx: &App) -> Option<String> {
 
 /// The messages that wait behind a reply, or for the user.
 fn queued(chat: &Summary) -> Option<String> {
-    let word = match (chat.paused, chat.busy || chat.at_work) {
+    let goes = chat.busy || chat.at_work || chat.goes_on_ms.is_some();
+    let word = match (chat.paused, goes) {
         (true, _) => "paused",
         (false, true) => "queued",
         // Only an open edit holds a message back then.
@@ -358,7 +359,11 @@ impl Mark {
                 include_bytes!("../../../../assets/status/done.svg"),
                 color(State::Done),
             ),
-            Self::Stopped | Self::Paused | Self::Later => (
+            Self::Later => (
+                include_bytes!("../../../../assets/status/later.svg"),
+                color(State::Stopped),
+            ),
+            Self::Stopped | Self::Paused => (
                 include_bytes!("../../../../assets/status/stopped.svg"),
                 color(State::Stopped),
             ),

@@ -443,7 +443,7 @@ impl Shell {
         };
         let heading = heading
             .flex_shrink_0()
-            .min_h(px(52.))
+            .min_h(ui::HEADER)
             .px(px(if compact { 14. } else { 24. }))
             .border_b_1()
             .border_color(ui::BORDER)

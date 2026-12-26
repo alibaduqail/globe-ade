@@ -8,7 +8,7 @@ use globe_core::{
     git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
 };
-use globe_engine::engine::ThreadHandle;
+use globe_engine::{engine::ThreadHandle, thread::LookBack};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use std::{collections::HashMap, path::Path, path::PathBuf, sync::Arc};
@@ -29,6 +29,10 @@ impl EventEmitter<Closed> for Review {}
 /// The folder is on another branch than the thread knows.
 pub(crate) struct Renamed;
 impl EventEmitter<Renamed> for Review {}
+
+/// The user has seen enough, and wants it in the project. The chat asks about that.
+pub(crate) struct Adding;
+impl EventEmitter<Adding> for Review {}
 
 /// Lines with what the user has to say about them, for the composer.
 pub(crate) struct Quote(pub String);
@@ -66,6 +70,12 @@ pub(crate) struct Review {
     notice: Option<Result<String, String>>,
     notice_scroll: ScrollHandle,
     comments: comments::Comments,
+    /// The project lacks something of this, as the chat knew when it opened the page.
+    pub adds: bool,
+    /// How the files were before the last message, or an earlier one, if the chat knows.
+    pub earlier: Option<LookBack>,
+    /// The page shows only what changed since then.
+    recent: bool,
     /// The user comes back to this page, until its list is read again.
     back: bool,
 }
@@ -103,6 +113,7 @@ enum Part {
     Unstaged,
     Staged,
     Committed,
+    Since,
 }
 
 impl Part {
@@ -112,6 +123,7 @@ impl Part {
             Area::Working => Self::Unstaged,
             Area::Staged => Self::Staged,
             Area::Committed => Self::Committed,
+            Area::Since => Self::Since,
         }
     }
 
@@ -121,6 +133,7 @@ impl Part {
             Self::Unstaged => "Not staged",
             Self::Staged => "Staged",
             Self::Committed => "Committed",
+            Self::Since => "Since then",
         }
     }
 }
@@ -134,6 +147,8 @@ enum Row {
 
 struct Snapshot {
     files: Files,
+    /// Something of all the work isn't merged, also where only a part is shown.
+    unmerged: bool,
     /// The repository around the project, if that is only a folder in it. The list has
     /// all of it, because a commit takes all that is staged.
     around: Option<String>,
@@ -160,7 +175,7 @@ impl Body {
         match git::diff(place, file) {
             Ok(Preview { change, patch }) => {
                 let body = match patch {
-                    Ok(text) => Self::Patch(Patch::new(&text)),
+                    Ok(text) => Self::Patch(Patch::new(&change.path, &text)),
                     Err(why) => Self::Note(why),
                 };
                 (Some(change), body)
@@ -241,11 +256,16 @@ impl Snapshot {
         worked: bool,
         before: Option<&Changes>,
         follow: &Follow,
+        earlier: Option<&LookBack>,
     ) -> Result<Self, String> {
         let mut changes = match (job.touches(), before) {
             (Some(files), Some(before)) => git::recheck(place, before, files)?,
             _ => git::changes(place)?,
         };
+        let unmerged = changes.unmerged().next().is_some();
+        if let (Workspace::Worktree(target), Some(then)) = (place, earlier) {
+            changes.files = git::since(target, &then.kept, &then.stores, &Stop::default())?;
+        }
         let known = |file: &Change| {
             let mut before = before.iter().flat_map(|before| &before.files);
             before.any(|old| old == file)
@@ -271,6 +291,7 @@ impl Snapshot {
         let around = around.and_then(|root| Some(root.file_name()?.to_string_lossy().into()));
         Ok(Self {
             around,
+            unmerged,
             files: Files::Here(Arc::new(changes)),
             index,
             body,
@@ -547,6 +568,9 @@ impl Review {
             notice: None,
             notice_scroll: ScrollHandle::new(),
             comments: comments::Comments::default(),
+            adds: false,
+            earlier: None,
+            recent: false,
             back: false,
         };
         cx.observe_global::<TextSize>(|review, _| review.lines.remeasure())
@@ -559,12 +583,38 @@ impl Review {
     /// since then comes first.
     pub fn reopen(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         self.source = source;
-        self.back = true;
+        // Whoever is writing a comment goes on with that.
+        self.back = self.comments.field().is_none();
         self.start(Job::Refresh, window, cx);
     }
 
-    pub fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    /// "since your last message", or since an earlier one by its first words.
+    fn since(&self) -> String {
+        let said = self.earlier.as_ref().and_then(|then| then.said.as_deref());
+        said.map_or_else(
+            || "since your last message".into(),
+            |said| format!("since “{said}”"),
+        )
+    }
+
+    /// Shows only what changed since the last message, or everything.
+    fn look_at(&mut self, recent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recent != recent {
+            self.keep_comment(cx);
+            self.recent = recent;
+            self.start(Job::Refresh, window, cx);
+        }
+    }
+
+    /// The comment that is being written, or the list. There, letters stage and commit.
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        let file = self.snapshot.as_ref().and_then(Snapshot::file);
+        let writing = self.comments.field().filter(|_| {
+            let changes = self.snapshot.iter().filter_map(|s| s.files.local());
+            let files = changes.flat_map(|changes| &changes.files);
+            self.comments.in_view(file, files)
+        });
+        writing.map_or_else(|| self.focus.clone(), |field| field.focus_handle(cx))
     }
 
     pub fn busy(&self) -> bool {
@@ -755,6 +805,8 @@ impl Review {
             .snapshot
             .as_ref()
             .and_then(|s| s.files.local().cloned());
+        self.recent &= self.earlier.is_some();
+        let earlier = self.earlier.clone().filter(|_| self.recent);
         let stop = Stop::default();
         self.notice = None;
         self.set_phase(
@@ -769,7 +821,14 @@ impl Review {
                 .background_spawn(async move {
                     let notice = job.apply(&place, &stop);
                     let worked = matches!(notice, Some(Ok(_)));
-                    let snapshot = Snapshot::load(&place, &job, worked, before.as_deref(), &follow);
+                    let snapshot = Snapshot::load(
+                        &place,
+                        &job,
+                        worked,
+                        before.as_deref(),
+                        &follow,
+                        earlier.as_ref(),
+                    );
                     (notice, snapshot, job)
                 })
                 .await;
@@ -832,7 +891,9 @@ impl Review {
                 self.lines.scroll_to(top);
             }
         }
-        self.snapshot = Some(snapshot);
+        // What it compared is deleted with it, which can be thousands of files.
+        let old = self.snapshot.replace(snapshot);
+        cx.background_spawn(async move { drop(old) }).detach();
         self.settle_comments();
         self.arrange(cx);
         self.reveal();

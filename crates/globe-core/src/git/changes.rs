@@ -3,6 +3,7 @@ use super::{
     command::{LIMIT, error, git, lines, run, run_hooked, run_to, succeeded, tail, text},
     guard,
     hooks::{self, Hooks, Started},
+    since::Since,
     validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
@@ -169,7 +170,7 @@ fn sort(files: &mut [Change]) {
         Area::Working if file.kind == 'U' => 0,
         Area::Working => 1,
         Area::Staged => 2,
-        Area::Committed => 3,
+        Area::Committed | Area::Since => 3,
     };
     files.sort_by(|a, b| (part(a), &a.path).cmp(&(part(b), &b.path)));
 }
@@ -430,12 +431,8 @@ fn only_caught_up(root: &Path) -> bool {
 }
 
 fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, String> {
-    let ends = ["--end-of-options", from, to, "--"];
-    let read = |range: &[&str]| {
-        let args = [&["diff"], &DIFF[..], range, &ends].concat();
-        git(root, &with_paths(&args, &[]))
-    };
-    let output = read(&["--raw", "--numstat", "-z", "--find-renames"]).or_else(|why| {
+    let read = |range: &[&'static str]| git(root, &list_between(range, from, to));
+    let output = read(&LISTED).or_else(|why| {
         // A partial clone lacks some files, and nothing is fetched for another
         // device. Their names are here.
         match guard::left() {
@@ -444,8 +441,25 @@ fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, Str
         }
     })?;
     let commits = Arc::new((from.to_owned(), to.to_owned()));
+    listed(&output, Area::Committed, &Seen::Commits(commits))
+}
+
+/// The files that differ between two moments of a copy.
+pub(super) fn between(root: &Path, since: &Arc<Since>) -> Result<Vec<Change>, String> {
+    let output = since.git(root, &list_between(&LISTED, &since.then, &since.now))?;
+    listed(&output, Area::Since, &Seen::Since(since.clone()))
+}
+
+const LISTED: [&str; 4] = ["--raw", "--numstat", "-z", "--find-renames"];
+
+fn list_between<'a>(range: &[&'a str], from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
+    let ends = ["--end-of-options", from, to, "--"];
+    with_paths(&[&["diff"], &DIFF[..], range, &ends].concat(), &[])
+}
+
+fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String> {
     let mut files = Vec::new();
-    let mut rest = &output[..];
+    let mut rest = output;
     let field = |rest: &mut &[u8]| {
         let end = rest.iter().position(|&b| b == 0)?;
         let field = &rest[..end];
@@ -468,11 +482,11 @@ fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, Str
         files.push(Change {
             path,
             from,
-            area: Area::Committed,
+            area,
             kind,
             lines: None,
             binary: false,
-            seen: Seen::Commits(commits.clone()),
+            seen: seen.clone(),
         });
     }
     let counts = numstat(rest);
@@ -904,8 +918,8 @@ pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, Str
 }
 
 fn now(root: &Path, change: &Change) -> Result<Change, String> {
-    Ok(if change.area == Area::Committed {
-        // Two commits never change.
+    Ok(if matches!(change.area, Area::Committed | Area::Since) {
+        // Two commits never change, and neither do two moments.
         change.clone()
     } else {
         current(root, std::slice::from_ref(change), change.area)?.remove(0)
@@ -980,6 +994,7 @@ fn raw(root: &Path, change: &Change, limit: Limit) -> Result<Vec<u8>, String> {
     match &change.seen {
         Seen::Index(..) => args.push("--cached"),
         Seen::Commits(commits) => args.extend(["--end-of-options", &commits.0, &commits.1]),
+        Seen::Since(since) => args.extend(["--end-of-options", &since.then, &since.now]),
         // A plain diff against this side, with the markers as added lines.
         _ if change.kind == 'U' => args.push("--ours"),
         _ => {}
@@ -992,6 +1007,9 @@ fn raw(root: &Path, change: &Change, limit: Limit) -> Result<Vec<u8>, String> {
         args.extend(["/dev/null".as_ref(), relative.as_os_str()]);
     } else {
         args.extend(change.paths().map(Path::as_os_str));
+    }
+    if let Seen::Since(since) = &change.seen {
+        return since.git(root, &args);
     }
     let output = run_to(root, &args, limit)?;
     // Git can't write on once enough of it is read.

@@ -240,16 +240,7 @@ impl Shell {
             .cursor_pointer()
             .when(chosen, |s| s.bg(ui::SIDE_SELECTED))
             .when(!chosen, |s| s.hover(|s| s.bg(ui::SIDE_HOVER)))
-            .child(
-                div()
-                    .w(px(22.))
-                    .flex_shrink_0()
-                    .text_center()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ui::SIDE_MUTED)
-                    .child(space.project.symbol()),
-            )
+            .child(space.project.emblem(20.))
             .child(
                 div()
                     .flex_1()

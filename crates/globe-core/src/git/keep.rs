@@ -8,7 +8,7 @@
 use super::{
     Stop, Target, Worktree,
     command::{Store, git_with, text},
-    worktree::{create_at, remove_new, validate},
+    worktree::{create_at, remove_new, tip, validate},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,7 +28,7 @@ mod tests;
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
 const MOST_FILES: usize = 5_000;
 /// All steps together. A prompt waits for them.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// Why nothing was kept in that time. The next prompt would wait as long.
 pub const TOO_SLOW: &str = "It took too long.";
 const NESTED: &str = "Another Git repository is in the copy.";
@@ -45,6 +45,9 @@ pub struct Kept {
     pub(super) head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<String>,
+    /// The tree of every file, committed or not. An older build didn't note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    all: Option<String>,
 }
 
 /// Writes down every file that Git would commit, in the folder `name` of `stores`. It
@@ -127,6 +130,7 @@ pub fn keep(
     Ok(Kept {
         store: name.to_owned(),
         head,
+        all: Some(files.clone()),
         files: (files != committed).then_some(files),
     })
 }
@@ -178,6 +182,27 @@ fn store_with(
 }
 
 impl Kept {
+    /// Whether something wasn't committed then, and a new folder for the thread would have
+    /// it again. Once the branch went on, it is older than what was done since.
+    pub fn can_come_back(&self, target: &Target) -> bool {
+        let at = tip(&target.project, &target.tree.branch);
+        self.files.is_some() && at.is_ok_and(|at| at.as_ref() == Some(&self.head))
+    }
+
+    /// Whether every file was the same. Another commit can hold the same files.
+    pub fn same_files(&self, other: &Self) -> bool {
+        match (&self.all, &other.all) {
+            (Some(files), Some(others)) => files == others,
+            _ => self == other,
+        }
+    }
+
+    /// Every file as it was, by a name that Git knows.
+    pub(super) fn tree(&self) -> String {
+        let committed = || format!("{}^{{tree}}", self.head);
+        self.files.clone().unwrap_or_else(committed)
+    }
+
     /// The files that weren't committed then, with the store that has them. Nothing if
     /// everything was committed.
     pub(super) fn open(

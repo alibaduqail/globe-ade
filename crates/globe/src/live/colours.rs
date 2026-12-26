@@ -37,12 +37,7 @@ pub(crate) struct Coloured(Spans);
 
 impl Coloured {
     pub fn new(path: &Path, code: &str) -> Self {
-        // A file such as `Makefile` has no ending.
-        let kind = path.extension().or_else(|| path.file_name());
-        let language = kind
-            .and_then(OsStr::to_str)
-            .and_then(Language::named)
-            .filter(|_| code.len() <= FILE);
+        let language = Language::of(path).filter(|_| code.len() <= FILE);
         let mut spans = Vec::new();
         if let Some(language) = language {
             let (mut at, mut state) = (0, State::Code);
@@ -62,8 +57,33 @@ impl Coloured {
     }
 }
 
+/// Reads the lines of one side of a change, one after the other.
+pub(crate) struct Side {
+    language: &'static Language,
+    state: State,
+}
+
+impl Side {
+    /// Nothing for a file in no language that is known here.
+    pub fn of(path: &Path) -> Option<Self> {
+        let state = State::Code;
+        Language::of(path).map(|language| Self { language, state })
+    }
+
+    pub fn line(&mut self, line: &str) -> Spans {
+        let mut spans = Vec::new();
+        self.language.read(line, 0, &mut self.state, &mut spans);
+        spans
+    }
+
+    /// Lines were left out here, and nobody knows what they opened.
+    pub fn skip(&mut self) {
+        self.state = State::Code;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Ink {
+pub(crate) enum Ink {
     Word,
     Text,
     Number,
@@ -78,10 +98,31 @@ enum Ink {
 }
 
 impl Ink {
-    fn style(self) -> HighlightStyle {
+    #[cfg(test)]
+    pub const ALL: [Self; 6] = [
+        Self::Word,
+        Self::Text,
+        Self::Number,
+        Self::Comment,
+        Self::Type,
+        Self::Call,
+    ];
+
+    pub fn style(self) -> HighlightStyle {
         HighlightStyle {
             color: Some(self.shade().into()),
             ..HighlightStyle::default()
+        }
+    }
+
+    /// The same on the ground of an added or removed line, where a comment needs more ink.
+    pub fn on_a_change(self) -> HighlightStyle {
+        match self {
+            Self::Comment => HighlightStyle {
+                color: Some(ui::MUTED.into()),
+                ..HighlightStyle::default()
+            },
+            _ => self.style(),
         }
     }
 
@@ -99,7 +140,7 @@ impl Ink {
     }
 }
 
-type Spans = Vec<(Range<usize>, Ink)>;
+pub(crate) type Spans = Vec<(Range<usize>, Ink)>;
 
 /// How many growing blocks are remembered. Several agents can write code at once.
 const BLOCKS: usize = 4;
@@ -347,6 +388,12 @@ static LANGUAGES: &[Language] = &[
 ];
 
 impl Language {
+    fn of(path: &Path) -> Option<&'static Self> {
+        // A file such as `Makefile` has no ending.
+        let kind = path.extension().or_else(|| path.file_name());
+        kind.and_then(OsStr::to_str).and_then(Self::named)
+    }
+
     fn named(name: &str) -> Option<&'static Self> {
         let name = format!(" {} ", name.to_ascii_lowercase());
         let mut all = LANGUAGES.iter().chain([&DIFF]);

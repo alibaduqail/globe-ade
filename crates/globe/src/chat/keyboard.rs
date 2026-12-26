@@ -2,7 +2,7 @@
 use super::{Chat, Page, Tool};
 use crate::live::{Place, Way};
 use globe_engine::thread::{Action, Thread, Transcript};
-use gpui::{App, Context, Focusable, Window};
+use gpui::{App, Context, Focusable, KeyDownEvent, Keystroke, Window};
 
 impl Chat {
     /// Returns from a tool to the prompt, and says whether it did. A tool
@@ -27,7 +27,7 @@ impl Chat {
         if !self.can_open_tool(cx) || tool.is_none() || tool == Some(Tool::Terminal) {
             return false;
         }
-        if self.tools.docked {
+        if self.beside() {
             self.focus_draft(window, cx);
         } else {
             self.hide_tool(window, cx);
@@ -35,9 +35,46 @@ impl Chat {
         true
     }
 
+    /// A click on a reply gives it the keyboard, to copy from it. Whoever types then means
+    /// the message.
+    pub(crate) fn type_from_anywhere(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Keystroke {
+            modifiers,
+            key_char,
+            ..
+        } = &event.keystroke;
+        let typed = key_char.as_deref().unwrap_or_default();
+        // An accent that waited for its letter comes as two, and would be wrong like that.
+        let mut signs = typed.chars();
+        let sign = signs.next().filter(|_| signs.next().is_none());
+        let is_text = sign.is_some_and(|c| !c.is_control() && c != ' ');
+        if !is_text || modifiers.control || modifiers.platform || modifiers.function {
+            return;
+        }
+        // Another page or a tool in its place covers the message.
+        let covered = self.tools.active.is_some() && !self.beside();
+        if covered || !matches!(self.page, Page::Chat) {
+            return;
+        }
+        let Some(shown) = &self.shown else { return };
+        let live = shown.live.read(cx);
+        let reads = live.focused(window, cx) && !live.find_focused(window, cx);
+        if reads || shown.focus.is_focused(window) {
+            let draft = shown.draft.clone();
+            draft.focus_handle(cx).focus(window, cx);
+            draft.update(cx, |draft, cx| draft.insert(typed.to_owned(), window, cx));
+            cx.stop_propagation();
+        }
+    }
+
     /// Whether the conversation is on screen, with something in it.
     fn reads(&self) -> bool {
-        let covered = self.tools.active.is_some() && !self.tools.docked;
+        let covered = self.tools.active.is_some() && !self.beside();
         matches!(self.page, Page::Chat) && !covered && self.picker.is_none() && !self.unsent()
     }
 
@@ -82,7 +119,7 @@ impl Chat {
             .tool_focus(cx)
             .is_some_and(|focus| focus.contains_focused(window, cx));
         if self.tools.active == Some(Tool::Files)
-            && (in_tool || !self.tools.docked)
+            && (in_tool || !self.beside())
             && matches!(self.page, Page::Chat)
             && let Some(files) = self.tools.files()
         {
@@ -163,7 +200,7 @@ impl Chat {
         if matches!(self.page, Page::Review(_)) {
             self.page = Page::Chat;
         }
-        if !self.tools.docked {
+        if !self.beside() {
             self.tools.active = None;
         }
     }

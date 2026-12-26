@@ -43,7 +43,7 @@ pub(crate) fn name(permissions: Permissions) -> &'static str {
 
 pub(crate) fn detail(permissions: Permissions, provider: Provider) -> &'static str {
     match (permissions, provider) {
-        (Permissions::Plan, _) => "Shows you a plan and waits. Asks as on Manual",
+        (Permissions::Plan, _) => "Shows you a plan and waits. Then asks before each edit",
         (Permissions::Manual, Provider::Claude) => "Asks you before edits and most commands",
         (Permissions::Edits, _) => "Edits files in its folder. Asks before most commands",
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",

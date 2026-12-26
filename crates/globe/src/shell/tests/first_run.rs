@@ -97,6 +97,11 @@ fn someone_without_a_project_makes_one(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, data.path(), "GlobeProjects/Untitled");
     click(cx, "scratch-new");
     cx.run_until_parked();
+    // From inside the app it is one question, and no second welcome.
+    assert!(cx.debug_bounds("welcome-brand").is_none());
+    let page = cx.debug_bounds("welcome").unwrap();
+    let card = cx.debug_bounds("welcome-card").unwrap();
+    assert!((card.center().x - page.center().x).abs() < px(1.));
     click(cx, "new-project-make");
     cx.run_until_parked();
     assert!(cx.debug_bounds("new-project-error").is_some(), "no name");

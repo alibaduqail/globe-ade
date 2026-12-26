@@ -149,11 +149,14 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     click(w, "send");
     assert_eq!(buttons(w), [true, false, false]);
     w.simulate_input("first");
-    let place = w.debug_bounds("send").unwrap();
+    let middle = w.debug_bounds("send").unwrap();
     click(w, "send");
     wait(&chat, w, begun);
     assert_eq!(buttons(w), [false, true, false]);
-    assert_eq!(w.debug_bounds("stop").unwrap(), place);
+    // The first message leaves the middle of the page, so a second click there does
+    // nothing. From then on the button stays where it is.
+    let place = w.debug_bounds("stop").unwrap();
+    assert!(place.top() > middle.bottom());
     w.simulate_input("second");
     assert_eq!(buttons(w), [false, true, true]);
     assert_eq!(w.debug_bounds("queue").unwrap(), place);

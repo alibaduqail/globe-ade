@@ -171,6 +171,10 @@ pub(crate) struct Chat {
     rewriting: Option<queue::Rewriting>,
     /// What the user has to say about lines in Changes, and hasn't added to the message.
     comments: crate::review::Commented,
+    /// The list of what the agent may do without asking is open.
+    shows_allowed: bool,
+    /// The pane has no room for a tool beside the conversation.
+    narrow: bool,
     /// What Globe put into the composer by itself, until the user types there.
     filled: Option<Message>,
     rename: Option<Entity<InputState>>,
@@ -237,6 +241,8 @@ impl Chat {
             recalled: None,
             rewriting: None,
             comments: crate::review::Commented::default(),
+            shows_allowed: false,
+            narrow: false,
             filled: None,
             rename: None,
             keys: Default::default(),
@@ -284,7 +290,7 @@ impl Chat {
 
     /// Whether a swipe at `place` scrolls a table, and so doesn't change the space.
     pub fn has_table(&self, place: Point<Pixels>, cx: &App) -> bool {
-        let covered = self.tools.active.is_some() && !self.tools.docked;
+        let covered = self.tools.active.is_some() && !self.beside();
         let shown = self.shown.as_ref();
         matches!(self.page, Page::Chat)
             && !covered
@@ -522,7 +528,7 @@ impl Chat {
     /// part in that, and the next words must not go to its shell. Another page covers
     /// the composer, and the keys are for that one.
     pub(crate) fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tools.docked && self.picker.is_none() && matches!(self.page, Page::Chat) {
+        if self.beside() && self.picker.is_none() && matches!(self.page, Page::Chat) {
             self.draft(window, cx).focus_handle(cx).focus(window, cx);
         } else {
             self.focus(window, cx);
@@ -532,6 +538,10 @@ impl Chat {
     pub fn shutdown(&mut self) {
         self.keep_rewriting();
         self.keep_comments();
+        // The page holds files that go away with it.
+        if matches!(self.page, Page::Review(_)) {
+            self.page = Page::Chat;
+        }
         self.tools = Tools::default();
         self.listening = None;
         self.thread.close();

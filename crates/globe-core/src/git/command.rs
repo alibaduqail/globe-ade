@@ -64,6 +64,8 @@ fn program() -> PathBuf {
 pub(super) struct Store {
     objects: PathBuf,
     lent: PathBuf,
+    /// Another store that is only read.
+    borrowed: Option<PathBuf>,
     index: Option<PathBuf>,
 }
 
@@ -77,8 +79,14 @@ impl Store {
         Ok(Self {
             objects,
             lent,
+            borrowed: None,
             index: None,
         })
+    }
+
+    /// Reads from that store too.
+    pub fn borrow_from(&mut self, other: &Self) {
+        self.borrowed = Some(other.objects.clone());
     }
 
     /// The same store with an index of this name, which isn't there yet.
@@ -91,6 +99,7 @@ impl Store {
         Self {
             objects: self.objects.clone(),
             lent: self.lent.clone(),
+            borrowed: self.borrowed.clone(),
             index: Some(index),
         }
     }
@@ -127,16 +136,18 @@ impl Store {
     }
 
     fn lend(&self, cmd: &mut Command) {
-        // Several folders would have a colon between them, so one in a name is quoted.
-        let mut lent = OsString::from("\"");
-        let path = self.lent.as_os_str().as_bytes();
-        for byte in path {
-            if matches!(byte, b'"' | b'\\') {
-                lent.push("\\");
+        // They have a colon between them, so one in a name is quoted.
+        let mut lent = OsString::new();
+        for folder in self.borrowed.iter().chain([&self.lent]) {
+            lent.push(if lent.is_empty() { "\"" } else { ":\"" });
+            for byte in folder.as_os_str().as_bytes() {
+                if matches!(byte, b'"' | b'\\') {
+                    lent.push("\\");
+                }
+                lent.push(OsStr::from_bytes(std::slice::from_ref(byte)));
             }
-            lent.push(OsStr::from_bytes(std::slice::from_ref(byte)));
+            lent.push("\"");
         }
-        lent.push("\"");
         cmd.env("GIT_OBJECT_DIRECTORY", &self.objects)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", lent);
         if let Some(index) = &self.index {

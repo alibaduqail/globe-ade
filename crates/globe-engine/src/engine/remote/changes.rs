@@ -124,6 +124,8 @@ fn list(target: &Target) -> Result<ChangeList, String> {
                 git::Area::Working => Area::Working,
                 git::Area::Staged => Area::Staged,
                 git::Area::Committed => Area::Committed,
+                // Only the window here looks back.
+                git::Area::Since => return None,
             },
             kind: match change.kind {
                 '?' | 'A' => ChangeKind::Added,

@@ -204,7 +204,10 @@ impl Palette {
                 _ => format!("palette-entry-{index}"),
             })
             .role(Role::ListBoxOption)
-            .aria_label(format!("{} · {}", entry.title, entry.detail))
+            .aria_label(match entry.detail.is_empty() {
+                true => entry.title.clone(),
+                false => format!("{} · {}", entry.title, entry.detail),
+            })
             .aria_selected(i == self.cursor)
             .w_full()
             .h(px(34.))
@@ -268,7 +271,7 @@ impl Render for Palette {
             .rounded(px(14.))
             .border_1()
             .border_color(ui::BORDER)
-            .bg(rgb(0x24242d))
+            .bg(ui::FLOATING)
             .shadow_lg()
             .text_color(ui::STRONG)
             .text_size(px(13.))

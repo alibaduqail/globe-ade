@@ -41,11 +41,12 @@ impl Review {
                     .filter(|&index| matches(&list.files[index]))
                     .or_else(|| list.files.iter().position(matches));
                 let body = match index.and_then(|index| list.files.get(index)) {
-                    Some(file) => remote_body(&thread, file, &name).await,
+                    Some(file) => remote_body(&thread, file, &name, cx.background_executor()).await,
                     None => Body::Patch(Patch::default()),
                 };
                 Ok::<_, String>(Snapshot {
                     files: Files::There(Arc::new(list)),
+                    unmerged: false,
                     around: None,
                     index,
                     body,
@@ -88,7 +89,7 @@ impl Review {
         self.reveal();
         let asked = self.revision;
         self.reading = Some(cx.spawn(async move |this, cx| {
-            let body = remote_body(&thread, &file, &name).await;
+            let body = remote_body(&thread, &file, &name, cx.background_executor()).await;
             let _ = this.update(cx, |review, cx| {
                 if asked != review.revision {
                     return;
@@ -121,14 +122,23 @@ impl Review {
     }
 }
 
-async fn remote_body(thread: &ThreadHandle, file: &ChangedFile, computer: &str) -> Body {
+async fn remote_body(
+    thread: &ThreadHandle,
+    file: &ChangedFile,
+    computer: &str,
+    background: &BackgroundExecutor,
+) -> Body {
     match answer(thread.read_change(file.id.clone())).await {
         Ok(diff) if diff.binary => {
             Body::Note("This is a binary file. It has no text to show.".into())
         }
         Ok(diff) => {
-            let patch = Patch::new(&visible(&diff.diff));
-            if diff.cut {
+            let path = file.path.clone();
+            // The colours of a long one take a while.
+            let read =
+                async move { (Patch::new(Path::new(&path), &visible(&diff.diff)), diff.cut) };
+            let (patch, cut) = background.spawn(read).await;
+            if cut {
                 Body::Partial(patch)
             } else {
                 Body::Patch(patch)

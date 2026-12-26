@@ -5,7 +5,7 @@ use crate::{
     chat::{Chat, Home},
     computer::Computer,
     glyph::{self, Glyph},
-    graph::Graph,
+    graph::{Graph, OpenFile},
     icon::Icon,
     models::{Catalog, Model},
     motion::{self, Motion, reduce_motion},
@@ -307,6 +307,8 @@ pub struct Shell {
     side_focus: FocusHandle,
     /// The panel has no room beside the chat, so it hides it.
     covered: bool,
+    /// The threads from which **Don’t** for all took the time.
+    stayed: limits::Stopped,
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
@@ -418,6 +420,7 @@ impl Shell {
             side_list: Self::pane(Self::side_tasks, cx),
             side_focus: cx.focus_handle(),
             covered: false,
+            stayed: Vec::new(),
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
             rests: None,
@@ -740,6 +743,14 @@ impl Shell {
         })
         .detach();
         let graph = cx.new(|_| Graph::new(project.theme));
+        cx.subscribe_in(&graph, window, |shell, _, OpenFile(path), window, cx| {
+            shell.show(Page::Chat, window, cx);
+            let chat = shell.focused_chat(window, cx);
+            chat.update(cx, |chat, cx| {
+                chat.open_file(path.clone(), None, window, cx)
+            });
+        })
+        .detach();
         let chat = self.chat(
             project.new_thread(),
             &project,
@@ -1493,8 +1504,8 @@ impl Shell {
         self.look(cx);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         ui::enter(match self.welcome {
-            Some(_) => welcome::THEME,
-            None => self.spaces[self.active].project.theme,
+            Some(_) if !self.makes_another() => welcome::THEME,
+            _ => self.spaces[self.active].project.theme,
         });
         let viewport = content_size(window);
         let width = self.sidebar_size(window).width;

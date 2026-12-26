@@ -168,7 +168,6 @@ impl Shell {
     fn space_button(&self, i: usize, cx: &Context<Self>) -> Stateful<Div> {
         let space = &self.spaces[i];
         let selected = self.active == i && self.talk.is_none();
-        let symbol = space.project.symbol();
         let tally = self.space_tally(i, cx);
         let mut tip = space.project.name();
         if let Some(computer) = space.computer_name(cx) {
@@ -201,18 +200,16 @@ impl Shell {
             .justify_center()
             .rounded(px(9.))
             .cursor_pointer()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(if symbol.chars().count() == 1 {
-                17.
-            } else {
-                13.
-            }))
-            .text_color(ui::SIDE_MUTED)
             .map(|s| match selected {
-                true => s.bg(ui::SIDE_SELECTED).text_color(white()),
-                false => s.hover(|s| s.bg(ui::SIDE_HOVER).text_color(white())),
+                true => s.bg(ui::SIDE_SELECTED),
+                false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
             })
-            .child(symbol)
+            .child(
+                space
+                    .project
+                    .emblem(22.)
+                    .when(!selected, |tile| tile.opacity(0.62)),
+            )
             .children(tally.badge(space.is_reached(cx), cx).map(|badge| {
                 div()
                     .debug_selector(move || format!("space-status-{i}"))

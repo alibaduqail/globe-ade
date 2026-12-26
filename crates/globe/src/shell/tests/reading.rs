@@ -168,6 +168,8 @@ fn motion_can_be_reduced_in_globe_alone(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_next_start_has_the_same_size_and_motion(cx: &mut TestAppContext) {
+    // Phone access looks at its settings on a thread of its own.
+    cx.executor().allow_parking();
     let storage = tempfile::tempdir().unwrap();
     let file = storage.path().join("spaces.json");
     let settings = Settings {

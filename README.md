@@ -82,7 +82,7 @@ A copy keeps changes apart. It doesn't lock an agent in: a command that you allo
 
 The button beside the model says what your next prompt runs with. Every new thread starts on **Manual**.
 
-- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual, also before it runs most commands. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
+- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
 - **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
 - **Bypass permissions** never asks, except when the agent makes a plan by itself. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
@@ -108,6 +108,8 @@ Files in a project can come from anyone, so Globe doesn't let them change how an
 - **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
 - **A project's instructions count once you say so.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get the text of the file, and of the Markdown and text files it names with `@`. Nothing in the project runs because of it. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
 - **Your own Claude Code setup is off until you turn it on.** **Settings → Accounts** has one switch for your skills, commands, agents, plugins, your own `CLAUDE.md` and what Claude Code remembers of each project. The other is for your hooks and MCP servers, which are programs. Of the servers, only those that you added with `--scope user` count. A project’s own ones stay off. Switching off also ends the agents that had them, once they have nothing to finish.
+- **An agent can't plant anything in Claude Code's memory.** Claude Code lets agents write there without a question, and later sessions read it, also in a terminal. Globe refuses it while your own setup is off. While it is on, Globe asks on Manual and Plan first.
+- **Your own Codex setup always counts.** Codex starts the MCP servers in your `~/.codex/config.toml` for each thread, and Globe has no switch for that.
 - **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).

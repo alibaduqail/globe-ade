@@ -34,7 +34,11 @@ use crate::usage::{Limit, Limits, Spent, Tokens};
 /// While an agent plans, which it can also begin by itself, the CLI has its own
 /// reviewer answer for commands. That is what **Auto** means, so the others turn it
 /// off and the user is asked.
-pub fn args(own: Own, permissions: Permissions) -> Vec<&'static str> {
+///
+/// The CLI also lets an agent write its long-term memory without a question. Every
+/// later session reads that, also one in the terminal, so a text in a project could
+/// plant something there. See [`memory_rule`].
+pub fn args(own: Own, permissions: Permissions) -> Vec<String> {
     let mut args = vec!["--print", "--setting-sources", "user"];
     // Hooks and MCP servers both start programs, for every thread.
     match own {
@@ -42,13 +46,23 @@ pub fn args(own: Own, permissions: Permissions) -> Vec<&'static str> {
         Own::Skills => args.push("--strict-mcp-config"),
         Own::All => {}
     }
-    let settings = match (own, permissions) {
-        (Own::Skills, Permissions::Auto) => Some(r#"{"disableAllHooks":true}"#),
-        (Own::Skills, _) => Some(r#"{"disableAllHooks":true,"useAutoModeDuringPlan":false}"#),
-        (_, Permissions::Auto) => None,
-        _ => Some(r#"{"useAutoModeDuringPlan":false}"#),
-    };
-    args.extend(settings.into_iter().flat_map(|json| ["--settings", json]));
+    let mut settings = serde_json::Map::new();
+    if own == Own::Skills {
+        settings.insert("disableAllHooks".into(), true.into());
+    }
+    if permissions != Permissions::Auto {
+        settings.insert("useAutoModeDuringPlan".into(), false.into());
+    }
+    if let Some(answer) = memory_rule(own, permissions) {
+        let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        // A rule takes two slashes for the start of the disk.
+        let folder = folder.map_or("~/.claude".into(), |folder| format!("/{folder}"));
+        let rule = format!("Edit({folder}/projects/*/memory/**)");
+        settings.insert("permissions".into(), json!({ answer: [rule] }));
+    }
+    let settings = Value::Object(settings).to_string();
+    // The CLI takes only the last of several.
+    args.extend(["--settings", &settings]);
     args.extend([
         "--input-format",
         "stream-json",
@@ -56,7 +70,18 @@ pub fn args(own: Own, permissions: Permissions) -> Vec<&'static str> {
         "stream-json",
         "--verbose",
     ]);
-    args
+    args.into_iter().map(str::to_owned).collect()
+}
+
+/// What happens when an agent wants to write its memory. Without the user's own
+/// setup nothing of it is read, so nothing may be written either. With it, the user
+/// is asked as before any other edit, except where they chose not to be.
+fn memory_rule(own: Own, permissions: Permissions) -> Option<&'static str> {
+    match (own, permissions) {
+        (Own::Nothing, _) => Some("deny"),
+        (_, Permissions::Plan | Permissions::Manual) => Some("ask"),
+        (_, Permissions::Auto | Permissions::Bypass) => None,
+    }
 }
 
 /// One stdout line, parsed. A line of a type this module does not know still

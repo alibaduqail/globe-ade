@@ -590,8 +590,9 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
         let args = claude::args(own, Permissions::Manual);
         // Nothing of a project's, whatever the choice.
         assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
-        assert_eq!(args.contains(&"--safe-mode"), safe, "{own:?}");
-        assert_eq!(!args.contains(&"--strict-mcp-config"), servers, "{own:?}");
+        let has = |flag: &str| args.iter().any(|arg| arg == flag);
+        assert_eq!(has("--safe-mode"), safe, "{own:?}");
+        assert_eq!(!has("--strict-mcp-config"), servers, "{own:?}");
         let off = args.iter().any(|a| a.contains(r#""disableAllHooks":true"#)) || safe;
         assert_eq!(!off, hooks, "{own:?}");
         // While it plans, only Auto leaves what a command may do to a reviewer.
@@ -604,7 +605,7 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
             let args = claude::args(own, permissions);
             let settings = args.windows(2).filter(|a| a[0] == "--settings");
             let settings: Vec<serde_json::Value> = settings
-                .map(|a| serde_json::from_str(a[1]).unwrap())
+                .map(|a| serde_json::from_str(&a[1]).unwrap())
                 .collect();
             // The CLI takes only the last of several.
             assert!(settings.len() <= 1);
@@ -612,6 +613,17 @@ fn only_the_highest_choice_starts_programs_of_the_user() {
                 .iter()
                 .any(|s| s["useAutoModeDuringPlan"] == json!(false));
             assert_eq!(asks, permissions != Permissions::Auto, "{own:?}");
+            // Nor may an agent write what later sessions read.
+            let rules = &settings[0]["permissions"];
+            let answer = match (own, permissions) {
+                (Own::Nothing, _) => "deny",
+                (_, Permissions::Plan | Permissions::Manual) => "ask",
+                _ => "",
+            };
+            for how in ["deny", "ask"] {
+                let rule = rules[how][0].as_str().unwrap_or_default();
+                assert_eq!(rule.ends_with("/projects/*/memory/**)"), how == answer);
+            }
         }
     }
 }

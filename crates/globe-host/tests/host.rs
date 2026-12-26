@@ -276,6 +276,8 @@ fn one_host_has_a_folder_and_only_its_owner_reaches_it() {
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&socket), 0o600);
     assert_eq!(mode(socket.parent().unwrap()), 0o700);
+    // The copies of projects in it have the modes that Git gives them.
+    assert_eq!(mode(&fixture.data), 0o700);
 
     let second = fixture.host();
     assert!(!fixture.ended(second), "a second host took the folder");

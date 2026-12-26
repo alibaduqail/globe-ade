@@ -325,11 +325,11 @@ pub fn load(
     match provider {
         Provider::Claude => ask(
             provider,
-            &[
-                &claude::args(own, Permissions::Manual)[..],
-                &["--no-session-persistence"],
-            ]
-            .concat(),
+            &claude::args(own, Permissions::Manual)
+                .iter()
+                .map(String::as_str)
+                .chain(["--no-session-persistence"])
+                .collect::<Vec<_>>(),
             publish,
             move |stdin, stdout, publish| {
                 let _ = survey(stdin, stdout, &known, publish);

@@ -6,10 +6,12 @@
 //! returns and feeds the results back.
 
 use crate::{
+    accounts::Provider,
     archive::Archive,
-    history::{Delivered, Delivery, Record, Source},
+    history::{Delivered, Delivery, Record, Source, millis},
     models::{Catalog, Model},
     store::{Row, Unopened},
+    usage::Entry,
 };
 use checkout::Purpose;
 use globe_core::{
@@ -20,13 +22,14 @@ use globe_core::{
         BlockId, Command, Decision, Event, Grant, Outcome, Picture, Session, Status, Turn,
         TurnState,
     },
+    usage::{Limits, Spent},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 mod action;
@@ -262,6 +265,8 @@ pub enum Effect {
     Moved,
     /// The folder is checked, as [`Thread::open_folder`] asked.
     Ready(Checked),
+    /// How much of the user's plan with this provider is used.
+    Limits(Provider, Limits),
 }
 
 struct Agent {
@@ -1115,6 +1120,15 @@ impl Thread {
                     continue;
                 }
                 Update::Event(event) => event,
+                // Neither is about this thread, so nothing in it needs drawing.
+                Update::Spent(spent) => {
+                    self.count(spent, &model);
+                    continue;
+                }
+                Update::Limits(limits) => {
+                    self.effects.push(Effect::Limits(model.provider, limits));
+                    continue;
+                }
             };
             match &event {
                 Event::BlockDelta { block, .. } if streamed.is_none_or(|b| b == *block) => {
@@ -1181,6 +1195,7 @@ impl Thread {
             }
         }
         self.retire_agent();
+        self.retire_setup(catalog.own());
         if !self.left_running() {
             self.error.take_if(|error| error == prompts::LEFT_RUNNING);
         }
@@ -1212,6 +1227,20 @@ impl Thread {
             other = true;
         }
         streamed.filter(|_| !other)
+    }
+
+    /// Adds what a turn used to what every turn has.
+    fn count(&self, spent: Spent, model: &Model) {
+        if let Some(archive) = &self.archive {
+            archive.spent(Entry {
+                at_ms: millis(SystemTime::now()),
+                project: self.record.project.clone(),
+                thread: self.record.id.clone(),
+                provider: model.provider,
+                model: spent.model,
+                tokens: spent.tokens,
+            });
+        }
     }
 
     /// Says why the reply, or the question in it, ends now. The user did not
@@ -1254,7 +1283,9 @@ impl Thread {
             // Join the writer before draining the events the owner hasn't taken yet.
             drop(agent.runtime);
             while let Ok(update) = agent.updates.try_recv() {
-                if let Update::Event(event) = update {
+                if let Update::Spent(spent) = update {
+                    self.count(spent, &agent.model);
+                } else if let Update::Event(event) = update {
                     if let Event::Sent(Command::Prompt(text)) = &event {
                         let prompt = self.prompt(text);
                         self.acknowledge_queued(&prompt);

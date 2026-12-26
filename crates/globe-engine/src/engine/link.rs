@@ -12,12 +12,16 @@
 
 use super::{Heard, Space};
 use crate::{
+    accounts::Provider,
     history::{Outline, Record},
     models::{Catalog, Model},
     thread::{Acted, Action, Live, Message},
 };
 use async_channel::Sender;
-use globe_core::session::{Event, Passing, Process, Session};
+use globe_core::{
+    session::{Event, Passing, Process, Session},
+    usage::Limits,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, BufRead, BufWriter, Write},
@@ -179,6 +183,8 @@ pub(super) enum Down {
     Created(Box<Sent>),
     /// From the process that holds the engine. See [`Up::Host`].
     Host(serde_json::Value),
+    /// See [`Feed::Limits`](super::Feed::Limits).
+    Limits(Provider, Limits),
 }
 
 /// What happened to one thread. The window applies the parts in this order.
@@ -240,6 +246,7 @@ impl Line for Down {
             "Acted" => 32 * MIB,
             // It lists every paired phone.
             "Host" => MIB,
+            "Limits" => 64 * KIB,
             _ => 4 * KIB,
         }
     }

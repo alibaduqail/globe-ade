@@ -6,7 +6,7 @@ mod common;
 
 use common::{RESULT, offering, replay};
 use globe_core::{
-    runtime::{ACCOUNTS, Permissions, Update},
+    runtime::{ACCOUNTS, Own, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
@@ -940,6 +940,26 @@ fn a_clients_allow_is_for_one_request_even_when_a_grant_is_offered() {
     assert_eq!(thread.desk(allow), Err(Refusal::NotOpen));
     assert_eq!(thread.read(|t| t.request_id()), Some(id));
     assert!(!holds_a_grant(&thread));
+}
+
+/// Its hooks and MCP servers are programs that run beside an idle agent.
+#[test]
+fn switching_the_users_setup_off_ends_an_idle_agent_that_has_it() {
+    let host = Host::new(&answering());
+    host.release("release");
+    let using = |own| {
+        let mut catalog = Catalog::loading();
+        catalog.set_own(own);
+        host.engine.set_models(catalog);
+    };
+    using(Own::All);
+    let (thread, mut client) = started_under(&host, Permissions::Manual);
+    client.until(answered(1));
+    let runs = || thread.read(|t| t.agent().is_some());
+    using(Own::All);
+    assert!(runs());
+    using(Own::Nothing);
+    assert!(!runs());
 }
 
 #[test]

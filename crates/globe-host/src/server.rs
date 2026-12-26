@@ -371,16 +371,20 @@ fn read_models(provider: Provider, engine: &Engine, catalog: &Mutex<Catalog>) {
         accept(Err(models::NOT_ON_SERVER));
         return;
     }
-    let known = {
+    let (own, known) = {
         let catalog = hold(catalog);
         let groups = catalog.groups().iter();
         let groups = groups.filter(|group| group.provider == provider);
-        groups.flat_map(|group| group.entries.clone()).collect()
+        let known = groups.flat_map(|group| group.entries.clone()).collect();
+        (catalog.own(), known)
     };
     let (publish, lists) = async_channel::unbounded();
-    let asked = thread::spawn(move || models::load(provider, known, &publish));
-    while let Ok(groups) = lists.recv_blocking() {
-        accept(Ok(groups));
+    let asked = thread::spawn(move || models::load(provider, own, known, &publish));
+    while let Ok(answer) = lists.recv_blocking() {
+        // What is used of a plan has no screen here.
+        if let models::Answer::Models(groups) = answer {
+            accept(Ok(groups));
+        }
     }
     if let Ok(Err(reason)) = asked.join() {
         accept(Err(reason));

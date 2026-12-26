@@ -15,7 +15,7 @@ use globe_core::{
 
 /// A prompt that needs a new agent waits for what the old one left running.
 pub(super) const LEFT_RUNNING: &str = "Something still runs in the background with the model, \
-    effort, permissions or project instructions you had before. Stop it, or pick those again, to send this.";
+    effort, permissions, instructions or skills you had before. Stop it, or pick those again, to send this.";
 
 fn not_installed(provider: Provider) -> String {
     let name = provider.name();

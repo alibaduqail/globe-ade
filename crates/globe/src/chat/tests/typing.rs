@@ -3,11 +3,16 @@
 use super::{
     Chat, Record, Worker, begun, click, composer::program, open, wait, worktrees::project,
 };
-use globe_core::session::{BlockId, BlockKind, Command, Event, Outcome};
+use crate::{accounts::Provider, models::Catalog};
+use globe_core::{
+    claude::ListedCommand,
+    runtime::Own,
+    session::{BlockId, BlockKind, Command, Event, Outcome},
+};
 use globe_engine::thread::Thread;
 use gpui::{
-    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, FileDropEvent, Modifiers, TestAppContext,
-    VisualTestContext, point, px, size,
+    BorrowAppContext, ClipboardEntry, ClipboardItem, Entity, ExternalPaths, FileDropEvent,
+    Modifiers, TestAppContext, VisualTestContext, point, px, size,
 };
 use std::{fs, path::Path, time::Duration};
 
@@ -357,7 +362,7 @@ fn the_files_behind_an_at_sign_come_best_match_first(cx: &mut TestAppContext) {
     let found = |w: &VisualTestContext| {
         chat.read_with(w, |chat, _| {
             let found = chat.mentions.found.iter();
-            found.map(|p| p.display().to_string()).collect::<Vec<_>>()
+            found.map(|found| found.name()).collect::<Vec<_>>()
         })
     };
     w.simulate_input("@store");
@@ -382,6 +387,111 @@ fn the_files_behind_an_at_sign_come_best_match_first(cx: &mut TestAppContext) {
     w.run_until_parked();
     w.simulate_keystrokes("tab");
     assert_eq!(draft(&chat, w), "@z/deep/store.rs @a3/ ");
+}
+
+#[gpui::test]
+fn a_slash_at_the_start_lists_the_commands_of_the_user(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let worker = Worker::start(storage.path().into());
+    let (chat, w) = with_files(cx, tmp.path(), &["bakery.md"], &worker);
+    let command = |name: &str, about: &str| ListedCommand {
+        name: name.into(),
+        description: about.into(),
+        hint: String::new(),
+        builtin: false,
+    };
+    let list = |w: &mut VisualTestContext, own, commands: Vec<ListedCommand>| {
+        w.update(|_, cx| {
+            cx.update_global(|catalog: &mut Catalog, _| {
+                let mut group = catalog.groups()[0].clone();
+                assert_eq!(group.provider, Provider::Claude);
+                group.commands = commands;
+                catalog.set_own(own);
+                catalog.accept(Provider::Claude, Ok(vec![group]));
+            });
+        });
+        w.run_until_parked();
+    };
+    let clear = |w: &mut VisualTestContext| w.simulate_keystrokes("secondary-a backspace");
+
+    // They are off, and the menu is where someone looks for them.
+    w.simulate_input("/");
+    w.run_until_parked();
+    assert!(w.debug_bounds("turn-on-skills").is_some());
+    w.simulate_input("Users");
+    w.run_until_parked();
+    assert!(w.debug_bounds("mentions").is_none(), "this is a path");
+    clear(w);
+
+    let commands = vec![
+        command("bakery:open", "Open the shop"),
+        command("bread", "Bake"),
+        command("clean", "Clean the bakery"),
+    ];
+    list(w, Own::Skills, commands);
+    w.simulate_input("/b");
+    w.run_until_parked();
+    assert!(w.debug_bounds("turn-on-skills").is_none());
+    let found = chat.read_with(w, |chat, _| {
+        let found = chat.mentions.found.iter();
+        found.map(|found| found.name()).collect::<Vec<_>>()
+    });
+    // Its own name comes before its plugin and what it is for.
+    assert_eq!(found, ["/bread", "/bakery:open", "/clean"]);
+    w.simulate_keystrokes("down enter");
+    assert_eq!(draft(&chat, w), "/bakery:open ");
+    // The rest of the message is no command, and files are still found in it.
+    w.simulate_input("@bak");
+    w.run_until_parked();
+    assert!(w.debug_bounds("mention-0").is_some());
+    w.simulate_keystrokes("enter");
+    assert_eq!(draft(&chat, w), "/bakery:open @bakery.md ");
+    clear(w);
+
+    // Words that only say what a command is for don't choose it. Enter would
+    // otherwise put another command in place of the one that was typed.
+    let selected = |w: &VisualTestContext| {
+        chat.read_with(w, |chat, _| {
+            let menu = &chat.mentions;
+            menu.takes.then(|| menu.found[menu.selected].name())
+        })
+    };
+    for (typed, takes) in [
+        ("/shop", None),
+        // It is all there, so Enter sends it.
+        ("/clean", None),
+        ("/clea", Some("/clean")),
+        ("／clea", Some("/clean")),
+    ] {
+        w.simulate_input(typed);
+        w.run_until_parked();
+        assert!(w.debug_bounds("mention-0").is_some(), "{typed}");
+        assert_eq!(selected(w).as_deref(), takes, "{typed}");
+        clear(w);
+    }
+    // The arrow keys still reach a suggestion.
+    w.simulate_input("/shop");
+    w.simulate_keystrokes("down enter");
+    assert_eq!(draft(&chat, w), "/bakery:open ");
+    clear(w);
+
+    // A menu that is open hears of the switch, and of another list.
+    w.simulate_input("/clea");
+    w.run_until_parked();
+    list(w, Own::Nothing, Vec::new());
+    assert!(w.debug_bounds("mention-0").is_none());
+    list(w, Own::Skills, vec![command("cleanse", "Rinse")]);
+    assert_eq!(selected(w).as_deref(), Some("/cleanse"));
+    // Files that take the place of commands are looked for.
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("@bak");
+    w.run_until_parked();
+    assert_eq!(selected(w).as_deref(), Some("bakery.md"));
+    clear(w);
+    w.simulate_input("either /b");
+    w.run_until_parked();
+    assert!(w.debug_bounds("mentions").is_none());
 }
 
 #[gpui::test]

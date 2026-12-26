@@ -46,6 +46,7 @@ impl Chat {
                 Picked::Model(model) => {
                     this.expect_same_models(cx);
                     let _ = this.thread.desk(Action::SetModel(model.clone()));
+                    this.commands_changed(cx);
                 }
                 Picked::Effort(level) => {
                     let _ = this.thread.desk(Action::SetEffort(level.clone()));

@@ -5,8 +5,10 @@ mod common;
 
 use common::{Line, recording, recording_names, records, replay, transcript};
 use globe_core::claude::{self, Decoder};
+use globe_core::runtime::Own;
 use globe_core::session::{
-    Command, Decision, Diagnostics, Event, ItemContent, Session, ToolCall, ToolCallId, ToolInput,
+    BlockContent, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session, ToolCall,
+    ToolCallId, ToolInput,
 };
 use serde_json::{Value, json};
 
@@ -76,7 +78,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 33, "the README lists 33 recorded sessions");
+    assert_eq!(names.len(), 34, "the README lists 34 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -241,10 +243,7 @@ fn a_tool_result_made_of_parts_still_reaches_its_tool_call() {
 fn a_json_line_of_an_unknown_type_decodes_to_unrecognized_and_nothing_else() {
     let lines = [
         (r#"{"type": "brand_new", "x": 1}"#, "brand_new"),
-        (
-            r#"{"type": "system", "subtype": "compact_boundary"}"#,
-            "compact_boundary",
-        ),
+        (r#"{"type": "system", "subtype": "sung"}"#, "sung"),
         (
             r#"{"type": "stream_event", "api_message_id": "m", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "citations_delta"}}}"#,
             "citations_delta",
@@ -408,4 +407,219 @@ fn a_call_that_was_kept_from_running_is_told_from_one_that_ran() {
             .collect();
         assert_eq!(marked, [(declined, refused)], "{name}");
     }
+}
+
+/// The lines of the CLI that answer what [`claude::plan_limits`] asks.
+fn plan_answers() -> String {
+    let answers = records("plan-usage").into_iter();
+    let answers =
+        answers.filter(|line| line.dir == "out" && line.msg["type"] == "control_response");
+    answers.map(|line| format!("{}\n", line.msg)).collect()
+}
+
+#[test]
+fn the_plan_is_read_without_a_prompt() {
+    let mut sent = Vec::new();
+    let limits = claude::plan_limits(&mut sent, plan_answers().as_bytes())
+        .unwrap()
+        .unwrap();
+    let asked = records("plan-usage").into_iter().filter(|r| r.dir == "in");
+    let asked: Vec<Value> = asked.map(|r| r.msg).collect();
+    assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), asked[1]);
+
+    let new_year = Some(1_893_456_000);
+    let told: Vec<_> = limits
+        .0
+        .iter()
+        .map(|l| (&*l.name, l.used, l.resets))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("5-hour limit", 12, new_year),
+            ("Weekly limit", 32, new_year),
+            ("Weekly limit for Fable", 52, new_year),
+        ]
+    );
+}
+
+#[test]
+fn no_plan_is_told_from_no_answer_and_an_unknown_limit_still_counts() {
+    let answer = |response: Value| {
+        let line = json!({"type":"control_response","response":response});
+        claude::plan_limits(Vec::new(), format!("{line}\n").as_bytes()).unwrap()
+    };
+    let success = |response: Value| {
+        answer(json!({"subtype":"success","request_id":"usage","response":response}))
+    };
+    // As with an API key.
+    let none = success(json!({"rate_limits":null,"rate_limits_available":false}));
+    assert!(none.unwrap().0.is_empty());
+    // It has a plan and couldn't find out, or doesn't know the question.
+    assert_eq!(
+        success(json!({"rate_limits":null,"rate_limits_available":true})),
+        None
+    );
+    let unknown = json!({"subtype":"error","request_id":"usage","error":"Unsupported"});
+    assert_eq!(answer(unknown), None);
+    let new = json!({"kind":"monthly","percent":7});
+    let limits = success(json!({"rate_limits":{"limits":[new]}})).unwrap();
+    assert_eq!((&*limits.0[0].name, limits.0[0].used), ("Another limit", 7));
+}
+
+#[test]
+fn a_session_knows_how_full_it_is_and_how_much_fits() {
+    // The second turn's request holds the first one, and its answer.
+    let replay = replay(recording("two-turns"));
+    let context = replay.session.context().unwrap();
+    assert_eq!(context.model, "claude-haiku-5-5");
+    assert_eq!((context.used, context.window), (19_344, Some(1_000_000)));
+
+    // A subagent fills a context of its own.
+    let mut decoder = Decoder::new();
+    for event in [
+        json!({"type":"message_start","message":{"model":"m","usage":{"input_tokens":900}}}),
+        json!({"type":"message_delta","usage":{"output_tokens":5}}),
+    ] {
+        let line = json!({"type":"stream_event","api_message_id":"a","event":event,
+            "parent_tool_use_id":"call"});
+        assert_eq!(
+            decoder.decode(claude::parse(&line.to_string()).unwrap()),
+            []
+        );
+    }
+}
+
+#[test]
+fn a_size_is_kept_for_its_model_only() {
+    let mut session = Session::new();
+    let mut fills = |model: &str, used, window| {
+        let model = model.to_owned();
+        session.apply(Event::ContextUsed {
+            model,
+            used,
+            window,
+        });
+        session.context().unwrap().percent()
+    };
+    assert_eq!(fills("small", 50, None), None);
+    assert_eq!(fills("small", 50, Some(100)), Some(50));
+    assert_eq!(fills("small", 60, None), Some(60));
+    assert_eq!(fills("large", 60, None), None);
+}
+
+#[test]
+fn a_summary_empties_the_context() {
+    let mut decoder = Decoder::new();
+    let mut decode = |line: Value| decoder.decode(claude::parse(&line.to_string()).unwrap());
+    let start =
+        json!({"type":"message_start","message":{"model":"m","usage":{"input_tokens":900}}});
+    decode(json!({"type":"stream_event","api_message_id":"a","event":start}));
+    let boundary =
+        json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":40}});
+    let filled = Event::ContextUsed {
+        model: "m".into(),
+        used: 40,
+        window: None,
+    };
+    let [first, Event::BlockCompleted { content, .. }] = &decode(boundary)[..] else {
+        panic!("no word about the summary");
+    };
+    assert_eq!(*first, filled);
+    assert!(matches!(content, BlockContent::Text(text) if text.contains("summary")));
+    // What the CLI prints about it is for a terminal.
+    let printed = json!({"type":"user","message":{"role":"user","content":"Compacted"}});
+    assert_eq!(decode(printed), []);
+    // The end of the turn must not bring the old size back.
+    let result =
+        json!({"type":"result","model_usage_since_last_result":{"m":{"contextWindow":100}}});
+    assert_eq!(decode(result).len(), 1);
+}
+
+/// Counts that make no sense must not cost a turn its end, or a line its meaning.
+#[test]
+fn a_count_in_an_unknown_shape_only_goes_uncounted() {
+    let decode = |line: Value| Decoder::new().decode(claude::parse(&line.to_string()).unwrap());
+    let result = json!({"type":"result","is_error":false,"model_usage_since_last_result":[1]});
+    let finished = Event::TurnFinished {
+        outcome: Outcome::Completed,
+    };
+    assert_eq!(decode(result), [finished]);
+    for line in [
+        json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":7}}),
+        json!({"type":"rate_limit_event"}),
+        json!({"type":"stream_event","api_message_id":"m","event":{"type":"message_start","message":{"usage":-1}}}),
+        json!({"type":"stream_event","api_message_id":"m","event":{"type":"message_delta","usage":"none"}}),
+    ] {
+        assert_eq!(decode(line.clone()), [], "{line}");
+    }
+}
+
+#[test]
+fn the_users_own_commands_are_listed_and_most_of_claudes_are_not() {
+    let answer = |id: &str, body: Value| {
+        let response = json!({"subtype":"success","request_id":id,"response":body});
+        format!(
+            "{}\n",
+            json!({"type":"control_response","response":response})
+        )
+    };
+    let commands = json!([
+        {"name":"compact","description":"Summarize","argumentHint":"[how]","builtin":true},
+        {"name":"model","description":"Set the model","builtin":true},
+        {"name":"bakery:bake","description":"(bakery) Bake","argumentHint":"<bread>"},
+        {"name":"two words"},
+        {"name":""},
+    ]);
+    let model = json!({"value":"opus","resolvedModel":"claude-opus-5-6"});
+    let answers = answer("models", json!({"models":[model],"commands":commands}))
+        + &answer("settings", json!({}));
+    let list = claude::list_models(Vec::new(), answers.as_bytes()).unwrap();
+    let names: Vec<_> = list.commands.iter().map(|c| (&*c.name, &*c.hint)).collect();
+    assert_eq!(names, [("compact", "[how]"), ("bakery:bake", "<bread>")]);
+}
+
+#[test]
+fn only_the_highest_choice_starts_programs_of_the_user() {
+    for (own, safe, hooks, servers) in [
+        (Own::Nothing, true, false, false),
+        (Own::Skills, false, false, false),
+        (Own::All, false, true, true),
+    ] {
+        let args = claude::args(own);
+        // Nothing of a project's, whatever the choice.
+        assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
+        assert_eq!(args.contains(&"--safe-mode"), safe, "{own:?}");
+        assert_eq!(!args.contains(&"--strict-mcp-config"), servers, "{own:?}");
+        let off = args.contains(&r#"{"disableAllHooks":true}"#) || safe;
+        assert_eq!(!off, hooks, "{own:?}");
+    }
+}
+
+/// The turn ends as if nothing were wrong, so this is all the user would see.
+#[test]
+fn a_hook_that_refuses_a_prompt_says_so_in_the_thread() {
+    let mut decoder = Decoder::new();
+    let mut told = |outcome: Value| {
+        let line = json!({"type":"system","subtype":"informational","level":"warning",
+            "content":"UserPromptSubmit operation blocked by hook","prompt_submit_outcome":outcome});
+        let events = decoder.decode(claude::parse(&line.to_string()).unwrap());
+        events
+            .into_iter()
+            .map(|event| match event {
+                Event::BlockCompleted {
+                    content: BlockContent::Text(text),
+                    ..
+                } => text,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let refused = json!({"kind":"blocked_by_hook","prompt_kept":false,"reason":"No bread today"});
+    assert_eq!(
+        told(refused),
+        ["*One of your hooks refused this message:* No bread today"]
+    );
+    assert!(told(json!({"kind":"sent"})).is_empty());
+    assert!(told(Value::Null).is_empty());
 }

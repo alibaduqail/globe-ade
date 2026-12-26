@@ -4,7 +4,8 @@
 //! [`Thread::perform`] carries it out.
 
 use super::{Refusal, Thread};
-use globe_core::runtime::Permissions;
+use crate::accounts::Provider;
+use globe_core::runtime::{Own, Permissions};
 
 impl Thread {
     /// Sets the mode of a thread that has not started. This is what a client may
@@ -74,6 +75,21 @@ impl Thread {
         {
             self.agent = None;
         }
+    }
+
+    /// An agent also keeps what it was given of the user's own setup, and hooks and
+    /// MCP servers are programs that run. So one that has another part of it than the
+    /// user now allows ends in the same way. Returns whether it did.
+    pub(crate) fn retire_setup(&mut self, own: Own) -> bool {
+        let other = self.agent.as_ref().is_some_and(|agent| {
+            agent.model.provider == Provider::Claude && agent.settings.own != own
+        });
+        let ends = other && !self.at_work();
+        if ends {
+            self.agent = None;
+            self.changed();
+        }
+        ends
     }
 
     /// The permissions of what still runs, when the next prompt's are different.

@@ -243,8 +243,9 @@ impl Shell {
                     cx.notify();
                 }
             }
-            // Globe Connect has the keys, and there is no link to a host.
-            Feed::Far(Far::Paired { .. }) | Feed::Lost | Feed::Host(_) => {}
+            // Globe Connect has the keys, there is no link to a host, and another
+            // computer doesn't say what is used of its plan.
+            Feed::Far(Far::Paired { .. }) | Feed::Lost | Feed::Host(_) | Feed::Limits(..) => {}
         }
     }
 

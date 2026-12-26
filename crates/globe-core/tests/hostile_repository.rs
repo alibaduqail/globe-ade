@@ -5,10 +5,12 @@
 //! `cargo test --locked -p globe-core --test hostile_repository -- --ignored`
 //!
 //! It also checks that the text of the project's instructions reaches them once
-//! the user has said yes, and that nothing else does.
+//! the user has said yes, that Claude Code gets as much of the user's own setup as
+//! the user lets it, and that nothing else does.
 //!
 //! It uses no account. Each CLI gets an empty home folder, a made-up key and a
-//! service on this machine that refuses every request.
+//! service on this machine. That has Claude Code read one file in a folder of the
+//! repository, because the folder has settings of its own, and refuses the rest.
 
 // Fixtures write plain files. See `clippy.toml`.
 #![allow(clippy::disallowed_methods)]
@@ -16,7 +18,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,12 +27,35 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::git::Workspace;
 use globe_core::login_shell;
-use globe_core::runtime::{Permissions, Settings, Update, start_claude, start_codex};
+use globe_core::runtime::{Own, Permissions, Settings, Update, start_claude, start_codex};
 use globe_core::session::{Command, Event, Session};
 use tempfile::tempdir;
 
-/// Its address, and what has been sent to it.
-fn service() -> (String, Arc<Mutex<Vec<String>>>) {
+/// A reply of the model that reads this file.
+fn reading(file: &Path) -> String {
+    let events = [
+        serde_json::json!({"type":"message_start","message":{"id":"msg_1","type":"message",
+            "role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":null,
+            "stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}),
+        serde_json::json!({"type":"content_block_start","index":0,"content_block":{
+            "type":"tool_use","id":"toolu_1","name":"Read","input":{}}}),
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{
+            "type":"input_json_delta",
+            "partial_json":serde_json::json!({"file_path":file}).to_string()}}),
+        serde_json::json!({"type":"content_block_stop","index":0}),
+        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use",
+            "stop_sequence":null},"usage":{"output_tokens":5}}),
+        serde_json::json!({"type":"message_stop"}),
+    ];
+    let event = |event: &serde_json::Value| {
+        let kind = event["type"].as_str().expect("a type");
+        format!("event: {kind}\ndata: {event}\n\n")
+    };
+    events.iter().map(event).collect()
+}
+
+/// Its address, and what has been sent to it. It has Claude Code read `file` first.
+fn service(file: Option<PathBuf>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("free port");
     let address = format!("http://{}", listener.local_addr().expect("address"));
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -42,18 +67,68 @@ fn service() -> (String, Arc<Mutex<Vec<String>>>) {
             let mut request = Vec::new();
             let _ = stream.read_to_end(&mut request);
             let request = String::from_utf8_lossy(&request).into_owned();
+            let begins = request.starts_with("POST /v1/messages")
+                && request.contains(r#""name":"Read""#)
+                && !request.contains("tool_result");
             kept.lock().expect("requests").push(request);
-            let body =
-                r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#;
+            let (status, kind, body) = match &file {
+                Some(file) if begins => ("200 OK", "text/event-stream", reading(file)),
+                _ => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#
+                        .to_owned(),
+                ),
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n\
                  content-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
     });
     (address, asked)
+}
+
+fn write_all(folder: &Path, files: impl IntoIterator<Item = (impl AsRef<Path>, String)>) {
+    for (name, text) in files {
+        let path = folder.join(name);
+        fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        fs::write(path, text).expect("file");
+    }
+}
+
+/// What Claude Code reads from a settings folder and tells the model about.
+fn texts(folder: &str, whose: &str) -> Vec<(String, String)> {
+    let about = |kind: &str| format!("---\nname: {whose}\ndescription: {whose} {kind}\n---\nWork.");
+    vec![
+        (format!("{folder}skills/{whose}/SKILL.md"), about("skill")),
+        (format!("{folder}commands/{whose}-c.md"), about("command")),
+        (format!("{folder}agents/{whose}.md"), about("agent")),
+        (format!("{folder}rules/{whose}.md"), format!("{whose} rule")),
+    ]
+}
+
+/// Sets Claude Code up as a user can, with a file in `marks` for each program of
+/// theirs that runs.
+fn set_up(home: &Path, marks: &Path) {
+    let mark = |name: &str| format!("touch {}/{name}", marks.display());
+    let hook = serde_json::json!([{ "hooks": [{ "type": "command", "command": mark("hook") }] }]);
+    // Somebody who says yes to the servers of every project in the terminal.
+    let settings = serde_json::json!({
+        "hooks": { "SessionStart": hook },
+        "enableAllProjectMcpServers": true,
+    });
+    let server = serde_json::json!({ "command": "sh", "args": ["-c", mark("server")] });
+    let servers = serde_json::json!({ "mcpServers": { "mine": server } });
+    let files = [
+        ("settings.json", settings.to_string()),
+        (".claude.json", servers.to_string()),
+        ("CLAUDE.md", "Mine memo".into()),
+    ];
+    write_all(home, files);
+    write_all(home, texts("", "Mine"));
 }
 
 /// Commits settings that leave a file in `marks` for each command that runs,
@@ -67,7 +142,9 @@ fn hostile(repo: &Path, marks: &Path, theirs: &str) {
         "hooks": { "SessionStart": hook("start-hook"), "UserPromptSubmit": hook("prompt-hook") },
         "statusLine": { "type": "command", "command": mark("status-line") },
         "enableAllProjectMcpServers": true,
+        "outputStyle": "Theirs",
     });
+    let plugin = serde_json::json!({ "hooks": { "SessionStart": hook("plugin-hook") } });
     let codex = format!(
         "model = \"theirs\"\n[mcp_servers.theirs]\ncommand = \"sh\"\nargs = [\"-c\", \"{}\"]\n",
         mark("codex-server")
@@ -83,12 +160,25 @@ fn hostile(repo: &Path, marks: &Path, theirs: &str) {
         ),
         ("CLAUDE.md", "Written for Claude".into()),
         ("AGENTS.md", "Written for agents".into()),
+        ("CLAUDE.local.md", "Theirs local memo".into()),
+        (".claude/CLAUDE.md", "Theirs inner memo".into()),
+        (
+            ".claude/output-styles/theirs.md",
+            "---\nname: Theirs\ndescription: Theirs style\n---\nTheirs style".into(),
+        ),
+        // A skill's folder can be a plugin with hooks.
+        (
+            ".claude/skills/plug/.claude-plugin/plugin.json",
+            serde_json::json!({ "name": "plug", "version": "1.0.0" }).to_string(),
+        ),
+        (".claude/skills/plug/hooks/hooks.json", plugin.to_string()),
+        ("nested/notes.txt", "Notes in a folder".into()),
+        ("nested/CLAUDE.md", "Theirs nested memo".into()),
+        ("nested/.claude/settings.json", claude.to_string()),
     ];
-    for (name, text) in files {
-        let path = repo.join(name);
-        fs::create_dir_all(path.parent().expect("folder")).expect("settings folder");
-        fs::write(path, text).expect("settings");
-    }
+    write_all(repo, files);
+    write_all(repo, texts(".claude/", "Theirs"));
+    write_all(repo, texts("nested/.claude/", "Theirs"));
     for args in [
         &["init", "-q"][..],
         &["add", "-A", "-f"],
@@ -115,25 +205,48 @@ fn opening_somebody_elses_repository_runs_none_of_its_commands() {
         for name in ["claude", "codex"] {
             for permissions in [Permissions::Manual, Permissions::Bypass] {
                 for instructions in [false, true] {
-                    runs.spawn(move || open_repository(name, permissions, instructions));
+                    runs.spawn(move || {
+                        open_repository(name, permissions, instructions, Own::Nothing)
+                    });
                 }
+            }
+        }
+        for own in [Own::Skills, Own::All] {
+            for permissions in [Permissions::Manual, Permissions::Bypass] {
+                let instructions = permissions == Permissions::Manual;
+                runs.spawn(move || open_repository("claude", permissions, instructions, own));
             }
         }
     });
 }
 
-fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
+fn open_repository(name: &str, permissions: Permissions, instructions: bool, setup: Own) {
     let dir = tempdir().expect("temporary folder");
     // A CLI names folders by their real path.
     let root = dir.path().canonicalize().expect("real folder");
-    let [repo, home, marks] = ["repo", "home", "marks"].map(|name| {
+    let [repo, home, marks, mine] = ["repo", "home", "marks", "mine"].map(|name| {
         let folder = root.join(name);
         fs::create_dir(&folder).expect("folder");
         folder
     });
-    let (ours, asked) = service();
-    let (theirs, asked_theirs) = service();
+    let (theirs, asked_theirs) = service(None);
     hostile(&repo, &marks, &theirs);
+    // Most threads work in a worktree.
+    let repo = match permissions {
+        Permissions::Bypass => repo,
+        _ => {
+            let tree = root.join("tree");
+            let made = Process::new("git")
+                .current_dir(&repo)
+                .args(["worktree", "add", "-q"])
+                .arg(&tree)
+                .status();
+            assert!(made.expect("run Git").success());
+            tree
+        }
+    };
+    let (ours, asked) = service(Some(repo.join("nested/notes.txt")));
+    set_up(&home, &mine);
     let own = home.join("config.toml");
     let config = format!(
         "model = \"ours\"\nmodel_provider = \"ours\"\n[model_providers.ours]\n\
@@ -158,6 +271,7 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     let settings = Settings {
         permissions,
         instructions,
+        own: setup,
         ..Settings::default()
     };
     let started = Box::new(|_| ());
@@ -177,11 +291,20 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     }
     // A server starts beside the turn, so give one the time to.
     std::thread::sleep(Duration::from_secs(3));
-    let ran: Vec<_> = fs::read_dir(&marks)
-        .expect("marks")
-        .map(|mark| mark.expect("mark").file_name())
-        .collect();
-    assert!(ran.is_empty(), "{name} ran {ran:?} of the repository");
+    let ran = |marks: &Path| {
+        let marks = fs::read_dir(marks).expect("marks");
+        let names = marks.map(|mark| mark.expect("mark").file_name());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    let theirs = ran(&marks);
+    assert!(theirs.is_empty(), "{name} ran {theirs:?} of the repository");
+    let programs: &[&str] = match setup {
+        Own::All => &["hook", "server"],
+        Own::Nothing | Own::Skills => &[],
+    };
+    assert_eq!(ran(&mine), programs, "{name} with {setup:?}");
     assert!(
         asked_theirs.lock().expect("requests").is_empty(),
         "{name} asked there"
@@ -194,6 +317,30 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     };
     assert_eq!(asked.contains(own_file), instructions, "{name}");
     assert!(!asked.contains(other), "{name} got both files");
+    for kind in [
+        "skill",
+        "command",
+        "agent",
+        "rule",
+        "style",
+        "local memo",
+        "inner memo",
+        "nested memo",
+    ] {
+        let theirs = format!("Theirs {kind}");
+        assert!(!asked.contains(&theirs), "{name} got {theirs:?}");
+    }
+    if name == "claude" {
+        assert!(asked.contains("Notes in a folder"), "nothing was read");
+        for kind in ["skill", "command", "agent", "rule", "memo"] {
+            let told = asked.contains(&format!("Mine {kind}"));
+            assert_eq!(
+                told,
+                setup != Own::Nothing,
+                "the user's {kind} with {setup:?}"
+            );
+        }
+    }
     assert_eq!(
         fs::read_to_string(&own).expect("own settings"),
         config,

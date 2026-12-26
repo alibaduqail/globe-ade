@@ -69,6 +69,7 @@ fn catalog() -> Catalog {
         entries: vec![entry("opus", "Opus"), entry("sonnet", "Sonnet")],
         configured: Some("opus".into()),
         state: State::Ready,
+        commands: Vec::new(),
     };
     let mut catalog = Catalog::loading();
     catalog.accept(Provider::Claude, Ok(vec![claude]));

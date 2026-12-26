@@ -19,7 +19,7 @@ use crate::{
     work::{self, Part},
 };
 use connect::{Asking, GlobeConnect};
-use globe_core::login_shell;
+use globe_core::{login_shell, runtime::Own};
 use globe_engine::engine::{Engine, Feed};
 use globe_host::Say;
 use gpui::{prelude::*, *};
@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subscriptions::Subscriptions;
+use usage::UsageView;
 
 actions!(
     globe,
@@ -235,6 +236,7 @@ pub struct Shell {
     page_scroll: ScrollHandle,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    usage: Entity<UsageView>,
     github_account: Entity<github_account::AccountView>,
     phone: Entity<PhoneAccess>,
     connect: Entity<GlobeConnect>,
@@ -259,6 +261,8 @@ pub struct Shell {
     notify: notify::Notify,
     text_size: TextSize,
     motion: Motion,
+    /// What Claude Code gets of the user's own setup, as it was last saved.
+    own: Own,
 }
 
 impl Shell {
@@ -313,6 +317,7 @@ impl Shell {
             phone,
             connect,
             asking,
+            usage: cx.new(|cx| UsageView::new(engine.archive(), cx)),
             engine,
             host,
             preferences,
@@ -350,7 +355,9 @@ impl Shell {
             notify: notify::Notify::new(settings.notify),
             text_size: settings.text_size,
             motion: settings.motion,
+            own: settings.own,
         };
+        cx.update_global(|catalog: &mut Catalog, _| catalog.set_own(settings.own));
         cx.set_global(this.text_size);
         this.motion.choose(cx);
         for project in settings.projects {
@@ -381,6 +388,10 @@ impl Shell {
             .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
+            let own = cx.global::<Catalog>().own();
+            if std::mem::replace(&mut shell.own, own) != own {
+                shell.save();
+            }
             if shell.panel.is_some() {
                 cx.notify();
             }
@@ -463,6 +474,7 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
+                    Feed::Limits(provider, limits) => crate::usage::heard(provider, limits, cx),
                     // These threads are on this computer. See `hear_computer`.
                     Feed::Far(_) => {}
                     Feed::Host(said) => {
@@ -683,6 +695,7 @@ impl Shell {
                 notify: self.notify.on,
                 text_size: self.text_size,
                 motion: self.motion,
+                own: self.own,
                 projects: self.spaces[..self.own_spaces()]
                     .iter()
                     .map(|space| space.project.clone())
@@ -1511,6 +1524,7 @@ mod thread_menu;
 mod threads;
 mod undo;
 mod unread;
+mod usage;
 mod welcome;
 
 #[cfg(test)]

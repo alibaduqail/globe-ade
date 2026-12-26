@@ -319,6 +319,7 @@ impl Engine {
                 }
                 Down::Created(sent) => self.created(sent.record()),
                 Down::Host(value) => self.tell_desk(Feed::Host(value)),
+                Down::Limits(provider, limits) => self.tell_desk(Feed::Limits(provider, limits)),
                 Down::Welcome { .. } | Down::Refused(_) => break,
             }
         }

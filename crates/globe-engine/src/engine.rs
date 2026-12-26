@@ -24,6 +24,7 @@ pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch,
 pub use window::{Greeted, greet};
 
 use crate::{
+    accounts::Provider,
     archive::{Archive, Worker},
     history::Record,
     models::{Catalog, Model},
@@ -39,6 +40,7 @@ use globe_core::{
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
+    usage::Limits,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -107,6 +109,9 @@ pub enum Feed {
     Host(serde_json::Value),
     /// About another computer. See [`Engine::far`].
     Far(Far),
+    /// An agent said how much of the user's plan with this provider is used. It
+    /// can leave out the limits that did not change.
+    Limits(Provider, Limits),
 }
 
 /// What the desktop has to do on screen about its own thread.
@@ -389,6 +394,7 @@ impl Engine {
 
     fn put_models(&self, catalog: Catalog) {
         self.tell_engine(|| link::Up::Models(catalog.clone()));
+        let own = catalog.own();
         {
             let held = self.0.catalog.write();
             *held.unwrap_or_else(PoisonError::into_inner) = catalog;
@@ -398,7 +404,8 @@ impl Engine {
         for slot in self.slots() {
             let handle = self.handle(slot);
             let mut inner = handle.lock();
-            if inner.thread.look_for_provider() {
+            // Also what an idle agent was given and may no longer have.
+            if inner.thread.retire_setup(own) | inner.thread.look_for_provider() {
                 handle.carry_out(&mut inner, By::Engine);
             } else {
                 handle.publish(&mut inner);
@@ -954,6 +961,12 @@ impl ThreadHandle {
                 }
                 Effect::Record(reply) => {
                     self.wait_for(Reply::Record(reply));
+                    continue;
+                }
+                Effect::Limits(provider, limits) => {
+                    self.engine
+                        .tell_linked(|| link::Down::Limits(provider, limits.clone()));
+                    self.engine.tell_desk(Feed::Limits(provider, limits));
                     continue;
                 }
             };

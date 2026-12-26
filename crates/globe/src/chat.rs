@@ -7,6 +7,7 @@ use crate::{
     model_picker::ModelPicker,
     models::{self, Model, engine::Catalog},
     text_size::TextSize,
+    usage::Plans,
 };
 use globe_core::session::RequestId;
 use globe_engine::{
@@ -43,6 +44,7 @@ mod selection;
 use checkout::Page;
 mod tools;
 mod top_bar;
+pub(crate) mod usage;
 mod view;
 pub(crate) use globe_engine::thread::{State, Summary};
 pub(crate) use tools::Tool;
@@ -312,6 +314,7 @@ impl Chat {
             chat.thread.load_earlier();
         })
         .detach();
+        cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
@@ -345,6 +348,7 @@ impl Chat {
     }
 
     fn models_changed(&mut self, cx: &mut Context<Self>) {
+        self.commands_changed(cx);
         if let Some(shown) = &self.shown {
             shown.live.update(cx, |_, cx| cx.notify());
         }

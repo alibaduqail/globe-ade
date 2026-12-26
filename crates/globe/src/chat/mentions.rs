@@ -1,11 +1,16 @@
-//! Mention completion inserts a relative path, never the contents of a file.
-use super::Chat;
+//! The menu that opens over the composer. After an `@` it has the project's files,
+//! and choosing one inserts its path, never what is in it. After a `/` at the start
+//! of a message it has what Claude Code can run by name.
+use super::{Chat, scratch::OpenAccounts};
 use crate::{
+    accounts::Provider,
     files::{self, Folder, Follow, Listing},
-    press::Press,
+    models::Catalog,
+    press::{Fixed, Press},
     search::{self, Key},
-    ui,
+    ui::{self, button},
 };
+use globe_core::{claude::ListedCommand, runtime::Own};
 use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
@@ -32,12 +37,51 @@ pub(super) struct Mentions {
     limit: Option<String>,
     query: Key,
     /// The best matches, from the text as it last changed. A frame only draws them.
-    pub(super) found: Vec<PathBuf>,
-    selected: usize,
+    pub(super) found: Vec<Found>,
+    /// It lists commands and not files.
+    commands: bool,
+    /// More commands can be turned on.
+    more: bool,
+    /// Enter takes the selected row. Without it, the message goes out as it is.
+    pub(super) takes: bool,
+    pub(super) selected: usize,
     scroll: ScrollHandle,
     visible: bool,
     /// Where the `@` is that Escape closed the list for.
     closed: Option<usize>,
+}
+
+/// A row of the menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Found {
+    Place(PathBuf),
+    Command(ListedCommand),
+}
+
+impl Found {
+    /// What tells it from the others, and is said of it.
+    pub(super) fn name(&self) -> String {
+        match self {
+            Self::Place(path) => path.display().to_string(),
+            Self::Command(command) => format!("/{}", command.name),
+        }
+    }
+}
+
+/// What the words before the cursor ask for.
+enum Token {
+    /// From an `@` on.
+    Place(Range<usize>, String),
+    /// All of the message so far, after its `/`.
+    Command(Range<usize>, String),
+}
+
+impl Token {
+    fn range(self) -> Range<usize> {
+        match self {
+            Self::Place(range, _) | Self::Command(range, _) => range,
+        }
+    }
 }
 
 struct Place {
@@ -76,8 +120,33 @@ impl Mentions {
         });
         let mut ranked: Vec<_> = ranked.collect();
         ranked.sort_unstable();
+        self.takes = true;
         let best = ranked.into_iter().take(MOST);
-        self.found = best.map(|(_, i)| self.places[i].path.clone()).collect();
+        let path = |i: usize| Found::Place(self.places[i].path.clone());
+        self.found = best.map(|(_, i)| path(i)).collect();
+        self.selected = 0;
+        self.scroll.scroll_to_item(0);
+    }
+
+    /// Finds commands by their own name, then by the plugin they are in and by what
+    /// they do.
+    fn find_commands(&mut self, commands: &[ListedCommand]) {
+        let ranked = commands.iter().enumerate().filter_map(|(i, command)| {
+            let own = command.name.rsplit(':').next().unwrap_or_default();
+            let around = Key::new(&format!("{} {}", command.name, command.description));
+            Some((search::rank(&self.query, &Key::new(own), &around)?, i))
+        });
+        let mut ranked: Vec<_> = ranked.collect();
+        ranked.sort_unstable();
+        // A command that only has the words in what it is for is a suggestion, and one
+        // that is written out needs nothing more.
+        let written = |i: usize| Key::new(&commands[i].name) == self.query;
+        self.takes = ranked
+            .first()
+            .is_some_and(|&(rank, i)| rank < 3 && !written(i));
+        let best = ranked.into_iter().take(MOST);
+        let command = |i: usize| Found::Command(commands[i].clone());
+        self.found = best.map(|(_, i)| command(i)).collect();
         self.selected = 0;
         self.scroll.scroll_to_item(0);
     }
@@ -96,7 +165,8 @@ fn starts_after(before: char) -> bool {
 }
 
 impl Chat {
-    fn mention_token(&self, cx: &App) -> Option<(Range<usize>, String)> {
+    fn mention_token(&self, cx: &App) -> Option<Token> {
+        // Files and commands of another computer aren't known here.
         if !self.has_folder() {
             return None;
         }
@@ -104,7 +174,14 @@ impl Chat {
         let value = input.value();
         let end = input.cursor();
         let before = value.get(..end)?;
-        // Japanese keyboards type the wide one.
+        // Japanese keyboards type the wide ones.
+        if let Some(query) = before.strip_prefix(['/', '／']) {
+            // What follows the command is a message like any other.
+            if !query.contains(char::is_whitespace) {
+                let claude = self.thread.choice().provider == Provider::Claude;
+                return claude.then(|| Token::Command(0..end, query.to_owned()));
+            }
+        }
         let (start, sign) = before.rmatch_indices(['@', '＠']).next()?;
         if before[..start]
             .chars()
@@ -117,17 +194,24 @@ impl Chat {
         if query.contains(char::is_whitespace) || query.starts_with('"') {
             return None;
         }
-        Some((start..end, query.to_owned()))
+        Some(Token::Place(start..end, query.to_owned()))
     }
 
     pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
         self.track_reply(cx);
         self.keep_draft(cx);
         cx.notify();
-        let Some((range, query)) = self.mention_token(cx) else {
-            self.mentions = Mentions::default();
-            return;
+        let (range, query) = match self.mention_token(cx) {
+            Some(Token::Place(range, query)) => (range, query),
+            Some(Token::Command(_, query)) => return self.list_commands(&query, cx),
+            None => {
+                self.mentions = Mentions::default();
+                return;
+            }
         };
+        if self.mentions.commands {
+            self.mentions = Mentions::default();
+        }
         if self.mentions.closed == Some(range.start) {
             return;
         }
@@ -150,6 +234,33 @@ impl Chat {
         }));
     }
 
+    /// The commands or the model are others now, also under an open menu.
+    pub(super) fn commands_changed(&mut self, cx: &mut Context<Self>) {
+        match self.mention_token(cx) {
+            Some(Token::Command(_, query)) => self.list_commands(&query, cx),
+            _ if self.mentions.commands => self.mentions = Mentions::default(),
+            _ => {}
+        }
+    }
+
+    fn list_commands(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.mentions.closed == Some(0) {
+            return;
+        }
+        if !self.mentions.commands {
+            self.mentions = Mentions::default();
+        }
+        let model = self.model(cx);
+        let catalog = cx.global::<Catalog>();
+        let menu = &mut self.mentions;
+        menu.query = Key::new(query);
+        menu.find_commands(catalog.commands(&model));
+        menu.more = catalog.own() == Own::Nothing;
+        (menu.listed, menu.commands) = (true, true);
+        // A message can also start with a path.
+        menu.visible = !menu.found.is_empty() || (menu.more && query.is_empty());
+    }
+
     /// Takes a new list of files, and keeps the place in the menu.
     fn sort_mentions(&mut self, listing: Arc<Listing>, cx: &mut Context<Self>) {
         self.mentions.limit = listing.limit();
@@ -168,21 +279,29 @@ impl Chat {
         }));
     }
 
-    fn choose_mention(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((range, _)) = self.mention_token(cx) else {
+    fn choose_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut found = self.mentions.found.iter();
+        let Some(chosen) = found.find(|found| found.name() == name).cloned() else {
             return;
         };
-        if !self.mentions.found.iter().any(|found| found == path) {
+        let Some(token) = self.mention_token(cx) else {
             return;
-        }
+        };
+        let range = token.range();
         self.mentions = Mentions::default();
         self.draft(window, cx).update(cx, |input, cx| {
-            let before = input.value()[..range.start].chars().next_back();
-            // The agent looks for the `@` after a space.
-            let joined = before.is_some_and(|c| !c.is_ascii() && !c.is_whitespace());
-            let gap = if joined { " " } else { "" };
+            let text = match &chosen {
+                Found::Place(path) => {
+                    let before = input.value()[..range.start].chars().next_back();
+                    // The agent looks for the `@` after a space.
+                    let joined = before.is_some_and(|c| !c.is_ascii() && !c.is_whitespace());
+                    let gap = if joined { " " } else { "" };
+                    format!("{gap}{} ", files::mention(path))
+                }
+                Found::Command(_) => format!("{} ", chosen.name()),
+            };
             input.set_selected_range(range, cx);
-            input.replace(format!("{gap}{} ", files::mention(path)), window, cx);
+            input.replace(text, window, cx);
         });
         self.focus_draft(window, cx);
         cx.notify();
@@ -192,7 +311,13 @@ impl Chat {
         cx.stop_propagation();
         let menu = &mut self.mentions;
         let n = menu.found.len();
-        menu.selected = (menu.selected + if forward { 1 } else { n - 1 }) % n;
+        menu.selected = match menu.takes {
+            true => (menu.selected + if forward { 1 } else { n - 1 }) % n,
+            // Nothing was selected yet.
+            false if forward => 0,
+            false => n - 1,
+        };
+        menu.takes = true;
         menu.scroll.scroll_to_item(menu.selected);
         cx.notify();
     }
@@ -200,8 +325,9 @@ impl Chat {
     fn take_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let menu = &self.mentions;
-        if let Some(path) = menu.found.get(menu.selected).cloned() {
-            self.choose_mention(&path, window, cx);
+        if let Some(chosen) = menu.found.get(menu.selected) {
+            let name = chosen.name();
+            self.choose_mention(&name, window, cx);
         }
     }
 
@@ -218,14 +344,18 @@ impl Chat {
         root = root.capture_action(cx.listener(|this, _: &Escape, _, cx| {
             cx.stop_propagation();
             this.mentions = Mentions {
-                closed: this.mention_token(cx).map(|(range, _)| range.start),
+                closed: this.mention_token(cx).map(|token| token.range().start),
                 ..Mentions::default()
             };
             cx.notify();
         }));
         if menu.listed() {
             root = root
-                .capture_action(cx.listener(|this, _: &Enter, w, cx| this.take_mention(w, cx)))
+                .when(menu.takes, |root| {
+                    root.capture_action(
+                        cx.listener(|this, _: &Enter, w, cx| this.take_mention(w, cx)),
+                    )
+                })
                 .capture_action(
                     cx.listener(|this, _: &IndentInline, w, cx| this.take_mention(w, cx)),
                 )
@@ -235,12 +365,17 @@ impl Chat {
                 );
         }
         let rows = menu.found.iter().enumerate();
-        let rows = rows.map(|(i, path)| self.mention_row(i, path, cx));
+        let commands = menu.commands;
+        let rows = rows.map(|(i, found)| self.mention_row(i, found, cx));
         let list = div()
             .id("mentions")
             .debug_selector(|| "mentions".into())
             .role(Role::ListBox)
-            .aria_label("Files and folders")
+            .aria_label(if commands {
+                "Commands"
+            } else {
+                "Files and folders"
+            })
             .flex_shrink_0()
             // Eight rows, unless the window is low.
             .max_h(px(200.).min(window.viewport_size().height * 0.35))
@@ -249,7 +384,7 @@ impl Chat {
             .text_size(ui::pt(12.))
             .text_color(ui::TEXT)
             .children(rows)
-            .when(menu.found.is_empty(), |list| {
+            .when(menu.found.is_empty() && !commands, |list| {
                 list.child(if menu.listed {
                     "No matching files"
                 } else {
@@ -264,15 +399,46 @@ impl Chat {
                     .text_color(ui::MUTED)
                     .child(limit)
             }));
-        root.child(list)
+        let more = menu.more.then(|| {
+            div()
+                .debug_selector(|| "own-skills-off".into())
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(8.))
+                .text_size(ui::pt(12.))
+                .text_color(ui::MUTED)
+                .child("Your own Claude Code skills and commands are off.")
+                .child(
+                    button("turn-on-skills", "Turn on…")
+                        .small()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAccounts))),
+                )
+        });
+        root.child(list).children(more)
     }
 
-    fn mention_row(&self, i: usize, path: &Path, cx: &mut Context<Self>) -> Stateful<Div> {
-        let selected = i == self.mentions.selected;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let folder = path.to_string_lossy().ends_with('/');
-        let slash = if folder { "/" } else { "" };
-        let inside = path.parent().map(|parent| parent.display().to_string());
+    fn mention_row(&self, i: usize, found: &Found, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selected = i == self.mentions.selected && self.mentions.takes;
+        let (title, beside, paths) = match found {
+            Found::Place(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let folder = path.to_string_lossy().ends_with('/');
+                let slash = if folder { "/" } else { "" };
+                let inside = path.parent().map(|parent| parent.display().to_string());
+                (format!("{name}{slash}"), inside, true)
+            }
+            Found::Command(command) => {
+                let hint = Some(&command.hint).filter(|hint| !hint.is_empty());
+                let title = match hint {
+                    Some(hint) => format!("{} {hint}", found.name()),
+                    None => found.name(),
+                };
+                (title, Some(command.description.clone()), false)
+            }
+        };
+        let name = found.name();
         div()
             .id(("mention", i))
             .debug_selector(|| format!("mention-{i}"))
@@ -283,24 +449,25 @@ impl Chat {
             .rounded(px(5.))
             .cursor_pointer()
             .role(Role::ListBoxOption)
-            .aria_label(path.display().to_string())
+            .aria_label(name.clone())
             .aria_selected(selected)
             .map(|row| match selected {
                 true => row.bg(ui::SELECTED),
                 false => row.hover(|s| s.bg(ui::HOVER)),
             })
-            .child(div().min_w_0().truncate().child(format!("{name}{slash}")))
-            .children(inside.filter(|inside| !inside.is_empty()).map(|inside| {
+            .child(div().min_w_0().truncate().child(title))
+            .children(beside.filter(|beside| !beside.is_empty()).map(|beside| {
                 div()
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .text_ellipsis_start()
+                    // The end of a path tells it apart, and the start of a sentence.
+                    .when(paths, |beside| beside.text_ellipsis_start())
                     .text_color(ui::MUTED)
-                    .child(inside)
+                    .child(beside)
             }))
-            .acts_on(path.to_owned())
-            .on_click(cx.listener(|this, path: &PathBuf, w, cx| this.choose_mention(path, w, cx)))
+            .acts_on(name)
+            .on_click(cx.listener(|this, name: &String, w, cx| this.choose_mention(name, w, cx)))
     }
 }
 

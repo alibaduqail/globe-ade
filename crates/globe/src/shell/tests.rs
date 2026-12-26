@@ -3,7 +3,7 @@ use super::{CARD_INSET, Shell};
 use crate::history::{History, Record};
 use gpui::{Entity, TestAppContext, px, size};
 
-fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(crate::initialize);
     let (root, cx) = cx.add_window_view(crate::root);
     let shell = root.read_with(cx, |root, _| {
@@ -258,7 +258,7 @@ use crate::theme::{Grain, Hue};
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, point};
 use std::{path::PathBuf, time::Duration};
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let p = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"))

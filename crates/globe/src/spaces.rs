@@ -2,6 +2,7 @@ use crate::{
     icon::Icon, models::Model, motion::Motion, placement::Placement, saved_file,
     text_size::TextSize, theme::Theme,
 };
+use globe_core::runtime::Own;
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -101,6 +102,9 @@ pub struct Settings {
     pub text_size: TextSize,
     #[serde(default)]
     pub motion: Motion,
+    /// What Claude Code gets of the user's own setup.
+    #[serde(default)]
+    pub own: Own,
 }
 
 fn yes() -> bool {
@@ -125,6 +129,7 @@ impl Default for Settings {
             notify: yes(),
             text_size: TextSize::default(),
             motion: Motion::default(),
+            own: Own::default(),
         }
     }
 }

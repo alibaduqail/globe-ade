@@ -1,4 +1,4 @@
-use super::{History, Record, Worker, click, open, pick, wait, wait_for};
+use super::{History, Record, Worker, click, finish, open, pick, wait, wait_for};
 use crate::chat::{Action, Chat, Tool};
 use globe_core::process::{Leftovers, Limit, capture};
 use gpui::{AppContext, TestAppContext, px, size};
@@ -334,7 +334,7 @@ fn cancelling_a_prompt_during_its_checkout_never_starts_the_agent(cx: &mut TestA
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
     });
     pick(w, "settle");
-    worker.finish();
+    finish(&mut worker, &chat, w);
     let record = History::new(storage).load(&root).unwrap().remove(0);
     assert!(record.settled);
     assert!(record.session.turns().is_empty());
@@ -455,7 +455,7 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     assert_eq!(wire[3]["params"]["input"][0]["text"], "use this draft");
     assert!(!transmitted.contains("private context"));
     assert!(w.debug_bounds("handoff").is_none());
-    worker.finish();
+    finish(&mut worker, &chat, w);
     let saved = History::new(storage.clone()).load(&root).unwrap().remove(0);
     assert_eq!(saved.model.as_ref().unwrap().provider, Provider::Codex);
     let worker = Worker::start(storage);

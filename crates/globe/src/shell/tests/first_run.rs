@@ -3,16 +3,17 @@ use super::{Shell, click};
 use crate::{
     accounts::{Account, Provider},
     chat::Chat,
+    models::Catalog,
     shell::{Startup, welcome::Step},
     spaces::{Project, Settings},
     theme::Theme,
 };
 use globe_core::{
-    runtime::Update,
+    runtime::{Own, Update},
     session::{Command, Event},
 };
 use globe_engine::thread::Thread;
-use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext, BorrowAppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use std::path::{Path, PathBuf};
 
 /// Opens Globe with one saved space in `folder`, next to its settings.
@@ -415,4 +416,53 @@ fn a_project_asks_once_whether_agents_follow_its_instructions(cx: &mut TestAppCo
         assert_eq!(agents(&shell, cx), [Some(answer); 3]);
     }
     assert!(!shown(cx, "instructions-bar"));
+}
+
+#[gpui::test]
+fn the_users_own_setup_is_off_until_chosen_and_stays_as_chosen(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    let own = |cx: &mut VisualTestContext| cx.update(|_, cx| cx.global::<Catalog>().own());
+    // The welcome has only what someone needs to begin.
+    let page = |step, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.welcome_step(step, window, cx)));
+        cx.run_until_parked();
+    };
+    page(Step::Accounts, cx);
+    assert!(cx.debug_bounds("what-leaves").is_some());
+    assert!(cx.debug_bounds("claude-own-setup").is_none());
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.finish_welcome(window, cx);
+            s.open_panel(crate::shell::settings::Panel::Subscriptions, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(own(cx), Own::Nothing);
+    assert!(
+        cx.debug_bounds("own-programs").is_none(),
+        "one step at a time"
+    );
+    let asked = cx.update(|_, cx| cx.global::<Catalog>().asked);
+    click(cx, "own-skills");
+    cx.run_until_parked();
+    assert_eq!(own(cx), Own::Skills);
+    // The commands come from the CLI.
+    assert_eq!(cx.update(|_, cx| cx.global::<Catalog>().asked), asked + 1);
+    click(cx, "own-programs");
+    cx.run_until_parked();
+    assert_eq!(own(cx), Own::All);
+    assert_eq!(shell.read_with(cx, |shell, _| shell.own), Own::All);
+    // The next start brings it back.
+    let file = data.path().join("spaces.json");
+    assert_eq!(Settings::load(&file).unwrap().own, Own::All);
+    cx.update(|_, cx| cx.update_global(|c: &mut Catalog, _| c.set_own(Own::Nothing)));
+    let next =
+        cx.update(|window, cx| cx.new(|cx| Shell::new(Startup::begin(Some(file)), window, cx)));
+    assert_eq!(own(cx), Own::All);
+    drop(next);
+    // Without the first, there is nothing to add the second to.
+    click(cx, "own-skills");
+    cx.run_until_parked();
+    assert_eq!(own(cx), Own::Nothing);
 }

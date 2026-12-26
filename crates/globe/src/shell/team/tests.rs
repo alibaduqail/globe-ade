@@ -255,18 +255,19 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
     use globe_engine::board::{CloudAsk, CloudStatus, Maker, Told};
 
     let (shell, script, cx) = profile("", cx);
+    let told = |online, address: Option<&str>| Told::Cloud {
+        space: script.space.clone(),
+        address: address.map(Into::into),
+        online,
+        assistants: Vec::new(),
+    };
+    let relay = Some("https://relay.example.com/mcp");
+    hear(&shell, cx, [told(false, None)]);
+    assert!(!shows(cx, "add-cloud"), "this Globe has no relay");
+    hear(&shell, cx, [told(false, relay)]);
     click(cx, "add-cloud");
     assert!(!shows(cx, "chatgpt"), "Globe Connect is needed");
-    hear(
-        &shell,
-        cx,
-        [Told::Cloud {
-            space: script.space.clone(),
-            address: Some("https://relay.example.com/mcp".into()),
-            online: true,
-            assistants: Vec::new(),
-        }],
-    );
+    hear(&shell, cx, [told(true, relay)]);
     click(cx, "chatgpt");
     cx.simulate_input("Research");
     let calls = said(&shell, cx, 1);

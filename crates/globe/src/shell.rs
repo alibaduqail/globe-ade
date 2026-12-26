@@ -255,6 +255,8 @@ pub struct Shell {
     unread: unread::Unread,
     /// What the sidebar said last about threads that a limit stopped.
     limited: RefCell<limits::Stopped>,
+    /// The threads from which **Don’t** for all took the time.
+    stayed: limits::Stopped,
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
@@ -346,6 +348,7 @@ impl Shell {
             crashed,
             unread: unread::Unread::new(damage),
             limited: RefCell::default(),
+            stayed: Vec::new(),
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
             placement_rests: None,

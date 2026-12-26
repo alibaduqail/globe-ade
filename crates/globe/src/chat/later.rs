@@ -54,9 +54,26 @@ impl Chat {
     /// since. A thread that has rested for longer has only its own button, because the
     /// user may not remember what it would send.
     fn stopped_by_limit(&self, cx: &App) -> bool {
+        self.at_a_limit() && self.ready_to_go_on(cx)
+    }
+
+    /// Whether what waits here would go out as it was written. Whoever has text in the
+    /// composer is about to say something else.
+    fn ready_to_go_on(&self, cx: &App) -> bool {
+        let draft = self.draft_message(cx);
+        let ready = self.thread.read(|t| t.all_match(cx.global::<Catalog>()));
+        ready && draft.text.trim().is_empty() && draft.pictures.is_empty()
+    }
+
+    /// A limit stopped it too, and one click for all threads leaves it out.
+    pub(crate) fn needs_a_look(&self, cx: &App) -> bool {
+        self.at_a_limit() && !self.ready_to_go_on(cx) && self.goes_at(cx).is_some()
+    }
+
+    fn at_a_limit(&self) -> bool {
         let now_ms = u64::try_from(usage::now().as_millisecond()).unwrap_or_default();
         let since = now_ms.saturating_sub(DAY_MS);
-        let stopped = self.thread.read(|thread| {
+        self.thread.read(|thread| {
             let summary = thread.summary();
             let why = summary.note.as_deref().unwrap_or_default();
             summary.state == State::Failed
@@ -65,11 +82,7 @@ impl Chat {
                 && summary.used_ms >= since
                 && !thread.tries_again()
                 && names_a_limit(why)
-        });
-        // Whoever writes there is about to say something else.
-        let draft = self.draft_message(cx);
-        let ready = self.thread.read(|t| t.all_match(cx.global::<Catalog>()));
-        stopped && ready && draft.text.trim().is_empty() && draft.pictures.is_empty()
+        })
     }
 
     /// When such a thread would go on, in milliseconds since 1970.
@@ -86,6 +99,26 @@ impl Chat {
         if self.stopped_by_limit(cx) {
             let again = true;
             self.change_time(Action::GoOnAt { at_ms, again }, window, cx);
+        }
+    }
+
+    /// Whether it could still go on at this time after **Don’t**. Whoever settled it, or
+    /// gave it another time, has decided something since.
+    pub(crate) fn can_go_on_after_all(&self, at_ms: u64) -> bool {
+        let ahead = u64::try_from(usage::now().as_millisecond()).is_ok_and(|now| at_ms > now);
+        ahead
+            && self.thread.read(|thread| {
+                let summary = thread.summary();
+                let waits = summary.open() && summary.queued > 0;
+                waits && summary.goes_on_ms.is_none() && !thread.busy()
+            })
+    }
+
+    /// Takes back **Don’t**, from outside of the thread.
+    pub(crate) fn go_on_after_all(&mut self, at_ms: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.can_go_on_after_all(at_ms) {
+            let again = false;
+            self.change_time(Action::GoOnAt { at_ms, again }, w, cx);
         }
     }
 

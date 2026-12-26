@@ -138,8 +138,9 @@ fn write_unit(file: &Path) -> Outcome<bool> {
     Ok(true)
 }
 
-/// Makes Globe start now and by itself, as far as this machine lets it.
-pub fn install() -> Outcome<Boot> {
+/// Makes Globe start now and by itself, as far as this machine lets it. Also
+/// whether a Globe that runs already has an older unit than the one there now.
+pub fn install() -> Outcome<(Boot, bool)> {
     // First, since it also starts the systemd of a user who isn't logged in.
     let lingers = lingers() || tell("loginctl", &["--no-ask-password", "enable-linger"]).is_ok();
     let ends = Instant::now() + Duration::from_secs(if lingers { 5 } else { 0 });
@@ -155,18 +156,22 @@ pub fn install() -> Outcome<Boot> {
                     .into(),
             );
         }
-        return Ok(Boot::Never);
+        return Ok((Boot::Never, false));
     }
-    if write_unit(&unit_file()?)? {
+    let file = unit_file()?;
+    let runs = file.exists() && active();
+    let new = write_unit(&file)?;
+    if new {
         user(&["daemon-reload"])?;
     }
     user(&["enable", "--now", UNIT])
         .map_err(|why| format!("systemd couldn't start Globe: {why}"))?;
-    Ok(if lingers {
+    let boot = if lingers {
         Boot::Always
     } else {
         Boot::LoggedIn
-    })
+    };
+    Ok((boot, new && runs))
 }
 
 /// How it is now, without a change.

@@ -33,7 +33,8 @@ case "$*" in
         touch enabled
         command=$(sed -n 's/^ExecStart=//p' $unit | tr -d '"')
         while [ -f enabled ]; do
-            $command &
+            relay=$(sed -n 's/^Environment="GLOBE_RELAY=\(.*\)"$/\1/p' $unit)
+            GLOBE_RELAY=$relay $command &
             echo $! > pid
             wait $!
             sleep 0.05

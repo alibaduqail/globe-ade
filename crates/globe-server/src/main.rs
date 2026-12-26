@@ -174,7 +174,7 @@ fn up(data: &Path) -> Outcome {
              this machine. A user of its own for Globe is safer."
         );
     }
-    let boot = service::install()?;
+    let (boot, changed) = service::install()?;
     if boot == Boot::Never && !runs(data) {
         return Err(
             "This machine has no systemd that Globe can use, so Globe can't start by \
@@ -185,6 +185,9 @@ fn up(data: &Path) -> Outcome {
     }
     if !until(data, true, START) {
         return Err("Globe didn't start. To see why: journalctl --user -u globe-server".into());
+    }
+    if changed && matches!(update::start_again(data)?, update::Restart::Pending) {
+        return Ok(());
     }
     if matches!(
         update::finish_installed(data)?,
@@ -209,10 +212,7 @@ fn up(data: &Path) -> Outcome {
 }
 
 fn down(data: &Path) -> Outcome {
-    let working = match ask(data, &Ask::Status) {
-        Ok(Some(Answer::Status(status))) => status.working,
-        _ => 0,
-    };
+    let working = update::working(data);
     service::remove()?;
     // One that was started by hand.
     if let Ok(stream) = globe_host::connect(data) {

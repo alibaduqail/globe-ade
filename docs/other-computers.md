@@ -31,7 +31,7 @@ Engine::far(Computer { auth: Auth::Channel, dial: Box::new(dial), .. });
 ```
 
 - Each dial is a connection of its own to the host's socket, which only the same user can open. The host checks that the window is of the same build. A host that is off, busy or older closes it, and the computer then can't be reached.
-- Each text has its length in front, in 4 bytes with the big end first. The first one names the build and the device. A window's link begins with `{` and this begins with a zero byte, so that the host can tell them apart. Text to the other computer is at most 1 MiB, and text from there at most 16 MiB. A length above that ends it before anything is held.
+- Each text has its length in front, in 4 bytes with the big end first. The first one names the build and the device. A window's link begins with `{` and this begins with a zero byte, so that the host can tell them apart. Text to the other computer is at most 1 MiB, and text from there at most 16 MiB. From the host, the length `0xFFFFFFFF` holds no text and only says that a long one is still arriving. Any other length above that ends it before anything is held.
 - The host opens the channel and passes text on. It keeps at most the next text of each way. A window that doesn't read makes the other computer wait.
 - It ends at once when either end closes, when the host stops, when Globe Connect is switched off, and when this computer leaves or either of the two is removed.
 - It is not a window of the host's engine. Another window can link meanwhile, and it doesn't keep a host that has nothing else to do.
@@ -61,16 +61,16 @@ The [message board](../SYSTEM_DESIGN.md) of a space stays on its computer. **Mai
 | `Answer` | `answer`, with the request of the copy |
 | `MarkRead` | On the copy at once, and `mark_read` |
 | `SetModel`, `SetEffort`, `SetDefault` | On the copy, for the next prompt. The computer hears of them with it |
-| `SetPermissions` | On a new thread only. The first prompt fixes them |
+| `ChangePermissionsAtTheComputer` | On a new thread only, and none that only Claude Code has. The first prompt fixes them |
 | `KeepDraft`, `SaveIfDirty`, `Save` | Kept in the file of unsent text |
 | `Hold`, `ClearError`, `Report`, `FailFolder` | On the copy only |
-| `LookForRepository`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
+| `LookForRepository`, `OpenTranscript`, `Remember`, `Discard`, `SettleIfIdle`, `HoldQueued(None)` | Nothing. The answer is `Done::No` |
 | `TogglePin`, `ToggleSettled` | `set_pinned` or `set_settled`, with the opposite of what the copy shows |
 | `Rename` | `rename` |
 | `ResumeQueue`, `RemoveQueued` | `resume_queue` or `remove_queued`, with the name of the first prompt |
-| `TakeQueued` | `remove_queued`. The text comes back through `News::returned`, not in the answer |
+| `HoldQueued(Some(n))` | `remove_queued`. The text comes back through `News::returned`, not in the answer |
 | `StartFresh` | `start_fresh`, with the turn whose session is lost. The number in the action is not used |
-| `OpenFolder`, `CreateWorktree` | Refused with `Refusal::Elsewhere` |
+| `OpenFolder`, `CreateWorktree`, `RecreateFolder`, `SetInstructions`, `StartOn`, `AllowForSessionAtTheComputer`, `AskAgain`, `GoOnAt`, `Stay`, `UseSelection`, `RewriteQueued`, `NoteOutside`, `NotePull`, `CountOutside` | Refused with `Refusal::Elsewhere` |
 
 The five rows from `TogglePin` to `StartFresh` need a computer whose `hello` lists `organize`, and a thread that is there already. Otherwise they are refused with `Refusal::Elsewhere` too, and `allows` says so. Ask `allows` again after `Far::Reach`, because the Globe there may have been updated. The copy changes when the computer says that it did. If it refuses, `Thread::error` has the reason. A queue that has moved on is no error.
 
@@ -151,7 +151,7 @@ ELSEWHERE_PICTURES=/tmp/globe-elsewhere \
 3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. A restart there keeps the queue, but it waits until somebody resumes it. If the computer has no record of the prompt, nobody can tell, and its text comes back.
 4. A window that closes in between reads the file at the next start and asks then.
 
-A prompt taken back with `TakeQueued` is saved in the same file before `remove_queued` goes out. The next sign-in, or the next start, asks what became of it. If nobody can tell, the text comes back all the same. Then it may be in the queue too, and the thread's error says to look.
+A prompt taken back with `HoldQueued(Some(n))` is saved in the same file before `remove_queued` goes out. The next sign-in, or the next start, asks what became of it. If nobody can tell, the text comes back all the same. Then it may be in the queue too, and the thread's error says to look.
 
 Text that comes back without a composer that has it is the thread's `draft`, and `News::returned` tells an open chat.
 

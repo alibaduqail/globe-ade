@@ -72,6 +72,8 @@ jobs:
           mkdir -p ~/.local/bin ~/project
           cp "target/$TRIPLE/server/globe-server" ~/.local/bin/
           globe=~/.local/bin/globe-server
+          # Nobody can sign in here, also once a build knows its relay.
+          export GLOBE_RELAY=
           "$globe" up
           "$globe" add ~/project
           systemd-analyze --user verify ~/.config/systemd/user/globe-server.service

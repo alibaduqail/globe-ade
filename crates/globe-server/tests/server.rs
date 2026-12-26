@@ -6,7 +6,7 @@
 mod machine;
 
 use machine::{Machine, PROGRAM, installer, pack, release, until};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
 
 const NOBODY: &str = "http://127.0.0.1:9";
 const QUIET: &str = "#!/bin/sh\n";
@@ -66,6 +66,21 @@ fn up_sets_everything_up_once_and_down_ends_it() {
         "{log}"
     );
     assert!(machine.globe(&["down"]).worked);
+}
+
+#[test]
+fn up_with_another_relay_reaches_the_globe_that_runs() {
+    let machine = Machine::new(NOBODY, QUIET);
+    let mut up = machine.command(PROGRAM);
+    up.env("GLOBE_RELAY", "").arg("up").stdin(Stdio::null());
+    let said = up.output().unwrap();
+    assert!(said.status.success(), "{said:?}");
+    let old = machine.pid();
+
+    let mut up = machine.start(PROGRAM, &["up"]);
+    let said = up.shows("to sign in:\n  http://127.0.0.1:9/sign-in?c=");
+    assert!(!said.contains("no Globe Connect yet"), "{said}");
+    assert_ne!(machine.pid(), old);
 }
 
 #[test]

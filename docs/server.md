@@ -8,7 +8,7 @@ Globe uses an outgoing internet connection. You need incoming SSH access to set 
 
 ## What you need
 
-- **A Linux machine with SSH and systemd.** Choose a current Ubuntu Server LTS or Debian image on an x86_64 or ARM64 machine. A rented server often has an administrator login and no desktop. Use your host's setup page to add your SSH public key and get the address and login name. On a spare machine, [set up OpenSSH](https://ubuntu.com/server/docs/how-to/security/openssh-server/) first and leave the machine powered on.
+- **A Linux machine with SSH and systemd.** Choose a current Ubuntu Server LTS or Debian image on an x86_64 or ARM64 machine. A rented server often has an administrator login and no desktop. Use your host's setup page to add your SSH public key and get the address and login name. On a spare machine, [set up OpenSSH](https://ubuntu.com/server/docs/how-to/security/openssh-server/) first, leave the machine powered on and turn off its automatic suspend.
 - **Memory.** Globe itself needs little. The agents need much more, and so do the builds and tests that they run. Claude Code asks for at least 4 GB. Start with 8 GB if a few agents will work at once. Builds may need more. A rented machine can cost money while it is powered off too.
 - **Disk.** Take what your projects need on your own computer, with all that they download and build. Add some for each extra copy of a project that an agent works in.
 - **Globe on your phone or computer**, signed in to Globe Connect on the same relay this server will use. A server can't be your first device. If you run your own relay, have its full HTTPS address ready and get a phone or computer build configured for it before you start.

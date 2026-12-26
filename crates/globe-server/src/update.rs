@@ -39,6 +39,19 @@ pub fn finish_installed(data: &Path) -> Outcome<Option<Restart>> {
     restart(data, stop_now(version, status.working)).map(Some)
 }
 
+/// Has a Globe that runs start again, for what changed in its unit.
+pub fn start_again(data: &Path) -> Outcome<Restart> {
+    println!("Globe has new settings, such as the address of the relay.");
+    restart(data, stop_now("with them", working(data)))
+}
+
+pub fn working(data: &Path) -> usize {
+    match ask(data, &Ask::Status) {
+        Ok(Some(Answer::Status(status))) => status.working,
+        _ => 0,
+    }
+}
+
 pub fn update(data: &Path) -> Outcome {
     if finish_installed(data)?.is_some() {
         return Ok(());
@@ -67,11 +80,7 @@ pub fn update(data: &Path) -> Outcome {
     }
     let version = version(&file).ok_or("The new Globe doesn't start here. Nothing was changed.")?;
 
-    let working = match ask(data, &Ask::Status) {
-        Ok(Some(Answer::Status(status))) => status.working,
-        _ => 0,
-    };
-    let now = stop_now(&version, working);
+    let now = stop_now(&version, working(data));
     fs::rename(&file, &program)
         .map_err(|error| format!("Globe can't replace {}: {error}", program.display()))?;
     println!("Globe {version} is installed.");
@@ -81,12 +90,12 @@ pub fn update(data: &Path) -> Outcome {
     Ok(())
 }
 
-fn stop_now(version: &str, working: usize) -> bool {
+fn stop_now(what: &str, working: usize) -> bool {
     if working == 0 {
         return true;
     }
     let answer = question(&format!(
-        "{} Globe can start {version} when they have finished and takes no new prompts until \
+        "{} Globe can start {what} when they have finished and takes no new prompts until \
          then, or stop them now. An agent that waits for your answer is stopped either way. \
          [finish/now]",
         agents(working)

@@ -166,7 +166,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 - **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
-- **Continue when a limit starts again:** when a limit of your plan stopped a thread, press **Continue at** with the time. The message waits in the queue and goes out by itself a minute after the limit starts again. The window can be closed, but the computer has to be awake. **Continue now** and **Don’t** are beside it. Quitting Globe, **Stop** and another model, effort or permissions take the time back. If it passes while Globe can’t send, such as during an update, nothing goes out, and the thread says so.
+- **Continue when a limit starts again:** when a limit of your plan stopped a thread, press **Continue at** with the time. The message waits in the queue and goes out by itself a minute after the limit starts again. The window can be closed, but the computer has to be awake. **Continue now** and **Don’t** are beside it. When a limit stopped several threads today, a note in the sidebar has one button for all of them. Quitting Globe, **Stop** and another model, effort or permissions take the time back. If it passes while Globe can’t send, such as during an update, nothing goes out, and the thread says so.
 - **Use an earlier message:** press Up in an empty composer.
 
 Globe saves what you have typed and not sent.
@@ -185,7 +185,7 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 
 - **Context** under the composer says how full the thread is. An agent shortens a long conversation by itself, and can lose details then. A new thread starts empty.
 - **A limit of your plan** shows beside it once 75% is used, with the time it starts again when you point at it.
-- **Settings → Usage** has the limits that Claude Code and Codex report, and the tokens your threads used by day, model and project, subagents included. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
+- **Settings → Usage** has the limits that Claude Code and Codex report, and what your threads used of them, subagents included: in the five hours of the limit that runs now, or in the last 7, 30 or 90 days. It lists threads, projects and models by their share. Click a thread to open it. A share is a part of what Globe's replies used, not of the whole limit. It weighs what a model reads and writes about as providers charge for them, so a long conversation that is read again with each step counts too. It weighs every model the same. Globe counts from the first reply after you install this version, and what other apps use isn't in it. A reply that is killed before its end isn't counted. The counts stay when a thread goes.
 
 ### Read a reply
 

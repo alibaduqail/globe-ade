@@ -19,7 +19,7 @@ use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
 };
-use crate::usage::{Limit, Limits, Spent, Tokens};
+use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 
 /// How every Claude Code of ours starts, also one that only lists models.
 ///
@@ -1500,7 +1500,7 @@ const OTHER: &str = "Another limit";
 fn named_limit(key: &str, used: f64, resets: Option<i64>) -> Option<Limit> {
     let weekly = || Limit::new(key, WEEKLY.into(), used, resets);
     Some(match key {
-        "five_hour" => Limit::new(key, "5-hour limit".into(), used, resets),
+        "five_hour" => Limit::new(key, FIVE_HOURS.into(), used, resets),
         "seven_day" => weekly(),
         "seven_day_opus" => weekly().of_model("Opus"),
         "seven_day_sonnet" => weekly().of_model("Sonnet"),

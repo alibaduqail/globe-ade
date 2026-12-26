@@ -194,7 +194,8 @@ impl Shell {
                 view.refresh(cx);
             });
         } else if panel == Panel::Usage {
-            self.refresh_usage(cx);
+            self.usage.update(cx, |view, cx| view.open(cx));
+            crate::models::refresh(cx);
         } else if panel == Panel::Import {
             self.refresh_projects(cx);
         }

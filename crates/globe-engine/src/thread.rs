@@ -451,10 +451,16 @@ impl Thread {
     /// The result of an [`Effect::Open`].
     pub fn opened(&mut self, catalog: &Catalog, result: Result<Session, String>) {
         self.opening = false;
+        let mut later = None;
         let waiting = match self.preparing.take() {
             Some(Preparation::Opening(waiting)) => {
                 self.changed();
                 waiting
+            }
+            Some(Preparation::OpeningFor(at_ms)) => {
+                self.changed();
+                later = Some(at_ms);
+                None
             }
             other => {
                 self.preparing = other;
@@ -467,6 +473,11 @@ impl Thread {
                 if let Some(submission) = waiting {
                     // A failure shows in `error`.
                     let _ = self.send_prompt(catalog, submission);
+                }
+                if let Some(at_ms) = later
+                    && self.go_on_at(catalog, at_ms, true).is_err()
+                {
+                    self.missed("There is no message here that could go out again.");
                 }
             }
             Err(error) => {

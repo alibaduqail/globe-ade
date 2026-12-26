@@ -314,6 +314,13 @@ impl Thread {
         if self.busy() || self.retiring {
             return Err(Refusal::Busy);
         }
+        if again && !self.record.opened() {
+            // The last prompt is only on disk yet.
+            self.open_transcript();
+            self.preparing = Some(Preparation::OpeningFor(at_ms));
+            self.changed();
+            return Ok(());
+        }
         let last = self.unanswered().filter(|_| again && !self.tries_again());
         if let Some(last) = last {
             let mut last = Submission::new(self, catalog, last);

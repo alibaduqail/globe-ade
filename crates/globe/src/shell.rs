@@ -29,14 +29,15 @@ use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use startup::Startup;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use subscriptions::Subscriptions;
-use usage::UsageView;
+use usage::{OpenThread, UsageView};
 
 actions!(
     globe,
@@ -253,6 +254,8 @@ pub struct Shell {
     error: Option<&'static str>,
     crashed: Option<startup::Crash>,
     unread: unread::Unread,
+    /// What the sidebar said last about threads that a limit stopped.
+    limited: RefCell<limits::Stopped>,
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
@@ -342,6 +345,7 @@ impl Shell {
             error: None,
             crashed,
             unread: unread::Unread::new(damage),
+            limited: RefCell::default(),
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
             placement_rests: None,
@@ -381,6 +385,30 @@ impl Shell {
             !asks.unwrap_or(false)
         });
         cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
+            .detach();
+        let titles = cx.weak_entity();
+        this.usage.update(cx, |view, _| {
+            view.titles = Some(Rc::new(move |cx| {
+                let Some(shell) = titles.upgrade() else {
+                    return HashMap::new();
+                };
+                let threads = shell.read(cx).spaces.iter().flat_map(|s| &s.threads);
+                let named = threads.map(|chat| {
+                    let chat = chat.read(cx);
+                    (chat.id().to_owned(), chat.summary().title.into_owned())
+                });
+                named.collect()
+            }));
+        });
+        cx.subscribe_in(
+            &this.usage,
+            window,
+            |shell, _, OpenThread(id), window, cx| {
+                shell.open_told(id.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.observe_global::<crate::usage::Plans>(|shell, cx| shell.follow_limits(cx))
             .detach();
         // The rows name times.
         cx.observe_global::<crate::usage::Zone>(|_, cx| cx.notify())
@@ -458,6 +486,11 @@ impl Shell {
                     Feed::Thread(id) => {
                         let chats = shell.spaces.iter().flat_map(|space| &space.threads);
                         let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
+                        // Only the end of a reply is counted.
+                        let ended = chat.is_none_or(|chat| !chat.read(cx).summary().busy);
+                        if ended && shell.panel == Some(Panel::Usage) {
+                            shell.usage.update(cx, |view, cx| view.check_soon(cx));
+                        }
                         if let Some(chat) = chat.cloned() {
                             chat.update(cx, |_, cx| cx.notify());
                         }
@@ -1456,6 +1489,7 @@ mod host;
 mod imports;
 mod keyboard;
 mod leave;
+mod limits;
 mod new_project;
 mod notify;
 mod pane;

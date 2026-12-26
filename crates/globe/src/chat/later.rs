@@ -6,12 +6,21 @@ use crate::{
     ui::{Button, button},
     usage,
 };
-use globe_engine::thread::{Action, Thread};
+use globe_engine::thread::{Action, State, Thread};
 use gpui::*;
 
 /// The provider's clock and this one can differ, and all of the user's agents may
 /// go on at once. A little later is sure to be after.
 const MARGIN_S: i64 = 60;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a reply failed because of a limit of the plan. A busy server also speaks of
+/// limits, and then says that it isn't one of the user's.
+fn names_a_limit(why: &str) -> bool {
+    let why = why.to_lowercase();
+    why.contains("limit") && !why.contains("not your usage limit") && !why.contains("rate limit")
+}
 
 impl Chat {
     /// When the plan lets this thread go on, in seconds since 1970. Nothing as long
@@ -29,6 +38,50 @@ impl Chat {
         usage::free_at(limits, runs, usage::now())
     }
 
+    /// When a thread that a limit stops now would go on, in milliseconds since 1970.
+    fn goes_at(&self, cx: &App) -> Option<u64> {
+        let at = self.free_at(cx)?.saturating_add(MARGIN_S);
+        Some(u64::try_from(at).ok()?.saturating_mul(1000))
+    }
+
+    /// Whether a limit stopped the last reply today and nobody has decided anything
+    /// since. A thread that has rested for longer has only its own button, because the
+    /// user may not remember what it would send.
+    fn stopped_by_limit(&self, cx: &App) -> bool {
+        let now_ms = u64::try_from(usage::now().as_millisecond()).unwrap_or_default();
+        let since = now_ms.saturating_sub(DAY_MS);
+        let stopped = self.thread.read(|thread| {
+            let summary = thread.summary();
+            let why = summary.note.as_deref().unwrap_or_default();
+            summary.state == State::Failed
+                && summary.goes_on_ms.is_none()
+                && summary.open()
+                && summary.used_ms >= since
+                && !thread.tries_again()
+                && names_a_limit(why)
+        });
+        // Whoever writes there is about to say something else.
+        let draft = self.draft_message(cx);
+        stopped && draft.text.trim().is_empty() && draft.pictures.is_empty()
+    }
+
+    /// When such a thread would go on, in milliseconds since 1970.
+    pub(crate) fn stopped_until(&self, cx: &App) -> Option<u64> {
+        if self.stopped_by_limit(cx) {
+            self.goes_at(cx)
+        } else {
+            None
+        }
+    }
+
+    /// Has the last message go out again then, if this still waits for somebody to say so.
+    pub(crate) fn continue_at(&mut self, at_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stopped_by_limit(cx) {
+            let again = true;
+            self.change_time(Action::GoOnAt { at_ms, again }, window, cx);
+        }
+    }
+
     /// The way on for a thread that a limit stopped. With `again`, the last prompt goes
     /// first, as **Try again** beside it would send it. Without, only the queue goes on,
     /// as **Resume** would.
@@ -41,9 +94,9 @@ impl Chat {
         if !self.thread.read(can) {
             return None;
         }
-        let at = self.free_at(cx)?.saturating_add(MARGIN_S);
-        let at = Serial(usize::try_from(at).ok()?.saturating_mul(1000));
-        let when = usage::when(at.0 as u64, cx)?;
+        let at_ms = self.goes_at(cx)?;
+        let at = Serial(usize::try_from(at_ms).ok()?);
+        let when = usage::when(at_ms, cx)?;
         Some(
             button("go-on-later", format!("Continue {when}"))
                 .small()
@@ -78,6 +131,29 @@ impl Chat {
     pub(crate) fn stay(&mut self) {
         if self.thread.read(|thread| thread.goes_on_ms().is_some()) {
             let _ = self.thread.desk(Action::Stay);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_a_limit;
+
+    #[test]
+    fn only_a_limit_of_the_plan_counts() {
+        for why in [
+            "You've hit your weekly limit · resets 3pm",
+            "Claude usage limit reached",
+            "You've hit your usage limit. Try again later.",
+        ] {
+            assert!(names_a_limit(why), "{why}");
+        }
+        for why in [
+            "Server is temporarily limiting requests (not your usage limit)",
+            "Rate limit exceeded for this organization",
+            "The network is down",
+        ] {
+            assert!(!names_a_limit(why), "{why}");
         }
     }
 }

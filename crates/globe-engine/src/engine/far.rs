@@ -1105,24 +1105,30 @@ impl Driver {
                     news.notices.extend(declined.map(Notice::Declined));
                 });
             }
-            Some(Awaited::Organize(copy)) => self.organized(&copy, &outcome, why),
+            Some(Awaited::Organize(copy)) => {
+                if let Some(why) = self.organize_error(&outcome, why) {
+                    self.act(&copy, |thread| thread.report(why));
+                }
+            }
             Some(Awaited::Take { copy, text }) => {
                 self.unsent.settle(id);
-                // Better twice than nowhere.
-                if matches!(outcome, Outcome::Done | Outcome::Unknown) {
-                    self.give_back(&copy, &text);
-                }
                 self.client.give_up(id);
-                self.organized(&copy, &outcome, why);
+                let why = self.organize_error(&outcome, why);
+                // Better twice than nowhere. Give back the text with its result.
+                if matches!(outcome, Outcome::Done | Outcome::Unknown) {
+                    self.give_back(&copy, &text, why);
+                } else if let Some(why) = why {
+                    self.act(&copy, |thread| thread.report(why));
+                }
                 self.save_results();
             }
             Some(Awaited::Read) | None => {}
         }
     }
 
-    fn organized(&self, copy: &str, outcome: &Outcome, why: Option<String>) {
+    fn organize_error(&self, outcome: &Outcome, why: Option<String>) -> Option<String> {
         let name = &self.computer.name;
-        let why = match outcome {
+        match outcome {
             // The queue has moved on, or the thread is gone. Both show.
             Outcome::Refused(error) if error.code == ErrorCode::NotFound => None,
             Outcome::NotSent => Some(format!("{name} can’t be reached. Nothing was changed.")),
@@ -1130,9 +1136,6 @@ impl Driver {
                 "Globe can’t tell whether {name} did this. Look at the thread."
             )),
             _ => why,
-        };
-        if let Some(why) = why {
-            self.act(copy, |thread| thread.report(why));
         }
     }
 
@@ -1200,7 +1203,7 @@ impl Driver {
             });
             self.note(&copy);
         } else if lost {
-            self.give_back(&copy, &text);
+            self.give_back(&copy, &text, None);
         }
         if was_starting {
             for thread in std::mem::take(&mut self.unclear).into_values() {
@@ -1211,7 +1214,7 @@ impl Driver {
     }
 
     /// Puts the text of a prompt that didn't go where the user finds it.
-    fn give_back(&mut self, copy: &str, text: &str) {
+    fn give_back(&mut self, copy: &str, text: &str, why: Option<String>) {
         if let Some(handle) = self.engine.thread(copy) {
             handle.act(By::Engine, |inner| {
                 let draft = &mut inner.thread.edit_far().draft;
@@ -1219,6 +1222,9 @@ impl Driver {
                 if *draft != whole {
                     *draft = whole;
                     inner.news.returned.push(text.into());
+                }
+                if let Some(why) = why {
+                    inner.thread.report(why);
                 }
             });
             self.note(copy);

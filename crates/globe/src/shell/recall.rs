@@ -135,6 +135,34 @@ pub(super) struct Recall {
 
 impl EventEmitter<Answer> for Recall {}
 
+/// A reply as somebody reads it, without the signs for bold text, code and headings. They
+/// stay if they were searched for.
+fn without_signs(text: &str, query: &Key) -> String {
+    if query.to_string().contains(['*', '`', '#']) {
+        return text.to_owned();
+    }
+    let words = text.split(' ').filter(|word| {
+        let heading = !word.is_empty() && word.len() <= 6 && word.bytes().all(|b| b == b'#');
+        !heading
+    });
+    let text = words.collect::<Vec<_>>().join(" ").replace('`', "");
+    // Two stars are bold text only at the edge of a word, and not in `2**3` or `a ** b`.
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("**") {
+        plain.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let sides = [plain.chars().next_back(), after.chars().next()];
+        let word = |c: &Option<char>| c.is_some_and(char::is_alphanumeric);
+        let space = |c: &Option<char>| c.is_none_or(char::is_whitespace);
+        if sides.iter().all(word) || sides.iter().all(space) {
+            plain.push_str("**");
+        }
+        rest = after;
+    }
+    plain + rest
+}
+
 /// A line of `text` around the words that it is listed for, and where they are in it.
 fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
     let text = &said.passage.text;
@@ -166,6 +194,10 @@ fn line(said: &Said, query: &Key, words: &[Key]) -> Line {
         .collect();
     let cut = if start > 0 { "…" } else { "" };
     let shown = globe_core::readable::visible(shown.trim()).into_owned();
+    let shown = match markdown {
+        true => without_signs(&shown, query),
+        false => shown,
+    };
     let text = format!("{cut}{shown}");
     let mut marks: Vec<_> = match whole {
         Some(_) => search::places(query, &text, false),
@@ -988,6 +1020,38 @@ mod tests {
         let query = Key::new("oven.rs first");
         let line = line(&Said { passage, key }, &query, &query.words());
         assert_eq!(line.find, "oven.rs");
+    }
+
+    #[test]
+    fn a_reply_is_listed_without_the_signs_of_its_markdown() {
+        let reply = |text: &str, query: &str| {
+            let mut session = globe_core::session::Session::new();
+            session.import_exchange("Which?".into(), text.into());
+            let passage = said(&session).pop().unwrap();
+            assert!(passage.markdown);
+            let key = Key::new(&passage.text);
+            let query = Key::new(query);
+            let line = line(&Said { passage, key }, &query, &query.words());
+            let marks = line
+                .marks
+                .iter()
+                .map(|mark| line.text[mark.clone()].to_owned());
+            (line.text.to_string(), marks.collect::<Vec<_>>())
+        };
+        let text = "## Result\n\nAll pass, and **one fails** in `hours.ts`.";
+        assert_eq!(
+            reply(text, "one fails"),
+            (
+                "Result  All pass, and one fails in hours.ts.".into(),
+                vec!["one fails".into()]
+            )
+        );
+        let (shown, _) = reply("**Powers:** `2**3` and a ** b are **not** it", "powers");
+        assert_eq!(shown, "Powers: 2**3 and a ** b are not it");
+        // Whoever looks for the signs sees them.
+        let (shown, marks) = reply(text, "**one");
+        assert!(shown.contains("**one fails**"), "{shown}");
+        assert_eq!(marks, ["**one"]);
     }
 
     #[test]

@@ -89,7 +89,7 @@ def says_nothing(job):
 
 
 def wait(number):
-    """The jobs, once one has failed, or Linux has passed and no other is at work."""
+    """Wait for a failure or a Linux pass, allowing macOS to stay queued."""
     end = time.monotonic() + LONGEST
     misses = 0
     while time.monotonic() < end:
@@ -99,16 +99,20 @@ def wait(number):
             stop(f"Can't reach GitHub: {view.stderr.strip()}")
         if not misses:
             now = json.loads(view.stdout)
+            if now["conclusion"] == "cancelled":
+                stop("The run was cancelled. A newer push to the branch does that.")
             jobs = now["jobs"]
             failed = [
                 j for j in jobs if j["conclusion"] not in ("", "success", "skipped", "cancelled")
             ]
             linux = any(j["name"] == "linux" and j["conclusion"] == "success" for j in jobs)
-            at_work = any(j["status"] == "in_progress" for j in jobs)
+            # Linux runners are available even when the macOS job (`check`) is stuck in the queue.
+            at_work = any(
+                j["status"] == "in_progress" or (j["name"] != "check" and j["status"] != "completed")
+                for j in jobs
+            )
             if failed or (linux and not at_work):
                 return jobs, failed
-            if now["conclusion"] == "cancelled":
-                stop("The run was cancelled. A newer push to the branch does that.")
             if now["status"] == "completed":
                 stop("The run ended without a result for Linux.")
         time.sleep(POLL)

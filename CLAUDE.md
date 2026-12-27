@@ -49,6 +49,7 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `cargo test --locked` runs the headless views, session model and CLI simulations. `cargo test --locked -p globe-core` runs the model and runtime tests without GPUI.
 - `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
 - `scripts/check-on-github.py` runs every check on GitHub's computers, waits, and prints only what failed. Push the branch first. It takes six minutes or more, so start it in the background.
+- `scripts/build-queue install` lets two Rust builds run at a time on a computer, whatever project they belong to. The owner's Mac has it. A build that waits shows nothing after its first `Compiling` line, so look with `~/.cargo/build-queue/queue` before you take it for stuck, and don't start it again.
 - `claude --cloud "<task>"` gives a whole task to a Claude session on another computer, which goes on when the laptop is closed. Only a person can start it, in a terminal. It begins with the branch as GitHub has it, and `scripts/cloud-setup.sh` prepares it for a build. It has no Mac and no window to take a picture of.
 - `scripts/perf.sh` prints the UI thread cost of startup, streaming, the waiting globe, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
 - `scripts/film.sh <out-dir> [ms,ms,…]` draws a scripted turn of a chat off screen and saves pictures of it, without opening a window.

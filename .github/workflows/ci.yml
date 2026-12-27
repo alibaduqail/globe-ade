@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  # scripts/check-on-github.py starts it for a branch without a pull request.
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -49,7 +51,7 @@ jobs:
           fetch-depth: 0
       - id: changes
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         # A base that git can't read, as after a new branch, counts as a change.
         run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.mobile

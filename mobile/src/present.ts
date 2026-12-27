@@ -55,17 +55,25 @@ export function providerName(provider: string): string {
 }
 
 export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
+export type ThreadFilter = 'All threads' | 'Unread' | 'Pinned';
 
 /**
  * The main list in the plan's three groups, then the settled threads, which the
  * screen keeps folded. `space` narrows it to one space, and `find` to titles
  * and branches that contain it.
  */
-export function sections(threads: Thread[], space: string | null, find = ''): Section[] {
+export function sections(
+  threads: Thread[],
+  space: string | null,
+  find = '',
+  filter: ThreadFilter = 'All threads',
+): Section[] {
   const wanted = find.trim().toLowerCase();
   const shown = threads.filter(
     (t) =>
       (!space || t.space === space) &&
+      (filter !== 'Unread' || t.unread) &&
+      (filter !== 'Pinned' || t.pinned) &&
       `${t.title}\n${t.branch ?? ''}`.toLowerCase().includes(wanted),
   );
   const main = mainThreads(shown);

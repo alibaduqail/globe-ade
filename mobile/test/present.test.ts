@@ -79,6 +79,23 @@ test('a search looks at titles and branches, in any case', () => {
   assert.deepEqual(found('nothing'), []);
 });
 
+test('unread and pinned filters respect space, search and settled groups', () => {
+  const list = [
+    thread('busy', 'running', { pinned: true, branch: 'fix/search' }),
+    thread('Search results', 'done', { unread: true, settled: true }),
+    thread('both', 'waiting', { unread: true, pinned: true, needs_attention: true }),
+    thread('elsewhere', 'done', { space: 'space-2', unread: true, pinned: true }),
+    thread('hidden', 'done', { archived: true, unread: true, pinned: true }),
+  ];
+  const shown = (filter: 'Unread' | 'Pinned', find = '') =>
+    sections(list, 'space-1', find, filter).map((s) => [s.title, s.data.map((t) => t.id)]);
+  assert.deepEqual(shown('Unread'), [['Needs you', ['both']], ['Settled', ['Search results']]]);
+  assert.deepEqual(shown('Pinned'), [['Needs you', ['both']], ['Running', ['busy']]]);
+  assert.deepEqual(shown('Pinned', 'Search'), [['Running', ['busy']]]);
+  assert.deepEqual(shown('Unread', 'fix'), []);
+  assert.deepEqual(sections(list, null, '', 'Unread')[1]?.data.map((t) => t.id), ['elsewhere']);
+});
+
 test('a row says how long ago in a few letters', () => {
   const minute = 60_000;
   const now = 1_798_000_000_000;

@@ -579,8 +579,7 @@ mod tests {
     #[test]
     fn stop_lets_a_command_clean_up() {
         let tmp = tempfile::tempdir().unwrap();
-        let command =
-            "trap 'sleep 0.3; echo tidied; exit' INT; touch ready; while :; do sleep 0.1; done";
+        let command = "trap 'sleep 0.3; echo tidied; exit' INT; touch ready; while kill -0 $PPID; do sleep 0.1; done";
         let (end, text) = stopped(tmp.path(), command, Stop::ask);
         assert_eq!(end, End::Stopped);
         assert!(text.contains("tidied"), "{text}");
@@ -589,7 +588,7 @@ mod tests {
     #[test]
     fn stop_kills_a_command_that_will_not_end() {
         let tmp = tempfile::tempdir().unwrap();
-        let command = "trap '' INT TERM; touch ready; while :; do sleep 0.1; done";
+        let command = "trap '' INT TERM; touch ready; while kill -0 $PPID; do sleep 0.1; done";
         let asked = Instant::now();
         let (end, _) = stopped(tmp.path(), command, Stop::ask);
         assert_eq!(end, End::Stopped);
@@ -600,7 +599,7 @@ mod tests {
     fn a_command_ends_while_a_process_that_left_its_group_has_the_terminal_open() {
         let tmp = tempfile::tempdir().unwrap();
         let command = "perl -MPOSIX -e 'setsid; open F, q(>up); close F; sleep 60' & \
-                       echo $! > child; until [ -e up ]; do sleep 0.05; done; echo done";
+                       echo $! > child; until [ -e up ]; do kill -0 $PPID || exit 1; sleep 0.05; done; echo done";
         let (end, _, feed) = run_in(tmp.path(), command);
         assert_eq!(end, End::Succeeded);
         assert!(feed.text().contains("done"), "{}", feed.text());

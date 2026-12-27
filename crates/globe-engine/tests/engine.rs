@@ -705,9 +705,10 @@ const MODES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permiss
 /// A CLI that answers every prompt it reads once `release` is there, and notes
 /// what each launch was given.
 fn answering() -> String {
-    let mut script = String::from(
+    let mut script = format!(
         "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" >> args\nwhile IFS= read -r line; do\n\
-         printf '%s\\n' \"$line\" >> received\nwhile ! test -f release; do sleep 0.01; done\n",
+         printf '%s\\n' \"$line\" >> received\n{}\n",
+        globe_testing::until("release")
     );
     for line in TEXT.lines() {
         let step: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -1471,9 +1472,9 @@ fn stopping_a_checkout_sends_nothing_and_the_next_try_works() {
     git(&project, &["add", "."]);
     git(&project, &["commit", "-m", "Slow"]);
     let smudge = format!(
-        "touch '{}'; while ! test -e '{}'; do sleep 0.05; done; cat",
+        "touch '{}'; {}; cat",
         started.display(),
-        release.display()
+        globe_testing::until(&format!("'{}'", release.display()))
     );
     git(&project, &["config", "filter.slow.smudge", &smudge]);
     let thread = host.thread();
@@ -2196,9 +2197,7 @@ fn a_time_to_go_on_is_over_once_the_user_chooses_otherwise() {
 #[test]
 fn an_agent_that_ends_after_the_click_takes_no_time_back() {
     let script = replay(LIMIT, &[]);
-    let host = Host::new(&format!(
-        "{script}\nwhile [ ! -f leave ]; do sleep 0.01; done\n"
-    ));
+    let host = Host::new(&format!("{script}\n{}\n", globe_testing::until("leave")));
     let thread = stopped(&host, Duration::from_secs(60));
     assert!(thread.read(|t| t.agent().is_some()));
     host.release("leave");

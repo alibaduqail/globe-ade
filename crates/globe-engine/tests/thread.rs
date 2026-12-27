@@ -676,11 +676,9 @@ fn the_end_of_background_work_is_news_also_after_a_failed_reply() {
 fn a_prompt_goes_out_while_something_runs_in_the_background() {
     let script = replay(BUILD, &[(r#""status":"completed""#, "release")]);
     // It takes the second prompt first.
-    let script = script.replacen(
-        "while [ ! -f release",
-        "IFS= read -r line\nprintf '%s\\n' \"$line\" >> received\nwhile [ ! -f release",
-        1,
-    );
+    let wait = common::hold("release");
+    let read = "IFS= read -r line\nprintf '%s\\n' \"$line\" >> received";
+    let script = script.replacen(&wait, &format!("{read}\n{wait}"), 1);
     let mut owner = Owner::new(&script);
     owner.submit("Run the build in the background.");
     owner.run_until(|thread| turns(thread) == 1 && !thread.busy());

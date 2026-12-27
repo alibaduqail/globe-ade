@@ -445,7 +445,7 @@ fn calls(sizes: &[usize]) -> String {
     let mut script = String::from("#!/bin/sh\nset -eu\nIFS= read -r line\n") + &say(init);
     for (index, size) in sizes.iter().enumerate() {
         if index == 1 {
-            script += "while [ ! -f go ]; do sleep 0.01; done\n";
+            script += &format!("{}\n", globe_testing::until("go"));
         }
         let (id, text) = (format!("call-{index}"), "x".repeat(*size));
         let call = json!({"type": "tool_use", "id": id, "name": "Bash"});

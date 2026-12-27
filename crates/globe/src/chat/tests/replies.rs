@@ -26,12 +26,13 @@ const REPLY: &str = "The user declined this request and said:\nUse hello.md";
 const SHELL: &str = r#"#!/bin/sh
 set -eu
 recv() { IFS= read -r line; printf '%s\n' "$line" >> sent; }
-gate() { while ! test -f "$1"; do sleep 0.02; done; }
 "#;
 
 fn write_agent(dir: &Path, script: &str) -> PathBuf {
     let path = dir.join("replay");
-    globe_testing::script(&path, &format!("{SHELL}{script}while recv; do :; done\n"));
+    let gate = globe_testing::until("\"$1\"");
+    let script = format!("{SHELL}gate() {{ {gate}; }}\n{script}while recv; do :; done\n");
+    globe_testing::script(&path, &script);
     path
 }
 

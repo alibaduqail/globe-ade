@@ -43,9 +43,20 @@ pub fn script(path: &Path, source: &str) {
     fs::rename(&draft, path).expect("put the script in place");
 }
 
+/// Shell text that waits until `file` is there. `file` is a word of the shell, so quote
+/// a path that can have spaces.
+///
+/// It gives up once the program that started the script is gone. Globe ends its agents
+/// when it lets go of them, but a test program can end before that, and then nobody would
+/// ever write the file.
+#[must_use]
+pub fn until(file: &str) -> String {
+    format!("while ! test -e {file}; do kill -0 $PPID 2>/dev/null || exit 1; sleep 0.01; done")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::script;
+    use super::{script, until};
     use std::{
         fs,
         process::Command,
@@ -94,5 +105,40 @@ mod tests {
         let status = Command::new(&path).status().expect("run the script");
         assert_eq!(status.code(), Some(3));
         assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 1);
+    }
+
+    #[test]
+    fn a_script_that_waits_ends_with_the_program_that_started_it() {
+        let dir = tempfile::tempdir().expect("folder");
+        let (path, pid) = (dir.path().join("waits"), dir.path().join("pid"));
+        script(
+            &path,
+            &format!(
+                "#!/bin/sh\necho $$ > \"$0-pid\"\nmv \"$0-pid\" \"$1\"\n{}\n",
+                until("never")
+            ),
+        );
+        let mut starter = Command::new("/bin/sh")
+            .args(["-c", r#""$0" "$1" & wait"#])
+            .args([&path, &pid])
+            .spawn()
+            .expect("start");
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("the script starts", &|| pid.exists());
+        let pid = fs::read_to_string(&pid).expect("the script's number");
+        let runs = || {
+            let signal = Command::new("kill").args(["-0", pid.trim()]).output();
+            signal.expect("ask for the script").status.success()
+        };
+        assert!(runs());
+        starter.kill().expect("kill the starter");
+        starter.wait().expect("wait for the starter");
+        wait("the script ends", &|| !runs());
     }
 }

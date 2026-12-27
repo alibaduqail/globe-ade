@@ -78,7 +78,7 @@ fn a_prompt_waits_for_the_users_shell() {
     script(
         &shell,
         "#!/bin/sh
-        while [ ! -e \"$HOME/answer\" ]; do /bin/sleep 0.02; done
+        while [ ! -e \"$HOME/answer\" ]; do kill -0 $PPID || exit 1; /bin/sleep 0.02; done
         export PATH=\"$HOME/project/bin:$HOME/tools:$PATH\"
         for last; do :; done
         eval \"$last\"\n",

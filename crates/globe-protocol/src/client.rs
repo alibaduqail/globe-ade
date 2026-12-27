@@ -48,6 +48,9 @@ pub enum Op {
         before: TurnId,
     },
     ListModels,
+    CodexAccount {
+        action: AccountAction,
+    },
     StartThread {
         space: SpaceId,
         text: String,
@@ -83,7 +86,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 15] = [
+const OPS: [&str; 16] = [
     "pair",
     "sign_in",
     "unpair",
@@ -92,6 +95,7 @@ const OPS: [&str; 15] = [
     "unwatch",
     "load_earlier",
     "list_models",
+    "codex_account",
     "start_thread",
     "send_prompt",
     "answer",
@@ -100,6 +104,15 @@ const OPS: [&str; 15] = [
     "outcome",
     "ping",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountAction {
+    Status,
+    Login,
+    Poll,
+    Cancel,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

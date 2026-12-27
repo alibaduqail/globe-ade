@@ -56,7 +56,7 @@ export type Refusal = { code: string; message: string; update?: 'app' | 'compute
 export type ConnectionState =
   | { phase: 'stopped' }
   | { phase: 'connecting' }
-  | { phase: 'connected' }
+  | { phase: 'connected'; codexAccount?: boolean }
   | { phase: 'waiting'; retryAt: number }
   | { phase: 'offline' }
   | { phase: 'refused'; refusal: Refusal };
@@ -102,7 +102,7 @@ export function versionRefusal(update: 'app' | 'computer'): Refusal {
   return { code: 'version_mismatch', update, message };
 }
 
-type Handshake = { step: 'hello' } | { step: 'auth'; id: string } | { step: 'done' };
+type Handshake = { step: 'hello' } | { step: 'auth'; id: string; features: string[] } | { step: 'done' };
 type Timer = 'open' | 'retry' | 'ping' | 'silence' | 'probe';
 
 export function createConnection(deps: ConnectionDeps, events: ConnectionEvents) {
@@ -291,7 +291,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       return;
     }
     const id = deps.newId();
-    handshake = { step: 'auth', id };
+    handshake = { step: 'auth', id, features: hello.features };
     const op: Op =
       to.auth.kind === 'pair'
         ? { op: 'pair', protocol: version, code: to.auth.code, name: to.auth.name }
@@ -312,10 +312,11 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       // The listener may have ended the connection, if it could not save.
       if (mine !== generation) return;
     }
+    const codex = handshake.step === 'auth' && handshake.features.includes('codex_account');
     handshake = { step: 'done' };
     cancel('open');
     connectedAt = clock.now();
-    setState({ phase: 'connected' });
+    setState(codex ? { phase: 'connected', codexAccount: true } : { phase: 'connected' });
     if (foreground) keepAlive();
     events.connected();
   }

@@ -7,7 +7,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_engine::engine::Engine;
-use globe_host::phone::{Ask, Link, PORT, Pairing, Phone, Problem, Setup, Status};
+use globe_host::phone::{Ask, CodexSignIn, Link, PORT, Pairing, Phone, Problem, Setup, Status};
 use gpui::{prelude::*, *};
 use std::{
     path::PathBuf,
@@ -214,6 +214,11 @@ impl PhoneAccess {
 
     /// Shows how things are now.
     pub fn report(&mut self, status: Status, cx: &mut Context<Self>) {
+        // The account decides which models Codex lists, here and on the phone. A
+        // window that opened since asks for them anyway.
+        if self.known && status.codex.is_some() && status.codex != self.status.codex {
+            crate::models::refresh(cx);
+        }
         match (&status.pairing, &status.link) {
             (Pairing::Code { code, .. }, Link::Ready(address)) => {
                 if self.squares.as_ref().is_none_or(|(shown, _)| shown != code) {
@@ -539,8 +544,8 @@ impl Render for PhoneAccess {
             .gap(px(18.))
             .child(line(
                 "A paired phone can read your threads, send prompts and approve commands on this \
-                 computer. It can also start threads that run commands without asking. Pair only \
-                 phones that you control.",
+                 computer. It can also start threads that run commands without asking. While Codex \
+                 is signed out, it can sign Codex in to ChatGPT. Pair only phones that you control.",
             )
             .text_color(ui::STRONG))
             .child(line(
@@ -552,6 +557,11 @@ impl Render for PhoneAccess {
             .children(self.problem_view(cx))
             .children(self.status.problem.clone().map(warning))
             .children(self.status.notice.clone().map(warning))
+            .children(self.status.codex.as_ref().map(|CodexSignIn { phone, at }| {
+                line(format!("{phone} signed Codex in to ChatGPT {}.", ago(*at)))
+                    .debug_selector(|| "phone-codex".into())
+                    .text_color(ui::STRONG)
+            }))
             .children(self.pairing_view(cx))
             .child(self.devices_view(cx))
     }

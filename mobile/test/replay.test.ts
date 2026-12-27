@@ -60,6 +60,23 @@ const scenarios: Record<string, (lines: Line[]) => Promise<void>> = {
     assert.deepEqual(extra, []);
     assert.equal(r.connection().phase, 'connected');
   },
+  async 'codex-account'(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.equal(r.connection().phase, 'connected');
+    assert.deepEqual(
+      results.map((reply) => [(reply as Json).result.state, (reply as Json).result.code]),
+      [
+        ['checking', undefined],
+        ['signed_out', undefined],
+        ['checking', undefined],
+        ['waiting', 'ABCD-1234'],
+        ['chatgpt', undefined],
+      ],
+    );
+    // The code is for the screen only.
+    assert.doesNotMatch([...r.data.values(), ...r.secrets.values()].join(), /ABCD-1234/);
+  },
   async 'removed-device'(lines) {
     const again = lines.findIndex((line, i) => i > 0 && line.message.type === 'hello');
     for (const part of [lines.slice(0, again), lines.slice(again)]) {

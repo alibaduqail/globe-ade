@@ -1,5 +1,5 @@
-//! The CLIs Globe drives, and how to start one outside a project. Signing in is
-//! the window's job.
+//! The CLIs Globe drives, and how to start one outside a project. The window and
+//! paired phone can start sign-in.
 
 use globe_core::login_shell;
 use serde::{Deserialize, Serialize};

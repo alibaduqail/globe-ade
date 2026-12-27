@@ -3,8 +3,10 @@
 
 import { CommonActions } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import Database from 'expo-sqlite/kv-store';
 import { useState } from 'react';
 import {
+  Alert,
   Keyboard,
   Platform,
   Pressable,
@@ -36,6 +38,17 @@ export function ModelScreen({ navigation, route }: NativeStackScreenProps<Routes
   const [find, setFind] = useState('');
   const [efforts, setEfforts] = useState(false);
 
+  const [favorites, setFavorites] = useState(() => {
+    try {
+      const saved = JSON.parse(Database.getItemSync('favoriteModels') ?? '[]');
+      return new Set<string>(Array.isArray(saved) ? saved : []);
+    } catch {
+      return new Set<string>();
+    }
+  });
+  const starred = picked === '';
+  const keyOf = ({ model }: ModelGroup['models'][number]) =>
+    JSON.stringify([model.provider, model.backend, model.id]);
   const chosen = findModel(groups, settings.model);
   const effort = settings.effort ?? chosen?.effort_if_unset;
   const group =
@@ -44,10 +57,15 @@ export function ModelScreen({ navigation, route }: NativeStackScreenProps<Routes
     groups[0];
   const wanted = find.trim().toLowerCase();
   // A search looks through every agent's models, older ones too.
-  const shown = wanted
-    ? groups.flatMap((g) => g.models).filter((m) => m.name.toLowerCase().includes(wanted))
-    : (group?.models ?? []).filter((m) => older || !m.older || sameModel(m.model, settings.model));
-  const hidden = wanted ? 0 : (group?.models.length ?? 0) - shown.length;
+  const shown =
+    starred && !wanted
+      ? groups.flatMap((g) => g.models).filter((m) => favorites.has(keyOf(m)))
+      : wanted
+        ? groups.flatMap((g) => g.models).filter((m) => m.name.toLowerCase().includes(wanted))
+        : (group?.models ?? []).filter(
+            (m) => older || !m.older || sameModel(m.model, settings.model),
+          );
+  const hidden = wanted || starred ? 0 : (group?.models.length ?? 0) - shown.length;
 
   function change(next: Settings) {
     navigation.setParams({ settings: next });
@@ -63,10 +81,22 @@ export function ModelScreen({ navigation, route }: NativeStackScreenProps<Routes
       style={[styles.sheet, Platform.OS === 'ios' && { paddingBottom: keyboard }]}
     >
       <View style={styles.columns}>
-        {groups.length > 1 ? (
+        {groups.length > 0 ? (
           <View style={styles.rail}>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityLabel="Favorite models"
+              accessibilityState={{ selected: starred && !wanted }}
+              style={[styles.agent, starred && !wanted && styles.on]}
+              onPress={() => {
+                setPicked('');
+                setFind('');
+              }}
+            >
+              <Icon name="star" size={20} color={colors.warning} />
+            </Pressable>
             {groups.map((g) => {
-              const on = !wanted && g === group;
+              const on = !starred && !wanted && g === group;
               return (
                 <Pressable
                   key={g.name}
@@ -91,7 +121,12 @@ export function ModelScreen({ navigation, route }: NativeStackScreenProps<Routes
           keyboardShouldPersistTaps="handled"
         >
           {groups.length === 0 ? <Text style={type.small}>Asking your computer…</Text> : null}
-          {group && !wanted ? (
+          {starred && !wanted ? (
+            <Text style={styles.note}>
+              {shown.length ? 'Favorites' : 'Tap a star beside a model to save it here.'}
+            </Text>
+          ) : null}
+          {group && !wanted && !starred ? (
             <View style={styles.heading}>
               <AgentLogo provider={agentOf(group)} size={14} />
               <Text accessibilityRole="header" style={styles.headingText}>
@@ -99,28 +134,55 @@ export function ModelScreen({ navigation, route }: NativeStackScreenProps<Routes
               </Text>
             </View>
           ) : null}
-          {group?.state === 'loading' && !wanted ? <Text style={styles.note}>Loading…</Text> : null}
-          {group?.reason && !wanted ? (
+          {group?.state === 'loading' && !wanted && !starred ? (
+            <Text style={styles.note}>Loading…</Text>
+          ) : null}
+          {group?.reason && !wanted && !starred ? (
             <Text style={styles.note}>{visible(group.reason)}</Text>
           ) : null}
           {shown.map((model) => {
+            const key = keyOf(model);
+            const favorite = favorites.has(key);
             const on = sameModel(model.model, settings.model);
             return (
-              <Pressable
-                key={`${model.model.provider}/${model.model.backend}/${model.model.id}`}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: on }}
-                accessibilityLabel={visible(model.older ? `${model.name}, Older` : model.name)}
-                onPress={() => change(withModel(groups, settings, model.model))}
-                style={({ pressed }) => [styles.model, (on || pressed) && styles.on]}
-              >
-                {wanted ? <AgentLogo provider={model.model.provider} /> : null}
-                <Text style={[type.label, styles.name]}>
-                  {visible(model.name)}
-                  {model.older ? <Text style={styles.older}>{'  Older'}</Text> : null}
-                </Text>
-                {on ? <Icon name="checkmark" size={20} color={colors.text} /> : null}
-              </Pressable>
+              <View key={key} style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: on }}
+                  accessibilityLabel={visible(model.older ? `${model.name}, Older` : model.name)}
+                  onPress={() => change(withModel(groups, settings, model.model))}
+                  style={({ pressed }) => [styles.model, styles.name, (on || pressed) && styles.on]}
+                >
+                  {wanted || starred ? <AgentLogo provider={model.model.provider} /> : null}
+                  <Text style={[type.label, styles.name]}>
+                    {visible(model.name)}
+                    {model.older ? <Text style={styles.older}>{'  Older'}</Text> : null}
+                  </Text>
+                  {on ? <Icon name="checkmark" size={20} color={colors.text} /> : null}
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.agent}
+                  accessibilityLabel={`${favorite ? 'Unfavorite' : 'Favorite'} ${visible(model.name)}`}
+                  onPress={() => {
+                    const next = new Set(favorites);
+                    if (!next.delete(key)) next.add(key);
+                    try {
+                      Database.setItemSync('favoriteModels', JSON.stringify([...next]));
+                    } catch {
+                      Alert.alert('Couldn’t save favorites on this phone.');
+                      return;
+                    }
+                    setFavorites(next);
+                  }}
+                >
+                  <Icon
+                    name={favorite ? 'star' : 'star-outline'}
+                    size={18}
+                    color={favorite ? colors.warning : colors.muted}
+                  />
+                </Pressable>
+              </View>
             );
           })}
           {wanted && !shown.length ? (
@@ -238,7 +300,13 @@ const styles = StyleSheet.create({
   older: { fontSize: 12, color: colors.muted },
   foot: { gap: 14, paddingHorizontal: 14, paddingTop: 8 },
   options: { borderRadius: 18, overflow: 'hidden', backgroundColor: colors.raised },
-  option: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 16 },
+  option: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 16,
+  },
   under: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.line },
   value: { ...type.body, color: colors.muted },
 });

@@ -15,7 +15,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -64,8 +64,8 @@ struct File {
 }
 
 pub(crate) struct Paired {
-    id: String,
-    name: String,
+    pub id: String,
+    pub name: String,
     key_sha256: String,
     created_ms: u64,
     last_used_ms: AtomicU64,
@@ -97,11 +97,37 @@ impl Code {
     }
 }
 
+/// Those who show the state of phone access, to hear that it changed.
+#[derive(Clone, Default)]
+pub(crate) struct Watchers(Arc<Mutex<Vec<async_channel::Sender<()>>>>);
+
+impl Watchers {
+    /// It never fills up.
+    pub fn watch(&self) -> async_channel::Receiver<()> {
+        let (sender, receiver) = async_channel::bounded(1);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sender);
+        receiver
+    }
+
+    pub fn tell(&self) {
+        let mut watchers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        watchers.retain(|watcher| {
+            !matches!(
+                watcher.try_send(()),
+                Err(async_channel::TrySendError::Closed(()))
+            )
+        });
+    }
+}
+
 pub(crate) struct Access {
     folder: PathBuf,
     devices: RwLock<Vec<Paired>>,
     code: Mutex<Option<Code>>,
-    watchers: Mutex<Vec<async_channel::Sender<()>>>,
+    pub watchers: Watchers,
     /// Why the saved list could not be read.
     pub problem: Option<String>,
     /// False while a list that can't be read is in the way, so that nothing
@@ -217,7 +243,7 @@ impl Access {
             folder,
             devices: RwLock::new(devices),
             code: Mutex::default(),
-            watchers: Mutex::default(),
+            watchers: Watchers::default(),
             problem,
             writable,
         }
@@ -233,26 +259,6 @@ impl Access {
 
     fn current_code(&self) -> MutexGuard<'_, Option<Code>> {
         self.code.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Fires when the devices or the code changed. It never fills up.
-    pub fn changes(&self) -> async_channel::Receiver<()> {
-        let (sender, receiver) = async_channel::bounded(1);
-        self.watchers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(sender);
-        receiver
-    }
-
-    fn changed(&self) {
-        let mut watchers = self.watchers.lock().unwrap_or_else(PoisonError::into_inner);
-        watchers.retain(|watcher| {
-            !matches!(
-                watcher.try_send(()),
-                Err(async_channel::TrySendError::Closed(()))
-            )
-        });
     }
 
     /// A new code, which ends the one before it.
@@ -273,7 +279,7 @@ impl Access {
             deadline: clock.now() + PAIRING_CODE_LIFETIME,
             wrong: 0,
         });
-        self.changed();
+        self.watchers.tell();
         offer
     }
 
@@ -288,7 +294,7 @@ impl Access {
     pub fn cancel_code(&self) {
         let had = self.current_code().take().is_some();
         if had {
-            self.changed();
+            self.watchers.tell();
         }
     }
 
@@ -308,7 +314,7 @@ impl Access {
                 return Err(ErrorCode::BadCode);
             }
             drop(held);
-            self.changed();
+            self.watchers.tell();
             return Err(ErrorCode::TooManyAttempts);
         }
         *held = None;
@@ -371,7 +377,7 @@ impl Access {
         }
         drop(devices);
         // The code is gone either way.
-        self.changed();
+        self.watchers.tell();
         saved.map_err(|_| ErrorCode::CouldNotSave)?;
         Ok((id, key))
     }
@@ -437,7 +443,7 @@ impl Access {
         device.removed = true;
         let saved = self.save(&mut devices);
         drop(devices);
-        self.changed();
+        self.watchers.tell();
         saved.map_err(|error| {
             format!(
                 "The phone is locked out until Globe quits, but that couldn't be saved. \

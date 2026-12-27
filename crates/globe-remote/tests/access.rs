@@ -5,6 +5,8 @@
 mod common;
 
 use common::{Computer, Phone, TEXT, replay, sign_in};
+use globe_core::process::birth;
+use globe_protocol::AccountState;
 use globe_protocol::limits::{CONNECTIONS, PENDING_CHANGES, WATCHES};
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +34,58 @@ fn wrong(code: &str) -> &'static str {
         "222222222222" => "333333333333",
         _ => "222222222222",
     }
+}
+
+#[test]
+fn a_paired_phone_can_check_codex_without_starting_login() {
+    let computer = computer();
+    let mut phone = computer.connect();
+    let code = computer.listener().new_code().code;
+    assert_eq!(pair_with(&mut phone, &code)["result"]["kind"], "paired");
+    let result = phone.result("codex_account", json!({"action":"poll"}));
+    assert_eq!(result, json!({"kind":"codex_account","state":"failed"}));
+}
+
+#[test]
+fn the_computer_hears_which_phone_signed_codex_in() {
+    let computer = computer();
+    let codex = computer.codex();
+    let (mut phone, _) = computer.pair();
+    let changes = computer.listener().changes();
+    let mut ask =
+        |action: &str| phone.result("codex_account", json!({"action": action}))["state"].clone();
+
+    // Looking changes nothing.
+    ask("status");
+    computer.codex_is(AccountState::SignedOut);
+    assert_eq!(ask("poll"), "signed_out");
+    assert_eq!(computer.listener().codex_sign_in(), None);
+
+    ask("login");
+    computer.codex_is(AccountState::Waiting);
+    assert_eq!(computer.listener().codex_sign_in(), None);
+    assert!(changes.is_empty());
+    // The phone is gone before it hears that it worked.
+    drop(phone);
+    fs::write(codex.with_extension("approved"), "").unwrap();
+    changes.recv_blocking().unwrap();
+    let sign_in = computer.listener().codex_sign_in().unwrap();
+    assert_eq!(sign_in.phone, "Test phone");
+    assert!(sign_in.at.elapsed().unwrap() < MINUTE);
+}
+
+#[test]
+fn stopping_leaves_no_codex_login_running() {
+    let mut computer = computer();
+    let codex = computer.codex();
+    let (mut phone, _) = computer.pair();
+    phone.result("codex_account", json!({"action": "login"}));
+    computer.codex_is(AccountState::Waiting);
+    let id = fs::read_to_string(codex.with_extension("pid")).unwrap();
+    let id = id.trim().parse().unwrap();
+    assert!(birth(id).is_some());
+    computer.stop_listening();
+    assert_eq!(birth(id), None);
 }
 
 #[test]
@@ -253,6 +307,10 @@ fn nothing_but_pairing_and_signing_in_works_before_it() {
     for op in ["watch_threads", "list_models", "ping", "unpair"] {
         assert_eq!(phone.refused(op, Value::Null), "not_signed_in");
     }
+    assert_eq!(
+        phone.refused("codex_account", json!({"action":"login"})),
+        "not_signed_in"
+    );
     assert_eq!(phone.refused("shutdown", Value::Null), "unknown_operation");
 
     phone.send_text("not a message".into());

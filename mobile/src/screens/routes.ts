@@ -4,6 +4,8 @@ import type { Settings } from '../protocol.ts';
 export type HomeTabs = {
   /** `space` narrows the list. A new thread then starts there too. */
   Threads: { space?: string } | undefined;
+  GitHub: { branch?: string; space?: string } | undefined;
+  Activity: undefined;
   Settings: undefined;
   /** A button in the tab bar that opens `NewThread`. It is never shown itself. */
   Compose: undefined;

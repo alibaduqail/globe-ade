@@ -59,10 +59,9 @@ pub enum Start {
 pub struct Status {
     pub state: State,
     pub error: Option<String>,
-    /// A paused queue waits for the person at the computer.
+    /// A paused queue waits until somebody resumes it.
     pub paused: bool,
-    /// Each waiting prompt, with the change id of a remote client's.
-    pub queue: Vec<(Option<String>, Message)>,
+    pub queue: Vec<Waiting>,
     /// The one request that can be answered now.
     pub request: Option<Request>,
     /// Whether a decline takes its reason to the agent. Otherwise the reason is
@@ -78,6 +77,19 @@ pub struct Status {
     /// the session.
     pub allowed_for_session: bool,
     pub unread: bool,
+    /// The turn to name in [`Organize::StartFresh`](super::Organize::StartFresh),
+    /// once the agent can't resume its session.
+    pub lost: Option<usize>,
+}
+
+/// One prompt in the queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// See [`Queue::names`](crate::thread::Queue::names).
+    pub name: String,
+    /// The change id of a remote client's.
+    pub change: Option<String>,
+    pub message: Message,
 }
 
 impl Status {
@@ -90,11 +102,16 @@ impl Status {
         Self {
             state: summary.state,
             error: thread.error().map(str::to_owned),
-            paused: thread.queue().paused(),
+            paused: thread.queue().paused() && thread.goes_on_ms().is_none(),
             queue: thread
                 .queue()
-                .prompts()
-                .map(|(id, message)| (id.map(str::to_owned), message.clone()))
+                .names()
+                .zip(thread.queue().prompts())
+                .map(|(name, (change, message))| Waiting {
+                    name: name.to_owned(),
+                    change: change.map(str::to_owned),
+                    message: message.clone(),
+                })
                 .collect(),
             request: waiting
                 .then(|| record.session.requests().first().cloned())
@@ -106,6 +123,11 @@ impl Status {
             running_permissions: thread.still_running_on(),
             allowed_for_session: !thread.allowed().is_empty() || edits,
             unread: summary.unread,
+            lost: record
+                .sources
+                .last_key_value()
+                .filter(|_| thread.session_lost())
+                .map(|(turn, _)| *turn),
         }
     }
 }

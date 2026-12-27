@@ -2,7 +2,8 @@
 //! watched by what shows their files, and only while it is on screen.
 
 use crate::{
-    chat::Chat,
+    chat::{Chat, Home},
+    computer::Computer,
     glyph::{self, Glyph},
     graph::{Graph, OpenFile},
     icon::Icon,
@@ -16,9 +17,11 @@ use crate::{
     ui::{self, button},
     work::{self, Part},
 };
+use connect::{Asking, GlobeConnect};
 use globe_core::{login_shell, runtime::Own};
+use globe_engine::board::Told;
 use globe_engine::engine::{Engine, Feed};
-use globe_host::Say;
+use globe_host::Said;
 use gpui::{prelude::*, *};
 pub(crate) use host::{At, Claim};
 pub(crate) use leave::close_all;
@@ -29,7 +32,7 @@ use settings::Panel;
 pub(crate) use startup::Startup;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -42,6 +45,8 @@ actions!(
     globe,
     [
         OpenCommands,
+        OpenMainChat,
+        ToggleThreads,
         OpenSettings,
         GitHubSettings,
         ImportProjects,
@@ -103,6 +108,8 @@ pub(crate) fn register_menu(cx: &mut App) {
             MenuItem::action("Previous thread", PreviousThread),
             MenuItem::action("Next thread that needs you", NextWaiting),
             MenuItem::action("Last thread", LastThread),
+            MenuItem::action("Main Chat", OpenMainChat),
+            MenuItem::action("Show or hide threads", ToggleThreads),
             MenuItem::action("Settle or reopen thread", SettleThread),
             MenuItem::action("Toggle terminal", ToggleTerminal),
             MenuItem::action("Find in thread…", reading::Find),
@@ -133,12 +140,27 @@ pub(crate) fn register_menu(cx: &mut App) {
     ]);
 }
 
+/// A space as the engine and its other clients know it.
+fn shared(project: &Project) -> globe_engine::engine::Space {
+    globe_engine::engine::Space {
+        root: project.root.clone(),
+        name: project.name(),
+        symbol: project.profile.symbol.clone(),
+        colors: (
+            project.theme.top.colors().0,
+            project.theme.bottom.colors().0,
+        ),
+        model: project.profile.model.clone(),
+        instructions: project.instructions,
+    }
+}
+
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
 /// As many removed spaces as Globe remembers.
 const REMEMBERED: usize = 20;
-/// Moving a window tells of every step on the way.
-const WINDOW_RESTS: Duration = Duration::from_millis(500);
+/// Moving a window or typing changes something many times a second.
+const RESTS: Duration = Duration::from_millis(500);
 
 fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
     let room = viewport - CARD_INSET - px(448.);
@@ -155,6 +177,10 @@ struct Space {
     project: Project,
     environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
+    /// Where the space is, unless it is on this computer.
+    computer: Option<Entity<Computer>>,
+    /// The other computer no longer has it.
+    lost: bool,
     page: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
@@ -168,6 +194,13 @@ struct Space {
     reveal: bool,
     restore_latest: bool,
     show_settled: bool,
+    board: Entity<board::Board>,
+    /// What shows of the board while it is off screen.
+    glance: board::Glance,
+    /// The places on the board that were opened, with their drafts.
+    places: BTreeMap<board::Place, Entity<board::Channel>>,
+    /// What the panel beside the chat shows, if it is open.
+    side: Option<board::Side>,
 }
 
 impl Space {
@@ -245,6 +278,9 @@ pub struct Shell {
     usage: Entity<UsageView>,
     github_account: Entity<github_account::AccountView>,
     phone: Entity<PhoneAccess>,
+    connect: Entity<GlobeConnect>,
+    /// The devices that want to join, over everything else.
+    asking: Entity<Asking>,
     swipe: Swipe,
     /// The allow key has been pressed and not yet let go.
     /// The key of the last answer, until it comes up.
@@ -253,15 +289,32 @@ pub struct Shell {
     error: Option<&'static str>,
     crashed: Option<startup::Crash>,
     unread: unread::Unread,
+    others: elsewhere::Others,
     /// What the sidebar said last about threads that a limit stopped.
     limited: RefCell<limits::Stopped>,
+    username: username::Username,
+    /// The field for it, while it is on the page.
+    name_field: Option<Entity<gpui_component::input::InputState>>,
+    /// Main Chat covers the active space.
+    talk: Option<board::Spot>,
+    /// The sidebar while Main Chat is open.
+    talk_side: Entity<Pane>,
+    /// The closed tasks show in it too.
+    older: bool,
+    needs: board::NeedsPage,
+    /// The tasks beside a chat.
+    side_list: Entity<Pane>,
+    side_focus: FocusHandle,
+    /// The panel has no room beside the chat, so it hides it.
+    covered: bool,
     /// The threads from which **Don’t** for all took the time.
     stayed: limits::Stopped,
     stayed_at: Option<Instant>,
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
-    placement_rests: Option<Task<()>>,
+    /// Saves the spaces once nothing changed for a moment.
+    rests: Option<Task<()>>,
     removed: Vec<Project>,
     question: Option<leave::Question>,
     undo: Option<undo::Undo>,
@@ -305,6 +358,10 @@ impl Shell {
                 cx.on_next_frame(window, |this, _, _| this.icon.apply());
             });
         }
+        let focus = cx.focus_handle();
+        let phone = cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx));
+        let connect = cx.new(|cx| GlobeConnect::new(engine.clone(), phone.clone(), cx));
+        let asking = cx.new(|cx| Asking::new(connect.clone(), focus.clone(), window, cx));
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
@@ -318,7 +375,9 @@ impl Shell {
             finder: None,
             thread_menu: None,
             lifted: None,
-            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx)),
+            phone,
+            connect,
+            asking,
             usage: cx.new(|cx| UsageView::new(engine.archive(), cx)),
             engine,
             host,
@@ -339,7 +398,7 @@ impl Shell {
             profile: None,
             dial: dial::Dial::new(cx),
             page_scroll: ScrollHandle::new(),
-            focus: cx.focus_handle(),
+            focus,
             subscriptions: cx.new(Subscriptions::new),
             github_account: cx.new(github_account::AccountView::new),
             swipe: Swipe::default(),
@@ -348,12 +407,25 @@ impl Shell {
             error: None,
             crashed,
             unread: unread::Unread::new(damage),
+            others: elsewhere::Others {
+                kept: settings.elsewhere,
+                ..Default::default()
+            },
             limited: RefCell::default(),
+            username: username::Username::kept(settings.username),
+            name_field: None,
+            talk: None,
+            talk_side: Self::pane(Self::talk_column, cx),
+            older: false,
+            needs: board::NeedsPage::new(Self::pane(Self::needs_page, cx)),
+            side_list: Self::pane(Self::side_tasks, cx),
+            side_focus: cx.focus_handle(),
+            covered: false,
             stayed: Vec::new(),
             stayed_at: None,
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
-            placement_rests: None,
+            rests: None,
             removed: settings.removed,
             question: None,
             undo: None,
@@ -367,7 +439,7 @@ impl Shell {
         cx.set_global(this.text_size);
         this.motion.choose(cx);
         for project in settings.projects {
-            this.insert(project, window, cx);
+            this.insert(project, None, window, cx);
         }
         this.share_spaces();
         if !test {
@@ -454,6 +526,15 @@ impl Shell {
         })
         .detach();
         Self::follow_return(window, cx);
+        // A button that had the keyboard is gone, as when a device was removed.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.asking.read(cx).is_open() {
+                this.asking.read(cx).focus.clone().focus(window, cx);
+            } else if this.panel == Some(Panel::Phone) {
+                this.focus_page(window, cx);
+            }
+        })
+        .detach();
         Self::follow_attention(window, cx);
         Self::follow_pulls(window, cx);
         if let Some(preferences) = &this.preferences {
@@ -518,15 +599,22 @@ impl Shell {
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
                     Feed::Limits(provider, limits) => crate::usage::heard(provider, limits, cx),
+                    // These threads are on this computer. See `hear_computer`.
+                    Feed::Far(_) => {}
                     Feed::Host(said) => match serde_json::from_value(said) {
-                        Ok(Say::Phone(status)) => {
+                        Ok(Said::Connect(status)) => shell.hear_connect(status, window, cx),
+                        Ok(Said::Phone(status)) => {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
-                        Ok(Say::Open(thread)) => {
+                        Ok(Said::Open(thread)) => {
                             cx.activate(true);
                             window.activate_window();
                             shell.open_told(thread, window, cx);
                         }
+                        Ok(Said::Board(Told::Name { name, problem })) => {
+                            shell.hear_name(name, problem, window, cx);
+                        }
+                        Ok(Said::Board(told)) => shell.hear_board(told, cx),
                         Err(_) => {}
                     },
                 });
@@ -536,6 +624,23 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    fn hear_connect(
+        &mut self,
+        status: globe_host::connect::Status,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was = self.connect.read(cx).is_set_up();
+        self.connect
+            .update(cx, |connect, cx| connect.report(status, cx));
+        self.follow_computers(window, cx);
+        self.ready_name_field(window, cx);
+        // The entry in the settings has another name then.
+        if was != self.connect.read(cx).is_set_up() {
+            cx.notify();
+        }
     }
 
     /// Hears how each save of the spaces ended.
@@ -566,8 +671,13 @@ impl Shell {
             return;
         }
         self.placement = place;
-        self.placement_rests = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(WINDOW_RESTS).await;
+        self.save_soon(cx);
+    }
+
+    /// Saves what changes many times a second, such as text while it is typed.
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.rests = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESTS).await;
             let _ = this.update(cx, |shell, _| shell.save());
         }));
     }
@@ -582,7 +692,7 @@ impl Shell {
 
     fn shutdown(&mut self, cx: &mut App) {
         self.notify.closing = true;
-        if self.placement_rests.take().is_some() {
+        if self.rests.take().is_some() {
             self.save();
         }
         self.saver.finish();
@@ -610,12 +720,21 @@ impl Shell {
         } else {
             self.engine.shutdown();
         }
+        // Before the chats close, because a new thread's text goes with them.
+        self.leave_computers(cx);
         for space in &self.spaces {
             space.shutdown(cx);
         }
     }
 
-    fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a space at the end. Call [`Self::arrange`] once all are in.
+    fn insert(
+        &mut self,
+        project: Project,
+        computer: Option<Entity<Computer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let environment = cx.new(|_| project.profile.environment.clone());
         cx.observe(&environment, |shell, settings, cx| {
             if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
@@ -637,15 +756,21 @@ impl Shell {
         let chat = self.chat(
             project.new_thread(),
             &project,
-            environment.clone(),
-            graph.clone(),
+            Home {
+                environment: environment.clone(),
+                graph: graph.clone(),
+                computer: computer.clone(),
+            },
             window,
             cx,
         );
+        let board = self.board(&project, window, cx);
         self.spaces.push(Space {
             project,
             environment,
             graph,
+            computer,
+            lost: false,
             page: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
@@ -657,6 +782,10 @@ impl Shell {
             // The thread on screen may be what Globe can't draw.
             restore_latest: self.crashed.is_none(),
             show_settled: false,
+            board,
+            glance: Default::default(),
+            places: BTreeMap::new(),
+            side: None,
         });
     }
 
@@ -667,6 +796,7 @@ impl Shell {
             chat.update(cx, |chat, cx| chat.set_space_default(model.clone(), cx));
         }
         self.save();
+        self.share_teams(cx);
         cx.notify();
     }
 
@@ -676,26 +806,17 @@ impl Shell {
         for chat in &space.threads {
             chat.update(cx, |chat, cx| chat.set_instructions(answer, cx));
         }
+        if let Some(main) = space.places.get(&board::Place::Main) {
+            main.update(cx, |main, cx| main.ask_about(Vec::new(), cx));
+        }
         self.save();
         cx.notify();
     }
 
     /// Tells the engine what the spaces are, for its other clients.
     fn share_spaces(&self) {
-        let spaces = self.spaces.iter().map(|space| {
-            let project = &space.project;
-            globe_engine::engine::Space {
-                root: project.root.clone(),
-                name: project.name(),
-                symbol: project.profile.symbol.clone(),
-                colors: (
-                    project.theme.top.colors().0,
-                    project.theme.bottom.colors().0,
-                ),
-                model: project.profile.model.clone(),
-                instructions: project.instructions,
-            }
-        });
+        let own = &self.spaces[..self.own_spaces()];
+        let spaces = own.iter().map(|space| shared(&space.project));
         self.engine.set_spaces(spaces.collect());
     }
 
@@ -704,20 +825,26 @@ impl Shell {
         if self.welcome.is_some() {
             return;
         }
+        self.keep_elsewhere();
         if let Some(file) = &self.preferences
             && !self.unread.holds_the_only_copy()
         {
             let snapshot = Settings {
-                active: self.active,
+                active: self.own_active(),
                 icon: self.icon,
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
+                username: self.username.old().to_owned(),
                 notify: self.notify.on,
                 stay_awake: self.notify.stay_awake,
                 text_size: self.text_size,
                 motion: self.motion,
                 own: self.own,
-                projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
+                projects: self.spaces[..self.own_spaces()]
+                    .iter()
+                    .map(|space| space.project.clone())
+                    .collect(),
+                elsewhere: self.others.kept.clone(),
                 window: self.placement.clone(),
                 removed: self.removed.clone(),
             };
@@ -728,6 +855,10 @@ impl Shell {
     /// Shows the folder of the selected thread in the graph of its space.
     fn watch_selected(&mut self, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
+        // The files of another computer can't be watched from here.
+        if space.is_elsewhere() {
+            return;
+        }
         let chat = space.threads[space.selected].read(cx);
         let (root, working) = (chat.working_directory(), chat.summary().busy);
         let graph = space.graph.clone();
@@ -751,13 +882,42 @@ impl Shell {
     }
 
     fn can_slide(&self, cx: &App) -> bool {
-        self.panel.is_none() && self.sidebar_drag_offset.is_none() && !reduce_motion(cx)
+        self.panel.is_none()
+            && self.talk.is_none()
+            && self.sidebar_drag_offset.is_none()
+            && !reduce_motion(cx)
     }
 
+    /// Opens a space, also from Main Chat.
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.talk.take().is_some() {
+            cx.notify();
+            if index == self.active {
+                return self.activate(window, cx);
+            }
+        }
+        self.turn_to(index, window, cx);
+    }
+
+    /// Makes another space active, and stays in Main Chat if that is open.
+    fn turn_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let main = board::Spot::At(board::Place::Main);
+        self.turn(index, self.talk.map(|_| main), window, cx);
+    }
+
+    fn turn(
+        &mut self,
+        index: usize,
+        talk: Option<board::Spot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index == self.active || index >= self.spaces.len() {
             return;
         }
+        // Another computer's space has no board here, so Main Chat closes.
+        let talk = talk.filter(|_| self.has_board(index));
+        self.talk = talk;
         self.profile = None;
         self.finder = None;
         let from = self.active;
@@ -765,7 +925,12 @@ impl Shell {
         self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
+        if let Some(board::Spot::At(place)) = talk {
+            self.enter(place, window, cx);
+        }
         self.activate(window, cx);
+        self.look_at_board(window, cx);
+        self.clear_lost(from, window, cx);
         self.slide = self.can_slide(cx).then(|| Slide {
             from,
             direction: if index > from { 1. } else { -1. },
@@ -776,6 +941,7 @@ impl Shell {
                     window.viewport_size().width,
                 )),
         });
+        self.sweep(cx);
         self.save();
         cx.notify();
     }
@@ -813,10 +979,13 @@ impl Shell {
                 self.spaces.remove(0).shutdown(cx);
             }
             opened = true;
-            target = if let Some(i) = self.spaces.iter().position(|s| s.project.root == root) {
+            target = if let Some(i) = self.spaces[..self.own_spaces()]
+                .iter()
+                .position(|s| s.project.root == root)
+            {
                 i
             } else {
-                let i = self.spaces.len();
+                let i = self.own_spaces();
                 let profile = profiles.remove(&root);
                 let known = self.removed.iter().position(|p| p.root == root);
                 let mut project = match known {
@@ -828,14 +997,20 @@ impl Shell {
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
+                        seen: 0,
                         instructions: None,
+                        drafts: Default::default(),
                     },
                 };
                 if let Some(profile) = profile {
                     project.profile = profile;
                 }
-                self.insert(project, window, cx);
+                self.insert(project, None, window, cx);
+                self.arrange(cx);
                 self.load_threads(i, window, cx);
+                // The host has to know the space before it hears of its board.
+                self.share_spaces();
+                self.spaces[i].board.update(cx, |board, _| board.link());
                 i
             };
         }
@@ -908,11 +1083,13 @@ impl Shell {
     }
 
     fn remove(&mut self, space: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.find(space).filter(|_| self.spaces.len() > 1) else {
+        let own = self.own_spaces();
+        let Some(index) = self.find(space).filter(|&index| own > 1 && index < own) else {
             return;
         };
         self.slide = None;
         self.profile = None;
+        let left = self.active == index;
         let space = self.spaces.remove(index);
         for chat in &space.threads {
             chat.update(cx, |chat, _| chat.stay());
@@ -922,6 +1099,12 @@ impl Shell {
             self.active -= 1;
         }
         self.active = self.active.min(self.spaces.len() - 1);
+        if !self.has_board(self.active) {
+            self.talk = None;
+        } else if left && matches!(self.talk, Some(board::Spot::At(_))) {
+            self.talk = Some(board::Spot::At(board::Place::Main));
+            self.enter(board::Place::Main, window, cx);
+        }
         let root = space.project.root.clone();
         self.removed.retain(|project| project.root != root);
         self.removed.push(space.project);
@@ -943,10 +1126,14 @@ impl Shell {
         }
         let over_peek = self.over_peek(e.position.x, window);
         let space = &self.spaces[self.active];
-        if self.spaces.len() < 2 && space.page != Page::Graph {
+        let page = match self.talk {
+            Some(_) => None,
+            None => Some(space.page),
+        };
+        if self.spaces.len() < 2 && page != Some(Page::Graph) {
             return;
         }
-        if space.page == Page::Chat
+        if page == Some(Page::Chat)
             && !over_peek
             && space.panes(cx).len() > 1
             && space.pane_scroll.max_offset().x > px(0.)
@@ -961,7 +1148,7 @@ impl Shell {
             let chat = space.threads[chat].read(cx);
             !chat.shows_only_chat(cx) || chat.has_table(e.position, cx)
         };
-        if space.page == Page::Chat
+        if page == Some(Page::Chat)
             && !over_peek
             && over_page
             && space.panes(cx).iter().any(scrolls_itself)
@@ -970,7 +1157,7 @@ impl Shell {
         }
         let now = cx.background_executor().now();
         let over_globe =
-            space.page == Page::Graph && !over_peek && space.graph.read(cx).contains(e.position);
+            page == Some(Page::Graph) && !over_peek && space.graph.read(cx).contains(e.position);
         let linux = cx.platform_info().os == OperatingSystem::Linux;
         let swiped = ScrollEvent {
             delta: Swipe::distance(e.delta, linux),
@@ -1002,7 +1189,7 @@ impl Shell {
                     .and_then(|s| s.offset_at(now))
                     .unwrap_or(0.);
                 if let Some(index) = self.neighbor(direction, window, cx) {
-                    self.switch(index, window, cx);
+                    self.turn_to(index, window, cx);
                     if let Some(slide) = self.slide.as_mut() {
                         slide.offset += offset.clamp(-84., 84.);
                     }
@@ -1015,7 +1202,12 @@ impl Shell {
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.finder = None;
+        self.talk = None;
         let space = &mut self.spaces[self.active];
+        // The user asked for something that the panel would hide.
+        if std::mem::take(&mut self.covered) {
+            space.side = None;
+        }
         self.swipe = Swipe::default();
         space.page = page;
         space.graph.update(cx, |g, _| g.stop());
@@ -1034,8 +1226,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let space = &self.spaces[index];
+    fn content(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let card = div()
             .debug_selector(|| "card".into())
             .size_full()
@@ -1045,8 +1236,16 @@ impl Shell {
             .rounded(px(12.))
             .shadow_lg()
             .overflow_hidden();
+        self.covered = false;
+        if let Some(spot) = self.talk {
+            return card.child(self.talk_content(spot, window, cx));
+        }
+        let space = &self.spaces[index];
         if space.page == Page::Chat {
-            return card.child(self.thread_content(index, window, cx));
+            let chat = move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                this.thread_content(index, w, cx)
+            };
+            return card.child(self.with_side(chat, window, cx));
         }
         let header = div()
             .on_mouse_down(MouseButton::Left, |event, window, _| {
@@ -1167,7 +1366,10 @@ impl Shell {
             .when_some(frame.other, |s, (index, x)| {
                 s.child(self.space_sidebar(index, x, sidebar, window))
             })
-            .child(self.space_sidebar(self.active, frame.active_x, sidebar, window));
+            .child(match self.talk {
+                Some(_) => self.talk_sidebar(sidebar, window),
+                None => self.space_sidebar(self.active, frame.active_x, sidebar, window),
+            });
         div()
             .h_full()
             .w(sidebar.width)
@@ -1301,6 +1503,7 @@ impl Render for Shell {
 impl Shell {
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         work::drew(Part::Window);
+        self.look(cx);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         ui::enter(match self.welcome {
             Some(_) if !self.makes_another() => welcome::THEME,
@@ -1361,9 +1564,11 @@ impl Shell {
                     }
                     cx.stop_propagation();
                 }))
-                .child(self.welcome_view(step, viewport, cx));
+                .child(self.welcome_view(step, viewport, cx))
+                .child(self.asking.clone());
         }
-        let asking = self.question.is_some();
+        // The sheet of a device that wants to join is over everything else.
+        let asking = self.question.is_some() || self.asking.read(cx).is_open();
         if !asking {
             root = root
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
@@ -1405,7 +1610,8 @@ impl Shell {
                 .when(!asking, |root| Self::settings_keys(root, cx))
                 .child(self.settings_view(panel, viewport, width, cx))
                 .child(self.title_bar(width, ink, cx))
-                .child(self.sidebar_handle(width, cx));
+                .child(self.sidebar_handle(width, cx))
+                .child(self.asking.clone());
         }
         if !self.overlaid() && !asking {
             root = root
@@ -1419,7 +1625,7 @@ impl Shell {
                 .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
                     let chat = this.focused_chat(w, cx);
-                    if this.spaces[this.active].page != Page::Chat {
+                    if this.talk.is_some() || this.spaces[this.active].page != Page::Chat {
                         this.show(Page::Chat, w, cx);
                     }
                     chat.update(cx, |chat, cx| {
@@ -1427,6 +1633,8 @@ impl Shell {
                     });
                 }))
                 .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+                .on_action(cx.listener(|this, _: &OpenMainChat, w, cx| this.toggle_talk(w, cx)))
+                .on_action(cx.listener(|this, _: &ToggleThreads, w, cx| this.toggle_side(w, cx)))
                 .on_action(cx.listener(|this, _: &SettleThread, w, cx| this.settle_current(w, cx)))
                 .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
                 .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.cycle(true, w, cx)))
@@ -1508,13 +1716,17 @@ impl Shell {
             .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
             .children(self.recall_overlay(cx))
+            .child(self.asking.clone())
     }
 }
 
 mod answer_keys;
+mod board;
 mod branch;
 mod commands;
+mod connect;
 mod dial;
+mod elsewhere;
 mod finder;
 mod github_account;
 mod host;
@@ -1538,12 +1750,14 @@ mod startup;
 mod status;
 mod subscriptions;
 mod switcher;
+mod team;
 mod thread_groups;
 mod thread_menu;
 mod threads;
 mod undo;
 mod unread;
 mod usage;
+mod username;
 mod welcome;
 
 #[cfg(test)]

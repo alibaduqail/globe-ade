@@ -164,6 +164,43 @@ fn a_failed_worktree_says_why_and_can_be_tried_again() {
 }
 
 #[test]
+fn a_worktree_waits_for_one_that_is_being_made() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    start(&original, "first");
+    // What Git leaves for a moment, between creating this file and filling it.
+    let common = original.join(".git/worktrees/first/commondir");
+    let filled = fs::read(&common).expect("commondir");
+    fs::write(&common, "").expect("half made");
+    let list = ["worktree", "list"].map(OsStr::new);
+    let why = crate::git::command::run_to(&original, &list, crate::process::Limit::Complete(9999));
+    let why = String::from_utf8(why.expect("Git").stderr).expect("text");
+    assert!(why.contains("commondir"), "Git takes this now: {why}");
+    let other = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(100));
+        fs::write(common, filled).expect("made");
+    });
+    let second = start(&original, "second");
+    other.join().expect("the other one");
+    validate(&second).expect("usable");
+}
+
+#[test]
+fn one_that_stays_half_made_is_said_and_no_branch_is_left() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    start(&original, "first");
+    let common = original.join(".git/worktrees/first/commondir");
+    fs::write(&common, "").expect("half made");
+    let root = original.with_file_name("threads").join("second");
+    let why = create(&original, &root, "second", None).expect_err("half made");
+    assert!(why.contains("commondir"), "{why}");
+    assert!(!root.exists());
+    let branches = git(&original, &["for-each-ref", "--format=%(refname:short)"]);
+    assert_eq!(branches.lines().collect::<Vec<_>>(), ["first", "main"]);
+}
+
+#[test]
 fn exact_local_base_and_project_subfolder_survive_reopen() {
     let temp = tempdir().expect("temp");
     let original = project(&temp);

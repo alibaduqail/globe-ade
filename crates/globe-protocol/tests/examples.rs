@@ -75,7 +75,12 @@ fn check_host(value: &Value, from: &str) {
         ..
     } = message
     {
-        assert_eq!(error.message, error.code.message(), "{from}");
+        if error.code == ErrorCode::Failed {
+            // The live exchange checks the specific reason from the engine.
+            assert!(!error.message.is_empty(), "{from}");
+        } else {
+            assert_eq!(error.message, error.code.message(), "{from}");
+        }
     }
 }
 
@@ -105,18 +110,35 @@ fn every_example_line_reads_and_writes_back() {
         operations,
         [
             "answer",
+            "choose",
+            "list_changes",
             "list_models",
             "load_earlier",
+            "load_earlier_posts",
             "mark_read",
             "outcome",
             "pair",
+            "pin_post",
             "ping",
+            "post",
+            "react",
+            "read_change",
+            "remove_post",
+            "remove_queued",
+            "rename",
+            "resume_queue",
             "send_prompt",
+            "set_pinned",
+            "set_settled",
+            "set_username",
             "sign_in",
+            "start_fresh",
             "start_thread",
             "stop",
             "unpair",
             "unwatch",
+            "watch_boards",
+            "watch_posts",
             "watch_thread",
             "watch_threads",
         ]

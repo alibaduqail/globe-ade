@@ -54,7 +54,7 @@ fn show<'a>(
     cx.simulate_resize(size(px(600.), px(400.)));
     let picker = cx.update(|window, cx| {
         let picker = cx.new(|cx| {
-            let picker = ModelPicker::new(current, window, cx);
+            let picker = ModelPicker::new(current, None, window, cx);
             match effort {
                 Some(chosen) => picker.with_effort(chosen.map(String::from)),
                 None => picker,

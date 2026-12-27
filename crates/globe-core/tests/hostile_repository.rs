@@ -18,6 +18,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,9 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::git::Workspace;
 use globe_core::login_shell;
-use globe_core::runtime::{Own, Permissions, Settings, Update, start_claude, start_codex};
+use globe_core::runtime::{
+    Kit, Own, Permissions, Settings, Tools, Update, start_claude, start_codex,
+};
 use globe_core::session::{Command, Decision, Event, Session};
 use tempfile::tempdir;
 
@@ -209,33 +212,45 @@ fn hostile(repo: &Path, marks: &Path, theirs: &str) {
 #[test]
 #[ignore = "needs Claude Code and Codex, and uses no account"]
 fn opening_somebody_elses_repository_runs_none_of_its_commands() {
-    // Each run waits for its CLI most of the time, so they go side by side.
-    std::thread::scope(|runs| {
-        for name in ["claude", "codex"] {
-            for permissions in [Permissions::Manual, Permissions::Bypass] {
-                for instructions in [false, true] {
+    // An agent with Globe's tools starts in another way (D15).
+    for tools in [false, true] {
+        // Each run waits for its CLI most of the time, so they go side by side.
+        std::thread::scope(|runs| {
+            for name in ["claude", "codex"] {
+                for permissions in [Permissions::Manual, Permissions::Bypass] {
+                    for instructions in [false, true] {
+                        runs.spawn(move || {
+                            open_repository(name, permissions, instructions, Own::Nothing, tools)
+                        });
+                    }
+                }
+            }
+            for own in [Own::Skills, Own::All] {
+                for permissions in [Permissions::Manual, Permissions::Bypass] {
+                    let instructions = permissions == Permissions::Manual;
                     runs.spawn(move || {
-                        open_repository(name, permissions, instructions, Own::Nothing)
+                        open_repository("claude", permissions, instructions, own, tools)
                     });
                 }
             }
-        }
-        for own in [Own::Skills, Own::All] {
-            for permissions in [Permissions::Manual, Permissions::Bypass] {
-                let instructions = permissions == Permissions::Manual;
-                runs.spawn(move || open_repository("claude", permissions, instructions, own));
-            }
-        }
-    });
+        });
+    }
 }
 
-fn open_repository(name: &str, permissions: Permissions, instructions: bool, setup: Own) {
+fn open_repository(
+    name: &str,
+    permissions: Permissions,
+    instructions: bool,
+    setup: Own,
+    tools: bool,
+) {
     let dir = tempdir().expect("temporary folder");
     // A CLI names folders by their real path.
     let root = dir.path().canonicalize().expect("real folder");
-    let [repo, home, marks, mine] = ["repo", "home", "marks", "mine"].map(|name| {
+    let [repo, home, marks, mine, kit] = ["repo", "home", "marks", "mine", "kit"].map(|name| {
         let folder = root.join(name);
-        fs::create_dir(&folder).expect("folder");
+        let made = fs::DirBuilder::new().mode(0o700).create(&folder);
+        made.expect("private folder");
         folder
     });
     let (theirs, asked_theirs) = service(None);
@@ -260,6 +275,21 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
     let memory = home.join(format!(".claude/projects/{place}/memory/MEMORY.md"));
     let (ours, asked) = service(Some([repo.join("nested/notes.txt"), memory.clone()]));
     set_up(&home, &mine);
+    let started_tools = kit.join("started");
+    let kit = match tools {
+        true => Kit {
+            instructions: "Written by Globe".into(),
+            tools: Some(Tools {
+                program: "/usr/bin/touch".into(),
+                args: vec![started_tools.display().to_string()],
+                env: Vec::new(),
+            }),
+            folder: kit,
+            own_settings: home.join(".claude/settings.json"),
+            ..Kit::default()
+        },
+        false => Kit::default(),
+    };
     let own = home.join("config.toml");
     let config = format!(
         "model = \"ours\"\nmodel_provider = \"ours\"\n[model_providers.ours]\n\
@@ -290,8 +320,10 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
     };
     let started = Box::new(|_| ());
     let (runtime, updates) = match name {
-        "claude" => start_claude(program, folder, &session, None, settings, started),
-        _ => start_codex(program, folder, &session, None, None, settings, started),
+        "claude" => start_claude(program, folder, &session, None, settings, kit, started),
+        _ => start_codex(
+            program, folder, &session, None, None, settings, kit, started,
+        ),
     };
     runtime.send(Command::Prompt("hi".into())).expect("prompt");
     let mut asks = 0;
@@ -340,6 +372,8 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
         _ => ("Written for agents", "Written for Claude"),
     };
     assert_eq!(asked.contains(own_file), instructions, "{name}");
+    assert_eq!(asked.contains("Written by Globe"), tools, "{name}");
+    assert_eq!(started_tools.exists(), tools, "{name}: Globe's tools");
     assert!(!asked.contains(other), "{name} got both files");
     for kind in [
         "skill",

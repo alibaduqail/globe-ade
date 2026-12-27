@@ -1,0 +1,45 @@
+{
+  "about": "Written by mobile/test/connect-fixtures.ts. Every key here is made up.",
+  "devices": {
+    "phone": {
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "channel": "Lo2BAH-ezhFxhMo-oIgbVkx5gjL_-70zJL2HDNyWtHU",
+      "kind": "phone",
+      "name": "Test phone",
+      "signSecret": "z3DKjZNGq7-HC9OtEys-4_PDdTN3RAH7D5YDpbfI_0w",
+      "channelSecret": "sNxUeQowLy_JCF8nHTTT1xBDCrhRMvftZPkzKjp3B74"
+    },
+    "computer": {
+      "id": "qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "channel": "4Accimkr9ZwNh3qV5nVLRyMNEUGgjisGga-9oE23mxk",
+      "kind": "computer",
+      "name": "Test computer",
+      "signSecret": "5HkClUwK6skelZbJ0zItsULnIu5qBEjUFiXIfIzi-1w",
+      "channelSecret": "spdPn3SQJdJ1JrePSFzzCAL1DJL4JTaI0xL-xXhUlGQ"
+    },
+    "server": {
+      "id": "LBPypNTdX_tIh5QvBsxGJQBOtoRH2WQ-1SEoj2o7-U4",
+      "channel": "l5D8Ecnw-bsqYLEa_Qqko0Lbe2hcxFEnYBFsm8VIXho",
+      "kind": "server",
+      "name": "Test server",
+      "signSecret": "5LcC3OUyWseYDqXUR5zu9qPPFWBxSKQ4_N3aoxlfrA4",
+      "channelSecret": "PI_jezy2Ysf_fosZ1WfbfkoVR6FVcjYShNJj0h8CrCw"
+    },
+    "tablet": {
+      "id": "eQNnzQ4GWvja9X0puAv0MnHsrsBgVHmlL1n8sDUL-Gs",
+      "channel": "KLREFjV5Mj6OvbX1-nAcBHDBf4cKsimohK0A2NjobXc",
+      "kind": "phone",
+      "name": "Test tablet",
+      "signSecret": "C8lOrF86l6zI52vMlz-LMD69TMuqhppvTcZqSAnNXT8",
+      "channelSecret": "mMEYj3xXQnDbo2DUxplv-CK6pStC6e8nqLAziehEvr8"
+    },
+    "stranger": {
+      "id": "dQsKHeE8RWi-ntx0L_vtgUBjxfDlEspA_9OeW-JirCo",
+      "channel": "NyowdY10srHtZmXi-XVFgDC3Dpj7gbuf-8TV-uaXq1c",
+      "kind": "phone",
+      "name": "Stranger",
+      "signSecret": "G3rV1wxvLjnf6CLy7yDwHVNphnh4uD8ttonX-3aoSR0",
+      "channelSecret": "rfJYiSEzpwVnUwCcpaVxz7n_DNQk2z-dgJK1jsjyc1U"
+    }
+  }
+}

@@ -48,35 +48,40 @@ impl Chat {
             .thread
             .read(|thread| (thread.open(), thread.record().pinned, thread.can_settle()));
         let mut name = Vec::new();
-        if is_open && idle {
+        if is_open && idle && self.allows(&Action::TogglePin) {
             let title = if pinned { "Unpin" } else { "Pin" };
             name.push(line("pin", title, |chat, _, cx| chat.toggle_pin(cx)));
         }
-        if idle {
+        if idle && self.allows(&Action::Rename(String::new())) {
             name.push(line("rename", "Rename…", |chat, w, cx| {
                 chat.start_rename(w, cx)
             }));
         }
-        let mut tools = vec![line("run", "Run commands", |chat, w, cx| {
-            chat.open_tool(Tool::Run, w, cx)
-        })];
+        let mut tools = Vec::new();
+        if self.has_folder() {
+            tools.push(line("run", "Run commands", |chat, w, cx| {
+                chat.open_tool(Tool::Run, w, cx)
+            }));
+        }
         if self.supports_github() {
             tools.push(line("github", "GitHub", |chat, w, cx| {
                 chat.open_tool(Tool::GitHub, w, cx)
             }));
         }
-        tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
-            chat.hand_over(open::Task::Show, cx)
-        }));
-        if let Some(editor) = open::editor(cx) {
-            tools.push(line("edit-folder", editor.title, |chat, _, cx| {
-                if let Some(editor) = open::editor(cx) {
-                    chat.hand_over(|folder| open::Task::Edit(editor, folder, None), cx);
-                }
+        if self.has_folder() {
+            tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
+                chat.hand_over(open::Task::Show, cx)
             }));
+            if let Some(editor) = open::editor(cx) {
+                tools.push(line("edit-folder", editor.title, |chat, _, cx| {
+                    if let Some(editor) = open::editor(cx) {
+                        chat.hand_over(|folder| open::Task::Edit(editor, folder, None), cx);
+                    }
+                }));
+            }
         }
         let mut end = Vec::new();
-        if can_settle {
+        if can_settle && self.allows(&Action::ToggleSettled) {
             let title = if self.thread.settled() {
                 "Reopen"
             } else {
@@ -162,6 +167,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let tools = tools && self.has_folder();
         let bar = div()
             .id("thread-bar")
             .debug_selector(|| "thread-bar".into())
@@ -232,6 +238,7 @@ impl Chat {
                     })),
             )
         })
+        .children(Self::threads_button(cx))
         .when(tools, |bar| {
             bar.child(self.tool_icon(
                 "files",
@@ -313,9 +320,11 @@ impl Chat {
     }
 
     fn changes_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let shown = self
-            .thread
-            .read(|thread| thread.reviewable() && !thread.busy());
+        let shown = self.shows_changes()
+            || self.has_folder()
+                && self
+                    .thread
+                    .read(|thread| thread.reviewable() && !thread.busy());
         shown.then(|| {
             button("git-changes", "Changes")
                 .small()

@@ -25,9 +25,10 @@ impl Thread {
     }
 
     /// Whether the person at the computer can change the mode. A prompt on its
-    /// way through the worktree check keeps what it was sent with.
+    /// way through the worktree check keeps what it was sent with. The person at
+    /// another computer is not the one at this window.
     pub fn can_change_permissions(&self) -> bool {
-        self.preparing.is_none()
+        self.preparing.is_none() && !self.exists_elsewhere()
     }
 
     /// Changes the mode from the next prompt on. A running reply keeps its own.
@@ -176,6 +177,9 @@ impl Thread {
 
     /// The permissions of what still runs, when the next prompt's are different.
     pub fn still_running_on(&self) -> Option<Permissions> {
+        if let Some(far) = &self.far {
+            return far.running_permissions;
+        }
         let agent = self.agent.as_ref().filter(|_| self.at_work())?;
         let running = agent.settings.permissions;
         (running != self.record.permissions).then_some(running)

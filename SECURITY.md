@@ -22,7 +22,7 @@ Anything that gets past a promise Globe makes, for example:
 
 ## What doesn't
 
-- What an agent does after you allowed it, or on **Bypass permissions**. A worktree keeps changes apart. It is not a sandbox.
+- What an agent does after you allowed it, or on **Full access**. A worktree keeps changes apart. It is not a sandbox.
 - Chats on your disk without encryption. Globe says so, and only your account can read them.
 - Problems in Claude Code, Codex, Git or Tailscale themselves. Please tell their makers. If Globe makes one worse, tell us too.
 

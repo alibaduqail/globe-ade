@@ -1,19 +1,34 @@
 // Which screens there are. Everything they show comes from `client` in
 // `src/ui/phone.ts`.
 
-import { DarkTheme, NavigationContainer } from '@react-navigation/native';
-import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { DarkTheme, NavigationContainer, useNavigationContainerRef } from '@react-navigation/native';
+import {
+  createNativeStackNavigator,
+  type NativeStackNavigationOptions,
+} from '@react-navigation/native-stack';
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, Linking } from 'react-native';
+import { Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { AccountScreen } from './src/screens/Account.tsx';
+import { Requests } from './src/screens/Approve.tsx';
+import { ChangeScreen, ChangesScreen } from './src/screens/Changes.tsx';
+import { ChannelScreen } from './src/screens/Channel.tsx';
 import { HomeScreen } from './src/screens/Home.tsx';
+import { JoinScreen } from './src/screens/Join.tsx';
 import { ModelScreen } from './src/screens/Model.tsx';
 import { NewThreadScreen } from './src/screens/NewThread.tsx';
 import { PairScreen } from './src/screens/Pair.tsx';
+import { RenameScreen } from './src/screens/Rename.tsx';
 import type { Routes } from './src/screens/routes.ts';
+import { StartScreen } from './src/screens/Start.tsx';
 import { ThreadScreen } from './src/screens/Thread.tsx';
+import { UsernameScreen } from './src/screens/Username.tsx';
 import { useClient, useReduceMotion } from './src/ui/phone.ts';
 import { colors } from './src/ui/theme.ts';
+import type { AlertPlace } from './src/alert-place.ts';
+import { placeKey } from './src/boards.ts';
+import { notifications } from './src/platform.ts';
+import { alertRoute } from './src/present-connect.ts';
 
 const Stack = createNativeStackNavigator<Routes>();
 
@@ -29,6 +44,14 @@ const theme = {
   },
 };
 
+const sheet: NativeStackNavigationOptions = {
+  headerShown: false,
+  presentation: 'formSheet',
+  sheetAllowedDetents: [0.72, 1],
+  sheetGrabberVisible: true,
+  contentStyle: { backgroundColor: colors.background },
+};
+
 /** A pairing link that opened the app, until the pairing screen takes it. */
 function usePairingLink() {
   const [link, setLink] = useState<string | null>(null);
@@ -41,62 +64,104 @@ function usePairingLink() {
     const listener = Linking.addEventListener('url', ({ url }) => open(url));
     return () => listener.remove();
   }, []);
-
-  const { host, connection } = useClient();
-  // A phone that is still signing in may be about to hear that it was removed.
-  const signingIn = connection.phase === 'connecting';
-  useEffect(() => {
-    if (!link || !host || signingIn) return;
-    setLink(null);
-    Alert.alert('Already paired', `Unpair from ${host.name} in Settings first.`);
-  }, [link, host, signingIn]);
   return [link, useCallback(() => setLink(null), [])] as const;
 }
 
 export default function App() {
-  const paired = useClient().host !== null;
+  const state = useClient();
+  const { host, connect, connection } = state;
+  const paired = host !== null;
+  /** Without Globe Connect, pairing is all there is, and the first page. */
+  const pairFirst = !paired && connect.phase === 'unavailable';
+  const navigation = useNavigationContainerRef<Routes>();
   const [link, used] = usePairingLink();
   const reduceMotion = useReduceMotion();
+  // It may open the app, and then there is nothing to navigate yet.
+  const [ready, setReady] = useState(false);
+  // A phone that is still signing in may be about to hear that it was removed.
+  const settled = ready && !(paired && connection.phase === 'connecting');
+  useEffect(() => {
+    if (link && settled && !pairFirst) navigation.navigate('Pair');
+  }, [link, settled, pairFirst, navigation]);
+  // A tap on an alert opens its place, also while its computer isn't connected yet.
+  const [tapped, setTapped] = useState<AlertPlace | null>(null);
+  useEffect(() => notifications?.onAlertTap(setTapped), []);
+  useEffect(() => {
+    if (!tapped || !ready || !paired) return;
+    const to = alertRoute(state, tapped);
+    // Without a route, its computer was removed from this phone.
+    if (to?.page === 'Thread') navigation.navigate('Thread', { id: to.id });
+    else if (to) navigation.navigate('Channel', { space: to.space, task: to.task, post: to.post });
+    setTapped(null);
+  }, [tapped, ready, paired, state, navigation]);
   return (
     <SafeAreaProvider>
-      <NavigationContainer theme={theme}>
-        <Stack.Navigator
-          screenOptions={{
-            animation: reduceMotion ? 'fade' : 'default',
-            headerBackButtonDisplayMode: 'minimal',
-            headerShadowVisible: false,
-            headerTintColor: colors.text,
-          }}
-        >
-          {paired ? (
-            <>
-              <Stack.Screen name="Home" component={HomeScreen} options={{ headerShown: false }} />
-              <Stack.Screen name="Thread" component={ThreadScreen} />
+      <Requests>
+        <NavigationContainer ref={navigation} theme={theme} onReady={() => setReady(true)}>
+          <Stack.Navigator
+            screenOptions={{
+              animation: reduceMotion ? 'fade' : 'default',
+              headerBackButtonDisplayMode: 'minimal',
+              headerShadowVisible: false,
+              headerTintColor: colors.text,
+            }}
+          >
+            {paired ? (
+              <>
+                <Stack.Screen name="Home" component={HomeScreen} options={{ headerShown: false }} />
+                <Stack.Screen name="Thread" component={ThreadScreen} />
+                <Stack.Screen
+                  name="Channel"
+                  component={ChannelScreen}
+                  getId={({ params }) => placeKey(params.space, params.task)}
+                />
+                <Stack.Screen name="Username" component={UsernameScreen} options={{ title: '' }} />
+                <Stack.Screen
+                  name="Changes"
+                  component={ChangesScreen}
+                  options={{ title: 'Changes' }}
+                />
+                <Stack.Screen name="Change" component={ChangeScreen} options={{ title: '' }} />
+                <Stack.Screen
+                  name="NewThread"
+                  component={NewThreadScreen}
+                  options={{ title: 'New thread' }}
+                />
+                <Stack.Screen
+                  name="Model"
+                  component={ModelScreen}
+                  options={{ title: 'Model and effort', ...sheet }}
+                />
+                <Stack.Screen
+                  name="Rename"
+                  component={RenameScreen}
+                  options={{ title: 'Rename', ...sheet }}
+                />
+              </>
+            ) : pairFirst ? null : (
+              <Stack.Screen name="Start" component={StartScreen} options={{ headerShown: false }} />
+            )}
+            {/* With the first computer, and without the last, these make way for the page below. */}
+            <Stack.Group navigationKey={paired ? 'paired' : 'first'} screenOptions={{ title: '' }}>
+              <Stack.Screen name="Pair" options={{ headerShown: !pairFirst }}>
+                {(props) => (
+                  <PairScreen
+                    link={link}
+                    onLinkUsed={used}
+                    done={() => paired && props.navigation.popTo('Home')}
+                  />
+                )}
+              </Stack.Screen>
+              <Stack.Screen name="Join" component={JoinScreen} />
               <Stack.Screen
-                name="NewThread"
-                component={NewThreadScreen}
-                options={{ title: 'New thread' }}
+                name="Account"
+                component={AccountScreen}
+                options={{ title: 'Globe Connect' }}
               />
-              <Stack.Screen
-                name="Model"
-                component={ModelScreen}
-                options={{
-                  title: 'Model and effort',
-                  headerShown: false,
-                  presentation: 'formSheet',
-                  sheetAllowedDetents: [0.72, 1],
-                  sheetGrabberVisible: true,
-                  contentStyle: { backgroundColor: colors.background },
-                }}
-              />
-            </>
-          ) : (
-            <Stack.Screen name="Pair" options={{ headerShown: false }}>
-              {() => <PairScreen link={link} onLinkUsed={used} />}
-            </Stack.Screen>
-          )}
-        </Stack.Navigator>
-      </NavigationContainer>
+            </Stack.Group>
+          </Stack.Navigator>
+        </NavigationContainer>
+      </Requests>
     </SafeAreaProvider>
   );
 }

@@ -51,6 +51,8 @@ pub(crate) const AWAY: Glyph = line!("M4.8 11.2l6.4-6.4M5.6 4.8h5.6v5.6");
 pub(crate) const OPEN: Glyph = line!("M4.5 6.3L8 9.8l3.5-3.5");
 /// Marks a part that can be opened.
 pub(crate) const CLOSED: Glyph = line!("M6.3 4.5L9.8 8l-3.5 3.5");
+/// Leads to what was on screen before.
+pub(crate) const BACK: Glyph = line!("M9.8 4.5L6.3 8l3.5 3.5");
 pub(crate) const SEARCH: Glyph =
     line!("M7 2.3a4.7 4.7 0 1 1 0 9.4a4.7 4.7 0 0 1 0-9.4zM10.4 10.4l3.3 3.3");
 
@@ -100,6 +102,10 @@ pub(crate) const USAGE: Glyph = line!("M2.6 13.6h10.8M4.4 11V7.6M8 11V2.6M11.6 1
 pub(crate) const PHONE: Glyph = line!(
     "M6 1.7h4a1.8 1.8 0 0 1 1.8 1.8v9a1.8 1.8 0 0 1-1.8 1.8H6a1.8 1.8 0 0 1-1.8-1.8v-9A1.8 1.8 0 0 1 6 1.7zM7.2 11.9h1.6"
 );
+/// The sign before a name that agents write.
+pub(crate) const AT: Glyph = line!(
+    "M8 5.3a2.7 2.7 0 1 1 0 5.4a2.7 2.7 0 0 1 0-5.4zM10.7 5.4v3.4a1.7 1.7 0 0 0 3.4 0V8a6.1 6.1 0 1 0-2.5 4.9"
+);
 pub(crate) const BELL: Glyph = line!(
     "M8 1.9a4.1 4.1 0 0 0-4.1 4.1c0 3.2-1.4 4.9-1.4 4.9h11s-1.4-1.7-1.4-4.9A4.1 4.1 0 0 0 8 1.9zM6.7 13.4a1.5 1.5 0 0 0 2.6 0"
 );
@@ -141,4 +147,14 @@ pub(crate) const REVIEWS: Glyph =
     line!("M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7zM5.8 7.9l1.6 1.6 2.9-3.1");
 pub(crate) const NEVER_ASKS: Glyph = line!(
     "M5 2.9l3-1.1 5 1.9v3.8c0 1-.2 1.9-.6 2.7M10.9 12.3c-.8.8-1.8 1.5-2.9 1.9-2.9-1.1-5-3.5-5-6.7V4M2 2l12 12"
+);
+
+pub(crate) const PIN: Glyph =
+    line!("M9.5 2.5l4 4-2.5 1-2.5 2.5-.5 2.5L4 8.5 6.5 8 9 5.5zM5.8 10.2L3 13");
+pub(crate) const REPLY: Glyph = line!("M6.5 4L3 7.5 6.5 11M3 7.5h6.5a3.5 3.5 0 0 1 3.5 3.5v1");
+pub(crate) const COPY: Glyph = line!(
+    "M7 5.5h4.5A1.5 1.5 0 0 1 13 7v4.5a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 7 5.5zM10.5 3.5h-6A1.5 1.5 0 0 0 3 5v5.5"
+);
+pub(crate) const REACT: Glyph = line!(
+    "M8 2.4a5.6 5.6 0 1 1 0 11.2 5.6 5.6 0 1 1 0-11.2zM5.6 9.4c1.2 1.6 3.6 1.6 4.8 0M6 6.4v.1M10 6.4v.1"
 );

@@ -10,18 +10,30 @@
     clippy::indexing_slicing
 )]
 
+pub mod alerts;
 mod awake;
+mod board;
+pub mod connect;
 pub mod crash;
+mod far;
 mod host;
 mod log;
 mod notify;
 pub mod phone;
+pub mod pipe;
+pub mod server;
 mod socket;
+mod spaces;
+mod tools;
 
-pub use host::{Options, main, run, taken};
+pub use far::dial;
+use host::lock;
+pub use host::{Options, main, main_of_server, run, taken};
 pub use socket::{connect, socket_path};
+pub use spaces::Spaces;
 
 use globe_core::login_shell;
+use globe_engine::board::{Say, Told};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -31,10 +43,12 @@ use std::{
     thread,
 };
 
-/// What a window asks of the host itself, beyond its threads.
+/// What a window asks of the host itself, as `Engine::ask_host` takes it.
 #[derive(Serialize, Deserialize)]
-pub enum Ask {
+pub enum Asked {
     Phone(phone::Ask),
+    Connect(connect::Ask),
+    Board(Box<Say>),
     /// Whether to tell the user about threads once this window is gone. Until
     /// then the window does.
     Notify(bool),
@@ -42,10 +56,12 @@ pub enum Ask {
     StayAwake(bool),
 }
 
-/// What the host tells its window.
+/// What the host says for itself, as `Feed::Host` brings it.
 #[derive(Serialize, Deserialize)]
-pub enum Say {
+pub enum Said {
     Phone(phone::Status),
+    Connect(connect::Status),
+    Board(Told),
     /// The user clicked the notification about this thread.
     Open(String),
 }

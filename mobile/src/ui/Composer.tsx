@@ -17,23 +17,27 @@ import { AgentLogo, Icon } from './Icon.tsx';
 import { CHROME_SCALE, colors, type } from './theme.ts';
 
 export function Composer({
+  label = 'Prompt',
   text,
   write,
   placeholder,
-  groups,
-  settings,
+  groups = [],
+  settings = null,
   changeModel,
   send,
   field,
   children,
 }: {
+  /** What VoiceOver calls the field. */
+  label?: string;
   text: string;
   write: (text: string) => void;
   placeholder: string;
-  groups: ModelGroup[];
-  settings: Settings | null;
+  groups?: ModelGroup[];
+  /** A post has none, and then no model to choose. */
+  settings?: Settings | null;
   /** Opens the sheet with the models. */
-  changeModel: () => void;
+  changeModel?: () => void;
   /**
    * `press` reads the field and does nothing when it is empty. The screen can be
    * drawn a moment behind the field, and must not swallow a tap for that.
@@ -54,7 +58,7 @@ export function Composer({
     <View style={[styles.box, open ? styles.open : styles.closed]}>
       <TextInput
         ref={field}
-        accessibilityLabel="Prompt"
+        accessibilityLabel={label}
         maxFontSizeMultiplier={CHROME_SCALE}
         placeholder={placeholder}
         placeholderTextColor={colors.muted}

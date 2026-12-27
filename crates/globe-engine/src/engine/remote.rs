@@ -3,6 +3,8 @@
 //! whose reply it lost. Prompts and new threads keep their id in the saved
 //! record, so a retry after a restart can't send twice either.
 
+pub mod changes;
+
 use super::{Engine, Feed, Inner, ThreadHandle, lock};
 use crate::{
     history::{Delivered, Delivery, Record},
@@ -74,6 +76,23 @@ pub enum Answer {
     Choices(Vec<Vec<String>>),
 }
 
+/// What a client does to a thread as a whole, or to its queue. Each one says
+/// what it wants and not what to switch, so that doing it twice does no harm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Organize {
+    /// Lets a paused queue go on, while the prompt with this name is the next one.
+    ResumeQueue(String),
+    /// Takes the prompt with this name out of the queue.
+    RemoveQueued(String),
+    Rename(String),
+    Pin(bool),
+    Settle(bool),
+    /// Goes on without the lost session of this turn. See [`Status::lost`].
+    ///
+    /// [`Status::lost`]: super::Status::lost
+    StartFresh(usize),
+}
+
 impl From<Refusal> for Rejection {
     fn from(refusal: Refusal) -> Self {
         match refusal {
@@ -82,6 +101,10 @@ impl From<Refusal> for Rejection {
             Refusal::Unsaved => Self::CouldNotSave,
             Refusal::Unknown => Self::OutcomeUnknown,
             Refusal::Empty => Self::Invalid("Write a message first."),
+            Refusal::NothingQueued => Self::NotFound,
+            Refusal::Settled => Self::Failed("This thread is settled. Reopen it first.".into()),
+            Refusal::Unsent => Self::Failed("This thread has no messages yet.".into()),
+            Refusal::Outdated => Self::Failed("The conversation has moved on since.".into()),
             Refusal::Failed(why) => Self::Failed(why),
             _ => Self::Busy,
         }
@@ -142,7 +165,7 @@ impl Engine {
     fn once(&self, change: &str, run: impl FnOnce() -> Option<Verdict>) -> Pending {
         // Other clients talk to the engine that owns the threads. A window's
         // copies start no agent, so an answer would never come.
-        if self.0.linked.is_some() {
+        if self.copies() {
             return answered(Err(Rejection::Busy));
         }
         let (sender, pending) = async_channel::bounded(1);
@@ -183,7 +206,7 @@ impl Engine {
 
     /// Whether the desktop still reads saved threads of this project, or of any.
     /// Until it has, an id on their record would go unnoticed.
-    fn loading(&self, project: Option<&Path>) -> bool {
+    pub fn loading(&self, project: Option<&Path>) -> bool {
         let lists = lock(&self.0.lists);
         let unread = |root: &Path| self.0.archive.is_some() && !lists.loaded.contains(root);
         match project {
@@ -223,14 +246,17 @@ impl Engine {
     }
 
     /// Starts a thread in a space with its first prompt. In a Git project it
-    /// gets its own worktree, as one started on the desktop does.
+    /// gets its own worktree, as one started on the desktop does. `seat` is who it
+    /// is on the space's board, with a title.
     pub fn start_thread(
         &self,
         change: &str,
         space: &str,
         text: &str,
         settings: Settings,
+        seat: Option<(&str, &str)>,
     ) -> Pending {
+        let _prompts = lock(&self.0.remote_prompts);
         let spaces = lock(&self.0.lists).spaces.clone();
         let space = spaces.into_iter().find(|known| known.id() == space);
         if let Some(space) = &space
@@ -251,6 +277,10 @@ impl Engine {
             record.model = Some(settings.model);
             record.effort = settings.effort;
             record.permissions = settings.permissions;
+            if let Some((seat, title)) = seat {
+                record.seat = Some(seat.into());
+                record.title = title.into();
+            }
             // Should it fail to start, it still lists where a new thread does.
             record.touch();
             if !self.can_launch(&record) {
@@ -265,7 +295,6 @@ impl Engine {
             };
             let handle = self.handle(slot);
             let sent = handle.client(|inner, catalog| {
-                inner.thread.set_instructions(space.instructions);
                 let id = Some((change.to_owned(), Delivered::Thread));
                 inner.thread.submit_as(catalog, text.into(), id)
             });
@@ -301,7 +330,8 @@ impl Engine {
     }
 
     /// Sends a prompt with `settings`, unless the thread no longer shows what
-    /// the client had `seen`. During a reply it joins the queue.
+    /// the client had `seen`. During a reply it joins the queue, or is refused as
+    /// [`Rejection::Busy`] if it can't `wait` there.
     pub fn send_prompt(
         &self,
         change: &str,
@@ -309,12 +339,17 @@ impl Engine {
         text: &str,
         settings: Settings,
         seen: &Settings,
+        wait: bool,
     ) -> Pending {
+        let _prompts = lock(&self.0.remote_prompts);
         self.on_thread(change, thread, |handle| {
             let checked = self.check(text, &settings);
             handle
                 .client(|inner, catalog| {
                     checked?;
+                    if !wait && inner.thread.busy() {
+                        return Err(Rejection::Busy);
+                    }
                     prompt(inner, catalog, change, text, &settings, seen)
                 })
                 .transpose()
@@ -348,6 +383,48 @@ impl Engine {
             Some(Ok(Accepted::Done))
         })
     }
+
+    pub fn organize(&self, change: &str, thread: &str, what: Organize) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            Some(handle.client(|inner, catalog| organize(inner, catalog, what)))
+        })
+    }
+}
+
+/// What is as the client wants it already stays so, whatever the thread does.
+fn organize(inner: &mut Inner, catalog: &Catalog, what: Organize) -> Verdict {
+    if inner.closed {
+        return Err(Rejection::NotFound);
+    }
+    let thread = &mut inner.thread;
+    match what {
+        Organize::ResumeQueue(name) => {
+            if thread.goes_on_ms().is_some() {
+                return Err(Rejection::Failed(
+                    "Only the computer running this thread can continue it early.".into(),
+                ));
+            }
+            if thread.queue().names().next() != Some(name.as_str()) {
+                return Err(Rejection::NotFound);
+            }
+            if thread.queue().paused() {
+                if !thread.next_matches(catalog) {
+                    return Err(Rejection::SettingsChanged);
+                }
+                thread.resume_queue(catalog)?;
+            }
+        }
+        Organize::RemoveQueued(name) => {
+            let number = thread.queue().number(&name).ok_or(Rejection::NotFound)?;
+            thread.remove_queued(catalog, number)?;
+        }
+        Organize::Rename(title) => thread.rename(&title)?,
+        Organize::Pin(on) if on != thread.record().pinned => thread.toggle_pin()?,
+        Organize::Settle(on) if on != thread.settled() => thread.toggle_settled()?,
+        Organize::Pin(_) | Organize::Settle(_) => {}
+        Organize::StartFresh(turn) => thread.start_fresh(turn)?,
+    }
+    Ok(Accepted::Done)
 }
 
 /// Returns nothing when the result comes once the agent has the prompt.

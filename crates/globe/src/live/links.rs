@@ -29,7 +29,7 @@ impl EventEmitter<OpenFile> for Live {}
 
 /// Where a click goes.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Target {
+pub(crate) enum Target {
     Away(SharedString),
     File(OpenFile),
 }

@@ -300,13 +300,13 @@ fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
     });
 }
 
-fn finish_slide(cx: &mut VisualTestContext) {
+pub(super) fn finish_slide(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(380));
     cx.update(|w, cx| w.simulate_next_frame(cx));
     cx.run_until_parked();
 }
 
-fn add_project(cx: &mut VisualTestContext) {
+pub(super) fn add_project(cx: &mut VisualTestContext) {
     click(cx, "space-menu");
     click(cx, "open-folder");
     assert!(cx.did_prompt_for_paths());
@@ -935,7 +935,7 @@ mod lifecycle;
 mod reading;
 mod recall;
 mod safety;
-mod sidebar;
+pub(super) mod sidebar;
 mod split;
 use split::drag;
 

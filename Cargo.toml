@@ -48,3 +48,10 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# globe-server is downloaded over SSH, so it is worth a slower build. A panic must
+# keep unwinding here too.
+[profile.server]
+inherits = "release"
+strip = true
+lto = true

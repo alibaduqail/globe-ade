@@ -57,6 +57,7 @@ fn everything_the_libraries_export_is_used_outside_tests() {
     shipped(&crates.join("globe-remote/src"), &mut all);
     // The process that owns the engine when the app runs.
     shipped(&crates.join("globe-host/src"), &mut all);
+    shipped(&crates.join("globe-server/src"), &mut all);
     all.push_str(&exports);
 
     let mut uses = HashMap::<&str, usize>::new();

@@ -1,7 +1,9 @@
 use super::{
-    Adding, Body, Closed, Job, LINE, Part, Phase, Review, Row, Snapshot,
+    Adding, Body, Closed, Files, Job, LINE, Part, Phase, Review, Row, Snapshot, Source,
     comments::Spot,
-    copy, count, name,
+    copy, count,
+    files::File,
+    name,
     patch::{self, Line},
     total,
 };
@@ -11,13 +13,13 @@ use crate::{
     text_size,
     ui::{self, Button, button},
 };
-use globe_core::git::{Area, Change, Lines};
+use globe_core::git::{Area, Change, Changes, Lines, Workspace};
 use gpui::{prelude::*, *};
 use gpui_component::{
     input::{Input, MoveDown, MoveUp, Textarea},
     scroll::ScrollableElement,
 };
-use std::{collections::HashSet, ops::Range};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 /// The height of every row of the list, also of a heading.
 const ROW: f32 = 42.;
@@ -58,7 +60,7 @@ fn counts(lines: Lines, cx: &App) -> Div {
 }
 
 /// What happened to a file, for its letter.
-fn what(file: &Change) -> &'static str {
+fn what(file: &File<'_>) -> &'static str {
     match file.kind {
         'A' | '?' => "new",
         'D' => "deleted",
@@ -120,8 +122,9 @@ impl Review {
     }
 
     fn can_add(&self) -> bool {
+        let copied = matches!(&self.source, Source::Here(place) if copy(place).is_some());
         let snapshot = self.snapshot.as_ref();
-        self.adds && copy(&self.place).is_some() && snapshot.is_some_and(|s| s.unmerged)
+        self.adds && copied && snapshot.is_some_and(|s| s.unmerged)
     }
 
     /// All of the work, or the answer to what was said last.
@@ -158,16 +161,47 @@ impl Review {
         })
     }
 
-    fn header(&self, cx: &Context<Self>) -> Div {
-        let branch = match &self.snapshot {
-            Some(snapshot) => {
-                let branch = snapshot.changes.branch.clone();
-                branch.unwrap_or_else(|| "Not on a branch right now".into())
+    /// An answer from another computer can take long, so nobody has to wait for
+    /// it before asking for something else.
+    pub(super) fn takes_jobs(&self) -> bool {
+        match self.phase {
+            Phase::Ready => true,
+            Phase::Reading => matches!(self.source, Source::There(..)),
+            _ => false,
+        }
+    }
+
+    /// What the changes are of.
+    fn title(&self, cx: &App) -> String {
+        match &self.source {
+            Source::Here(place) => {
+                copy(place).map_or_else(String::new, |copy| copy.tree.branch.clone())
             }
-            None => copy(&self.place).map_or_else(String::new, |copy| copy.tree.branch.clone()),
+            Source::There(thread, computer) => {
+                let name = &computer.read(cx).name;
+                let branch = thread.read(|thread| thread.summary().branch.map(String::from));
+                match branch {
+                    Some(branch) => format!("{branch} on {name}"),
+                    None => name.to_string(),
+                }
+            }
+        }
+    }
+
+    fn header(&self, cx: &Context<Self>) -> Div {
+        let branch = match (&self.source, &self.snapshot) {
+            (Source::Here(_), Some(snapshot)) => snapshot
+                .files
+                .local()
+                .and_then(|changes| changes.branch.clone())
+                .unwrap_or_else(|| "Not on a branch right now".into()),
+            _ => self.title(cx),
         };
-        let files = self.snapshot.as_ref().map(|s| &s.changes.files);
-        let files = files.filter(|files| !files.is_empty());
+        let files = self
+            .snapshot
+            .as_ref()
+            .map(|s| &s.files)
+            .filter(|files| files.len() > 0);
         bar()
             .min_h(ui::HEADER)
             // In a narrow pane the buttons take a line of their own.
@@ -206,10 +240,11 @@ impl Review {
                     .gap(px(8.))
                     .text_color(ui::MUTED)
                     // One can be in two parts of the list.
-                    .child(count(
-                        files.iter().map(|f| &f.path).collect::<HashSet<_>>().len(),
-                    ))
-                    .child(counts(total(files), cx))
+                    .child(count(files.local().map_or(files.len(), |changes| {
+                        let paths = changes.files.iter().map(|file| &file.path);
+                        paths.collect::<HashSet<_>>().len()
+                    })))
+                    .child(counts(total(files.iter()), cx))
             }))
             .child(match &self.phase {
                 Phase::Writing(stop) => {
@@ -251,37 +286,64 @@ impl Review {
 
     fn heading(&self, part: Part, cx: &Context<Self>) -> Div {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
-        let files = &snapshot.changes.files;
-        let all = files.iter().filter(|file| Part::of(file) == part).count();
-        // Only what the filter leaves on screen. A button must not take more.
-        let shown = self.listed().map(|index| &files[index]);
-        let shown: Vec<_> = shown.filter(|f| Part::of(f) == part).cloned().collect();
+        let all = snapshot
+            .files
+            .iter()
+            .filter(|file| file.part == part)
+            .count();
+        let shown = self.listed().filter(|&index| {
+            snapshot
+                .files
+                .at(index)
+                .is_some_and(|file| file.part == part)
+        });
+        let shown: Vec<_> = shown.collect();
         let (filtered, none) = (shown.len() < all, shown.is_empty());
         let many = match filtered {
             true => format!("{} of {all}", shown.len()),
             false => all.to_string(),
         };
-        let (selector, button) = match part {
-            Part::Conflict => ("git-conflicts", None),
-            Part::Unstaged => {
-                let title = if filtered { "Stage these" } else { "Stage all" };
-                let stage = (button("git-stage-all", title), Job::Stage(shown));
-                ("git-unstaged", Some(stage))
-            }
-            Part::Staged => {
-                let title = if filtered {
-                    "Unstage these"
-                } else {
-                    "Unstage all"
-                };
-                let unstage = (button("git-unstage-all", title), Job::Unstage(shown));
-                ("git-staged", Some(unstage))
-            }
-            Part::Committed => ("git-committed", None),
-            Part::Since => ("git-recent", None),
+        let selector = match part {
+            Part::Conflict => "git-conflicts",
+            Part::Unstaged => "git-unstaged",
+            Part::Staged => "git-staged",
+            Part::Committed => "git-committed",
+            Part::Since => "git-recent",
         };
-        // One file has its own button.
-        let button = button.filter(|_| all > 1 && !none);
+        // One file has its own button. Only local changes can be staged.
+        let button = snapshot
+            .files
+            .local()
+            .filter(|_| all > 1 && !none)
+            .and_then(|changes| {
+                let shown = || {
+                    shown
+                        .iter()
+                        .filter_map(|&index| changes.files.get(index).cloned())
+                        .collect()
+                };
+                match part {
+                    Part::Unstaged => Some((
+                        button(
+                            "git-stage-all",
+                            if filtered { "Stage these" } else { "Stage all" },
+                        ),
+                        Job::Stage(shown()),
+                    )),
+                    Part::Staged => Some((
+                        button(
+                            "git-unstage-all",
+                            if filtered {
+                                "Unstage these"
+                            } else {
+                                "Unstage all"
+                            },
+                        ),
+                        Job::Unstage(shown()),
+                    )),
+                    _ => None,
+                }
+            });
         div()
             .debug_selector(move || selector.into())
             .w_full()
@@ -312,7 +374,7 @@ impl Review {
 
     fn file_row(&self, index: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
-        let file = &snapshot.changes.files[index];
+        let file = snapshot.files.at(index).expect("a listed file");
         let selected = Some(index) == snapshot.index;
         let color = match file.kind {
             'A' | '?' => ui::ADDED,
@@ -328,14 +390,14 @@ impl Review {
             (None, parent) => parent.map(name),
         };
         let place = detail.as_ref().map_or(String::new(), |d| format!(", {d}"));
-        let part = Part::of(file).title().to_lowercase();
+        let part = file.part.title().to_lowercase();
         // The keyboard is in the list, and this is what the keys act on.
         let marked = selected && self.focus.is_focused(window) && window.last_input_was_keyboard();
         div()
             .id(("git-file", index))
             .debug_selector(move || format!("git-file-{index}"))
             .role(Role::ListBoxOption)
-            .aria_label(format!("{title}, {}, {part}{place}", what(file)))
+            .aria_label(format!("{title}, {}, {part}{place}", what(&file)))
             .aria_selected(selected)
             .w_full()
             .h(ui::pt(ROW))
@@ -369,7 +431,7 @@ impl Review {
                     })),
             )
             .children(file.lines.map(|lines| counts(lines, cx)))
-            .when(matches!(self.phase, Phase::Ready) && !selected, |s| {
+            .when(self.takes_jobs() && !selected, |s| {
                 s.cursor_pointer()
                     .hover(|s| s.bg(ui::HOVER))
                     .acts_on(Serial(self.revision))
@@ -382,7 +444,7 @@ impl Review {
     }
 
     fn list(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
-        let filter = snapshot.changes.files.len() > FILTERED || !self.words(cx).is_empty();
+        let filter = snapshot.files.len() > FILTERED || !self.words(cx).is_empty();
         let rows = uniform_list(
             "git-files",
             self.rows.len(),
@@ -440,10 +502,10 @@ impl Review {
             )
     }
 
-    fn patch_header(&self, file: &Change, cx: &Context<Self>) -> Div {
+    fn patch_header(&self, file: &File<'_>, local: Option<&Change>, cx: &Context<Self>) -> Div {
         let title = match &file.from {
-            Some(from) => format!("{} → {}", name(from), name(&file.path)),
-            None => name(&file.path),
+            Some(from) => format!("{} → {}", name(from), name(file.path)),
+            None => name(file.path),
         };
         // Stage and Discard act on what was read, not on what is on its way.
         let reading = self.reading.is_some().then_some("Wait until it is shown");
@@ -456,6 +518,9 @@ impl Review {
                     .font_weight(FontWeight::MEDIUM),
             )
             .children(file.lines.map(|lines| counts(lines, cx)));
+        let Some(file) = local else {
+            return header.child(div().text_color(ui::MUTED).child(file.part.title()));
+        };
         match file.area {
             Area::Working => {
                 if matches!(file.kind, 'M' | 'D' | 'T' | 'R' | '?') {
@@ -491,22 +556,24 @@ impl Review {
 
     fn body(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
         let body = div().flex().flex_1().min_h_0().overflow_hidden();
-        if snapshot.changes.files.is_empty() {
+        if snapshot.files.len() == 0 {
             return body
                 .debug_selector(|| "git-empty".into())
                 .items_center()
                 .justify_center()
                 .text_color(ui::MUTED)
-                .child(match copy(&self.place) {
-                    Some(_) if self.recent => format!("Nothing has changed {}.", self.since()),
-                    Some(_) => "Nothing has changed in this thread’s folder.".into(),
-                    None => "Everything in your project is committed.".into(),
+                .child(match &self.source {
+                    Source::Here(Workspace::Project(_)) => {
+                        "Everything in your project is committed.".into()
+                    }
+                    _ if self.recent => format!("Nothing has changed {}.", self.since()),
+                    _ => "Nothing has changed in this thread’s folder.".into(),
                 });
         }
         let body = body
             .when(narrow, |s| s.flex_col())
             .child(self.list(snapshot, narrow, cx).track_focus(&self.focus));
-        let Some(file) = snapshot.file() else {
+        let Some(file) = snapshot.index.and_then(|index| snapshot.files.at(index)) else {
             return body.child(
                 div()
                     .flex_1()
@@ -522,10 +589,10 @@ impl Review {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.patch_header(file, cx));
+            .child(self.patch_header(&file, snapshot.file(), cx));
         let says = |text: &str| div().p(px(14.)).child(text.to_owned());
         let diff = match &snapshot.body {
-            Body::Reading => diff,
+            Body::Reading => diff.child(says("Loading…").text_color(ui::MUTED)),
             Body::Failed(why) => diff.child(
                 says(why)
                     .debug_selector(|| "git-preview-error".into())
@@ -545,7 +612,13 @@ impl Review {
                 };
                 diff.child(says(text).text_color(ui::MUTED))
             }
-            Body::Patch(_) => {
+            Body::Patch(_) | Body::Partial(_) => {
+                let note = matches!(snapshot.body, Body::Partial(_)).then(|| {
+                    says(super::elsewhere::PARTIAL)
+                        .debug_selector(|| "git-note".into())
+                        .text_color(ui::MUTED)
+                });
+                let diff = diff.children(note);
                 let line = cx.processor(|this, index, _, cx| {
                     let line = this.line(index, cx);
                     let left = if index == 0 {
@@ -574,7 +647,34 @@ impl Review {
         body.child(diff)
     }
 
-    fn footer(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
+    fn footer(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Option<Div> {
+        match (&self.source, &snapshot.files) {
+            (Source::Here(place), Files::Here(changes)) => {
+                Some(self.commit_footer(place, changes, snapshot, cx))
+            }
+            (_, Files::There(list)) if list.total > list.files.len() as u64 => Some(
+                bar()
+                    .debug_selector(|| "git-more-files".into())
+                    .border_t_1()
+                    .py(px(10.))
+                    .text_color(ui::MUTED)
+                    .child(format!(
+                        "These are the first {} of {} changed files.",
+                        list.files.len(),
+                        list.total
+                    )),
+            ),
+            _ => None,
+        }
+    }
+
+    fn commit_footer(
+        &self,
+        place: &Workspace,
+        changes: &Arc<Changes>,
+        snapshot: &Snapshot,
+        cx: &Context<Self>,
+    ) -> Div {
         let footer = div()
             .flex()
             .flex_col()
@@ -623,12 +723,11 @@ impl Review {
                         ),
                 );
         }
-        let changes = &snapshot.changes;
         let staged = changes.files.iter().filter(|f| f.area == Area::Staged);
         let staged = staged.count();
         let conflicts = snapshot.in_conflict().count();
         let commits = changes.commits;
-        let copy = copy(&self.place);
+        let copy = copy(place);
         let base = copy.and_then(|copy| copy.tree.base.as_deref());
         let summary = match copy {
             None => match &snapshot.around {
@@ -751,7 +850,7 @@ fn from_left(text: &SharedString) -> SharedString {
 impl Review {
     fn line(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let snapshot = self.snapshot.as_ref().expect("loaded file");
-        let Body::Patch(patch) = &snapshot.body else {
+        let (Body::Patch(patch) | Body::Partial(patch)) = &snapshot.body else {
             return div().into_any_element();
         };
         let row = div()
@@ -882,7 +981,7 @@ impl Review {
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.snapshot.as_ref();
-        let empty = snapshot.is_none_or(|s| s.changes.files.is_empty());
+        let empty = snapshot.is_none_or(|s| s.files.len() == 0);
         let mut card = div()
             .id("git-review")
             .debug_selector(|| "git-review".into())
@@ -900,7 +999,20 @@ impl Render for Review {
             let narrow = window.viewport_size().width < px(960.) * text_size::scale(cx);
             card = card.child(ui::reading(self.body(snapshot, narrow, cx)));
         }
-        if let Some(notice) = &self.notice {
+        // It says more than the answer that didn't come.
+        let away = match &self.source {
+            Source::There(_, computer) => computer.read(cx).line(),
+            Source::Here(_) => None,
+        };
+        if let Some(away) = away {
+            card = card.child(
+                bar()
+                    .debug_selector(|| "git-away".into())
+                    .py(px(8.))
+                    .text_color(ui::MUTED)
+                    .child(away.text),
+            );
+        } else if let Some(notice) = &self.notice {
             let (id, color, message) = match notice {
                 Ok(text) => ("git-success", ui::GOOD, text.as_str()),
                 Err(text) => ("git-error", ui::DANGER, text.as_str()),
@@ -927,8 +1039,13 @@ impl Render for Review {
             let line = div().flex_shrink_0().border_t_1().border_color(ui::BORDER);
             card = card.child(ui::reading(line.py(px(8.)).child(bar)));
         }
-        if let Some(snapshot) = self.snapshot.as_ref().filter(|_| !self.recent) {
-            card = card.child(ui::reading(self.footer(snapshot, cx)));
+        if let Some(footer) = self
+            .snapshot
+            .as_ref()
+            .filter(|_| !self.recent)
+            .and_then(|snapshot| self.footer(snapshot, cx))
+        {
+            card = card.child(ui::reading(footer));
         }
         card
     }

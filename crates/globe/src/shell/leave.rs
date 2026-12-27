@@ -1,6 +1,9 @@
 //! Asks before Globe quits or a space goes while agents are at work there. The
 //! agents of a host can also go on without the window.
-use super::{Shell, Space, host::Says};
+use super::{
+    Shell, Space,
+    host::{self, Says},
+};
 use crate::ui::{self, button};
 use gpui::{prelude::*, *};
 use gpui_component::FocusTrapElement as _;
@@ -176,10 +179,14 @@ impl Shell {
 
     /// Whether quitting now would end something, or leave it running unseen.
     fn has_work(&self, cx: &App) -> bool {
-        Work::of(self.spaces.iter(), cx).any()
+        Work::of(self.spaces[..self.own_spaces()].iter(), cx).any()
             || self.host.apart()
                 && (self.engine.working() > 0
                     || self.phone.read(cx).is_on()
+                     || match self.connect.read(cx).is_on() {
+                        Some(on) => on,
+                        None => self.engine.caught_up(),
+                    }
                     || self.engine.holds_unsaved()
                     // It isn't linked while it still finishes its turns, so they
                     // aren't counted.
@@ -194,6 +201,14 @@ impl Shell {
 
     /// Whether Globe has to stay open until the user has answered.
     pub(super) fn asks_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|q| q.leave == Leave::Quit)
+        {
+            window.activate_window();
+            return true;
+        }
         if !self.has_work(cx) {
             // Without a link nobody here knows what the agents do. Their process
             // does, and ends by itself if that is nothing.
@@ -277,19 +292,30 @@ impl Shell {
     pub(super) fn question_view(&self, cx: &mut Context<Self>) -> Option<Deferred> {
         let question = self.question.as_ref()?;
         let goes_on = question.leave == Leave::Quit && self.host.apart();
+        let here = &self.spaces[..self.own_spaces()];
         let (title, does, spaces, consequence, answer) = match question.leave {
-            Leave::Quit if goes_on => (
-                "Quit Globe?".to_owned(),
-                "Quitting stops",
-                &self.spaces[..],
-                "Or close only the window. Then the work goes on while this computer is awake, \
-                 and the next window shows it.",
-                "Stop everything and quit",
-            ),
+            Leave::Quit if goes_on => {
+                let working = self.engine.working() > 0
+                    || self.host.says == Says::Updating
+                    || self.may_be_working();
+                let phone = self.phone.read(cx).is_on();
+                let connect = self.connect.read(cx).is_on();
+                let (title, detail) = host::question(working, phone, connect).unwrap_or((
+                    "Quit Globe?",
+                    "You can close only the window to keep the host running.",
+                ));
+                (
+                    title.to_owned(),
+                    "Quitting stops",
+                    here,
+                    detail,
+                    "Stop everything and quit",
+                )
+            }
             Leave::Quit => (
                 "Quit Globe?".to_owned(),
                 "Quitting stops",
-                &self.spaces[..],
+                here,
                 "Globe keeps your threads and what the agents wrote so far.",
                 "Quit",
             ),
@@ -321,10 +347,6 @@ impl Shell {
         }
         if let Some(lost) = work.lost() {
             happens = format!("{happens} {lost}").trim_start().into();
-        }
-        if goes_on && self.phone.read(cx).is_on() {
-            let and = if happens.is_empty() { "" } else { " " };
-            happens = format!("{happens}{and}Phone access is on, and stopping ends it.");
         }
         if goes_on && self.engine.holds_unsaved() {
             let and = if happens.is_empty() { "" } else { " " };

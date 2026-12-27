@@ -4,11 +4,13 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::future::poll_fn;
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, Error, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
@@ -23,6 +25,7 @@ use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::claude::{self, Decoder, Image};
 use crate::git::Checked;
@@ -147,13 +150,62 @@ pub struct Settings {
     pub pasted: Option<PathBuf>,
 }
 
+/// What Globe gives an agent process besides what the user picked.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Kit {
+    /// Added to the agent's own instructions. Empty for none. Private, so
+    /// `Debug` leaves them out.
+    pub instructions: String,
+    pub tools: Option<Tools>,
+    /// It hands work out through Globe, so the CLI's own sub-agents are off.
+    pub delegates: bool,
+    /// A folder only the user can read, for the files that Claude Code reads
+    /// this from.
+    pub folder: PathBuf,
+    /// The user's own settings of Claude Code. With tools of Globe's it doesn't
+    /// read them itself.
+    pub own_settings: PathBuf,
+}
+
+impl std::fmt::Debug for Kit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kit")
+            .field("instructions", &"[redacted]")
+            .field("tools", &self.tools)
+            .field("delegates", &self.delegates)
+            .field("folder", &self.folder)
+            .field("own_settings", &self.own_settings)
+            .finish()
+    }
+}
+
+/// The MCP server `globe`, which the CLI starts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Tools {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Secret, so `Debug` leaves the values out.
+    pub env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Tools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tools")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &"[redacted]")
+            .finish()
+    }
+}
+
 struct CodexLaunch {
     resume: Option<SessionId>,
     backend: Option<String>,
     settings: Settings,
     cwd: PathBuf,
     next_block: u64,
-    /// The project's instructions, read as the agent starts.
+    kit: Kit,
+    /// Globe's instructions and the project's, read as the agent starts.
     told: Option<String>,
 }
 
@@ -162,8 +214,31 @@ enum Protocol {
         decoder: Decoder,
         settings: Settings,
         resume: Option<Resume>,
+        kit: Kit,
     },
     Codex(CodexLaunch),
+}
+
+/// What the worker reads besides its queue, whatever waits there.
+#[derive(Default)]
+struct Shared {
+    /// When the CLI must have reacted to Stop.
+    stop: Mutex<Option<Instant>>,
+    note: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn note(&self) -> Option<String> {
+        self.note.lock().expect("note").clone()
+    }
+
+    /// Lets go of the note that went out, unless a newer one took its place.
+    fn delivered(&self, note: Option<String>) {
+        let mut waiting = self.note.lock().expect("note");
+        if *waiting == note {
+            *waiting = None;
+        }
+    }
 }
 
 /// Told the process id of an agent as soon as it runs, on the agent's own OS
@@ -215,18 +290,24 @@ const PICTURE_GONE: &str = "The file of a picture in this message is gone, so th
 
 pub struct Runtime {
     commands: Sender<Order>,
-    stop: Arc<Mutex<Option<Instant>>>,
+    shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Runtime {
+    /// The agent reads this ahead of the next prompt. It shows in no transcript.
+    /// A second one before that prompt replaces the first.
+    pub fn note(&self, text: String) {
+        *self.shared.note.lock().expect("note") = Some(text);
+    }
+
     /// Queues a command without waiting for the CLI. Event::Sent confirms
     /// the entire line reached the pipe.
     pub fn send(&self, order: impl Into<Order>) -> Result<(), String> {
         let order = order.into();
         // Arm Stop when queued, even if the worker is waiting on a full update channel.
-        let deadline =
-            (order.command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
+        let deadline = (order.command == Command::Interrupt)
+            .then(|| self.shared.stop.lock().expect("stop deadline"));
         self.commands.try_send(order).map_err(|err| match err {
             TrySendError::Closed(_) => "The agent has stopped. Try sending again.",
             TrySendError::Full(_) => "The agent is busy. Try again in a moment.",
@@ -255,6 +336,7 @@ pub fn start_claude(
     session: &Session,
     resume: Option<Resume>,
     settings: Settings,
+    kit: Kit,
     started: Started,
 ) -> (Runtime, Receiver<Update>) {
     spawn(
@@ -264,11 +346,13 @@ pub fn start_claude(
             decoder: Decoder::continuing(session),
             settings,
             resume,
+            kit,
         },
         started,
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "one caller, which owns them all")]
 pub fn start_codex(
     executable: PathBuf,
     cwd: Checked,
@@ -276,6 +360,7 @@ pub fn start_codex(
     resume: Option<SessionId>,
     backend: Option<String>,
     settings: Settings,
+    kit: Kit,
     started: Started,
 ) -> (Runtime, Receiver<Update>) {
     let cwd = cwd.into_path();
@@ -285,6 +370,7 @@ pub fn start_codex(
         settings,
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
+        kit,
         told: None,
     };
     spawn(executable, cwd, Protocol::Codex(launch), started)
@@ -303,8 +389,8 @@ fn spawn(
     let (commands, input) = bounded(8);
     let (output, updates) = bounded(1024);
     let shutdown = commands.clone();
-    let stop = Arc::new(Mutex::new(None));
-    let deadline = stop.clone();
+    let shared = Arc::new(Shared::default());
+    let worker_shared = shared.clone();
     let worker_output = output.clone();
     let worker = thread::Builder::new().name(name.into()).spawn(move || {
         let output = worker_output;
@@ -317,7 +403,7 @@ fn spawn(
             started,
             &input,
             &output,
-            &deadline,
+            &worker_shared,
         );
         // A panic ends the CLI on its way out of `run`. Without a last word the
         // thread would wait for this agent until Globe restarts.
@@ -344,7 +430,7 @@ fn spawn(
         Runtime {
             commands,
             worker,
-            stop,
+            shared,
         },
         updates,
     )
@@ -359,9 +445,10 @@ async fn run(
     started: Started,
     input: &Receiver<Order>,
     output: &Sender<Update>,
-    stop: &Mutex<Option<Instant>>,
+    shared: &Shared,
 ) {
-    let told = match &protocol {
+    let mut files = LaunchFiles::default();
+    let project = match &protocol {
         Protocol::Claude {
             settings, resume, ..
         } => {
@@ -379,11 +466,20 @@ async fn run(
         }
         _ => None,
     };
-    let result = match launch(executable, cwd, &protocol) {
+    // Together, because a CLI takes one text.
+    let (Protocol::Claude { kit, .. } | Protocol::Codex(CodexLaunch { kit, .. })) = &protocol;
+    let own = Some(&kit.instructions).filter(|own| !own.is_empty());
+    let told: Vec<_> = own
+        .into_iter()
+        .chain(&project)
+        .map(String::as_str)
+        .collect();
+    let told = (!told.is_empty()).then(|| told.join("\n\n"));
+    let result = match launch(executable, cwd, &protocol, &mut files) {
         Ok(child) => {
             let agent = Agent(child);
             started(agent.0.id());
-            drive(agent, protocol, told, input, output, stop).await
+            drive(agent, protocol, told, input, output, shared).await
         }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
@@ -400,7 +496,7 @@ async fn run(
                         .unwrap_or_else(|| "unexpectedly".into());
                     let _ = output.send(Update::Error(format!(
                     "{name} ended {reason}. Send your message again. If this keeps happening, \
-                     check your sign-in under {ACCOUNTS}."
+                     check whether {name} is signed in, under {ACCOUNTS}."
                 ))).await;
                 }
                 code
@@ -412,10 +508,84 @@ async fn run(
                 None
             }
         };
+    drop(files);
     let _ = emit(output, Event::ProcessExited { code }).await;
 }
 
-fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Child> {
+#[derive(Default)]
+struct LaunchFiles(Vec<PathBuf>);
+
+impl Drop for LaunchFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl LaunchFiles {
+    fn write(&mut self, folder: &Path, contents: &[u8]) -> io::Result<PathBuf> {
+        let metadata = std::fs::symlink_metadata(folder)?;
+        if !metadata.is_dir()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Error::other(
+                "The agent tools folder must be private and owned by this user.",
+            ));
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let name = format!(
+                "globe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = folder.join(name);
+            #[allow(clippy::disallowed_methods)] // A new private file, removed with the process.
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            match file {
+                Ok(mut file) => {
+                    self.0.push(path.clone());
+                    file.write_all(contents)?;
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// The identity and messaging channel of a parent CLI, which none of ours inherits.
+const FOREIGN: [&str; 15] = [
+    "CLAUDECODE",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_TASK_LIST_ID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+];
+
+fn launch(
+    executable: &Path,
+    cwd: &Path,
+    protocol: &Protocol,
+    files: &mut LaunchFiles,
+) -> io::Result<Child> {
     let mut process = Process::new(executable);
     process
         .current_dir(cwd)
@@ -427,7 +597,10 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         // CLI diagnostics can contain credentials. Use structured turn errors and exit status.
         .stderr(Stdio::null());
     let Protocol::Claude {
-        settings, resume, ..
+        settings,
+        resume,
+        kit,
+        ..
     } = protocol
     else {
         return process
@@ -463,31 +636,61 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
+    let tools = kit.tools.is_some();
+    process.args(claude::args(settings.own, tools));
+    // Without a settings file of the user's, what counts of it comes from here.
+    let mut own = match (settings.own, tools) {
+        (Own::Nothing, true) => claude::own_settings(&kit.own_settings, &FOREIGN),
+        _ => serde_json::Map::new(),
+    };
     let pasted = settings.pasted.as_deref();
-    process.args(claude::args(settings.own, settings.permissions, pasted));
+    claude::set(&mut own, settings.own, settings.permissions, pasted);
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",
         "stdio",
     ]);
-    // Do not inherit the identity or messaging channel of a parent CLI.
-    for name in [
-        "CLAUDECODE",
-        "CLAUDE_AGENT_SDK_VERSION",
-        "CLAUDE_CODE_CHILD_NOTES_DIR",
-        "CLAUDE_CODE_CHILD_SESSION",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_EXECPATH",
-        "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
-        "CLAUDE_CODE_MESSAGING_SOCKET",
-        "CLAUDE_CODE_MESSAGING_TOKEN",
-        "CLAUDE_CODE_SESSION_ATTENDED",
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
-        "CLAUDE_CODE_TASK_LIST_ID",
-        "CLAUDE_EFFORT",
-        "CLAUDE_PID",
-    ] {
+    if settings.own == Own::Nothing {
+        process.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    }
+    if settings.permissions != Permissions::Bypass {
+        // A wider rule, `git * push *`, also stops a commit whose message has the word.
+        let push = [
+            "Bash(git push)",
+            "Bash(git push *)",
+            "Bash(git -C * push)",
+            "Bash(git -C * push *)",
+            "Bash(git -c * push)",
+            "Bash(git -c * push *)",
+            "Bash(gh pr merge *)",
+        ];
+        for rule in push {
+            claude::add_rule(&mut own, "ask", rule.into());
+        }
+    }
+    if kit.tools.is_some() {
+        // They can hold a key, which other programs could read in the arguments.
+        let file = files.write(&kit.folder, &serde_json::to_vec(&own)?)?;
+        process.arg("--settings").arg(file);
+    } else {
+        let own = serde_json::Value::Object(own);
+        process.arg("--settings").arg(own.to_string());
+    }
+    if let Some(tools) = &kit.tools {
+        let config = json!({"mcpServers":{"globe":{
+            "command":tools.program, "args":tools.args,
+            "env":tools.env.iter().cloned().collect::<std::collections::HashMap<_, _>>()
+        }}});
+        let file = files.write(&kit.folder, &serde_json::to_vec(&config)?)?;
+        process
+            .arg("--mcp-config")
+            .arg(file)
+            .arg("--allowedTools=mcp__globe");
+    }
+    if kit.delegates {
+        process.arg("--disallowedTools=Task,SendMessage,ListAgents");
+    }
+    for name in FOREIGN {
         process.env_remove(name);
     }
     if let Some(Resume { session, from, .. }) = resume {
@@ -569,7 +772,7 @@ async fn drive(
     told: Option<String>,
     input: &Receiver<Order>,
     output: &Sender<Update>,
-    stop: &Mutex<Option<Instant>>,
+    shared: &Shared,
 ) -> io::Result<WaitIdStatus> {
     let mut stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
     let stdout = Async::new(child.0.stdout.take().expect("piped stdout"))?;
@@ -580,11 +783,11 @@ async fn drive(
                 if let Some(told) = told {
                     write_line(&mut stdin, claude::instruct(told)).await?;
                 }
-                exchange(stdin, stdout, decoder, input, output, stop, &exited).await
+                exchange(stdin, stdout, decoder, input, output, shared, &exited).await
             }
             Protocol::Codex(mut launch) => {
                 launch.told = told;
-                codex::exchange(stdin, stdout, launch, input, output, stop, &exited).await
+                codex::exchange(stdin, stdout, launch, input, output, shared, &exited).await
             }
         }
     });
@@ -593,12 +796,13 @@ async fn drive(
     let watch = async {
         loop {
             let poll = Instant::now() + Duration::from_millis(250);
-            let deadline = *stop.lock().expect("stop deadline");
+            let deadline = *shared.stop.lock().expect("stop deadline");
             Timer::at(deadline.unwrap_or(poll).min(poll)).await;
             if let Some(status) = child.status()? {
                 return Ok(Some(status));
             }
-            if stop
+            if shared
+                .stop
                 .lock()
                 .expect("stop deadline")
                 .is_some_and(|t| t <= Instant::now())
@@ -790,7 +994,7 @@ async fn exchange(
     mut decoder: Decoder,
     input: &Receiver<Order>,
     output: &Sender<Update>,
-    deadline: &Mutex<Option<Instant>>,
+    shared: &Shared,
     exited: &Cell<bool>,
 ) -> io::Result<()> {
     let mut reader = Reader::new(stdout);
@@ -831,8 +1035,12 @@ async fn exchange(
                         }
                     }
                 }
-                let line = claude::encode(&order.command, pictures, &id);
+                let note = matches!(order.command, Command::Prompt(_))
+                    .then(|| shared.note())
+                    .flatten();
+                let line = claude::encode(&order.command, note.as_deref(), pictures, &id);
                 write_line(&mut stdin, line).await?;
+                shared.delivered(note);
                 order.sent(output).await?;
                 continue;
             }
@@ -873,7 +1081,7 @@ async fn exchange(
             }
             under_way.note(&event);
             if matches!(event, Event::TurnFinished { .. }) && stopping.take().is_some() {
-                *deadline.lock().expect("stop deadline") = None;
+                *shared.stop.lock().expect("stop deadline") = None;
             }
             emit(output, event).await?;
         }
@@ -889,13 +1097,13 @@ async fn exchange(
             stop.ends_turn = true;
             write_line(
                 &mut stdin,
-                claude::encode(&Command::Interrupt, Vec::new(), &stop.id),
+                claude::encode(&Command::Interrupt, None, Vec::new(), &stop.id),
             )
             .await?;
             emit(output, Event::Sent(Command::Interrupt)).await?;
         } else if under_way.tasks.is_empty() {
             stopping = None;
-            *deadline.lock().expect("stop deadline") = None;
+            *shared.stop.lock().expect("stop deadline") = None;
             emit(output, Event::Stopped).await?;
         } else {
             for task in &under_way.tasks {

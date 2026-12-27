@@ -1,0 +1,85 @@
+{
+  "about": "Written by mobile/test/connect-fixtures.ts. Every key here is made up.",
+  "good": [
+    {
+      "host": "relay.example",
+      "path": "/v1/device?serves=1",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE.1800000000000.O2vUGzVqwjbOZCwOjjJZm_uZzU9LMCnLtcIvRKLmljs2Af7DTZHcEwALBJPFst-xSrtp-hgoxcl7phIV-8JZBQ"
+    },
+    {
+      "host": "relay.example",
+      "path": "/v1/open/qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY.1800000000000.9JSs8RvBboUKnsr__jPDOsh_p9qS54q5XfzwCEy91XFq5AcEMy3qYgZCn6CDGewT3QrfCn_z6KA4K4dGKw2PDg"
+    },
+    {
+      "host": "127.0.0.1:8787",
+      "path": "/v1/accept/c3RyZWFtLWZpeHR1cmU",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE.1800000000000.g67V7jIVLeHYGu40LBQCHVQ46umbDxGMLzadwj1mD2Qjh8wmz4OZELMWHjROHgoUOaAD5Rum1bTX57FAyx8uBQ"
+    }
+  ],
+  "bad": [
+    {
+      "name": "another host",
+      "host": "other.example",
+      "path": "/v1/open/qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY.1800000000000.9JSs8RvBboUKnsr__jPDOsh_p9qS54q5XfzwCEy91XFq5AcEMy3qYgZCn6CDGewT3QrfCn_z6KA4K4dGKw2PDg"
+    },
+    {
+      "name": "another path",
+      "host": "relay.example",
+      "path": "/v1/device?serves=0",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY.1800000000000.9JSs8RvBboUKnsr__jPDOsh_p9qS54q5XfzwCEy91XFq5AcEMy3qYgZCn6CDGewT3QrfCn_z6KA4K4dGKw2PDg"
+    },
+    {
+      "name": "another time",
+      "host": "relay.example",
+      "path": "/v1/open/qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY.1800000000001.9JSs8RvBboUKnsr__jPDOsh_p9qS54q5XfzwCEy91XFq5AcEMy3qYgZCn6CDGewT3QrfCn_z6KA4K4dGKw2PDg"
+    },
+    {
+      "name": "another account",
+      "host": "relay.example",
+      "path": "/v1/open/qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4J.3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY.1800000000000.9JSs8RvBboUKnsr__jPDOsh_p9qS54q5XfzwCEy91XFq5AcEMy3qYgZCn6CDGewT3QrfCn_z6KA4K4dGKw2PDg"
+    },
+    {
+      "name": "another device",
+      "host": "relay.example",
+      "path": "/v1/open/qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.LBPypNTdX_tIh5QvBsxGJQBOtoRH2WQ-1SEoj2o7-U4.1800000000000.9JSs8RvBboUKnsr__jPDOsh_p9qS54q5XfzwCEy91XFq5AcEMy3qYgZCn6CDGewT3QrfCn_z6KA4K4dGKw2PDg"
+    },
+    {
+      "name": "no signature",
+      "host": "relay.example",
+      "path": "/v1/open/qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "account": "KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I",
+      "id": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "at": 1800000000000,
+      "header": "Globe KW9QAkDjxM_wxQZ4MG8KDz5xp5l-hpx4BHKJRCT5B4I.3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY.1800000000000"
+    }
+  ]
+}

@@ -10,37 +10,49 @@
 //! [`Listener::close`], or dropping the [`Listener`], closes the port and every
 //! connection before it returns. [`Tailscale`] brings a phone to the port.
 //!
+//! [`Channels`] is the other way in, for the devices of Globe Connect. It opens
+//! no port: this computer goes to the relay itself. A device has proved who it
+//! is before anything here hears from it.
+//!
 //! Which calls touch the disk, and so can take a moment:
 //! [`Listener::start`] and [`Listener::remove_device`]. The others only wait for
 //! a short lock. A save that a phone caused can hold that lock, so call
 //! [`Listener::devices`] when [`Listener::changes`] fires and not on each frame.
 
 mod access;
+pub mod boards;
+mod channels;
 mod clock;
 mod connection;
 mod convert;
 mod http;
 mod tailscale;
 
-pub use access::{Device, PairingOffer};
+pub use access::{Device, PairingOffer, one_line};
+pub use channels::Channels;
 pub use tailscale::{Problem, Tailscale};
 
 use access::Access;
 use async_channel::{Receiver, Sender};
 use async_io::Async;
 use clock::Clock;
+use connection::{Connection, Socket};
 use futures_lite::FutureExt;
+use globe_connect::Members;
 use globe_engine::engine::Engine;
 use globe_protocol::{
-    Hello, Host, HostId, VERSIONS,
+    BOARD, BOARD_ACTIONS, FEATURES, Hello, Host, HostId, VERSIONS,
     limits::{CONNECTIONS, SIGN_IN_LIMIT},
 };
 use std::{
     collections::HashMap,
     io,
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
-    path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLockReadGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -56,9 +68,63 @@ pub struct Options {
     pub name: String,
     /// The port on 127.0.0.1. `0` takes any free one.
     pub port: u16,
+    /// The same as every other way in has, so that one limit holds for all.
+    pub connections: Connections,
+    /// Without it, this computer has no message boards for a phone.
+    pub boards: Option<boards::Service>,
 }
 
-/// Why the listener ends a connection.
+/// How many connections are open, over the listener and [`Channels`] together.
+#[derive(Clone, Default)]
+pub struct Connections(Arc<AtomicUsize>);
+
+/// The place of one connection. Dropping it makes room.
+struct Place(Connections);
+
+impl Connections {
+    /// Takes a place, and says how many were taken before.
+    fn enter(&self) -> (Place, usize) {
+        let before = self.0.fetch_add(1, Ordering::Relaxed);
+        (Place(self.clone()), before)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        (self.0).0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What only the listener has.
+struct Pairing {
+    access: Access,
+    public_name: Mutex<Option<String>>,
+}
+
+impl Pairing {
+    fn public_name(&self) -> MutexGuard<'_, Option<String>> {
+        self.public_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Who may connect.
+enum Way {
+    /// Phones that paired here.
+    Paired(Arc<Pairing>),
+    /// The devices of Globe Connect, which have proved who they are.
+    Connect(Arc<Members>),
+}
+
+/// While it lives, a removal waits.
+#[allow(dead_code)] // It is only held.
+enum Admitted<'a> {
+    Paired(RwLockReadGuard<'a, Vec<access::Paired>>),
+    Connect(globe_connect::Admitted<'a>),
+}
+
+/// Why this computer ends a connection.
 #[derive(Clone, Copy)]
 enum End {
     Removed,
@@ -69,15 +135,17 @@ struct Open {
     /// The phone, once it has signed in.
     device: Option<String>,
     end: Sender<End>,
-    socket: TcpStream,
+    /// Of a connection to the listener, to end it from another thread.
+    socket: Option<TcpStream>,
 }
 
 struct Shared {
     engine: Engine,
-    access: Access,
+    way: Way,
     clock: Clock,
     host: Host,
-    public_name: Mutex<Option<String>>,
+    connections: Connections,
+    boards: Option<boards::Service>,
     open: Mutex<HashMap<u64, Open>>,
     #[cfg(feature = "test-support")]
     hooks: hooks::Hooks,
@@ -88,10 +156,32 @@ impl Shared {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn public_name(&self) -> MutexGuard<'_, Option<String>> {
-        self.public_name
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Whether this device still has access.
+    fn allows(&self, device: &str) -> bool {
+        match &self.way {
+            Way::Paired(pairing) => pairing.access.allows(device, &self.clock),
+            Way::Connect(members) => members.allows(device),
+        }
+    }
+
+    /// The same, held, so that nothing a removed device asked for starts after
+    /// its removal returned.
+    fn admit(&self, device: &str) -> Option<Admitted<'_>> {
+        match &self.way {
+            Way::Paired(pairing) => {
+                let admitted = pairing.access.admit(device, &self.clock);
+                admitted.map(Admitted::Paired)
+            }
+            Way::Connect(members) => members.admit(device).map(Admitted::Connect),
+        }
+    }
+
+    /// Why a device without access has none.
+    fn end(&self) -> End {
+        match &self.way {
+            Way::Connect(members) if !members.serves() => End::Stopping,
+            _ => End::Removed,
+        }
     }
 
     fn hello(&self) -> Hello {
@@ -99,7 +189,18 @@ impl Shared {
             protocol: VERSIONS,
             host: self.host.clone(),
             globe: env!("CARGO_PKG_VERSION").into(),
-            features: Vec::new(),
+            features: {
+                let board = self
+                    .boards
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|_| [BOARD, BOARD_ACTIONS]);
+                FEATURES
+                    .into_iter()
+                    .chain(board)
+                    .map(String::from)
+                    .collect()
+            },
         }
     }
 
@@ -109,15 +210,25 @@ impl Shared {
         }
     }
 
-    /// Removes a phone and ends its connections, except the one that asked.
-    fn remove(&self, device: &str, asking: Option<u64>) -> Result<(), String> {
-        let removed = self.access.remove(device);
+    /// Removes a paired phone and ends its connections, except the one that asked.
+    fn remove(&self, access: &Access, device: &str, asking: Option<u64>) -> Result<(), String> {
+        let removed = access.remove(device);
         for (number, open) in self.open().iter() {
             if open.device.as_deref() == Some(device) && asking != Some(*number) {
                 let _ = open.end.try_send(End::Removed);
             }
         }
         removed
+    }
+
+    /// Ends every connection that is open now. Each one's thread goes by itself.
+    fn end_all(&self) {
+        for open in self.open().values() {
+            let _ = open.end.try_send(End::Stopping);
+            if let Some(socket) = &open.socket {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
     }
 
     /// The turns in one snapshot.
@@ -130,9 +241,17 @@ impl Shared {
     }
 }
 
+/// The id that a phone knows this computer by, however it comes in.
+fn host(folder: &Path, name: String) -> io::Result<Host> {
+    let id = HostId::try_from(access::host_id(folder)?)
+        .map_err(|_| io::Error::other("Invalid computer id"))?;
+    Ok(Host { id, name })
+}
+
 /// A running listener. Drop it to stop.
 pub struct Listener {
     shared: Arc<Shared>,
+    pairing: Arc<Pairing>,
     port: u16,
     stop: Sender<()>,
     accepting: Mutex<Option<JoinHandle<Vec<JoinHandle<()>>>>>,
@@ -145,28 +264,30 @@ impl Listener {
         let port = socket.local_addr()?.port();
         let socket = Async::new(socket)?;
         let clock = Clock::default();
-        let id = HostId::try_from(access::host_id(&options.folder)?)
-            .map_err(|_| io::Error::other("Invalid computer id"))?;
+        let host = host(&options.folder, options.name)?;
+        let pairing = Arc::new(Pairing {
+            access: Access::load(options.folder, &clock),
+            public_name: Mutex::default(),
+        });
         let shared = Arc::new(Shared {
             engine,
-            access: Access::load(options.folder, &clock),
+            way: Way::Paired(pairing.clone()),
             clock,
-            host: Host {
-                id,
-                name: options.name,
-            },
-            public_name: Mutex::default(),
+            host,
+            connections: options.connections,
+            boards: options.boards,
             open: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: hooks::Hooks::default(),
         });
         let (stop, stopped) = async_channel::bounded(1);
         let accepting = thread::Builder::new().name("globe-remote".into()).spawn({
-            let shared = shared.clone();
-            move || accept(&shared, &socket, &stopped)
+            let (shared, pairing) = (shared.clone(), pairing.clone());
+            move || accept(&shared, &pairing, &socket, &stopped)
         })?;
         Ok(Self {
             shared,
+            pairing,
             port,
             stop,
             accepting: Mutex::new(Some(accepting)),
@@ -180,13 +301,13 @@ impl Listener {
     /// Why the list of paired phones could not be read at the start. Show it:
     /// every phone has to pair again.
     pub fn problem(&self) -> Option<&str> {
-        self.shared.access.problem.as_deref()
+        self.pairing.access.problem.as_deref()
     }
 
     /// The one name besides this computer's own that a request may be for,
     /// such as its Tailscale name.
     pub fn set_public_name(&self, name: Option<&str>) {
-        *self.shared.public_name() = name
+        *self.pairing.public_name() = name
             .map(|name| name.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|name| !name.is_empty());
     }
@@ -194,34 +315,34 @@ impl Listener {
     /// Makes the code that pairs one phone, in place of any before it. Only
     /// the person at the computer should be able to ask for one.
     pub fn new_code(&self) -> PairingOffer {
-        self.shared.access.new_code(&self.shared.clock)
+        self.pairing.access.new_code(&self.shared.clock)
     }
 
     /// The code that still works.
     pub fn code(&self) -> Option<PairingOffer> {
-        self.shared.access.code(&self.shared.clock)
+        self.pairing.access.code(&self.shared.clock)
     }
 
     pub fn cancel_code(&self) {
-        self.shared.access.cancel_code();
+        self.pairing.access.cancel_code();
     }
 
     /// The paired phones.
     pub fn devices(&self) -> Vec<Device> {
-        self.shared.access.devices(&self.shared.clock)
+        self.pairing.access.devices(&self.shared.clock)
     }
 
     /// Cuts off a phone at once, and returns once that is on disk. On an error
     /// the phone has no access, stays listed and can be removed again. Writes
     /// the disk.
     pub fn remove_device(&self, id: &str) -> Result<(), String> {
-        self.shared.remove(id, None)
+        self.shared.remove(&self.pairing.access, id, None)
     }
 
     /// Fires when a phone paired or was removed, or the code was made, used or
     /// cancelled. It does not fire when a code runs out: it says when it ends.
     pub fn changes(&self) -> Receiver<()> {
-        self.shared.access.changes()
+        self.pairing.access.changes()
     }
 
     /// Closes the port and every connection, for a caller that shares the
@@ -235,10 +356,7 @@ impl Listener {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let threads = accepting.and_then(|a| a.join().ok());
-        for open in self.shared.open().values() {
-            let _ = open.end.try_send(End::Stopping);
-            let _ = open.socket.shutdown(Shutdown::Both);
-        }
+        self.shared.end_all();
         for thread in threads.unwrap_or_default() {
             let _ = thread.join();
         }
@@ -252,19 +370,23 @@ impl Drop for Listener {
 }
 
 /// Takes a connection off the list however its thread ends, a panic included.
-struct Leave(Arc<Shared>, u64);
+struct Leave {
+    shared: Arc<Shared>,
+    number: u64,
+}
 
 impl Drop for Leave {
     fn drop(&mut self) {
-        self.0.open().remove(&self.1);
+        self.shared.open().remove(&self.number);
         #[cfg(feature = "test-support")]
-        self.0.hooks.left();
+        self.shared.hooks.left();
     }
 }
 
 /// Gives each connection a thread, until the listener stops. Returns them.
 fn accept(
     shared: &Arc<Shared>,
+    pairing: &Arc<Pairing>,
     socket: &Async<TcpListener>,
     stopped: &Receiver<()>,
 ) -> Vec<JoinHandle<()>> {
@@ -289,30 +411,33 @@ fn accept(
         let (end, ended) = async_channel::bounded(1);
         // Counted from here, so that a slow thread start gives no extra time.
         let deadline = shared.clock.now() + SIGN_IN_LIMIT;
-        let crowded = {
-            let mut open = shared.open();
-            if open.len() >= CONNECTIONS + TURNED_AWAY {
-                continue;
-            }
-            let crowded = open.len() >= CONNECTIONS;
-            let device = None;
-            open.insert(
-                number,
-                Open {
-                    device,
-                    end,
-                    socket: handle,
-                },
-            );
-            crowded
+        let (place, before) = shared.connections.enter();
+        if before >= CONNECTIONS + TURNED_AWAY {
+            continue;
+        }
+        let crowded = before >= CONNECTIONS;
+        let open = Open {
+            device: None,
+            end,
+            socket: Some(handle),
         };
-        let leave = Leave(shared.clone(), number);
+        shared.open().insert(number, open);
+        let shared = shared.clone();
+        let leave = Leave { shared, number };
+        let pairing = pairing.clone();
         let spawned = thread::Builder::new()
             .name("globe-phone".into())
             .spawn(move || {
-                let (shared, number) = (&leave.0, leave.1);
-                let serve = connection::serve(shared, number, stream, ended, crowded, deadline);
-                async_io::block_on(serve);
+                let _place = place;
+                let shared = &leave.shared;
+                let socket = connection::upgrade(shared, &pairing, stream, deadline);
+                async_io::block_on(async {
+                    if let Some(socket) = socket.await {
+                        let socket = Socket::Plain(Box::new(socket));
+                        let connection = Connection::new(shared, number, socket, ended, deadline);
+                        connection.serve(crowded).await;
+                    }
+                });
             });
         threads.extend(spawned.ok());
     }

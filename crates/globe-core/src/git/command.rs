@@ -1,6 +1,7 @@
+use super::guard;
 use crate::{
     login_shell,
-    process::{Leftovers, Limit, capture},
+    process::{Leftovers, Limit, capture_watched},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024 * 1024;
 
 /// For the steps nobody watches.
 const QUICK: Duration = Duration::from_secs(90);
@@ -156,7 +157,29 @@ impl Store {
 }
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, &Stop::default(), QUICK, None, None)
+    let mut tries = TRIES;
+    loop {
+        let output = run_to(dir, args, Limit::Complete(LIMIT))?;
+        let worktrees = args.first() == Some(&OsStr::new("worktree")) && !output.status.success();
+        if !worktrees || !met_half_made(&String::from_utf8_lossy(&output.stderr), &mut tries) {
+            return Ok(output);
+        }
+    }
+}
+
+/// How often to look again at a worktree that another Git is making.
+pub(super) const TRIES: u32 = 20;
+
+/// Whether `git worktree` gave up because another one was being made at that moment,
+/// as when two agents start together: Git creates the file `commondir` and fills it
+/// after that, and every other `git worktree` fails in between. Waits a moment then.
+pub(super) fn met_half_made(why: &str, tries: &mut u32) -> bool {
+    let met = *tries > 0 && why.contains("failed to read ") && why.contains("/commondir");
+    if met {
+        *tries -= 1;
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    met
 }
 
 /// [`git`] over a store of Globe's own, for no longer than this.
@@ -167,12 +190,15 @@ pub(super) fn git_with(
     stop: &Stop,
     within: Duration,
 ) -> Result<Vec<u8>, String> {
-    succeeded(run_until(dir, args, stop, within, store, None)?, args)
+    succeeded(
+        run_until(dir, args, stop, within, store, None, Limit::Complete(LIMIT))?,
+        args,
+    )
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, stop, LONG, None, None)
+    run_hooked(dir, args, stop, None)
 }
 
 /// [`run_long`] with the hooks in this folder, or with those that Git finds by itself.
@@ -182,7 +208,12 @@ pub(super) fn run_hooked(
     stop: &Stop,
     hooks: Option<&Path>,
 ) -> Result<Output, String> {
-    run_until(dir, args, stop, LONG, None, hooks)
+    run_until(dir, args, stop, LONG, None, hooks, Limit::Complete(LIMIT))
+}
+
+/// [`run`] for output that is of use without its end.
+pub(super) fn run_to(dir: &Path, args: &[&OsStr], limit: Limit) -> Result<Output, String> {
+    run_until(dir, args, &Stop::default(), QUICK, None, None, limit)
 }
 
 fn run_until(
@@ -192,6 +223,7 @@ fn run_until(
     within: Duration,
     store: Option<&Store>,
     hooks: Option<&Path>,
+    limit: Limit,
 ) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore" | "read-tree")) {
@@ -227,6 +259,9 @@ fn run_until(
             // Names in any script as they are, and not as numbers.
             "-c",
             "core.quotepath=false",
+            // It runs a program, and puts what that says among the answers.
+            "-c",
+            "log.showSignature=false",
         ]);
     if let Some(hooks) = hooks {
         let mut set = OsString::from("core.hooksPath=");
@@ -244,8 +279,15 @@ fn run_until(
         cmd.args(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
         store.lend(&mut cmd);
     }
-    cmd.args(args);
-    stoppable(&mut cmd, "Git", within, stop)
+    let within = if let Some(left) = guard::left() {
+        guard::secure(&mut cmd, dir, args)?;
+        cmd.args(guard::arguments(args));
+        within.min(left)
+    } else {
+        cmd.args(args);
+        within
+    };
+    stoppable(&mut cmd, "Git", within, stop, limit)
 }
 
 /// The setting of a project that Globe made for someone whose name Git didn't
@@ -297,7 +339,7 @@ fn runs_hooks(args: &[&OsStr]) -> bool {
 }
 
 pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Result<Output, String> {
-    stoppable(cmd, name, timeout, &Stop::default())
+    stoppable(cmd, name, timeout, &Stop::default(), Limit::Complete(LIMIT))
 }
 
 fn stoppable(
@@ -305,17 +347,15 @@ fn stoppable(
     name: &str,
     timeout: Duration,
     stop: &Stop,
+    limit: Limit,
 ) -> Result<Output, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    capture(
-        cmd,
-        timeout,
-        Limit::Complete(LIMIT),
-        Leftovers::Keep,
-        |_| stop.stopped(),
-    )
+    let mut greedy = guard::greedy();
+    capture_watched(cmd, timeout, limit, Leftovers::Keep, |pid, _| {
+        stop.stopped() || greedy(pid)
+    })
     .map_err(|e| match stop.stopped() {
         true => "Stopped.".into(),
         false => format!("{name} failed. {e}"),

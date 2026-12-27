@@ -18,7 +18,11 @@ pub fn replay(fixture: &str, mut holds: &[(&str, &str)]) -> String {
         let message = &step["msg"];
         match step["dir"].as_str() {
             Some("in") => {
-                script.push_str("IFS= read -r line\nprintf '%s\\n' \"$line\" >> received\n");
+                // What Globe tells the CLI goes first, and has no answer.
+                script.push_str(
+                    "while :; do\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> received\n\
+                     case \"$line\" in *'\"subtype\":\"initialize\"'*) ;; *) break ;; esac\ndone\n",
+                );
             }
             Some("out") => {
                 let message = message.to_string();

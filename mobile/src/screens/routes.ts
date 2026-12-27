@@ -1,7 +1,9 @@
 import type { NavigatorScreenParams } from '@react-navigation/native';
-import type { Settings } from '../protocol.ts';
+import type { ChangedFile, Settings } from '../protocol.ts';
 
 export type HomeTabs = {
+  /** The message boards. `space` is the one whose board shows. */
+  MainChat: { space?: string } | undefined;
   /** `space` narrows the list. A new thread then starts there too. */
   Threads: { space?: string } | undefined;
   Settings: undefined;
@@ -13,10 +15,25 @@ export type HomeTabs = {
 type Chosen = { chosen?: Settings };
 
 export type Routes = {
+  /** What there is before there is a computer. */
+  Start: undefined;
   Pair: undefined;
+  /** Signing in to Globe Connect, up to being on the list. */
+  Join: undefined;
+  /** Globe Connect: the devices, and leaving. */
+  Account: undefined;
   Home: NavigatorScreenParams<HomeTabs> | undefined;
+  /** `#main-chat` of a space, or one task of it. `post` is the one to show first. */
+  Channel: { space: string; task?: number; post?: number };
+  /** What agents call the user. */
+  Username: undefined;
   Thread: { id: string } & Chosen;
   NewThread: ({ space?: string } & Chosen) | undefined;
-  /** `from` is the key of the route that gets `chosen`. */
-  Model: { from: string; settings: Settings };
+  /** A sheet for a thread's title. */
+  Rename: { id: string };
+  /** What the agent of a thread changed, and one file of it. */
+  Changes: { id: string };
+  Change: { id: string; file: ChangedFile };
+  /** `from` is the key of the route that gets `chosen`, `computer` has the models. */
+  Model: { from: string; settings: Settings; computer: string };
 };

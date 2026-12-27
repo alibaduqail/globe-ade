@@ -10,6 +10,7 @@ mod changes;
 mod command;
 mod files;
 pub mod github;
+mod guard;
 mod hooks;
 mod keep;
 mod project;
@@ -17,11 +18,12 @@ mod since;
 mod worktree;
 
 pub use changes::{
-    all_in, base_tip, changes, commit, diff, discard, outside, outside_on_branch, push, recheck,
-    stage, unstage,
+    Shown, all_in, base_tip, changes, commit, diff, discard, outside, outside_on_branch, preview,
+    push, recheck, stage, unstage,
 };
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
+pub use guard::guarded;
 pub use hooks::Started;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Brought, Standing, bring_home, init, installed, standing};
@@ -225,10 +227,18 @@ pub struct Change {
     pub kind: char,
     /// Nothing for a binary file, or one that is too large to count.
     pub lines: Option<Lines>,
+    /// Known to be a binary file.
+    pub binary: bool,
     seen: Seen,
 }
 
 impl Change {
+    /// Takes in what Git counted: nothing, or no lines for a binary file.
+    fn count(&mut self, counted: Option<&Option<Lines>>) {
+        self.binary = matches!(counted, Some(None));
+        self.lines = counted.copied().flatten();
+    }
+
     /// Every path that Git has to be told about.
     fn paths(&self) -> impl Iterator<Item = &Path> {
         self.from.iter().chain([&self.path]).map(PathBuf::as_path)

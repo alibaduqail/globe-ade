@@ -162,6 +162,11 @@ pub type Acted = Result<Done, Refusal>;
 
 impl Thread {
     pub(crate) fn perform(&mut self, catalog: &Catalog, action: Action) -> Acted {
+        // Whatever way it came: a copy of a thread on another computer never
+        // reaches the operations below.
+        if self.far.is_some() {
+            return Err(Refusal::Elsewhere);
+        }
         let acted = self.carry(catalog, action);
         self.stay_if_changed(catalog);
         acted

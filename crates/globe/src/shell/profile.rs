@@ -1,6 +1,9 @@
-use super::{Panel, Project, Shell, Theme};
+use super::{
+    Panel, Project, Shell, Theme,
+    team::{Kept, Saved, Seated, TeamEditor},
+};
 use crate::{
-    chat::permissions,
+    chat::{permissions, scratch::OpenAccounts},
     glyph, logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
@@ -9,6 +12,7 @@ use crate::{
     ui::{self, Tip, button},
 };
 use globe_core::runtime::Permissions;
+use globe_engine::board::CloudSeat;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -32,6 +36,8 @@ pub(super) struct Editor {
     permissions: Permissions,
     instructions: Option<bool>,
     picker: Option<Entity<ModelPicker>>,
+    /// Only a host has a board for a team to work on.
+    pub(super) team: Option<Entity<TeamEditor>>,
     from_sidebar: bool,
 }
 
@@ -96,6 +102,11 @@ impl Shell {
         let from_sidebar = self.panel.is_none();
         self.open_settings(window, cx);
         self.panel = Some(Panel::Spaces);
+        // The list says where the profile of one on another computer is.
+        if self.spaces[self.active].is_elsewhere() {
+            cx.notify();
+            return;
+        }
         self.page_scroll = ScrollHandle::new();
         let project = &self.spaces[self.active].project;
         let name = cx.new(|cx| {
@@ -116,6 +127,28 @@ impl Shell {
         .detach();
         name.update(cx, |field, cx| field.select_all(window, cx));
         name.focus_handle(cx).focus(window, cx);
+        let team = self.host.apart().then(|| {
+            let (saved, team) = (project.profile.team.clone(), project.team());
+            let (board, user) = (
+                self.spaces[self.active].board.clone(),
+                self.username.text().to_owned(),
+            );
+            cx.new(|cx| TeamEditor::new(board, saved, team, user, window, cx))
+        });
+        if let Some(team) = &team {
+            cx.subscribe_in(team, window, |this, _, _: &Kept, window, cx| {
+                this.finish_profile(true, window, cx);
+            })
+            .detach();
+            cx.subscribe(team, |this, _, Seated(cloud), cx| {
+                this.seat_cloud(cloud, cx)
+            })
+            .detach();
+            cx.subscribe_in(team, window, |this, _, _: &OpenAccounts, window, cx| {
+                this.select_panel(Panel::Subscriptions, window, cx);
+            })
+            .detach();
+        }
         self.profile = Some(Editor {
             name,
             symbol: project.profile.symbol.clone(),
@@ -123,12 +156,33 @@ impl Shell {
             permissions: project.profile.permissions,
             instructions: project.instructions,
             picker: None,
+            team,
             from_sidebar,
         });
         cx.notify();
     }
 
+    fn seat_cloud(&mut self, cloud: &[CloudSeat], cx: &mut Context<Self>) {
+        let project = &mut self.spaces[self.active].project;
+        let mut team = project.team();
+        team.cloud = cloud.to_vec();
+        // The page says what is wrong with a name.
+        if team.check(self.username.text()).is_ok() {
+            project.profile.team = Some(team);
+            self.save();
+            self.share_teams(cx);
+        }
+    }
+
     fn finish_profile(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let team = self.profile.as_ref().and_then(|editor| editor.team.clone());
+        let team = match team.filter(|_| save) {
+            Some(team) => match team.update(cx, |team, cx| team.save(cx)) {
+                Saved::Team(team) => Some(team),
+                Saved::NotYet => return,
+            },
+            None => None,
+        };
         let Some(editor) = self.profile.take() else {
             return;
         };
@@ -138,6 +192,9 @@ impl Shell {
             profile.symbol = editor.symbol;
             let before = profile.starts_on();
             profile.permissions = editor.permissions;
+            if let Some(team) = team {
+                profile.team = team;
+            }
             // First, because the model decides what a thread can start on.
             self.set_default(editor.model, cx);
             let space = &self.spaces[self.active];
@@ -164,6 +221,9 @@ impl Shell {
         {
             editor.name.focus_handle(cx).focus(window, cx);
             cx.notify();
+        } else if let Some(team) = self.profile.as_ref().and_then(|editor| editor.team.clone())
+            && team.update(cx, |team, cx| team.close(window, cx))
+        {
         } else {
             self.finish_profile(false, window, cx);
         }
@@ -173,7 +233,7 @@ impl Shell {
         let Some(editor) = &mut self.profile else {
             return;
         };
-        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), window, cx));
+        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), None, window, cx));
         cx.subscribe_in(
             &picker,
             window,
@@ -181,8 +241,14 @@ impl Shell {
                 if let Some(editor) = &mut this.profile
                     && editor.picker.as_ref() == Some(picker)
                 {
+                    if matches!(event, Picked::Accounts) {
+                        return this.select_panel(Panel::Subscriptions, window, cx);
+                    }
                     if let Picked::Model(model) = event {
                         editor.model = model.clone();
+                        if let Some(team) = &editor.team {
+                            team.update(cx, |team, cx| team.follow(model, cx));
+                        }
                     }
                     this.escape_profile(window, cx);
                 }
@@ -417,6 +483,7 @@ impl Editor {
                             .child(self.permissions_choice(cx)),
                     ),
             )
+            .children(self.team.clone())
             .child(
                 div()
                     .flex()

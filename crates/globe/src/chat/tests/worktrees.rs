@@ -847,6 +847,52 @@ fn branch(chat: &crate::chat::Chat) -> Option<String> {
 }
 
 #[gpui::test]
+fn settling_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("folder");
+    fs::create_dir(&cwd).unwrap();
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(cwd.clone()), &worker);
+    w.simulate_input("A draft");
+    wait(&chat, w, |chat| {
+        chat.thread.read(|thread| thread.record().drafted())
+    });
+    let lives = |pid: &str| {
+        let mut kill = Command::new("/bin/kill");
+        kill.args(["-0", pid]).stderr(Stdio::null());
+        kill.status().unwrap().success()
+    };
+    for from_here in [true, false] {
+        click(w, "terminal");
+        assert!(w.debug_bounds("terminal-pane").is_some());
+        let file = cwd.join(format!("pid-{from_here}"));
+        w.simulate_input(&format!("echo $$ > {}", file.display()));
+        w.simulate_keystrokes("enter");
+        let read = || fs::read_to_string(&file).unwrap_or_default();
+        wait(&chat, w, |_| read().ends_with('\n'));
+        let pid = read();
+        assert!(lives(pid.trim()));
+        if from_here {
+            chat.update_in(w, |chat, _, cx| chat.toggle_settled(cx));
+        } else {
+            // The engine takes it for another device, and only tells the window.
+            chat.read_with(w, |chat, _| {
+                chat.thread.desk_with(|thread| thread.toggle_settled())
+            })
+            .unwrap();
+        }
+        wait(&chat, w, |chat| {
+            chat.thread.settled() && !chat.tools.in_use()
+        });
+        assert!(w.debug_bounds("terminal-pane").is_none());
+        wait(&chat, w, |_| !lives(pid.trim()));
+        chat.update_in(w, |chat, _, cx| chat.toggle_settled(cx));
+    }
+}
+
+#[gpui::test]
 fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();

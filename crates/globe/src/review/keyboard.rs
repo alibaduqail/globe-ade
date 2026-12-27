@@ -1,6 +1,6 @@
 //! The whole review from the keyboard. Every key does what a button or a click
 //! does, and the buttons name theirs.
-use super::{Job, Phase, Review};
+use super::{Job, Phase, Review, Source};
 use globe_core::git::Area;
 use gpui::{prelude::*, *};
 
@@ -77,7 +77,9 @@ impl Review {
             "pagedown" => self.turn_page(true, cx),
             "pageup" => self.turn_page(false, cx),
             "s" if !held => self.stage_selected(window, cx),
-            "c" if !held && !self.recent => self.message.focus_handle(cx).focus(window, cx),
+            "c" if !held && !self.recent && matches!(self.source, Source::Here(_)) => {
+                self.message.focus_handle(cx).focus(window, cx)
+            }
             "/" if !held => self.filter.focus_handle(cx).focus(window, cx),
             // Pressed out of habit, it must not start a file that nobody read.
             "enter" if !held && !self.asks_for_a_look() => self.confirm(window, cx),
@@ -137,16 +139,19 @@ impl Review {
             return;
         };
         let message = self.message.read(cx).value();
-        let staged = snapshot.changes.files.iter();
+        let Some(changes) = snapshot.files.local() else {
+            return;
+        };
+        let staged = changes.files.iter();
         let staged = staged.filter(|file| file.area == Area::Staged).count() > 0;
         if self.waiting().is_none() && staged && !message.trim().is_empty() {
-            let job = Job::Commit(message, snapshot.changes.clone());
+            let job = Job::Commit(message, changes.clone());
             self.ask_or_start(job, window, cx);
         }
     }
 
     fn asks_for_a_look(&self) -> bool {
-        matches!(&self.phase, Phase::Confirm { job, .. } if job.starts_files(&self.place))
+        matches!((&self.source, &self.phase), (Source::Here(place), Phase::Confirm { job, .. }) if job.starts_files(place))
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -157,8 +162,10 @@ impl Review {
     }
 
     pub(super) fn ask_or_start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        let question = job.confirmation(&self.place, &self.words(cx));
-        let Some((title, question)) = question else {
+        let Source::Here(place) = &self.source else {
+            return self.start(job, window, cx);
+        };
+        let Some((title, question)) = job.confirmation(place, &self.words(cx)) else {
             return self.start(job, window, cx);
         };
         self.notice = None;

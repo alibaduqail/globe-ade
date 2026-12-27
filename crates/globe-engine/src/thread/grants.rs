@@ -9,6 +9,13 @@ use globe_core::session::{Ask, Command, Decision, Grant, RequestId};
 
 impl Thread {
     /// What the running agent holds. Empty once its process is told to end.
+    /// Whether the current agent has a session grant.
+    pub fn has_session_grants(&self) -> bool {
+        self.far
+            .as_ref()
+            .map_or_else(|| !self.allowed().is_empty(), |far| far.allowed_for_session)
+    }
+
     pub fn allowed(&self) -> &[Grant] {
         self.agent.as_ref().map_or(&[], |agent| &agent.allowed)
     }

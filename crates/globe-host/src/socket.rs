@@ -34,7 +34,7 @@ pub fn socket_path(data: &Path) -> io::Result<PathBuf> {
 
 /// Makes `folder` one that only this user can enter. Anybody can make a name in
 /// `/tmp` first, so a link or another user's folder is refused.
-fn private(folder: &Path) -> io::Result<()> {
+pub(crate) fn private(folder: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(OWNER_ONLY).create(folder) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}

@@ -60,6 +60,15 @@ pub fn counted(pictures: usize) -> String {
     }
 }
 
+/// A prompt from another computer, whose pictures stay there.
+pub(crate) fn with_pictures(prompt: Option<String>, pictures: usize) -> Option<String> {
+    match (prompt, pictures) {
+        (prompt, 0) => prompt,
+        (Some(text), n) if !text.trim().is_empty() => Some(format!("{text}\n\n({})", counted(n))),
+        (_, n) => Some(format!("({})", counted(n))),
+    }
+}
+
 /// The part that names a thread and its branch, up to the first empty line. What
 /// is typed behind a prompt on its way changes neither.
 pub(crate) fn opening(text: &str) -> &str {

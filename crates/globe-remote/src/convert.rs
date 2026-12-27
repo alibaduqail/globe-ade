@@ -418,10 +418,11 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             prompts: status
                 .queue
                 .iter()
-                .map(|(id, message)| protocol::Queued {
-                    id: id.as_deref().and_then(word),
-                    text: message.text.clone(),
-                    pictures: message.pictures.len(),
+                .map(|next| protocol::Queued {
+                    id: next.change.as_deref().and_then(word),
+                    entry: word(&next.name),
+                    text: next.message.text.clone(),
+                    pictures: next.message.pictures.len(),
                 })
                 .collect(),
         },
@@ -438,6 +439,7 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
         running_permissions: status.running_permissions.map(permissions),
         allowed_for_session: status.allowed_for_session,
         unread: status.unread,
+        lost_session: status.lost.and_then(turn_id),
     })
 }
 

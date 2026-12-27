@@ -1,6 +1,7 @@
 use super::{
     Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
-    command::{error, git, lines, run, run_hooked, succeeded, tail, text},
+    command::{LIMIT, error, git, lines, run, run_hooked, run_to, succeeded, tail, text},
+    guard,
     hooks::{self, Hooks, Started},
     since::Since,
     validate,
@@ -9,6 +10,8 @@ use super::{
         refuse_unfinished, tip,
     },
 };
+use crate::process::Limit;
+use rustix::fs::OFlags;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
@@ -20,8 +23,11 @@ use std::{
     sync::Arc,
 };
 
+mod preview;
 #[cfg(test)]
 mod tests;
+
+pub use preview::{Shown, preview};
 
 const DIFF: [&str; 4] = [
     "--no-ext-diff",
@@ -87,6 +93,7 @@ pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
             area,
             kind: char::from(kind),
             lines: None,
+            binary: false,
             seen,
         };
         let working = |kind: u8, path: &[u8], module| {
@@ -176,14 +183,16 @@ fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, (S
     }
     let new = files.iter().filter(|file| {
         // Every empty file has the same content.
-        file.kind == '?' && matches!(file.seen, Seen::File { size: 1.., .. })
+        file.kind == '?'
+            // A link stays apart, and Git would follow it.
+            && matches!(file.seen, Seen::File { size: 1.., mode, .. } if mode & 0o170000 == 0o100000)
     });
     let new: Vec<_> = new.map(|file| file.path.clone()).collect();
     if new.is_empty() || new.len() > FEW {
         return;
     }
     let paths: Vec<_> = new.iter().map(PathBuf::as_path).collect();
-    // A link or a file that can't be read stays apart.
+    // A file that can't be read stays apart.
     let Ok(found) = git(root, &with_paths(&["hash-object", "--"], &paths)) else {
         return;
     };
@@ -214,8 +223,9 @@ fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, (S
 }
 
 /// Reads `--numstat -z`: added, removed and path, with tabs between them. For a
-/// rename the path is empty, and the old and the new one follow.
-fn numstat(output: &[u8]) -> HashMap<&Path, Lines> {
+/// rename the path is empty, and the old and the new one follow. A binary file
+/// has no lines.
+fn numstat(output: &[u8]) -> HashMap<&Path, Option<Lines>> {
     let mut counts = HashMap::new();
     let mut fields = output.split(|&b| b == 0);
     while let Some(field) = fields.next() {
@@ -226,9 +236,11 @@ fn numstat(output: &[u8]) -> HashMap<&Path, Lines> {
             Some(b"") => fields.nth(1),
             path => path,
         };
-        // A binary file has dashes for numbers.
-        if let (Some(added), Some(removed), Some(path)) = (added, removed, path) {
-            counts.insert(Path::new(OsStr::from_bytes(path)), Lines { added, removed });
+        if let Some(path) = path {
+            // A binary file has dashes for numbers.
+            let lines = added.zip(removed);
+            let lines = lines.map(|(added, removed)| Lines { added, removed });
+            counts.insert(Path::new(OsStr::from_bytes(path)), lines);
         }
     }
     counts
@@ -246,27 +258,53 @@ fn count(root: &Path, files: &mut [Change], only: &[&Path]) -> Result<(), String
         let output = git(root, &with_paths(&args, only))?;
         let counts = numstat(&output);
         for file in files.iter_mut().filter(|f| counted(f)) {
-            file.lines = match (area, file.kind) {
-                (Area::Working, 'R') => Some(Lines::default()),
-                _ => counts.get(file.path.as_path()).copied(),
-            };
+            match (area, file.kind) {
+                (Area::Working, 'R') => file.lines = Some(Lines::default()),
+                _ => file.count(counts.get(file.path.as_path())),
+            }
         }
     }
     // Git doesn't count these. Reading a few thousand files would take too long.
+    let mut room = match guard::left() {
+        Some(_) => Room {
+            file: FAR_FILE,
+            all: FAR_FILES,
+        },
+        None => Room {
+            file: PREVIEW as u64,
+            all: u64::MAX,
+        },
+    };
     for file in files.iter_mut().filter(|f| f.kind == '?').take(1000) {
-        file.lines = new_lines(&root.join(&file.path));
+        let lines = new_lines(&root.join(&file.path), &mut room);
+        file.count(lines.as_ref());
     }
     Ok(())
 }
 
-fn new_lines(file: &Path) -> Option<Lines> {
-    let meta = file.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > PREVIEW as u64 {
+/// How much of the new files may be read to count their lines.
+struct Room {
+    file: u64,
+    all: u64,
+}
+
+/// What that is for another device.
+const FAR_FILE: u64 = 1024 * 1024;
+const FAR_FILES: u64 = 16 * 1024 * 1024;
+
+/// Nothing for what isn't counted, and no lines for a binary file.
+fn new_lines(file: &Path, room: &mut Room) -> Option<Option<Lines>> {
+    // It may be something else by now than what Git listed.
+    let file = guard::open(file, OFlags::NOFOLLOW)?;
+    let size = file.metadata().ok()?.len();
+    if size > room.file.min(room.all) {
         return None;
     }
-    let text = fs::read(file).ok()?;
+    let mut text = Vec::new();
+    file.take(room.file).read_to_end(&mut text).ok()?;
+    room.all -= size;
     let added = text.split_inclusive(|&b| b == b'\n').count();
-    (!text.contains(&0)).then_some(Lines { added, removed: 0 })
+    Some((!text.contains(&0)).then_some(Lines { added, removed: 0 }))
 }
 
 fn on_disk(root: &Path, path: &Path, module: bool) -> Seen {
@@ -393,21 +431,30 @@ fn only_caught_up(root: &Path) -> bool {
 }
 
 fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, String> {
-    let output = git(root, &list_between(from, to))?;
+    let read = |range: &[&'static str]| git(root, &list_between(range, from, to));
+    let output = read(&LISTED).or_else(|why| {
+        // A partial clone lacks some files, and nothing is fetched for another
+        // device. Their names are here.
+        match guard::left() {
+            Some(_) => read(&["--raw", "-z", "--no-renames"]),
+            None => Err(why),
+        }
+    })?;
     let commits = Arc::new((from.to_owned(), to.to_owned()));
     listed(&output, Area::Committed, &Seen::Commits(commits))
 }
 
 /// The files that differ between two moments of a copy.
 pub(super) fn between(root: &Path, since: &Arc<Since>) -> Result<Vec<Change>, String> {
-    let output = since.git(root, &list_between(&since.then, &since.now))?;
+    let output = since.git(root, &list_between(&LISTED, &since.then, &since.now))?;
     listed(&output, Area::Since, &Seen::Since(since.clone()))
 }
 
-fn list_between<'a>(from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
-    let range = ["--raw", "--numstat", "-z", "--find-renames"];
+const LISTED: [&str; 4] = ["--raw", "--numstat", "-z", "--find-renames"];
+
+fn list_between<'a>(range: &[&'a str], from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
     let ends = ["--end-of-options", from, to, "--"];
-    with_paths(&[&["diff"], &DIFF[..], &range, &ends].concat(), &[])
+    with_paths(&[&["diff"], &DIFF[..], range, &ends].concat(), &[])
 }
 
 fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String> {
@@ -438,12 +485,13 @@ fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String>
             area,
             kind,
             lines: None,
+            binary: false,
             seen: seen.clone(),
         });
     }
     let counts = numstat(rest);
     for file in &mut files {
-        file.lines = counts.get(file.path.as_path()).copied();
+        file.count(counts.get(file.path.as_path()));
     }
     sort(&mut files);
     Ok(files)
@@ -454,6 +502,10 @@ const MARKERS: [&str; 2] = ["^<<<<<<< ", "^>>>>>>> "];
 /// The files that differ here and hold conflict markers. `diff` says what to
 /// compare, and `source` where the newer side is.
 fn marked(root: &Path, diff: &[&str], source: &str) -> Result<Vec<PathBuf>, String> {
+    if guard::left().is_some() {
+        // They matter to whoever commits, and another device can't.
+        return Ok(Vec::new());
+    }
     let touched = format!("-G{}|{}", MARKERS[0], MARKERS[1]);
     let find = ["--name-only", "-z", "--no-renames", &touched];
     let args = [&["diff"], &DIFF[..], &find, diff, &["--"]].concat();
@@ -533,7 +585,9 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
         markers,
         runs: Started::default(),
     };
-    changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
+    if guard::left().is_none() {
+        changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
+    }
     Ok(changes)
 }
 
@@ -858,14 +912,18 @@ fn unchanged(files: &[Change], now: &[Change], what: &str) -> Result<(), String>
 /// Shows a change as it is now. Stage or discard the one that comes back.
 pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, String> {
     let root = &place.into().place()?.root;
-    let mut change = if matches!(change.area, Area::Committed | Area::Since) {
+    let mut change = now(root, change)?;
+    let patch = patch(root, &mut change);
+    Ok(Preview { change, patch })
+}
+
+fn now(root: &Path, change: &Change) -> Result<Change, String> {
+    Ok(if matches!(change.area, Area::Committed | Area::Since) {
         // Two commits never change, and neither do two moments.
         change.clone()
     } else {
         current(root, std::slice::from_ref(change), change.area)?.remove(0)
-    };
-    let patch = patch(root, &mut change);
-    Ok(Preview { change, patch })
+    })
 }
 
 /// The most text that a diff shows.
@@ -873,34 +931,66 @@ const PREVIEW: usize = 2 * 1024 * 1024;
 const PREVIEW_LINES: usize = 50_000;
 
 fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
-    let untracked = change.kind == '?';
+    if let Some((lines, patch)) = without_git(root, change)? {
+        change.lines = Some(lines);
+        return Ok(patch);
+    }
+    let bytes = raw(root, change, Limit::Complete(LIMIT))?;
+    let (counts, patch) =
+        split(&bytes).ok_or("No patch is available. Refresh changes and try again.")?;
+    change.count(numstat(counts).values().next());
+    change.binary = is_binary(counts);
+    if change.binary || patch.contains(&0) {
+        return Err("This isn’t a text file, so there are no lines to show.".into());
+    }
+    if patch.len() > PREVIEW || patch.split(|&b| b == b'\n').count() > PREVIEW_LINES {
+        return Err("This change is too large to show here.".into());
+    }
+    let patch = std::str::from_utf8(without_note(change, patch)?)
+        .map_err(|_| "This text isn’t in UTF-8, so Globe can’t show it.")?;
+    Ok(patch.to_owned())
+}
+
+/// The diff of what Git isn't asked for.
+fn without_git(root: &Path, change: &Change) -> Result<Option<(Lines, String)>, String> {
     let file = root.join(&change.path);
-    if untracked && file.is_symlink() {
+    if change.kind == '?' && file.is_symlink() {
         // diff --no-index can follow a link out of the checkout.
         let to = fs::read_link(&file).map_err(|e| e.to_string())?;
         let to = to.to_str().ok_or("This link is not UTF-8 text.")?;
         let count = to.lines().count();
-        change.lines = Some(Lines {
-            added: count,
-            removed: 0,
-        });
         let lines = to.replace('\n', "\n+");
-        return Ok(format!(
+        let patch = format!(
             "new file mode 120000\n--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{count} @@\n+{lines}\n\\ No newline at end of file\n",
             change.path.display()
-        ));
+        );
+        let lines = Lines {
+            added: count,
+            removed: 0,
+        };
+        return Ok(Some((lines, patch)));
     }
-    if change.area == Area::Working && change.kind == 'R' {
-        // The content is the same, or these would be two changes.
-        change.lines = Some(Lines::default());
-        return Ok(String::new());
-    }
+    // The content is the same, or these would be two changes.
+    let moved = change.area == Area::Working && change.kind == 'R';
+    Ok(moved.then(|| (Lines::default(), String::new())))
+}
+
+/// What Git says about one change, for [`split`].
+fn raw(root: &Path, change: &Change, limit: Limit) -> Result<Vec<u8>, String> {
+    let untracked = change.kind == '?';
     let mut args = vec!["diff"];
     if untracked {
         args.push("--no-index");
     }
     args.extend(DIFF);
-    args.extend(["--find-renames", "--numstat", "-z", "--patch"]);
+    // The window and remote clients show the same patch on every Git installation.
+    args.extend([
+        "--find-renames",
+        "--numstat",
+        "-z",
+        "--patch",
+        "--full-index",
+    ]);
     match &change.seen {
         Seen::Index(..) => args.push("--cached"),
         Seen::Commits(commits) => args.extend(["--end-of-options", &commits.0, &commits.1]),
@@ -918,38 +1008,36 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
     } else {
         args.extend(change.paths().map(Path::as_os_str));
     }
-    let bytes = if let Seen::Since(since) = &change.seen {
-        since.git(root, &args)?
-    } else {
-        let output = run(root, &args)?;
-        if !(output.status.success() || untracked && output.status.code() == Some(1)) {
-            return Err(error(&output));
-        }
-        output.stdout
-    };
-    // --numstat -z marks binary files with two dashes. A double NUL
-    // separates that machine-readable prefix from the unified patch.
-    let separator = bytes
-        .windows(2)
-        .position(|pair| pair == b"\0\0")
-        .ok_or("No patch is available. Refresh changes and try again.")?;
-    let (counts, patch) = (&bytes[..separator], &bytes[separator + 2..]);
-    let binary = counts.split(|&b| b == 0).any(|r| r.starts_with(b"-\t-\t"));
-    change.lines = numstat(counts).into_values().next();
-    if binary || patch.contains(&0) {
-        return Err("This isn’t a text file, so there are no lines to show.".into());
+    if let Seen::Since(since) = &change.seen {
+        return since.git(root, &args);
     }
-    if patch.len() > PREVIEW || patch.split(|&b| b == b'\n').count() > PREVIEW_LINES {
-        return Err("This change is too large to show here.".into());
+    let output = run_to(root, &args, limit)?;
+    // Git can't write on once enough of it is read.
+    let enough = matches!(limit, Limit::Prefix(most) if output.stdout.len() == most);
+    if !(enough || output.status.success() || untracked && output.status.code() == Some(1)) {
+        return Err(error(&output));
     }
-    let patch = std::str::from_utf8(patch)
-        .map_err(|_| "This text isn’t in UTF-8, so Globe can’t show it.")?;
+    Ok(output.stdout)
+}
+
+/// The counts, and the unified patch after them.
+fn split(output: &[u8]) -> Option<(&[u8], &[u8])> {
+    // A double NUL separates the two.
+    let separator = output.windows(2).position(|pair| pair == b"\0\0")?;
+    Some((&output[..separator], &output[separator + 2..]))
+}
+
+fn is_binary(counts: &[u8]) -> bool {
+    counts.split(|&b| b == 0).any(|r| r.starts_with(b"-\t-\t"))
+}
+
+/// The patch without the line before it that says the file is in conflict.
+fn without_note<'a>(change: &Change, patch: &'a [u8]) -> Result<&'a [u8], String> {
     if change.kind != 'U' {
-        return Ok(patch.to_owned());
+        return Ok(patch);
     }
-    // Before the patch comes a line that says the file is in conflict.
-    match patch.split_once('\n') {
-        Some((_, patch)) if !patch.is_empty() => Ok(patch.to_owned()),
+    match patch.iter().position(|&b| b == b'\n') {
+        Some(end) if end + 1 < patch.len() => Ok(&patch[end + 1..]),
         _ => Err("One side deleted this file and the other changed it. Keep the file or delete it, then stage it.".into()),
     }
 }

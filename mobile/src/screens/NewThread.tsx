@@ -14,13 +14,21 @@ import {
   type TextInputInstance,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { computerOf } from '../client.ts';
 import {
   PERMISSIONS,
-  newThreadRows,
   visible,
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
+import {
+  computerFor,
+  computerNames,
+  connectionLine,
+  firstSpace,
+  isConnected,
+  startingRows,
+} from '../present-connect.ts';
 import type { Permissions, Settings } from '../protocol.ts';
 import { newThreadSettings } from '../threads.ts';
 import { ChipFace, ConnectionStrip, Notice, SpaceBadge } from '../ui/common.tsx';
@@ -37,9 +45,16 @@ export function NewThreadScreen({
   route,
 }: NativeStackScreenProps<Routes, 'NewThread'>) {
   const state = useClient();
-  const connected = state.connection.phase === 'connected';
   const { space: spaceId, chosen } = route.params ?? {};
-  const space = state.spaces.find((s) => s.id === spaceId) ?? state.spaces[0];
+  /** The space that is on screen. It stays when another computer comes or goes. */
+  const shown = useRef<string | null>(null);
+  const find = (id: string | null | undefined) => state.spaces.find((s) => s.id === id);
+  const space = find(spaceId) ?? find(shown.current) ?? firstSpace(state);
+  shown.current = space?.id ?? null;
+  const computer = space ? computerFor(state, space.id) : state.computers[0];
+  const connected = isConnected(computer);
+  const names = computerNames(state.computers);
+  const where = names.get(computer?.key ?? '');
   const [text, setText] = useState(() => client.draft('new'));
   /** The field's text now. A press handler can be older than what the field shows. */
   const typed = useRef(text);
@@ -47,7 +62,7 @@ export function NewThreadScreen({
   const [problem, setProblem] = useState<string | null>(null);
   /** The prompt that was just sent, watched until its thread exists. */
   const [sent, setSent] = useState<string | null>(null);
-  const { groups, refresh } = useModels();
+  const { groups, refresh } = useModels(computer?.key);
   const header = useHeaderHeight();
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight() > 0;
@@ -91,8 +106,8 @@ export function NewThreadScreen({
     };
     if (settings.permissions !== 'bypass') return send();
     Alert.alert(
-      'Start with Bypass permissions?',
-      `${PERMISSIONS.bypass.meaning} The agent can change or delete anything you can.`,
+      'Start with Full access?',
+      'The agent can then run any command as you, change or delete any file you can, and merge and push. It won’t ask, and Globe can’t undo it.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Start anyway', style: 'destructive', onPress: send },
@@ -108,7 +123,7 @@ export function NewThreadScreen({
   }
 
   // Shown here while this screen waits; the list shows any that are left.
-  const rows = newThreadRows(state.outbox, connected).filter((row) => row.id === sent);
+  const rows = startingRows(state).filter((row) => row.id === sent);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
@@ -118,7 +133,11 @@ export function NewThreadScreen({
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
       >
-        <ConnectionStrip state={state} live={connected} retry={client.retry} />
+        <ConnectionStrip
+          line={connected ? null : connectionLine(computer, state.connect, Date.now())}
+          retry={() => client.retry(computer?.key)}
+          account={() => navigation.navigate('Account')}
+        />
         {rows.map((row) => (
           <PromptCard key={row.id} row={row} act={act} />
         ))}
@@ -132,6 +151,7 @@ export function NewThreadScreen({
             >
               {space ? `What should happen in\n${visible(space.name)}?` : 'No spaces yet'}
             </Text>
+            {where && space ? <Text style={type.small}>On {where}</Text> : null}
             {space ? null : (
               <Text style={[type.small, styles.center]}>
                 Add a project in Globe on your computer.
@@ -145,10 +165,11 @@ export function NewThreadScreen({
         {space ? (
           <View style={styles.chips}>
             <Menu
-              label={`Space, ${visible(space.name)}`}
+              label={['Space', visible(space.name), where].filter(Boolean).join(', ')}
               style={styles.chip}
               items={state.spaces.map((s) => ({
                 label: visible(s.name),
+                detail: names.get(computerOf(s.id)),
                 on: s.id === space.id,
                 mark: <SpaceBadge space={s} />,
                 // Another space starts with its own model.
@@ -194,15 +215,15 @@ export function NewThreadScreen({
           groups={groups}
           settings={settings}
           changeModel={() => {
-            if (!settings) return;
+            if (!settings || !computer) return;
             refresh();
-            navigation.navigate('Model', { from: route.key, settings });
+            navigation.navigate('Model', { from: route.key, settings, computer: computer.key });
           }}
           send={{
             label: waiting
               ? 'Starting'
               : bypass
-                ? 'Start with Bypass permissions'
+                ? 'Start with Full access'
                 : 'Start the thread',
             disabled: !connected || !settings || waiting,
             press: start,

@@ -1,7 +1,8 @@
 use super::{
     Area, Change, Changes, Repository, Stop, Target, Unusable, Worktree,
     changes::status,
-    command::{LONG, Store, error, git, git_long, git_with, run, text},
+    command::{LONG, Store, TRIES, error, git, git_long, git_with, met_half_made, run, text},
+    guard::read_small,
     keep::Kept,
 };
 use std::{
@@ -17,11 +18,11 @@ mod tests;
 
 pub(super) struct Checkout {
     pub root: PathBuf,
-    git_dir: PathBuf,
-    common: PathBuf,
+    pub git_dir: PathBuf,
+    pub common: PathBuf,
     subdir: PathBuf,
     /// Nothing before the first commit.
-    head: Option<String>,
+    pub head: Option<String>,
     branch: Option<String>,
 }
 
@@ -273,39 +274,28 @@ fn make(
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
     let branch_name = beside_globe(project, branch_name)?;
-    let taken = tip(project, &branch_name)?.is_some();
-    let mut options = vec!["--no-track", "-b", &branch_name];
-    if files.is_some() {
-        options.push("--no-checkout");
-    }
-    add(project, root, &options, head, stop)
-        .inspect_err(|_| {
-            // Git makes the branch before the folder, and a branch left behind
-            // would fail every later try. This removes it only as Git made it.
-            if !taken {
-                delete_branch(project, &branch_name, head);
-            }
-        })
-        .map_err(|why| {
-            if why.contains("cannot lock ref") && why.contains("' exists") {
-                format!(
-                    "The name {branch_name} clashes with a branch you have. Choose another name."
-                )
-            } else if why.contains("Permission denied") || why.contains("Read-only file system") {
-                // Git names what it couldn't write. The copies are in Globe's own folder.
-                let copies = why.contains(&*parent.to_string_lossy());
-                let (what, folder) = match copies {
-                    true => ("make a copy in", parent),
-                    false => ("add a branch to", checkout.common.as_path()),
-                };
-                format!(
-                    "Globe can’t {what} {}. Allow changes to that folder, then try again.",
-                    folder.display()
-                )
-            } else {
-                why
-            }
-        })?;
+    let options: &[_] = match files {
+        Some(_) => &["--no-checkout"],
+        None => &[],
+    };
+    add(project, root, Some(&branch_name), options, head, stop).map_err(|why| {
+        if why.contains("cannot lock ref") && why.contains("' exists") {
+            format!("The name {branch_name} clashes with a branch you have. Choose another name.")
+        } else if why.contains("Permission denied") || why.contains("Read-only file system") {
+            // Git names what it couldn't write. The copies are in Globe's own folder.
+            let copies = why.contains(&*parent.to_string_lossy());
+            let (what, folder) = match copies {
+                true => ("make a copy in", parent),
+                false => ("add a branch to", checkout.common.as_path()),
+            };
+            format!(
+                "Globe can’t {what} {}. Allow changes to that folder, then try again.",
+                folder.display()
+            )
+        } else {
+            why
+        }
+    })?;
     let target = Target {
         project: project.to_owned(),
         root: root.to_owned(),
@@ -413,13 +403,13 @@ pub fn recreate(
             Ok(Some(_)) => &["--no-checkout", "--lock"],
             _ => &[],
         };
-        (add(project, root, empty, &branch, stop), start.to_owned())
+        (
+            add(project, root, None, empty, &branch, stop),
+            start.to_owned(),
+        )
     } else {
         let start = base_now(project, tree)?.unwrap_or(start.to_owned());
-        // Git makes the branch first, and one left behind would be taken for the
-        // thread's own the next time.
-        let made = add(project, root, &["--no-track", "-b", &branch], &start, stop)
-            .inspect_err(|_| delete_branch(project, &branch, &start));
+        let made = add(project, root, Some(&branch), &[], &start, stop);
         (made, start)
     };
     made.map_err(|why| {
@@ -492,23 +482,44 @@ fn last_branch(target: &Target) -> String {
     branch.unwrap_or(&target.tree.branch).to_owned()
 }
 
-/// `git worktree add`, which leaves nothing behind when it fails. The caller has
-/// checked that nothing is at `root`.
+/// `git worktree add`, on a `new` branch if it has a name, and otherwise on the one
+/// in `from`. It leaves nothing behind when it fails. The caller has checked that
+/// nothing is at `root`.
 fn add(
     project: &Path,
     root: &Path,
+    new: Option<&str>,
     options: &[&str],
     from: &str,
     stop: &Stop,
 ) -> Result<(), String> {
+    let new = match new {
+        Some(name) => Some((name, tip(project, name)?.is_some())),
+        None => None,
+    };
     // Its progress would be taken for the reason of a failure.
     let mut args = ["worktree", "add", "--quiet"].map(OsStr::new).to_vec();
+    if let Some((name, _)) = new {
+        args.extend(["--no-track", "-b", name].map(OsStr::new));
+    }
     args.extend(options.iter().map(OsStr::new));
     args.extend(["--".as_ref(), root.as_os_str(), from.as_ref()]);
-    git_long(project, &args, stop).map(drop).inspect_err(|_| {
+    let mut tries = TRIES;
+    loop {
+        let Err(why) = git_long(project, &args, stop) else {
+            return Ok(());
+        };
         // Git cleans up by itself, unless it was killed.
-        unregister(project, root)
-    })
+        unregister(project, root);
+        // It makes the branch before the folder, and one left behind would fail every
+        // later try. This removes it only as Git made it.
+        if let Some((name, false)) = new {
+            delete_branch(project, name, from);
+        }
+        if stop.stopped() || !met_half_made(&why, &mut tries) {
+            return Err(why);
+        }
+    }
 }
 
 /// Makes Git forget a worktree and deletes what is left of its folder. Only for
@@ -740,7 +751,9 @@ pub(super) fn validate(target: &Target) -> Result<Place, Unusable> {
     }
     // Git knows it at this place. A copy of a worktree's folder would share the
     // index and the branch with the original.
-    let back_link = fs::read_to_string(place.git_dir.join("gitdir")).map_err(|_| foreign())?;
+    let back_link = read_small(&place.git_dir.join("gitdir"), 64 * 1024)?;
+    let back_link = back_link.and_then(|link| String::from_utf8(link).ok());
+    let back_link = back_link.ok_or_else(foreign)?;
     let back_link = place.git_dir.join(back_link.trim_end_matches('\n'));
     if canonical(&back_link).ok() != Some(root.join(".git")) {
         return Err(foreign());

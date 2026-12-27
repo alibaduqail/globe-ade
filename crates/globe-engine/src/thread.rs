@@ -7,7 +7,7 @@
 
 use crate::{
     accounts::Provider,
-    archive::Archive,
+    archive::{Archive, Saving},
     history::{Delivered, Delivery, Record, Source, millis},
     models::{Catalog, Model},
     store::{Row, Unopened},
@@ -37,10 +37,12 @@ use std::{
 
 mod action;
 mod checkout;
+pub(crate) mod far;
 mod grants;
 mod log;
 mod message;
 mod mirror;
+mod outfit;
 mod permissions;
 mod prompts;
 mod queue;
@@ -54,10 +56,12 @@ use checkout::Preparation;
 pub(crate) use checkout::branch_name;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
+use far::Far;
 pub use log::{Change, TurnHeader};
-pub(crate) use message::opening;
 pub use message::{Message, counted};
+pub(crate) use message::{opening, with_pictures};
 pub(crate) use mirror::Live;
+pub use outfit::Outfit;
 pub use queue::Queue;
 pub(crate) use requests::denial;
 pub use requests::{Reply, said_against};
@@ -279,6 +283,8 @@ pub enum Refusal {
     Unsaved,
     /// A remote client's prompt may or may not have reached the agent.
     Unknown,
+    /// The thread is on another computer, and only that one can do this.
+    Elsewhere,
 }
 
 /// What the owner of a thread has to do after calling it, in this order.
@@ -396,11 +402,16 @@ pub struct Thread {
     unsaved: Vec<Row>,
     last_save: Instant,
     executable: Option<PathBuf>,
+    outfit: Option<Arc<dyn Outfit>>,
+    /// The version of the project memory that the prompt on its way brings.
+    given: Option<String>,
     effects: Vec<Effect>,
     /// The provider refused to resume the session in the last source.
     lost: bool,
     /// The events applied since a linked window last heard, while one does.
     tap: Option<Vec<Event>>,
+    /// Present in a copy of a thread on another computer.
+    far: Option<Box<Far>>,
     /// How the copy was before the prompt that is on its way, or why nobody knows.
     kept: Option<Result<Kept, String>>,
     /// Stops what [`Effect::Keep`] does.
@@ -453,12 +464,15 @@ impl Thread {
             unsaved: Vec::new(),
             last_save: Instant::now(),
             executable: None,
+            outfit: None,
+            given: None,
             effects: Vec::new(),
             lost: false,
             flight: None,
             delivered: None,
             log: None,
             tap: None,
+            far: None,
             kept: None,
             keeping: None,
             keep_later: false,
@@ -581,6 +595,10 @@ impl Thread {
 
     /// Whether what went wrong is mended where agents are installed and signed in.
     pub fn needs_accounts(&self) -> bool {
+        // The accounts of another computer are set up there.
+        if self.far.is_some() {
+            return false;
+        }
         let names_it = |error: &str| error.contains(ACCOUNTS);
         self.error().is_some_and(names_it)
             || !self.busy()
@@ -663,13 +681,16 @@ impl Thread {
     }
 
     pub fn vacant(&self) -> bool {
-        self.record.vacant() && !self.busy()
+        self.record.vacant() && !self.busy() && !self.exists_elsewhere()
     }
 
     fn needs_attention(&self) -> bool {
         !self.stopping
             && self.pending.is_none()
-            && self.record.session.status() == Status::WaitingOnUser
+            && match &self.far {
+                Some(far) => far.attention,
+                None => self.record.session.status() == Status::WaitingOnUser,
+            }
     }
 
     /// Whether a prompt has to wait.
@@ -678,7 +699,11 @@ impl Thread {
     }
 
     fn replying(&self) -> bool {
-        self.pending.is_some() || self.record.session.turn_open()
+        self.pending.is_some()
+            || match &self.far {
+                Some(far) => far.active(),
+                None => self.record.session.turn_open(),
+            }
     }
 
     /// Whether ending the agent now would end more than an idle process. A
@@ -716,7 +741,10 @@ impl Thread {
             state: self.state(),
             pinned: self.record.pinned,
             settled: self.settled(),
-            drafted: self.record.drafted() && self.open() && !self.busy(),
+            drafted: self.record.drafted()
+                && self.open()
+                && !self.busy()
+                && !self.exists_elsewhere(),
             vacant: self.vacant(),
             unread: self.record.unread,
             needs_attention: self.needs_attention(),
@@ -757,6 +785,10 @@ impl Thread {
             if let Some(retry) = session.retry() {
                 return Some(retry.reason.as_str().into());
             }
+            // The turns of a copy may be old, or not here.
+            if !self.current() {
+                return None;
+            }
             let open = |turn: &&Arc<Turn>| !matches!(turn.state, TurnState::Finished(_));
             let Some(turn) = session.turns().iter().rev().take_while(open).last() else {
                 return Some("Starting".into());
@@ -796,6 +828,9 @@ impl Thread {
         }
         if self.pending.is_some() {
             return State::Running;
+        }
+        if let Some(far) = &self.far {
+            return self.far_state(far);
         }
         match self.record.session.status() {
             Status::WaitingOnUser => State::Waiting,
@@ -851,7 +886,9 @@ impl Thread {
 
     /// Drafts too, but not a new thread that holds nothing yet, not even in its copy.
     pub fn can_settle(&self) -> bool {
-        (!self.record.bare() || self.outside() > 0) && !self.at_work()
+        (self.exists_elsewhere()
+            || self.far.is_none() && (!self.record.bare() || self.outside() > 0))
+            && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
@@ -969,12 +1006,17 @@ impl Thread {
     }
 
     pub fn save(&mut self) {
-        self.last_save = Instant::now();
-        self.dirty = false;
-        if let Some(archive) = &self.archive {
-            let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
+        if let Some(reply) = self.store() {
             self.effects.push(Effect::Save(reply));
         }
+    }
+
+    /// Saves, for a caller that has to know when it is on the disk.
+    pub(crate) fn store(&mut self) -> Option<Saving> {
+        self.last_save = Instant::now();
+        self.dirty = false;
+        let archive = self.archive.as_ref()?;
+        Some(archive.save(&self.record, std::mem::take(&mut self.unsaved)))
     }
 
     /// When what isn't saved yet has to be.
@@ -1041,6 +1083,10 @@ impl Thread {
                     after: None,
                 },
             );
+            // Not when the prompt went out: Codex can still refuse it unread.
+            if let Some(version) = self.given.take() {
+                self.record.memory = Some(version);
+            }
         }
         if let Event::Sent(Command::Prompt(text)) = &event {
             if self.record.unsent() && self.record.untitled() {
@@ -1192,7 +1238,7 @@ impl Thread {
             && let Ok(Some((cwd, Purpose::Prompt(submission)))) = self.in_workspace(purpose)
         {
             // A failure shows in `error`.
-            let _ = self.submit_in(catalog, cwd, submission);
+            let _ = self.submit_in(catalog, cwd, *submission);
         }
         self.changed();
     }

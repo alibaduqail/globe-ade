@@ -4,13 +4,15 @@
 
 mod common;
 
+use async_io::Timer;
 use common::{RESULT, limited, offering, replay};
+use futures_lite::future;
 use globe_core::{
     git::{
         self, Stop,
         github::{Checks, PullRequest, Stage},
     },
-    runtime::{ACCOUNTS, Own, Permissions, Update},
+    runtime::{ACCOUNTS, Kit, Own, Permissions, Update},
     session::{self, BlockState, Event, Item, ItemContent, Outcome, RequestId, TurnState},
 };
 use globe_engine::{
@@ -18,19 +20,19 @@ use globe_engine::{
     archive::Worker,
     branch::No,
     engine::{
-        Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
-        Start, Status, ThreadHandle, ThreadWatch, Verdict,
+        Accepted, Answer, Cursor, Engine, Feed, ListChange, Organize, Pending, Rejection, Settings,
+        Space, Start, Status, ThreadHandle, ThreadWatch, Verdict,
     },
     history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
-    thread::{Action, Alert, Change, Done, Effect, Refusal, Reply, State, Thread},
+    thread::{Action, Alert, Change, Done, Effect, Outfit, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -145,7 +147,7 @@ fn settings() -> Settings {
 
 fn send(host: &Host, change: &str, thread: &ThreadHandle, text: &str) -> Pending {
     let engine = &host.engine;
-    engine.send_prompt(change, thread.id(), text, settings(), &settings())
+    engine.send_prompt(change, thread.id(), text, settings(), &settings(), true)
 }
 
 fn verdict(pending: Pending) -> Verdict {
@@ -641,7 +643,7 @@ fn a_thread_one_client_starts_is_there_for_all() {
         let text = "What is a git worktree?";
         let pending = host
             .engine
-            .start_thread("n", &host.space(), text, settings());
+            .start_thread("n", &host.space(), text, settings(), None);
         match verdict(pending) {
             Ok(Accepted::ThreadStarted(id)) => id,
             other => panic!("{other:?}"),
@@ -687,7 +689,7 @@ fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
     let _feed = host.engine.feed();
     let pending = host
         .engine
-        .start_thread("n", &host.space(), "Try this", settings());
+        .start_thread("n", &host.space(), "Try this", settings(), None);
     assert!(matches!(verdict(pending), Ok(Accepted::ThreadStarted(_))));
     let failed = loop {
         match list.changes.recv_blocking().unwrap() {
@@ -698,6 +700,76 @@ fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
     assert_ne!(failed.active_ms, 0);
     let record = host.engine.thread(&failed.id).unwrap().record();
     assert_eq!(record.draft, "Try this");
+}
+
+/// Gives each agent the project memory, whose text is also its version.
+struct Memory(Mutex<String>);
+
+impl Outfit for Memory {
+    fn kit(&self, _: &Record) -> (Kit, Option<String>) {
+        (Kit::default(), Some(self.0.lock().unwrap().clone()))
+    }
+
+    fn note(&self, record: &Record) -> Option<(String, Option<String>)> {
+        let now = self.0.lock().unwrap().clone();
+        let new = record.memory.as_ref() != Some(&now);
+        new.then(|| (format!("[memory] {now}"), Some(now)))
+    }
+}
+
+#[test]
+fn a_chat_gets_a_changed_memory_once_with_the_next_prompt_and_the_record_says_so() {
+    // One that ends after each turn, so that each prompt starts a process.
+    let host = Host::new(&replay(TEXT, &[]));
+    let memory = Arc::new(Memory(Mutex::new("one".into())));
+    host.engine.set_outfit(memory.clone());
+    let thread = host.thread();
+    let ask = |change: &str| {
+        verdict(send(&host, change, &thread, "Go")).unwrap();
+        let mut client = Client::new(&thread);
+        client.until(|c| c.finished() && c.status.state != State::Running);
+        while thread.agent().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let received = fs::read_to_string(host.project().join("received")).unwrap();
+        received.lines().last().unwrap().matches("[memory]").count()
+    };
+    assert_eq!(ask("a"), 0, "the instructions had it");
+    assert_eq!(thread.record().memory.as_deref(), Some("one"));
+    *memory.0.lock().unwrap() = "two".into();
+    assert_eq!(ask("b"), 1);
+    assert_eq!(thread.record().memory.as_deref(), Some("two"));
+    assert_eq!(ask("c"), 0);
+    // The agent that wrote it needs no message.
+    *memory.0.lock().unwrap() = "three".into();
+    thread.knows_memory("three".into());
+    assert_eq!(ask("d"), 0);
+}
+
+#[test]
+fn a_prompt_that_cannot_wait_joins_no_queue_and_a_seat_is_saved() {
+    let host = Host::new(&replay(TEXT, &[RESULT]));
+    let seat = Some(("builder", "Add a health check"));
+    let started = host
+        .engine
+        .start_thread("n", &host.space(), "Do it", settings(), seat);
+    let Ok(Accepted::ThreadStarted(id)) = verdict(started) else {
+        panic!("no thread")
+    };
+    let engine = &host.engine;
+    let send = |change: &str| {
+        verdict(engine.send_prompt(change, &id, "More", settings(), &settings(), false))
+    };
+    assert_eq!(send("early"), Err(Rejection::Busy));
+    let thread = engine.thread(&id).unwrap();
+    assert!(thread.queue().is_empty());
+    host.release(RESULT.1);
+    let mut client = Client::new(&thread);
+    client.until(Client::finished);
+    thread.drain_saves();
+    let record = &host.saved()[0];
+    assert_eq!(record.seat.as_deref(), Some("builder"));
+    assert_eq!(record.title, "Add a health check");
 }
 
 const MODES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
@@ -753,7 +825,14 @@ fn under(permissions: Permissions) -> Settings {
 fn ask(host: &Host, thread: &ThreadHandle, asked: Permissions, seen: Permissions) -> Verdict {
     let change = format!("ask-{}-{asked:?}-{seen:?}", thread.id());
     let engine = &host.engine;
-    let pending = engine.send_prompt(&change, thread.id(), "More", under(asked), &under(seen));
+    let pending = engine.send_prompt(
+        &change,
+        thread.id(),
+        "More",
+        under(asked),
+        &under(seen),
+        true,
+    );
     verdict(pending)
 }
 
@@ -785,7 +864,8 @@ fn only_takes(host: &Host, thread: &ThreadHandle, shown: Permissions) {
             }
             let change = format!("no-{}-{shown:?}-{asked:?}-{seen:?}", thread.id());
             let engine = &host.engine;
-            let pending = engine.send_prompt(&change, thread.id(), "More", wanted, &under(seen));
+            let pending =
+                engine.send_prompt(&change, thread.id(), "More", wanted, &under(seen), true);
             assert_eq!(
                 verdict(pending),
                 Err(Rejection::SettingsChanged),
@@ -803,7 +883,7 @@ fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
     let client = Client::new(&thread);
     let change = format!("first-{}", thread.id());
     let engine = &host.engine;
-    let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings());
+    let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings(), true);
     assert_eq!(verdict(pending), Ok(Accepted::Started));
     host.wait_for_lines(1);
     (thread, client)
@@ -864,7 +944,7 @@ fn a_client_can_write_to_a_thread_that_plans_first() {
     let pending = {
         let (asked, seen) = (settings(), settings());
         let engine = &host.engine;
-        engine.send_prompt("second", thread.id(), "And then?", asked, &seen)
+        engine.send_prompt("second", thread.id(), "And then?", asked, &seen, true)
     };
     assert_eq!(verdict(pending), Ok(Accepted::Queued));
     host.release("release");
@@ -892,7 +972,7 @@ fn a_client_never_brings_back_a_mode_that_it_was_not_told_of() {
     };
     let sent = host
         .engine
-        .send_prompt("back", thread.id(), "More", settings(), &seen);
+        .send_prompt("back", thread.id(), "More", settings(), &seen, true);
     assert_eq!(verdict(sent), Ok(Accepted::Started));
     host.release("release");
     replied(&thread, 1);
@@ -1225,10 +1305,17 @@ fn git(path: &Path, args: &[&str]) {
 }
 
 /// Waits until this holds for a thread that the desktop follows.
+#[track_caller]
 fn until(thread: &ThreadHandle, done: impl Fn(&Thread) -> bool) {
     let wake = thread.wake();
+    let end = Instant::now() + Duration::from_secs(120);
     while !thread.read(&done) {
-        wake.recv_blocking().unwrap();
+        let late = async {
+            Timer::at(end).await;
+            None
+        };
+        let news = future::block_on(future::or(async { Some(wake.recv().await) }, late));
+        news.expect("the thread never got there").unwrap();
     }
 }
 
@@ -1335,14 +1422,20 @@ fn an_agent_that_arrived_is_not_called_missing_any_more() {
     let host = Host::new(&replay(TEXT, &[]));
     let thread = host.thread();
     let says = |why: &str| {
-        let error = format!("{why} You can set it up under {ACCOUNTS}.");
+        let error = format!("{why} You can set it up there under {ACCOUNTS}.");
         let _ = thread.desk(Action::FailFolder(error));
         let _ = thread.take_news();
         host.engine.set_models(host.engine.models());
         (thread.error().is_some(), thread.take_news().changed)
     };
-    assert_eq!(says("Claude Code isn’t installed."), (false, true));
-    assert_eq!(says("Codex isn’t installed."), (false, true));
+    assert_eq!(
+        says("Claude Code isn’t installed on the computer where this agent runs."),
+        (false, true)
+    );
+    assert_eq!(
+        says("Codex isn’t installed on the computer where this agent runs."),
+        (false, true)
+    );
     assert_eq!(says("Something else is wrong."), (true, false));
 }
 
@@ -1893,6 +1986,21 @@ fn stopped(host: &Host, wait: Duration) -> ThreadHandle {
     thread
 }
 
+#[test]
+fn a_remote_resume_leaves_the_hosts_scheduled_queue_alone() {
+    let host = Host::new(&limited());
+    let thread = stopped(&host, Duration::from_secs(60));
+    let at = thread.read(Thread::goes_on_ms);
+    let entry = thread.read(|thread| thread.queue().names().next().unwrap().to_owned());
+    let resume = host
+        .engine
+        .organize("continue-early", thread.id(), Organize::ResumeQueue(entry));
+    let refusal = resume.recv_blocking().unwrap();
+    assert!(matches!(refusal, Err(Rejection::Failed(_))));
+    assert_eq!(thread.read(Thread::goes_on_ms), at);
+    assert_eq!(thread.state(), State::Failed);
+}
+
 /// The messages that wait, and whether the thread is about to go on.
 fn waiting(thread: &ThreadHandle) -> (Vec<String>, bool) {
     thread.read(|t| {
@@ -2320,7 +2428,7 @@ fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
     submit(&thread, "Take a note");
     replied(&thread, 1);
     // The note, and what the stand-in for the agent writes down.
-    until(&thread, |t| t.outside() == 2);
+    until(&thread, |t| t.kept_last_reply() && t.outside() == 2);
     thread.desk(Action::MarkRead).unwrap();
     assert!(!thread.read(|t| t.would_settle(u64::MAX, false)));
     let next = host.thread();
@@ -2500,10 +2608,12 @@ fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
 
 /// Whoever asks something, or stops a reply and says it in other words, hasn't read what
 /// was done before that.
+// The agent that fails reads its prompt first. One that is gone before that got none, and
+// no turn begins.
 #[test]
 fn reading_goes_on_from_the_last_message_whose_answer_was_whole_and_changed_something() {
     let host = in_git(
-        "[ -e ../quiet ] || echo x >> notes\nif [ -e ../fails ]; then rm ../fails; exit 1; fi",
+        "[ -e ../quiet ] || echo x >> notes\nif [ -e ../fails ]; then rm ../fails; read -r line; exit 1; fi",
     );
     let project = host.project();
     fs::write(project.join(".gitignore"), "received\n").unwrap();
@@ -2616,11 +2726,13 @@ fn say(thread: &ThreadHandle, text: &str) {
 }
 
 /// An agent that commits when it is told to has changed nothing to read.
+// The agent that fails reads its prompt first. One that is gone before that got none, and
+// no turn begins.
 #[test]
 fn a_reply_that_only_commits_or_none_at_all_moves_no_starting_point() {
     let mut host = in_git(
         "if [ -e ../commits ]; then git add -A; git commit -q -m Work; else echo x >> notes; fi\n\
-         if [ -e ../fails ]; then rm ../fails; exit 1; fi",
+         if [ -e ../fails ]; then rm ../fails; read -r line; exit 1; fi",
     );
     leave_out_the_notes_of_the_test(&host);
     let thread = host.thread();

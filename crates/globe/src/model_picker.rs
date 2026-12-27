@@ -2,9 +2,10 @@
 //! and its caller owns the thread or space the choice applies to.
 use crate::{
     accounts::Provider,
+    computer::{self, Computer},
     effort::{self, Fade, Gauge},
     glyph, logo,
-    models::{self, Catalog, Entry, Group, Model, State},
+    models::{self, Entry, Group, Model, State, engine::Catalog},
     motion::reduce_motion,
     press::{Fixed, Press},
     ui::{self, ACCENT, ON_ACCENT, button},
@@ -89,6 +90,7 @@ struct Dial {
 pub(crate) struct ModelPicker {
     search: Entity<InputState>,
     current: Model,
+    computer: Option<Entity<Computer>>,
     dial: Option<Dial>,
     rows: Vec<Row>,
     /// Wide enough for the longest family name, so that the newest versions form a column.
@@ -286,7 +288,13 @@ fn rows(catalog: &Catalog, current: &Model, query: &str) -> Vec<Row> {
 }
 
 impl ModelPicker {
-    pub fn new(current: Model, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Lists the models of `computer`, or of this one.
+    pub fn new(
+        current: Model,
+        computer: Option<Entity<Computer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search or type a model ID"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
@@ -297,10 +305,14 @@ impl ModelPicker {
             }
         })
         .detach();
-        cx.observe_global::<Catalog>(Self::reload).detach();
+        match &computer {
+            Some(computer) => cx.observe(computer, |this, _, cx| this.reload(cx)).detach(),
+            None => cx.observe_global::<models::Catalog>(Self::reload).detach(),
+        }
         let mut picker = Self {
             search,
             current,
+            computer,
             dial: None,
             rows: Vec::new(),
             names: Pixels::ZERO,
@@ -311,7 +323,9 @@ impl ModelPicker {
         };
         picker.arrange(cx);
         picker.start(cx);
-        models::refresh(cx);
+        if picker.computer.is_none() {
+            models::refresh(cx);
+        }
         picker
     }
 
@@ -328,6 +342,10 @@ impl ModelPicker {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.search.focus_handle(cx)
+    }
+
+    fn catalog<'a>(&self, cx: &'a App) -> &'a Catalog {
+        computer::catalog(self.computer.as_ref(), cx)
     }
 
     fn browsing(&self, cx: &App) -> bool {
@@ -347,7 +365,7 @@ impl ModelPicker {
 
     fn arrange(&mut self, cx: &App) {
         let query = self.search.read(cx).value();
-        self.rows = rows(cx.global::<Catalog>(), &self.current, query.trim());
+        self.rows = rows(self.catalog(cx), &self.current, query.trim());
         let longest = self
             .rows
             .iter()
@@ -369,7 +387,7 @@ impl ModelPicker {
 
     /// The highlighted model, when it is not the chat's own.
     fn other(&self, cx: &App) -> Option<Model> {
-        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let current = canonical(self.catalog(cx), &self.current);
         self.target().filter(|model| **model != current).cloned()
     }
 
@@ -387,7 +405,7 @@ impl ModelPicker {
     /// is not listed yet leaves nothing highlighted, so that the effort column stays with it.
     fn start(&mut self, cx: &mut Context<Self>) {
         let model = if self.browsing(cx) {
-            Some(canonical(cx.global::<Catalog>(), &self.current))
+            Some(canonical(self.catalog(cx), &self.current))
                 .filter(|current| self.find(current).is_some())
         } else {
             self.rows.iter().find_map(|row| match &row.kind {
@@ -448,7 +466,7 @@ impl ModelPicker {
             self.turn(!forward, cx);
             return;
         }
-        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let current = canonical(self.catalog(cx), &self.current);
         let stops: Vec<Model> = self
             .rows
             .iter()
@@ -510,12 +528,16 @@ impl ModelPicker {
     fn aim(&self, cx: &App) -> Model {
         self.target()
             .cloned()
-            .unwrap_or_else(|| canonical(cx.global::<Catalog>(), &self.current))
+            .unwrap_or_else(|| canonical(self.catalog(cx), &self.current))
     }
 
     fn gauge(&self, cx: &App) -> Option<Result<Gauge, String>> {
         let dial = self.dial.as_ref()?;
-        Some(Gauge::read(&self.aim(cx), dial.chosen.as_deref(), cx))
+        Some(Gauge::read(
+            &self.aim(cx),
+            dial.chosen.as_deref(),
+            self.catalog(cx),
+        ))
     }
 
     fn steps(&self, cx: &App) -> Option<(usize, usize)> {
@@ -604,7 +626,7 @@ impl ModelPicker {
 
     /// Tall enough for the whole list, whatever the search has filtered out of it.
     fn size(&self, cx: &App) -> Size<Pixels> {
-        let count = rows(cx.global::<Catalog>(), &self.current, "").len();
+        let count = rows(self.catalog(cx), &self.current, "").len();
         let list = SEARCH + INSET * 2. + (ROW + GAP) * count as f32;
         let (width, least) = match self.dial {
             Some(_) => (LIST + EFFORT, SHORTEST),
@@ -721,7 +743,7 @@ impl ModelPicker {
     fn family(&self, family: &Family, line: Div, picker: &Entity<Self>, cx: &App) -> AnyElement {
         let newest = &family.versions[0];
         let provider = newest.model.provider;
-        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let current = canonical(self.catalog(cx), &self.current);
         let held = |version: &Version| self.target() == Some(&version.model);
         let row_held = family.versions.iter().any(held);
         let chip = |el: Stateful<Div>, version: &Version| {

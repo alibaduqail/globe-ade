@@ -28,6 +28,8 @@ impl Shell {
     pub(super) fn chat_in_front(&self, window: &Window, cx: &App) -> Option<Entity<Chat>> {
         let covered = self.finder.is_some()
             || self.thread_menu.is_some()
+            || self.talk.is_some()
+            || self.covered
             || self.spaces[self.active].page != Page::Chat;
         (!covered).then(|| self.focused_chat(window, cx))
     }

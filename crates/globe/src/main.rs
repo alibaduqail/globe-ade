@@ -9,6 +9,11 @@ fn main() -> ExitCode {
     {
         return globe_host::main(data.into());
     }
+    if let [first, socket] = args.as_slice()
+        && first == "board"
+    {
+        return globe_host::pipe::main(socket.as_ref());
+    }
     // A click on a notification starts it like this, on Linux.
     let mut words = args.iter().filter_map(|word| word.to_str());
     let thread = words.find_map(|word| word.strip_prefix(globe_host::THREAD));

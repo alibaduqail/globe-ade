@@ -7,7 +7,7 @@
 use globe_core::{
     git::{Stop, Target, Workspace, bring_home, changes, commit, create, init},
     login_shell,
-    runtime::{Settings, Update, start_claude},
+    runtime::{Kit, Settings, Update, start_claude},
     session::{Event, Session},
 };
 use globe_testing::script;
@@ -92,7 +92,15 @@ fn an_agent_and_a_git_hook_find_the_tools_of_the_users_shell() {
     let settings = Settings::default();
     let started = Box::new(|_| ());
     let session = Session::new();
-    let (_runtime, updates) = start_claude(program, cwd, &session, None, settings, started);
+    let (_runtime, updates) = start_claude(
+        program,
+        cwd,
+        &session,
+        None,
+        settings,
+        Kit::default(),
+        started,
+    );
     while let Ok(update) = updates.recv_blocking() {
         if matches!(update, Update::Event(Event::ProcessExited { .. })) {
             break;

@@ -48,10 +48,12 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup show
       # A name of its own, so that release files stay out of what ci.yml saves.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -61,7 +63,7 @@ jobs:
       - run: scripts/package.sh
       # Prints the time to the first frame, then quits.
       - run: GLOBE_PERF_LAUNCH=1 perl -e 'alarm 60; exec {$ARGV[0]} @ARGV' 'target/release/Globe ADE.app/Contents/MacOS/globe' | grep launch_frame_ms
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: globe-macos
           path: target/dist/globe-*.zip
@@ -74,10 +76,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libxcb1-dev
       - run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -85,7 +89,7 @@ jobs:
         with:
           tool: cargo-about@0.9.3
       - run: scripts/package.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: globe-linux
           path: target/dist/globe-*.tar.xz
@@ -101,7 +105,7 @@ jobs:
         image: ['ubuntu:24.04', 'ubuntu:26.04', 'debian:13']
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: globe-linux
       - run: |
@@ -119,9 +123,80 @@ jobs:
           GLOBE_PERF_LAUNCH=1 timeout 60 xvfb-run -a ~/.local/bin/globe-ade | grep launch_frame_ms
         shell: bash
 
+  server:
+    if: github.ref_type == 'tag'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      TRIPLE: ${{ matrix.machine }}-unknown-linux-musl
+      # The compiler for the few parts in C.
+      TARGET_CC: musl-gcc
+      ARCHIVE: globe-server-${{ matrix.machine }}-linux.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # rust-toolchain.toml selects the compiler. No cache: what is in a release
+      # comes from this tag alone.
+      - run: rustup show && rustup target add "$TRIPLE"
+      - run: cargo build --profile server --locked -p globe-server --target "$TRIPLE"
+      - run: scripts/check-server.sh "target/$TRIPLE/server/globe-server"
+      - name: The tag must be the version in Cargo.toml
+        run: test "v$("target/$TRIPLE/server/globe-server" --version)" = "$GITHUB_REF_NAME"
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-about@0.9.3
+      - run: |
+          cargo about generate --locked --fail -m crates/globe-server/Cargo.toml -o "target/$TRIPLE/server/THIRD_PARTY_LICENSES.txt" about.hbs
+          cp LICENSE "target/$TRIPLE/server/LICENSE"
+          mkdir out
+          tar -C "target/$TRIPLE/server" --owner=0 --group=0 -czf "out/$ARCHIVE" globe-server LICENSE THIRD_PARTY_LICENSES.txt
+          cd out
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-${{ matrix.machine }}
+          path: out/
+          if-no-files-found: error
+
+  relay-licenses:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - working-directory: relay
+        run: |
+          corepack enable
+          pnpm install --prod --frozen-lockfile
+          {
+            cat ../LICENSE
+            pnpm licenses list --prod --long
+            for package in curves hashes; do
+              printf '\n@noble/%s\n' "$package"
+              cat "node_modules/@noble/$package/LICENSE"
+            done
+          } > globe-relay-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relay-licenses
+          path: relay/globe-relay-LICENSES.txt
+          if-no-files-found: error
+
   publish:
     if: github.ref_type == 'tag'
-    needs: [macos, linux, linux-start]
+    needs: [macos, linux, linux-start, server, relay-licenses]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -129,8 +204,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -138,7 +215,7 @@ jobs:
       - run: |
           version=${GITHUB_REF_NAME#v}
           ls dist/globe-"$version"-macos-arm64.zip dist/globe-"$version"-linux-x86_64.tar.xz
-          (cd dist && sha256sum globe-* > SHA256SUMS)
+          (cd dist && sha256sum --check ./*.sha256 && sha256sum *.zip *.tar.xz *.tar.gz > SHA256SUMS)
           awk -v v="## $version" '$0 ~ /^## /{on = index($0, v) == 1; next} on' CHANGELOG.md > notes.md
           grep -q . notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Globe $version" --notes-file notes.md dist/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Globe $version" --notes-file notes.md dist/* scripts/install-server.sh

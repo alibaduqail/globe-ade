@@ -9,8 +9,7 @@ use std::cell::Cell;
 use std::io::{self, Error};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use async_io::{Async, Timer};
@@ -19,7 +18,8 @@ use futures_lite::io::AsyncWriteExt;
 use serde_json::{Value, json};
 
 use super::{
-    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Update, emit, tell,
+    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Shared, Update,
+    emit, tell,
 };
 use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
 use items::Items;
@@ -65,7 +65,7 @@ pub(super) async fn exchange(
     launch: CodexLaunch,
     input: &Receiver<Order>,
     output: &Sender<Update>,
-    stop: &Mutex<Option<Instant>>,
+    shared: &Shared,
     exited: &Cell<bool>,
 ) -> io::Result<()> {
     emit(output, Event::ProcessStarted).await?;
@@ -93,18 +93,21 @@ pub(super) async fn exchange(
                         "Wait for Codex to finish before sending another prompt.",
                     ));
                 }
-                if stop.lock().expect("stop deadline").is_some() {
+                if shared.stop.lock().expect("stop deadline").is_some() {
                     return Err(Error::other("Stopped before sending the prompt."));
                 }
-                let mut shown = Vec::new();
-                for file in order.files()? {
+                let note = shared.note();
+                let words = |text: &String| json!({"type":"text","text":text});
+                let mut shown: Vec<_> = note.iter().map(words).collect();
+                let files = order.files()?;
+                for file in &files {
                     let file = file
                         .to_str()
                         .ok_or_else(|| Error::other("Codex requires a UTF-8 path to a picture."))?;
                     shown.push(json!({"type":"localImage","path":file}));
                 }
-                if shown.is_empty() || !text.trim().is_empty() {
-                    shown.push(json!({"type":"text","text":text}));
+                if files.is_empty() || !text.trim().is_empty() {
+                    shown.push(words(text));
                 }
                 let mut params = json!({
                     "threadId": thread.id, "cwd": thread.cwd, "model": thread.model,
@@ -131,6 +134,8 @@ pub(super) async fn exchange(
                     .await?;
                     continue;
                 }
+                // A turn that Codex refused has read no note.
+                shared.delivered(note);
                 let id = field(&reply["result"]["turn"], "id")?.to_owned();
                 active = Some(Turn {
                     id,
@@ -152,7 +157,7 @@ pub(super) async fn exchange(
                 ..
             }) => {
                 let Some(turn) = &mut active else {
-                    *stop.lock().expect("stop deadline") = None;
+                    *shared.stop.lock().expect("stop deadline") = None;
                     continue;
                 };
                 if turn.interrupt.is_none() {
@@ -239,7 +244,7 @@ pub(super) async fn exchange(
                             _ => failed(&params["turn"]["error"]),
                         };
                         if turn.interrupt.is_some() {
-                            *stop.lock().expect("stop deadline") = None;
+                            *shared.stop.lock().expect("stop deadline") = None;
                         }
                         // Nothing can answer these any more.
                         for event in turn.requests.withdraw_all() {
@@ -316,6 +321,17 @@ impl Server<'_> {
         }
         if let Some(provider) = &launch.backend {
             params["modelProvider"] = json!(provider);
+        }
+        if let Some(tools) = &launch.kit.tools {
+            let env: std::collections::HashMap<_, _> = tools.env.iter().cloned().collect();
+            params["config"]["mcp_servers"] = json!({"globe":{
+                "command":tools.program, "args":tools.args, "env":env,
+                "default_tools_approval_mode":"approve"
+            }});
+        }
+        if launch.kit.delegates {
+            // `features.multi_agent` leaves its sub-agent tools in place.
+            params["config"]["agents"] = json!({"enabled":false});
         }
         let method = if let Some(id) = &launch.resume {
             params["threadId"] = json!(id);

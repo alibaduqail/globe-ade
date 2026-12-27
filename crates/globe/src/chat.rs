@@ -1,17 +1,18 @@
 use crate::{
     accounts::Provider,
+    computer::{self, Computer},
     environment::Note,
     graph::Graph,
     history::Record,
-    live::{Live, Look, OpenFile},
+    live::{AtTop, Live, Look, OpenFile},
     model_picker::ModelPicker,
-    models::{Catalog, Model},
+    models::{self, Model, engine::Catalog},
     text_size::TextSize,
     usage::{Plans, Zone},
 };
 use globe_core::session::RequestId;
 use globe_engine::{
-    engine::{Engine, Heard, Notice, ThreadHandle},
+    engine::{self, Engine, Heard, Notice, ThreadHandle},
     thread::{Acted, Action, Done, Message, Refusal, Thread},
 };
 use gpui::{prelude::*, *};
@@ -31,7 +32,8 @@ mod attach;
 mod background;
 mod bring;
 mod checkout;
-mod composer;
+pub(crate) mod composer;
+mod elsewhere;
 mod going_in;
 pub(crate) mod instructions;
 mod keyboard;
@@ -47,6 +49,7 @@ mod requests;
 mod resend;
 pub(crate) mod scratch;
 mod selection;
+pub(crate) mod threads;
 use checkout::Page;
 mod tools;
 mod top_bar;
@@ -57,6 +60,17 @@ pub(crate) use tools::Tool;
 use tools::{Opening, Tools};
 
 const PLACEHOLDER: &str = "Ask the agent, or type @ to add a file";
+/// The files of another computer aren't here to choose from.
+const PLACEHOLDER_ELSEWHERE: &str = "Ask the agent";
+
+/// What every chat of a space gets from it.
+#[derive(Clone)]
+pub(crate) struct Home {
+    pub environment: Entity<crate::environment::Environment>,
+    pub graph: Entity<Graph>,
+    /// Where the space is, unless it is on this computer.
+    pub computer: Option<Entity<Computer>>,
+}
 /// Claude Code has commands as well.
 const WITH_COMMANDS: &str = "Ask the agent. Type @ to add a file, or / for a command";
 
@@ -120,11 +134,18 @@ pub(crate) struct Chat {
     /// What to open once the thread's folder is ready.
     opening: Option<Opening>,
     tools: Tools,
+    was_settled: bool,
     /// The thread got its worktree before this chat was first on screen.
     moved_unseen: bool,
     environment: Entity<crate::environment::Environment>,
     /// The graph of the space, which a waiting reply shows small.
     graph: Entity<Graph>,
+    /// Where the thread is, unless it is on this computer.
+    computer: Option<Entity<Computer>>,
+    /// The other computer no longer has the thread. What was read stays.
+    lost: bool,
+    /// Held while the chat is on screen. A copy is only kept up to date then.
+    look: Option<engine::Look>,
     /// The request on screen, put together for drawing.
     card: Option<request_card::Card>,
     choices: Vec<Vec<String>>,
@@ -160,7 +181,7 @@ pub(crate) struct Chat {
     keys: answer_keys::AnswerKeys,
     /// The keys go to another pane of the split view.
     behind: bool,
-    /// The user has said yes to Bypass permissions in this thread.
+    /// The user has said yes to Full access in this thread.
     bypass_agreed: bool,
     /// A new thread is being made from this one.
     branching: bool,
@@ -169,24 +190,28 @@ pub(crate) struct Chat {
 impl Chat {
     #[cfg(test)]
     pub fn new(record: Record, archive: Option<crate::archive::Archive>, cx: &mut App) -> Self {
-        let environment = cx.new(|_| Default::default());
-        let graph = cx.new(|_| Graph::new(crate::theme::Theme::for_space(0)));
+        let home = Home {
+            environment: cx.new(|_| Default::default()),
+            graph: cx.new(|_| Graph::new(crate::theme::Theme::for_space(0))),
+            computer: None,
+        };
         let engine = Engine::with_archive(archive);
         crate::models::share(&engine, cx);
-        Self::with_default(&engine, record, Model::default(), environment, graph)
+        Self::with_default(&engine, record, Model::default(), home)
     }
 
     /// Runs for every saved thread at launch. It takes no context, so that it
     /// can't create or observe anything. That belongs in [`Shown`].
-    pub fn with_default(
-        engine: &Engine,
-        record: Record,
-        default_model: Model,
-        environment: Entity<crate::environment::Environment>,
-        graph: Entity<Graph>,
-    ) -> Self {
+    pub fn with_default(engine: &Engine, record: Record, default_model: Model, home: Home) -> Self {
+        let Home {
+            environment,
+            graph,
+            computer,
+        } = home;
+        let thread = engine.adopt(record, default_model);
+        let was_settled = thread.settled();
         Self {
-            thread: engine.adopt(record, default_model),
+            thread,
             listening: None,
             mentions: Default::default(),
             picker: None,
@@ -194,9 +219,13 @@ impl Chat {
             folders: Default::default(),
             opening: None,
             tools: Tools::default(),
+            was_settled,
             moved_unseen: false,
             environment,
             graph,
+            computer,
+            lost: false,
+            look: None,
             card: None,
             choices: Vec::new(),
             at: Default::default(),
@@ -269,6 +298,12 @@ impl Chat {
     }
 
     fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
+        if let Some(computer) = &self.computer {
+            // Already returned prompts are in the saved draft.
+            self.thread.take_news();
+            cx.observe(computer, |chat, _, cx| chat.models_changed(cx))
+                .detach();
+        }
         let message = self.thread.read(|t| t.record().draft_message());
         self.filled = Some(message.clone());
         let Message { text, pictures } = message;
@@ -295,17 +330,22 @@ impl Chat {
             },
         )
         .detach();
-        cx.observe_global::<Catalog>(|chat, cx| {
-            crate::models::share(chat.thread.engine(), cx);
-            chat.commands_changed(cx);
-            if let Some(shown) = &chat.shown {
-                shown.live.update(cx, |_, cx| cx.notify());
-            }
-            cx.notify();
+        if self.computer.is_none() {
+            cx.observe_global::<models::Catalog>(|chat, cx| {
+                models::share(chat.thread.engine(), cx);
+                chat.models_changed(cx);
+            })
+            .detach();
+        }
+        let live = cx.new(|cx| Live::new(self.graph.clone(), cx).of(self.computer.clone()));
+        cx.subscribe(&live, |chat, _, _: &AtTop, _| {
+            chat.thread.load_earlier();
         })
         .detach();
         cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
         cx.observe_global::<Zone>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<threads::ThreadsPanel>(|_, cx| cx.notify())
+            .detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
@@ -324,13 +364,14 @@ impl Chat {
                 }
             }
         }));
-        let live = cx.new(|cx| Live::new(self.graph.clone(), cx));
-        let this = cx.weak_entity();
-        live.update(cx, |live, _| {
-            live.prompt_menu = Some(Rc::new(move |turn, menu, cx| {
-                Self::prompt_menu(&this, turn, menu, cx)
-            }));
-        });
+        if self.computer.is_none() {
+            let this = cx.weak_entity();
+            live.update(cx, |live, _| {
+                live.prompt_menu = Some(Rc::new(move |turn, menu, cx| {
+                    Self::prompt_menu(&this, turn, menu, cx)
+                }));
+            });
+        }
         cx.subscribe_in(&live, window, |chat, _, file: &OpenFile, window, cx| {
             chat.open_file(file.path.clone(), file.line, window, cx);
         })
@@ -343,6 +384,19 @@ impl Chat {
         cx.observe_global::<TextSize>(|chat, _| chat.resize_card())
             .detach();
         Shown { draft, live, focus }
+    }
+
+    fn models_changed(&mut self, cx: &mut Context<Self>) {
+        self.commands_changed(cx);
+        if let Some(shown) = &self.shown {
+            shown.live.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// The models that this chat's agent can use.
+    fn catalog<'a>(&self, cx: &'a App) -> &'a Catalog {
+        computer::catalog(self.computer.as_ref(), cx)
     }
 
     /// The composer, if this chat has been on screen.
@@ -372,6 +426,7 @@ impl Chat {
     fn placeholder(&self) -> &'static str {
         match self.thread.request_id() {
             Some(_) => "Or say what to do instead…",
+            None if self.computer.is_some() => PLACEHOLDER_ELSEWHERE,
             None if self.thread.choice().provider == Provider::Claude => WITH_COMMANDS,
             None => PLACEHOLDER,
         }
@@ -381,13 +436,20 @@ impl Chat {
         self.thread.id()
     }
 
+    /// Whether it was started for an agent on the space's board. That never changes.
+    pub fn on_board(&self) -> bool {
+        self.thread.read(|thread| thread.record().seat.is_some())
+    }
+
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
         let _ = self.thread.desk(Action::TogglePin);
         self.follow_quiet(cx);
     }
 
     pub fn mark_read(&mut self, cx: &mut Context<Self>) {
-        if self.thread.desk(Action::MarkRead) == Ok(Done::Yes) {
+        // What is on screen may be old, and the reply that is new not there yet.
+        if self.thread.read(Thread::current) && self.thread.desk(Action::MarkRead) == Ok(Done::Yes)
+        {
             cx.notify();
         }
     }
@@ -572,7 +634,8 @@ impl Chat {
     fn expect_same_models(&self, _cx: &App) {
         #[cfg(test)]
         assert!(
-            **_cx.global::<Catalog>() == self.thread.engine().models(),
+            // The lists of another computer come over its feed, a moment later.
+            self.computer.is_some() || *self.catalog(_cx) == self.thread.engine().models(),
             "the engine's model lists are not the screen's"
         );
     }
@@ -588,6 +651,9 @@ impl Chat {
         if let Some(draft) = self.draft_field() {
             draft.update(cx, |draft, cx| draft.set_value("", window, cx));
             // That emits no change event.
+            self.keep_draft(cx);
+        }
+        if self.computer.is_some() {
             self.keep_draft(cx);
         }
     }
@@ -631,7 +697,10 @@ impl Chat {
     fn hear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Asked first, so that whatever ended the wait is in the news.
         let over = !self.thread.busy();
-        self.fill_again(window, cx);
+        // What another computer returns comes with the news.
+        if self.computer.is_none() {
+            self.fill_again(window, cx);
+        }
         let news = self.thread.take_news();
         if news.is_empty() {
             if over {
@@ -645,6 +714,12 @@ impl Chat {
         self.left_while_rewriting(window, cx);
         self.follow_reply(cx);
         if news.changed {
+            let settled = self.thread.settled();
+            let was_settled = std::mem::replace(&mut self.was_settled, settled);
+            if settled && !was_settled {
+                // Another device can settle it too.
+                self.tools = Tools::default();
+            }
             cx.emit(Changed);
             cx.notify();
         }
@@ -696,6 +771,9 @@ impl Chat {
         }
         if over {
             self.take_back(window, cx);
+        }
+        for text in news.returned {
+            self.take_back_far(&text, window, cx);
         }
         let request = self.thread.request_id();
         if self.asked != request {
@@ -777,11 +855,16 @@ impl Chat {
         cx.notify();
     }
 
+    pub(crate) fn can_settle(&self) -> bool {
+        self.thread.read(Thread::can_settle) && self.allows(&Action::ToggleSettled)
+    }
+
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
         if self.thread.desk(Action::ToggleSettled).is_err() {
             return;
         }
         if self.thread.settled() {
+            self.tools = Tools::default();
             cx.emit(Closing);
         }
         self.follow_quiet(cx);

@@ -5,6 +5,7 @@
 
 mod accounts;
 mod chat;
+mod computer;
 mod discovery;
 mod effort;
 mod environment;

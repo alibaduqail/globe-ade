@@ -27,6 +27,9 @@ impl Chat {
     /// When the plan lets this thread go on, in seconds since 1970. Nothing as long
     /// as no limit is used up.
     fn free_at(&self, cx: &App) -> Option<i64> {
+        if self.computer.is_some() {
+            return None;
+        }
         let model = self.model(cx);
         // A backend of the user's own has nothing to do with their plan.
         if model.backend.is_some() {
@@ -71,6 +74,9 @@ impl Chat {
     }
 
     fn at_a_limit(&self) -> bool {
+        if self.computer.is_some() {
+            return false;
+        }
         let now_ms = u64::try_from(usage::now().as_millisecond()).unwrap_or_default();
         let since = now_ms.saturating_sub(DAY_MS);
         self.thread.read(|thread| {
@@ -166,6 +172,9 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allows(&action) {
+            return;
+        }
         self.hold();
         self.expect_same_models(cx);
         let _ = self.thread.desk(action);

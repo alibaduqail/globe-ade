@@ -1,6 +1,8 @@
 //! Prompts written during a reply. They go out one at a time, while each reply ends well.
 
-use super::{Effect, Message, Refusal, Thread, checkout::Preparation, submission::Submission};
+use super::{
+    Effect, Message, Refusal, State, Thread, checkout::Preparation, submission::Submission,
+};
 use crate::{
     history::{Delivered, Delivery, millis},
     models::{Catalog, Model},
@@ -150,8 +152,27 @@ impl Queue {
 
     /// All of the message with this number, while it waits.
     pub fn message(&self, number: usize) -> Option<&Message> {
+        Some(self.waiting(number)?.entry().1)
+    }
+
+    pub(super) fn waiting(&self, number: usize) -> Option<&Submission> {
         let place = self.place(number)?;
-        Some(self.messages[place].prompt.entry().1)
+        Some(&self.messages[place].prompt)
+    }
+
+    /// What each waiting prompt is called, in order. Other computers use this
+    /// name, because the number is another one after a restart.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.messages
+            .iter()
+            .map(|waiting| waiting.prompt.name.as_str())
+    }
+
+    /// The number of the prompt with this name.
+    pub(crate) fn number(&self, name: &str) -> Option<usize> {
+        let mut messages = self.messages.iter();
+        let found = messages.find(|waiting| waiting.prompt.name == name)?;
+        Some(found.number)
     }
 
     /// Every waiting prompt, with the change id of a remote client's.
@@ -160,11 +181,11 @@ impl Queue {
     }
 
     fn join(&mut self, prompt: Submission) {
-        let waiting = self.number(prompt);
+        let waiting = self.new_waiting(prompt);
         self.messages.push_back(waiting);
     }
 
-    fn number(&mut self, prompt: Submission) -> Waiting {
+    fn new_waiting(&mut self, prompt: Submission) -> Waiting {
         let number = self.next;
         self.next += 1;
         Waiting { number, prompt }
@@ -187,7 +208,7 @@ impl Thread {
         self.queue_refusal().is_none()
     }
 
-    fn queue_refusal(&self) -> Option<Refusal> {
+    pub(super) fn queue_refusal(&self) -> Option<Refusal> {
         let step = self.preparing.as_ref();
         if self.stopping {
             Some(Refusal::Stopping)
@@ -212,13 +233,47 @@ impl Thread {
         } else if step.is_none() && self.waits_for_a_limit() && !self.replying() {
             // It goes out with the others. Sent now, it would only meet the same limit.
             None
-        } else if !self.record.session.turn_open()
-            || self.record.session.status() == Status::Interrupting
-        {
+        } else if !self.takes_follow_up() {
             Some(Refusal::Idle)
         } else {
             None
         }
+    }
+
+    fn takes_follow_up(&self) -> bool {
+        match &self.far {
+            Some(far) => matches!(far.state, State::Running | State::Waiting),
+            None => {
+                self.record.session.turn_open()
+                    && self.record.session.status() != Status::Interrupting
+            }
+        }
+    }
+
+    /// Shows the queue of a thread on another computer: each message, and its
+    /// name if that computer gives them names.
+    pub(super) fn show_queue(
+        &mut self,
+        catalog: &Catalog,
+        paused: bool,
+        messages: Vec<(Option<String>, Message)>,
+    ) {
+        let mut queue = Queue {
+            next: self.record.queue.next,
+            paused,
+            ..Queue::default()
+        };
+        for (name, message) in messages {
+            let mut prompt = Submission::new(self, catalog, message);
+            prompt.name = name.unwrap_or(prompt.name);
+            // A button that was drawn beside this message still acts on it.
+            if let Some(number) = self.record.queue.number(&prompt.name) {
+                queue.messages.push_back(Waiting { number, prompt });
+            } else {
+                queue.join(prompt);
+            }
+        }
+        self.record.queue = queue;
     }
 
     /// Adds a follow-up to the running reply.
@@ -407,7 +462,7 @@ impl Thread {
             let mut last = Submission::new(self, catalog, last);
             last.again = true;
             last.repeats = self.last_turn();
-            let last = self.record.queue.number(last);
+            let last = self.record.queue.new_waiting(last);
             // An older one that never got its answer comes first.
             let messages = &mut self.record.queue.messages;
             let older = messages.iter().rposition(|m| m.prompt.again);
@@ -622,7 +677,7 @@ impl Thread {
         }
     }
 
-    /// Gives a message other words. It keeps its pictures and its place, and goes to the model,
+    /// Gives a message other words. It keeps its pictures, name and place, and goes to the model,
     /// effort and permissions selected now, as if it had been written again.
     pub fn rewrite_queued(
         &mut self,
@@ -640,6 +695,7 @@ impl Thread {
         let mut prompt = Submission::new(self, catalog, message);
         let old = &mut self.record.queue.messages[place].prompt;
         prompt.id = old.id.take();
+        prompt.name = std::mem::take(&mut old.name);
         prompt.again = old.again;
         prompt.repeats = old.repeats;
         *old = prompt;
@@ -674,6 +730,27 @@ mod tests {
         history::{Delivered, Delivery, Record},
         models::{Catalog, Model},
     };
+
+    #[test]
+    fn a_repeated_remote_queue_does_not_use_up_message_numbers() {
+        let record = Record::new("/a/globe".into());
+        let mut thread = Thread::new(record, None, Model::default());
+        let catalog = Catalog::loading();
+        let first = || (Some("first".into()), "One.".into());
+        thread.show_queue(&catalog, false, vec![first()]);
+        thread.show_queue(&catalog, false, vec![first()]);
+        thread.show_queue(
+            &catalog,
+            false,
+            vec![(Some("second".into()), "Two.".into())],
+        );
+        let entries: Vec<_> = thread
+            .queue()
+            .previews()
+            .map(|(number, text, _)| (number, text))
+            .collect();
+        assert_eq!(entries, [(1, "Two.")]);
+    }
 
     #[test]
     fn an_id_that_was_on_its_way_never_sends_again_after_a_restart() {

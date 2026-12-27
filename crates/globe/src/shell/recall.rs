@@ -707,7 +707,7 @@ impl Render for Recall {
             () if self.query.is_empty() => Some("Type a few words of what was said."),
             () if !self.rows.is_empty() => None,
             () if self.left > 0 || self.behind => Some("Nothing yet"),
-            () => Some("No thread has all these words. Try fewer, or other ones."),
+            () => Some("No thread on this computer has all these words. Try fewer, or other ones."),
         };
         div()
             .id("recall")
@@ -879,7 +879,7 @@ impl Shell {
         let Some(open) = &self.recall else { return };
         let now = millis(SystemTime::now());
         let mut sources = Vec::new();
-        for space in &self.spaces {
+        for space in &self.spaces[..self.own_spaces()] {
             let space_name = space.project.name();
             for thread in &space.threads {
                 let chat = thread.read(cx);
@@ -897,7 +897,7 @@ impl Shell {
                     title,
                     around: around.join(" · ").into(),
                 };
-                sources.push((summary.used_ms, (source, chat.transcript())));
+                sources.push((summary.used_ms, (source, chat.search_transcript())));
             }
         }
         sources.sort_by_key(|(used, _)| std::cmp::Reverse(*used));

@@ -1229,6 +1229,7 @@ pub fn take_back(merged: &Merged, stop: &Stop) -> Result<(), String> {
         incoming,
         after,
     } = merged;
+    let before = commit_id(before)?;
     let _lock = lock(&Checkout::open(root)?)?;
     // Only now, because another thread can have come in while this waited.
     let checkout = Checkout::open(root)?;
@@ -1307,8 +1308,9 @@ pub fn take_back(merged: &Merged, stop: &Stop) -> Result<(), String> {
             name_files(&own)
         ));
     }
-    // It refuses to touch a file with an edit that Git was told not to look at.
-    let reset = ["reset", "--keep", "--end-of-options", before].map(OsStr::new);
+    // Older Git rejects --end-of-options here. The validated commit ID can't be an
+    // option, and the trailing -- forces Git to read it as a revision.
+    let reset = ["reset", "--keep", before, "--"].map(OsStr::new);
     git_long(root, &reset, stop)
         .map(drop)
         .map_err(|why| format!("Nothing was undone, because Git refused. {why}"))

@@ -17,6 +17,10 @@ const FAILED: &str =
     r#"{"name":"linux","conclusion":"failure","status":"completed","databaseId":1,"steps":[{}]}"#;
 const NO_MAC: &str =
     r#"{"name":"check","conclusion":"","status":"queued","databaseId":2,"steps":[]}"#;
+const MOBILE_QUEUED: &str =
+    r#"{"name":"mobile","conclusion":"","status":"queued","databaseId":3,"steps":[]}"#;
+const MOBILE_FAILED: &str =
+    r#"{"name":"mobile","conclusion":"failure","status":"completed","databaseId":3,"steps":[]}"#;
 
 /// A repository with one commit that its `origin` has too, on the branch `work`.
 struct Project {
@@ -48,7 +52,7 @@ case "$*" in
   "run list"*) if [ -e started ]; then echo '[{"databaseId":7,"conclusion":"","url":"the-run"}]'; else cat runs; fi ;;
   "pr list"*) echo '[]' ;;
   "workflow run"*) touch started ;;
-  "run view"*) cat run ;;
+  "run view"*) cat run; if [ -e next-run ]; then mv next-run run; fi ;;
   "api "*) cat log ;;
 esac
 "#,
@@ -185,4 +189,26 @@ fn a_run_without_a_result_for_linux_never_passes() {
         assert_eq!(code, Some(2), "{jobs:?}: {printed}");
         assert!(!printed.contains("Passed"), "{printed}");
     }
+}
+
+#[test]
+fn a_cancelled_run_never_passes_even_if_linux_passed() {
+    let project = Project::new();
+    project.answer("completed", "cancelled", &[PASSED, NO_MAC]);
+    let (code, printed) = project.check();
+    assert_eq!(code, Some(2), "{printed}");
+    assert!(printed.contains("The run was cancelled"), "{printed}");
+}
+
+#[test]
+fn a_queued_mobile_check_can_still_fail_after_linux_passes() {
+    let project = Project::new();
+    project.answer("in_progress", "", &[PASSED, NO_MAC, MOBILE_QUEUED]);
+    project.write(
+        "next-run",
+        &format!(r#"{{"status":"in_progress","conclusion":"","jobs":[{PASSED},{NO_MAC},{MOBILE_FAILED}]}}"#),
+    );
+    let (code, printed) = project.check();
+    assert_eq!(code, Some(1), "{printed}");
+    assert!(printed.contains("mobile failed."), "{printed}");
 }

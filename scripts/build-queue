@@ -1,0 +1,183 @@
+#!/usr/bin/perl
+# Lets two Rust builds run at a time on this computer. The others wait their turn,
+# whichever project, worktree or agent they belong to.
+#
+#   scripts/build-queue install       puts a copy into ~/.cargo and has Cargo use it
+#   scripts/build-queue uninstall
+#   ~/.cargo/build-queue/queue        lists what builds and what waits
+#   BUILD_QUEUE=off cargo build       builds at once
+#
+# Cargo starts every compiler through this program (`rustc-wrapper`). The first one of a
+# build waits for a turn. The build keeps it until its Cargo ends, so its tests count
+# too, or until it has compiled nothing for ten minutes, as when a test hangs. If anything
+# goes wrong here, the compiler starts at once.
+#
+# Cargo keeps what a compiler prints and prints it again after later builds, so a build
+# can't say that it waits. Its processes say so in `ps`.
+use strict;
+
+# It runs once for each crate, so it loads a module only where it needs one.
+my ($TURNS, $IDLE) = (2, 10 * 60);
+my ($dir) = $0 =~ m{(.*)/};
+
+sub last_part { my ($path) = @_; $path =~ s{.*/}{}; return $path }
+
+# The parent and the program of every process.
+sub processes {
+    my %all;
+    open my $ps, '-|', 'ps', '-Ao', 'pid=,ppid=,comm=' or die "ps: $!";
+    while (<$ps>) {
+        $all{$1} = { parent => $2, name => last_part($3) } if /^\s*(\d+)\s+(\d+)\s+(.*\S)/;
+    }
+    close $ps;
+    die "ps lists nothing" unless %all;
+    return \%all;
+}
+
+sub is_cargo { my ($all, $pid) = @_; return ($all->{$pid}{name} // '') eq 'cargo' }
+
+# The builds in `building` or `waiting`, the oldest first.
+sub builds {
+    my ($state) = @_;
+    my %since = map { last_part($_) => (stat $_)[9] // 0 } glob "'$dir/$state/*'";
+    return sort { $since{$a} <=> $since{$b} || $a <=> $b } keys %since;
+}
+
+# Takes the turns of builds that ended, and gives them to those that wait longest. Only
+# one process looks, and once a second, because `ps` costs more than the rest.
+sub hand_out {
+    my ($now) = @_;
+    require Fcntl;
+    open my $lock, '>>', "$dir/lock" or die "lock: $!";
+    flock $lock, Fcntl::LOCK_EX() | ($now ? 0 : Fcntl::LOCK_NB()) or return;
+    return if !$now && (stat $lock)[9] >= time;
+    utime undef, undef, "$dir/lock";
+
+    my $all = processes();
+    my %compiles;
+    for (values %$all) {
+        $compiles{ $_->{parent} } = 1 if $_->{name} =~ /^(rustc|clippy-driver)$/;
+    }
+    my $free = $TURNS;
+    for my $build (builds('building')) {
+        my $file = "$dir/building/$build";
+        my $busy = $compiles{$build} || time - ((stat $file)[9] // 0) < $IDLE;
+        if ($busy && is_cargo($all, $build)) { $free-- }
+        else                                 { unlink $file }
+    }
+    for my $build (builds('waiting')) {
+        my $file = "$dir/waiting/$build";
+        if (!is_cargo($all, $build)) { unlink $file }
+        elsif ($free > 0) {
+            rename $file, "$dir/building/$build" or die "turn: $!";
+            utime undef, undef, "$dir/building/$build";
+            $free--;
+        }
+    }
+}
+
+sub wait_for_turn {
+    my $build = getppid;
+    my $turn  = "$dir/building/$build";
+    return if utime undef, undef, $turn;
+
+    my $all = processes();
+    # A build script can start a compiler, and a test another build. They go along with
+    # the build they belong to, or both could wait for each other.
+    for (my $pid = $build; $all->{$pid} && $pid > 1; $pid = $all->{$pid}{parent}) {
+        return if is_cargo($all, $pid) && -e "$dir/building/$pid";
+    }
+    return unless is_cargo($all, $build);
+
+    mkdir "$dir/$_" for qw(building waiting);
+    require Fcntl;
+    my $flags = Fcntl::O_CREAT() | Fcntl::O_EXCL() | Fcntl::O_WRONLY();
+    if (sysopen my $ticket, "$dir/waiting/$build", $flags) {
+        my ($place) = map { $ARGV[ $_ + 1 ] } grep { $ARGV[$_] eq '--out-dir' } 0 .. $#ARGV;
+        print $ticket $place // '';
+        close $ticket;
+        hand_out(1);
+    }
+    elsif (!-d "$dir/waiting" || !-w _) { die "no queue" }
+    $0 = 'build-queue: this build waits its turn. ' . "$dir/queue lists the others";
+    until (utime undef, undef, $turn) {
+        exit 1 if getppid != $build;    # Somebody stopped the build.
+        hand_out(0);
+        select undef, undef, undef, 0.3;
+    }
+}
+
+sub list {
+    my $all = processes();
+    for my $state (qw(building waiting)) {
+        my @builds = grep { is_cargo($all, $_) } builds($state);
+        print ucfirst $state, ': ', scalar @builds, $state eq 'building' ? " of $TURNS" : '', "\n";
+        for my $build (@builds) {
+            open my $file, '<', "$dir/$state/$build" or next;
+            my $place = <$file> // '';
+            $place =~ s{/(debug|release)/.*}{};
+            chomp(my $process = `ps -o etime=,command= -p $build`);
+            $process =~ s{\S*/cargo }{cargo };
+            print "  $build $process\n      in $place\n";
+        }
+    }
+}
+
+sub replace {
+    my ($path, $text, $mode) = @_;
+    open my $file, '>', "$path.new" or die "$path: $!\n";
+    print $file $text;
+    close $file or die "$path: $!\n";
+    chmod $mode, "$path.new";
+    rename "$path.new", $path or die "$path: $!\n";
+}
+
+sub text { my ($path) = @_; open my $file, '<', $path or return ''; local $/; return <$file> // '' }
+
+sub set_up {
+    my ($install) = @_;
+    my $cargo  = $ENV{CARGO_HOME} // "$ENV{HOME}/.cargo";
+    my $queue  = "$cargo/build-queue/queue";
+    my $line   = "rustc-wrapper = '$queue'\n";
+    my $path   = "$cargo/config.toml";
+    my $config = text($path);
+    my $there  = index($config, $line) >= 0;
+
+    if (!$install) {
+        $config =~ s/^\Q$line\E//m;
+        $config =~ s/(^|\n)\[build\]\n(?=\s*(\[|\z))/$1/;
+        if    (!$there)          { }
+        elsif ($config =~ /\S/)  { replace($path, $config, 0644) }
+        else                     { unlink $path }
+        # A build that runs now still starts its compilers through the copy.
+        print "Cargo no longer uses the queue. Remove $cargo/build-queue once no build runs.\n";
+        return;
+    }
+    die "Cargo already starts its compilers through something else. See $path.\n"
+        if !$there && $config =~ /^\s*rustc-wrapper\b/m;
+    die "Move $cargo/config to $path first.\n" if -e "$cargo/config" && !-e $path;
+    mkdir "$cargo/build-queue";
+    replace($queue, text($0), 0755);
+    if (!$there) {
+        $config =~ s/^\[build\]\n/[build]\n$line/m
+            or $config .= ($config =~ /\S/ ? "\n" : '') . "[build]\n$line";
+        replace($path, $config, 0644);
+    }
+    print "$TURNS Rust builds run at a time now, from the next one that starts. $queue lists them.\n";
+}
+
+if (@ARGV < 2) {
+    my $task = $ARGV[0] // 'list';
+    $task eq 'list'      ? list()
+  : $task eq 'install'   ? set_up(1)
+  : $task eq 'uninstall' ? set_up(0)
+  :                        die "Use install, uninstall or nothing.\n";
+    exit;
+}
+
+# Cargo also asks the compiler about itself, which builds nothing.
+my ($crate) = map { $ARGV[ $_ + 1 ] } grep { $ARGV[$_] eq '--crate-name' } 0 .. $#ARGV - 1;
+if (defined $crate && $crate ne '___' && ($ENV{BUILD_QUEUE} // '') ne 'off') {
+    eval { wait_for_turn() };
+}
+exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";

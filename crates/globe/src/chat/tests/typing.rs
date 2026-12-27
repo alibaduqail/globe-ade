@@ -210,9 +210,10 @@ fn a_failed_prompt_can_go_out_again_and_leaves_the_draft_alone(cx: &mut TestAppC
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
     let script = program(tmp.path());
+    let released = globe_testing::until("release");
     let source = fs::read_to_string(&script).unwrap().replace(
-        "sleep 0.02; done",
-        "sleep 0.02; done\n[ -f failed ] || { touch failed; exit 5; }",
+        &released,
+        &format!("{released}\n[ -f failed ] || {{ touch failed; exit 5; }}"),
     );
     globe_testing::script(&script, &source);
     fs::write(tmp.path().join("release"), "").unwrap();

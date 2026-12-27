@@ -1059,7 +1059,7 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     let (chat, w) = open(cx, Record::new(root), &worker);
     // Beside the project, because a new file in the copy is work to keep.
     let go = temp.path().join("go");
-    let setup = format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display());
+    let setup = globe_testing::until(&format!("'{}'", go.display()));
     chat.update(w, |chat, cx| {
         chat.environment.update(cx, |space, _| {
             space.setup = setup;

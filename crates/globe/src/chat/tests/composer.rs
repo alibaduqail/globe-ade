@@ -176,8 +176,9 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
 
 pub(super) fn program(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("replay");
-    let mut script = String::from(
-        "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> prompts\nwhile ! test -f release; do sleep 0.02; done\n",
+    let mut script = format!(
+        "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> prompts\n{}\n",
+        globe_testing::until("release")
     );
     for line in include_str!("../../../../../fixtures/claude-code/text.jsonl").lines() {
         let step: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -247,9 +248,10 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
     let script = program(tmp.path());
+    let released = globe_testing::until("release");
     let source = fs::read_to_string(&script)
         .unwrap()
-        .replace("sleep 0.02; done", "sleep 0.02; done\nexit 5");
+        .replace(&released, &format!("{released}\nexit 5"));
     globe_testing::script(&script, &source);
     chat.update(w, |c, _| c.thread.use_program(script));
     w.simulate_input("first");

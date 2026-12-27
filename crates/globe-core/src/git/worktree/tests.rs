@@ -729,9 +729,9 @@ fn slow_checkout(original: &Path) -> PathBuf {
     git(original, &["add", "."]);
     commit(original, "slow", "slow");
     let smudge = format!(
-        "touch '{}'; while ! test -e '{}'; do sleep 0.05; done; cat",
+        "touch '{}'; {}; cat",
         started.display(),
-        release.display()
+        globe_testing::until(&format!("'{}'", release.display()))
     );
     git(original, &["config", "filter.slow.smudge", &smudge]);
     git(original, &["config", "filter.slow.clean", "cat"]);

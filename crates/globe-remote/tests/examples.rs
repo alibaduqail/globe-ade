@@ -24,7 +24,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 /// Says what is put in its inbox, one numbered file after the other. Each
 /// process takes the next inbox.
-/// Every loop ends once the test's folder is gone, or the script would outlive it.
+/// Every loop ends once the test's folder or its program is gone, or the script would
+/// outlive them.
 const PUPPET: &str = r#"#!/bin/sh
 i=1
 while [ -d "@DIR@" ] && ! mkdir "@DIR@/agent-$i" 2>/dev/null; do i=$((i+1)); done
@@ -34,9 +35,9 @@ exec 3<&0
   case "$line" in *'"type":"user"'*) printf '%s\n' '@INIT@' ;; esac
   printf '%s\n' "$line" >> "$inbox/received"
 done) &
-while [ -d "$inbox" ] && ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
+while [ -d "$inbox" ] && ! grep -qs '"type":"user"' "$inbox/received"; do kill -0 $PPID || exit 1; sleep 0.01; done
 n=1
-while [ -d "$inbox" ]; do
+while [ -d "$inbox" ] && kill -0 $PPID; do
   if [ -f "$inbox/$n" ]; then cat "$inbox/$n"; n=$((n+1)); else sleep 0.01; fi
 done
 "#;

@@ -120,3 +120,24 @@ fn sources_use_the_one_supported_way() {
     assert!(files > 50, "only {files} sources were read");
     assert!(found.is_empty(), "\n{}", found.join("\n"));
 }
+
+/// A test program can end before Globe has let go of its agents. A script that then waits
+/// for a file goes on for days, and starts a hundred processes a second.
+#[test]
+fn a_script_that_waits_can_end_without_its_test() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut endless = Vec::new();
+    visit(&crates, &mut |path, source| {
+        for (number, line) in source.lines().enumerate() {
+            let waits = line.contains("do ") && line.contains("sleep 0");
+            let ends = ["kill -0", "[ -d "].iter().any(|end| line.contains(end));
+            if waits && !ends && !path.ends_with("source_rules.rs") {
+                endless.push(format!("{}:{}", path.display(), number + 1));
+            }
+        }
+    });
+    assert!(
+        endless.is_empty(),
+        "{endless:#?}\nUse `globe_testing::until`, which gives up once nobody can write the file."
+    );
+}

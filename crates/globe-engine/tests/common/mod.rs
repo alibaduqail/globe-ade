@@ -8,6 +8,13 @@ use std::path::Path;
 /// Keeps the recorded result back until the file `release` is there.
 pub const RESULT: (&str, &str) = (r#""type":"result""#, "release");
 
+/// Waits for `file` as [`globe_testing::until`] does, but goes on without the program
+/// that started it. An agent outlives a Globe that crashed, and the next one has to end
+/// it. This one also ends once the test has removed its folder.
+pub fn hold(file: &str) -> String {
+    format!("while ! test -e {file}; do [ -d \"$PWD\" ] || exit 1; sleep 0.01; done\n")
+}
+
 /// A CLI that says what the recorded one said, and waits where it waited. Each
 /// of `holds` names a file to wait for, before the first later line that has
 /// its text.
@@ -25,7 +32,7 @@ pub fn replay(fixture: &str, mut holds: &[(&str, &str)]) -> String {
                 if let Some(((text, file), rest)) = holds.split_first()
                     && message.contains(text)
                 {
-                    script.push_str(&format!("while [ ! -f {file} ]; do sleep 0.01; done\n"));
+                    script.push_str(&hold(file));
                     holds = rest;
                 }
                 let message = message.replace('\'', "'\\''");
@@ -72,7 +79,7 @@ pub fn talker(gates: &Path) -> String {
     format!(
         "#!/bin/sh\nn=0\nwhile IFS= read -r line; do\n\
          case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n\
-         {}while [ ! -f '{gates}/go'$n ] && [ ! -f '{gates}/go' ]; do sleep 0.01; done\n{}\
+         {}while [ ! -f '{gates}/go'$n ] && [ ! -f '{gates}/go' ]; do [ -d '{gates}' ] || exit 1; sleep 0.01; done\n{}\
          n=$((n+1))\ndone\n",
         print(&outs[..half]),
         print(&outs[half..]),
@@ -95,6 +102,7 @@ pub fn offering() -> String {
     let init = serde_json::json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/"});
     let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
         "session_id":"s","result":"ok","result_index":0});
+    let until = globe_testing::until("release");
     format!(
         r#"#!/bin/sh
 echo launch >> launches
@@ -103,7 +111,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> received
   n=$((n+1))
   case "$line" in
-    *control_response*) while ! test -f release; do sleep 0.01; done; printf '%s\n' '{result}' ;;
+    *control_response*) {until}; printf '%s\n' '{result}' ;;
     *leave*) printf '%s\n' '{init}' '{result}'; exit 0 ;;
     *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
     *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;

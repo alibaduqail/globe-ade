@@ -453,7 +453,7 @@ fn a_descendant_writing_to_stdout_cannot_hide_the_exit_or_final_result() {
     let program = executable(
         dir.path(),
         &format!(
-            "{BURST}printf '%s\\n' '{result}'\n(while :; do echo; sleep 0.05; done) &\necho $! > pid\ntouch done\nexit 17"
+            "{BURST}printf '%s\\n' '{result}'\n(while kill -0 $PPID; do echo; sleep 0.05; done) &\necho $! > pid\ntouch done\nexit 17"
         ),
     );
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
@@ -490,7 +490,7 @@ fn a_detached_process_holding_stdout_cannot_delay_cli_exit() {
         "runner=$PPID
          touch hold
          setsid sh -c 'touch ready; while [ -e hold ] && kill -0 \"$1\"; do sleep 0.05; done; touch released' sh \"$runner\" &
-         while [ ! -e ready ]; do sleep 0.01; done",
+         while [ ! -e ready ]; do kill -0 $PPID || exit 1; sleep 0.01; done",
     );
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);

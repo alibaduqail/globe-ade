@@ -682,6 +682,10 @@ impl Shell {
 
     /// Tells the engine what the spaces are, for its other clients.
     fn share_spaces(&self) {
+        // The welcome has not yet opened or created a project.
+        if self.placeholder {
+            return;
+        }
         let spaces = self.spaces.iter().map(|space| {
             let project = &space.project;
             globe_engine::engine::Space {
@@ -755,8 +759,17 @@ impl Shell {
     }
 
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.change_space(index, window, cx) {
+            self.activate(window, cx);
+            self.save();
+            cx.notify();
+        }
+    }
+
+    /// A direct jump still has to choose the thread before giving it focus.
+    fn change_space(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> bool {
         if index == self.active || index >= self.spaces.len() {
-            return;
+            return false;
         }
         self.profile = None;
         self.finder = None;
@@ -765,7 +778,6 @@ impl Shell {
         self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
-        self.activate(window, cx);
         self.slide = self.can_slide(cx).then(|| Slide {
             from,
             direction: if index > from { 1. } else { -1. },
@@ -776,8 +788,7 @@ impl Shell {
                     window.viewport_size().width,
                 )),
         });
-        self.save();
-        cx.notify();
+        true
     }
 
     fn open_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -822,7 +833,7 @@ impl Shell {
                 let mut project = match known {
                     Some(known) => self.removed.remove(known),
                     None => Project {
-                        profile: Default::default(),
+                        profile: self.initial_profile(cx),
                         root,
                         theme: self.free_theme(),
                         last_thread: None,

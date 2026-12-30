@@ -133,7 +133,7 @@ impl Chat {
     /// Gives the keyboard back to the composer, unless it is in another field.
     pub(super) fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tools.terminal_focused(window, cx) && !self.in_another_field(window, cx) {
-            self.focus(window, cx);
+            self.focus_draft(window, cx);
         }
     }
 

@@ -21,8 +21,12 @@ const FILTERS: [(&str, &str); 4] = [
 
 const OTHER_FOLDERS: usize = FILTERS.len();
 
+const SCRATCH_ERROR: &str =
+    "Couldn’t create a new GlobeProjects/Untitled folder. Open a folder or make a new project.";
+
 /// What covers the window from the start of an import until its result is read.
 pub(super) enum Import {
+    MakingFolder,
     /// The step under way, in words.
     Running(&'static str),
     Finished(Outcome),
@@ -521,15 +525,45 @@ impl Shell {
     /// Goes on without a project of the user's own. The first chat then works in
     /// a folder that Globe makes now, and says so.
     pub(super) fn skip_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = &self.spaces[self.active].project.root;
-        if self.placeholder && std::fs::create_dir_all(folder).is_err() {
-            self.error = Some("Couldn’t make a folder to work in. Open one of your own instead.");
-            return cx.notify();
+        if !self.placeholder {
+            return self.finish_welcome(window, cx);
         }
-        self.finish_welcome(window, cx);
+        if self.importing.is_some() {
+            return;
+        }
+        let folder = self.spaces[self.active].project.root.clone();
+        self.importing = Some(Import::MakingFolder);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let made = cx
+                .background_spawn(async move { super::startup::make_scratch(&folder) })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.importing = None;
+                if !shell.placeholder {
+                    return cx.notify();
+                }
+                if made.is_err() {
+                    shell.error = Some(SCRATCH_ERROR);
+                    return cx.notify();
+                }
+                if shell.spaces[shell.active].project.profile == crate::spaces::Profile::default() {
+                    let profile = shell.initial_profile(cx);
+                    shell.set_default(profile.model, cx);
+                }
+                shell.finish_welcome(window, cx);
+                shell
+                    .engine
+                    .loaded(&shell.spaces[shell.active].project.root);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn finish_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.error == Some(SCRATCH_ERROR) {
+            self.error = None;
+        }
         self.welcome = None;
         self.new_project = None;
         self.placeholder = false;
@@ -645,6 +679,7 @@ impl Shell {
 
     pub(super) fn import_view(&self, import: &Import, root: Div, cx: &mut Context<Self>) -> Div {
         let title = match import {
+            Import::MakingFolder => "Making a folder…".into(),
             Import::Running(_) => "Importing projects".into(),
             Import::Finished(outcome) => outcome.title(),
         };
@@ -673,6 +708,7 @@ impl Shell {
                     .child(title),
             );
         match import {
+            Import::MakingFolder => page,
             Import::Running(stage) => {
                 page.child(line((*stage).into()).debug_selector(|| "import-progress".into()))
             }

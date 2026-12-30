@@ -1,12 +1,14 @@
 //! How someone finds out that a thread needs them, and how they get to it.
-use super::{add_project, click, finish_slide, setup};
+use super::{add_project, click, drag, finish_slide, setup, swipe};
 use crate::{
     chat::Chat,
     history::{Listing, Record, millis},
     shell::{Settings, Shell},
 };
 use globe_core::session::{Ask, Command, Event, Outcome};
-use gpui::{Entity, SystemNotificationResponse, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    Entity, SystemNotificationResponse, TestAppContext, TouchPhase, VisualTestContext, px, size,
+};
 use std::time::SystemTime;
 
 const HOUR: u64 = 60 * 60 * 1000;
@@ -213,6 +215,83 @@ fn a_reply_that_ends_in_the_background_stays_unread_until_the_user_is_back(
     leave(w);
     reply(&footer, w, Outcome::Interrupted);
     assert_eq!(w.shown_system_notifications().len(), 1);
+}
+
+#[gpui::test]
+fn a_direct_jump_opens_only_the_named_thread_in_another_space(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx, &[]);
+    add_project(w);
+    let start = open(&shell, w);
+    // The first space restores its selection while the user is elsewhere.
+    list(&shell, w, 0, &["Footer", "Prices"], |_| {});
+    let footer = thread(&shell, w, "Footer");
+    let prices = thread(&shell, w, "Prices");
+    for chat in [&footer, &prices] {
+        reply(chat, w, Outcome::Completed);
+        assert!(chat.read_with(w, |chat, _| chat.summary().unread));
+    }
+
+    w.simulate_keystrokes("secondary-k");
+    w.simulate_input("Prices");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert_eq!(open(&shell, w), "Prices");
+    assert!(!prices.read_with(w, |chat, _| chat.summary().unread));
+    assert!(footer.read_with(w, |chat, _| chat.summary().unread));
+    assert!(footer.read_with(w, |chat, cx| chat.draft_text(cx).is_none()));
+
+    w.simulate_keystrokes("secondary-b");
+    assert_eq!(open(&shell, w), start);
+    w.simulate_keystrokes("secondary-shift-a");
+    assert_eq!(open(&shell, w), "Footer");
+    assert!(!footer.read_with(w, |chat, _| chat.summary().unread));
+}
+
+#[gpui::test]
+fn undo_in_another_space_leaves_the_intervening_reply_unread(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx, &["Footer", "Prices"]);
+    w.simulate_keystrokes("secondary-shift-s");
+    assert_eq!(open(&shell, w), "Prices");
+    add_project(w);
+    let prices = thread(&shell, w, "Prices");
+    reply(&prices, w, Outcome::Completed);
+    click(w, "undo");
+    assert_eq!(open(&shell, w), "Footer");
+    assert!(prices.read_with(w, |chat, _| chat.summary().unread));
+}
+
+#[gpui::test]
+fn scrolling_a_split_pane_into_view_marks_its_reply_read(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx, &["First", "Second", "Third", "Fourth"]);
+    for row in ["thread-1", "thread-2", "thread-3"] {
+        drag(w, row, "thread-0");
+    }
+    click(w, "thread-0");
+    click(w, "toggle-sidebar");
+    w.simulate_resize(size(px(900.), px(760.)));
+    w.run_until_parked();
+    let card = w.debug_bounds("card").unwrap();
+    let fourth = thread(&shell, w, "Fourth");
+    assert!(w.debug_bounds("thread-pane-3").unwrap().left() >= card.right());
+    reply(&fourth, w, Outcome::Completed);
+    assert!(fourth.read_with(w, |chat, _| chat.summary().unread));
+
+    swipe(w, -900., 0., TouchPhase::Started);
+    w.run_until_parked();
+    assert!(w.debug_bounds("thread-pane-3").unwrap().right() <= card.right() + px(1.));
+    assert_eq!(open(&shell, w), "First", "scrolling kept the selection");
+    assert!(!fourth.read_with(w, |chat, _| chat.summary().unread));
+
+    // Even the selected pane can be entirely off screen.
+    let first = thread(&shell, w, "First");
+    assert!(w.debug_bounds("thread-pane-0").unwrap().right() <= card.left());
+    reply(&first, w, Outcome::Completed);
+    leave(w);
+    reply(&fourth, w, Outcome::Completed);
+    assert!(fourth.read_with(w, |chat, _| chat.summary().unread));
+    come_back(w);
+    assert!(!fourth.read_with(w, |chat, _| chat.summary().unread));
+    assert!(first.read_with(w, |chat, _| chat.summary().unread));
 }
 
 #[gpui::test]

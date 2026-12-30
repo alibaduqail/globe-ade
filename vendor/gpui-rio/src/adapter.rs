@@ -74,6 +74,13 @@ macro_rules! __bind_gpui {
                 }
             }
 
+            #[derive(Default)]
+            struct MarkedText {
+                text: String,
+                /// UTF-16 offsets within the marked text.
+                selection: Range<usize>,
+            }
+
             pub struct Terminal {
                 grid: Arc<FairMutex<Crosswords<Listener>>>,
                 sender: Sender<Msg>,
@@ -85,7 +92,7 @@ macro_rules! __bind_gpui {
                 cell: Size<Pixels>,
                 selecting: bool,
                 scroll_delta: f32,
-                marked: String,
+                marked: MarkedText,
                 _poll: Task<()>,
             }
 
@@ -192,7 +199,7 @@ macro_rules! __bind_gpui {
                             cell: size(px(8.), px(18.)),
                             selecting: false,
                             scroll_delta: 0.,
-                            marked: String::new(),
+                            marked: MarkedText::default(),
                             _poll: poll,
                         }
                     }))
@@ -431,8 +438,8 @@ macro_rules! __bind_gpui {
                     grid.reset_damage();
                     grid.damage_event_in_flight = false;
                     drop(grid);
-                    if !self.marked.is_empty() && self.focus.is_focused(window) {
-                        let text = self.marked.replace(['\n', '\r'], " ");
+                    if !self.marked.text.is_empty() && self.focus.is_focused(window) {
+                        let text = self.marked.text.replace(['\n', '\r'], " ");
                         let run = TextRun {
                             len: text.len(),
                             font,
@@ -679,7 +686,7 @@ macro_rules! __bind_gpui {
                     _: &mut Window,
                     _: &mut Context<Self>,
                 ) -> Option<String> {
-                    let utf16: Vec<_> = self.marked.encode_utf16().collect();
+                    let utf16: Vec<_> = self.marked.text.encode_utf16().collect();
                     let slice = utf16.get(range.clone())?;
                     *actual = Some(range);
                     Some(String::from_utf16_lossy(slice))
@@ -690,17 +697,16 @@ macro_rules! __bind_gpui {
                     _: &mut Window,
                     _: &mut Context<Self>,
                 ) -> Option<UTF16Selection> {
-                    let end = self.marked.encode_utf16().count();
                     Some(UTF16Selection {
-                        range: end..end,
+                        range: self.marked.selection.clone(),
                         reversed: false,
                     })
                 }
                 fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-                    (!self.marked.is_empty()).then(|| 0..self.marked.encode_utf16().count())
+                    (!self.marked.text.is_empty()).then(|| 0..self.marked.text.encode_utf16().count())
                 }
                 fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-                    self.marked.clear();
+                    self.marked = MarkedText::default();
                     cx.notify();
                 }
                 fn replace_text_in_range(
@@ -710,18 +716,22 @@ macro_rules! __bind_gpui {
                     _: &mut Window,
                     cx: &mut Context<Self>,
                 ) {
-                    self.marked.clear();
+                    self.marked = MarkedText::default();
                     self.input(text, false, cx);
                 }
                 fn replace_and_mark_text_in_range(
                     &mut self,
                     _: Option<Range<usize>>,
                     text: &str,
-                    _: Option<Range<usize>>,
+                    selection: Option<Range<usize>>,
                     _: &mut Window,
                     cx: &mut Context<Self>,
                 ) {
-                    self.marked = text.into();
+                    let end = text.encode_utf16().count();
+                    let selection = selection
+                        .filter(|range| range.start <= range.end && range.end <= end)
+                        .unwrap_or(end..end);
+                    self.marked = MarkedText { text: text.into(), selection };
                     cx.notify();
                 }
                 fn bounds_for_range(

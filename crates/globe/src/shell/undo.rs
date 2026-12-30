@@ -175,8 +175,7 @@ impl Shell {
                     *groups = before;
                 }
                 if shown {
-                    self.switch(index, window, cx);
-                    self.select_thread(chat.entity_id(), window, cx);
+                    self.open_thread(&chat, window, cx);
                 } else {
                     self.save();
                     self.focus_page(window, cx);

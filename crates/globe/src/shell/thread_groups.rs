@@ -353,6 +353,21 @@ impl Shell {
                 chat.stand_back(!front, cx);
                 chat.pane_focus(window, cx)
             });
+            let unread = thread.read(cx).with_summary(|chat| chat.unread);
+            let receipt = unread.then(|| {
+                let thread = thread.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let visible = bounds.intersect(&window.content_mask().bounds);
+                        if window.is_window_active() && !visible.is_empty() {
+                            cx.defer(move |cx| thread.update(cx, Chat::mark_read));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+            });
             strip = strip.child(
                 div()
                     .id(("pane", thread.entity_id()))
@@ -385,6 +400,7 @@ impl Shell {
                             })
                             .child(reusable(thread, window)),
                     )
+                    .children(receipt)
                     .when(front, |pane| {
                         pane.child(
                             div()

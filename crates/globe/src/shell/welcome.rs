@@ -1,7 +1,8 @@
-use super::{Shell, imports::Picker};
+use super::{Shell, imports::Picker, subscriptions::Readiness};
 use crate::{
     glyph,
     press::Fixed,
+    spaces::Profile,
     theme::{Grain, Hue, Theme},
     ui::{self, button},
 };
@@ -21,6 +22,17 @@ pub(super) const THEME: Theme = Theme {
 };
 
 impl Shell {
+    /// Only a fresh profile on the way in inherits the sign-in from Accounts.
+    pub(super) fn initial_profile(&self, cx: &App) -> Profile {
+        let mut profile = Profile::default();
+        if self.placeholder
+            && let Readiness::Ready(provider) = self.subscriptions.read(cx).readiness()
+        {
+            profile.model.provider = provider;
+        }
+        profile
+    }
+
     /// The form for a new project was opened from the app, and not on the way in.
     pub(super) fn makes_another(&self) -> bool {
         let form = self.new_project.as_ref();
@@ -47,7 +59,7 @@ impl Shell {
             Step::Projects => ("Import projects", px(656.)),
             Step::New => ("New project", px(486.)),
         };
-        let ready = self.subscriptions.read(cx).ready();
+        let ready = self.subscriptions.read(cx).readiness();
         let heading = div()
             .flex()
             .flex_shrink_0()
@@ -106,12 +118,12 @@ impl Shell {
                     .child(self.subscriptions.clone());
                 // Going on without an agent works, but it isn't what the page is for.
                 let (label, name) = match ready {
-                    Some(false) => ("Do this later  →", "Do this later"),
+                    Readiness::Unavailable => ("Do this later  →", "Do this later"),
                     _ => ("Continue  →", "Continue"),
                 };
                 let next = button("welcome-next", label)
                     .name(name)
-                    .when(ready != Some(false), ui::Button::main)
+                    .when(ready != Readiness::Unavailable, ui::Button::main)
                     .h(px(36.))
                     .px(px(18.))
                     .text_size(px(14.))
@@ -196,9 +208,11 @@ impl Shell {
                     .items_center()
                     .map(|page| match another {
                         true => page.justify_center(),
-                        false => page
-                            .pr(margin)
-                            .child(brand(step, ready == Some(true), artwork)),
+                        false => page.pr(margin).child(brand(
+                            step,
+                            matches!(ready, Readiness::Ready(_)),
+                            artwork,
+                        )),
                     })
                     .child(card.child(body).child(footer)),
             )

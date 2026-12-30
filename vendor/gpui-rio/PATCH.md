@@ -9,13 +9,17 @@ The exact upstream pin prevents a lockfile-only update.
 a minimal `PATH`, and only a login shell reads files such as `~/.zprofile`,
 where Homebrew adds its own. Upstream has no option for shell arguments.
 
+The adapter keeps the input method's UTF-16 selection with the marked text.
+Upstream always reports a caret at the end, even during conversion.
+
 The crates.io archive has SHA-256
 `89022313abd7e93ffc3b3eaae605d91a84686fdbe115493f6319f46e551fca45`.
 Globe copied `README.md` and the rest of `src/` unchanged and used `Cargo.toml.orig`
 as the manifest. The [upstream repository](https://github.com/cachix/agentaps/tree/59592f26e1dc54fda429b47b1cdd5bee98ba1ec4/crates/gpui-rio)
 supplied the [Apache 2.0 license](LICENSE) at the commit recorded in the archive.
 
-When a compatible gpui-rio release supports a patched rio-vt and a login
-shell, update the pin in `crates/globe/Cargo.toml`. Remove this directory and its entries in
+When a compatible gpui-rio release supports a patched rio-vt, a login shell,
+and marked text selections, update the pin in `crates/globe/Cargo.toml`.
+Remove this directory and its entries in
 the workspace's `exclude` and `[patch.crates-io]`. Refresh `Cargo.lock` and
 check the resolved version with `cargo tree --locked -i rio-vt`.

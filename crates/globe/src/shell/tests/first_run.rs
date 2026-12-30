@@ -39,6 +39,10 @@ fn open<'a>(
     }
     .save(&file)
     .unwrap();
+    launch(cx, file)
+}
+
+fn launch(cx: &mut TestAppContext, file: PathBuf) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(crate::initialize);
     // The archive answers from a thread of its own.
     cx.executor().allow_parking();
@@ -52,6 +56,139 @@ fn open<'a>(
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     (shell, cx)
+}
+
+fn continue_with_codex(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
+    accounts.update(cx, |view, cx| {
+        view.checked(Provider::Claude, Status::Missing, cx);
+        view.checked(Provider::Codex, Status::SignedIn(None), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "welcome-next");
+}
+
+#[gpui::test]
+fn skip_starts_the_first_chat_on_the_ready_provider(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("spaces.json");
+    let (shell, cx) = launch(cx, file.clone());
+    continue_with_codex(&shell, cx);
+    click(cx, "welcome-skip");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scratch-open").is_some());
+    shell.read_with(cx, |s, cx| {
+        let chat = s.spaces[0].threads[0].read(cx);
+        assert_eq!(chat.model(cx).provider, Provider::Codex);
+        assert_eq!(s.engine.spaces()[0].model.provider, Provider::Codex);
+    });
+    let saved = Settings::load(&file).unwrap();
+    assert_eq!(saved.projects[0].profile.model.provider, Provider::Codex);
+}
+
+#[gpui::test]
+fn skip_keeps_an_explicit_thread_choice(cx: &mut TestAppContext) {
+    use globe_engine::thread::Action;
+
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = launch(cx, data.path().join("spaces.json"));
+    continue_with_codex(&shell, cx);
+    shell.read_with(cx, |s, cx| {
+        let chat = s.spaces[0].threads[0].read(cx);
+        let thread = s.engine.thread(chat.id()).unwrap();
+        thread.desk(Action::SetModel(Default::default())).unwrap();
+    });
+    click(cx, "welcome-skip");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, cx| {
+        let space = &s.spaces[0];
+        assert_eq!(space.project.profile.model.provider, Provider::Codex);
+        assert_eq!(
+            space.threads[0].read(cx).model(cx).provider,
+            Provider::Claude
+        );
+    });
+}
+
+#[gpui::test]
+fn only_new_profiles_take_the_ready_provider(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let home = data.path().canonicalize().unwrap();
+    let (shell, cx) = launch(cx, home.join("spaces.json"));
+    continue_with_codex(&shell, cx);
+    let fresh = home.join("Fresh");
+    let imported = home.join("Imported");
+    std::fs::create_dir(&fresh).unwrap();
+    std::fs::create_dir(&imported).unwrap();
+    // A profile can explicitly choose Claude and leave the model to its CLI.
+    let profiles = [(imported.clone(), Default::default())].into();
+    shell.update_in(cx, |s, window, cx| {
+        s.add_projects(vec![fresh, imported], profiles, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, cx| {
+        let providers: Vec<_> = s
+            .spaces
+            .iter()
+            .map(|space| space.threads[space.selected].read(cx).model(cx).provider)
+            .collect();
+        assert_eq!(providers, [Provider::Codex, Provider::Claude]);
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.welcome_step(Step::Accounts, window, cx)
+    });
+    continue_with_codex(&shell, cx);
+    click(cx, "welcome-skip");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, cx| {
+        let space = &s.spaces[s.active];
+        assert_eq!(
+            space.threads[space.selected].read(cx).model(cx).provider,
+            Provider::Claude
+        );
+    });
+    assert!(!home.join("GlobeProjects").exists());
+}
+
+#[gpui::test]
+fn skip_never_adopts_an_existing_folder_or_follows_a_link(cx: &mut TestAppContext) {
+    use std::{fs, os::unix::fs::symlink};
+
+    let data = tempfile::tempdir().unwrap();
+    let home = data.path().canonicalize().unwrap();
+    let file = home.join("spaces.json");
+    let parent = home.join("GlobeProjects");
+    let untitled = parent.join("Untitled");
+    let other = home.join("Other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("keep"), "mine").unwrap();
+    fs::create_dir(&parent).unwrap();
+    symlink(&other, &untitled).unwrap();
+    let (shell, cx) = launch(cx, file.clone());
+    click(cx, "welcome-next");
+    let refused = |cx: &mut VisualTestContext| {
+        click(cx, "welcome-skip");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("welcome").is_some());
+        assert!(shell.read_with(cx, |s, _| s.engine.spaces().is_empty()));
+        assert!(!file.exists());
+    };
+    refused(cx);
+    fs::remove_file(&untitled).unwrap();
+    fs::create_dir(&untitled).unwrap();
+    refused(cx);
+    fs::rename(&parent, home.join("Saved")).unwrap();
+    symlink(&other, &parent).unwrap();
+    refused(cx);
+    assert!(!other.join("Untitled").exists());
+    assert_eq!(fs::read_to_string(other.join("keep")).unwrap(), "mine");
+
+    // The same folder can still be opened deliberately.
+    click(cx, "welcome-open");
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    cx.run_until_parked();
+    assert_eq!(Settings::load(&file).unwrap().projects[0].root, other);
+    assert!(cx.debug_bounds("error").is_none());
 }
 
 #[gpui::test]

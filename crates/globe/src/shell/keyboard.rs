@@ -113,14 +113,13 @@ impl Shell {
             return;
         }
         self.leave_overlays(cx);
+        let from = self.open_now();
+        self.change_space(index, window, cx);
+        self.spaces[index].reveal = true;
+        self.select_thread(thread.entity_id(), window, cx);
         if self.panel.is_some() {
             self.close_settings(window, cx);
         }
-        let from = self.open_now();
-        self.switch(index, window, cx);
-        self.spaces[index].reveal = true;
-        self.select_thread(thread.entity_id(), window, cx);
-        // On the way, the other space may have shown the thread it had open.
         if from.entity_id() != thread.entity_id() {
             self.last = Some(from);
         }

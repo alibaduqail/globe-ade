@@ -748,12 +748,15 @@ impl Shell {
     pub(super) fn mark_read(&self, window: &Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
         let looking = window.is_window_active() && self.welcome.is_none();
-        if looking && self.panel.is_none() && space.page == Page::Chat {
-            let mut panes = space.panes(cx);
-            panes.retain(|i| !space.shows_one() || *i == space.selected);
-            for i in panes {
-                space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
-            }
+        let thread = &space.threads[space.selected];
+        // A split can scroll even its selected pane out of view. Its panes
+        // mark their own replies read when they are painted.
+        if looking
+            && self.panel.is_none()
+            && space.page == Page::Chat
+            && !space.grouped(thread.read(cx))
+        {
+            thread.update(cx, Chat::mark_read);
         }
     }
 

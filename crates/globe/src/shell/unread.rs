@@ -251,14 +251,13 @@ impl Shell {
     fn crash_note(&self, cx: &Context<Self>) -> Option<Div> {
         let crash = self.crashed.as_ref()?;
         let last = crash.thread.as_ref().and_then(|last| {
-            let threads = self.spaces.iter().flat_map(|space| &space.threads);
-            let mut threads = threads.map(|thread| (thread.entity_id(), thread.read(cx)));
-            threads.find(|(_, chat)| chat.id() == last)
+            let mut threads = self.spaces.iter().flat_map(|space| &space.threads);
+            threads.find(|thread| thread.read(cx).id() == last)
         });
-        let last_thread = match &last {
-            Some((_, chat)) => format!(
+        let last_thread = match last {
+            Some(thread) => format!(
                 ", so it didn’t open your last thread, “{}”",
-                chat.summary().title
+                thread.read(cx).summary().title
             ),
             None => String::new(),
         };
@@ -274,19 +273,13 @@ impl Shell {
                            that were running are cut off."
                 .to_owned(),
         };
-        let open = last.map(|(thread, _)| {
+        let open = last.cloned().map(|thread| {
             button("open-crashed", "Open last thread")
                 .small()
-                .acts_on(thread)
-                .on_click(cx.listener(|shell, thread, window, cx| {
+                .acts_on(thread.entity_id())
+                .on_click(cx.listener(move |shell, _, window, cx| {
                     shell.crashed = None;
-                    let holds = |space: &super::Space| {
-                        space.threads.iter().any(|t| t.entity_id() == *thread)
-                    };
-                    if let Some(index) = shell.spaces.iter().position(holds) {
-                        shell.switch(index, window, cx);
-                        shell.select_thread(*thread, window, cx);
-                    }
+                    shell.open_thread(&thread, window, cx);
                 }))
         });
         let log = crash.log.clone().map(|log| show("crashed", log));

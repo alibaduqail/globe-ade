@@ -765,6 +765,21 @@ fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn typing_after_approval_goes_to_the_composer_beside_a_terminal(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    cx.simulate_keystrokes("ctrl-`");
+    click(cx, "tool-split");
+    click(cx, "composer");
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+    assert!(cx.debug_bounds("terminal-pane").is_some());
+    cx.simulate_input("after approval");
+    assert_eq!(agent.draft(cx), "after approval");
+}
+
+#[gpui::test]
 fn a_terminal_keeps_both_keys_for_its_program(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let agent = send(&shell, cx, &[bash("ls")]);

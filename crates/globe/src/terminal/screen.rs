@@ -275,7 +275,7 @@ impl Terminal {
             cell: size(px(8.), px(18.)),
             selecting: false,
             scroll_delta: 0.,
-            marked: String::new(),
+            marked: MarkedText::default(),
             _poll: poll,
         }
     }
@@ -649,9 +649,45 @@ fn local_address(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LEAST, contrast, link_around, local_address, readable};
+    use super::{Feed, LEAST, Terminal, contrast, link_around, local_address, readable};
     use crate::{terminal::style, ui};
-    use gpui::TestAppContext;
+    use gpui::{EntityInputHandler, TestAppContext};
+
+    #[gpui::test]
+    fn marked_text_keeps_the_utf16_selection(cx: &mut TestAppContext) {
+        cx.update(crate::initialize);
+        cx.add_empty_window().update(|window, cx| {
+            let style = style(ui::CARD, cx);
+            let (mut feed, source) = Feed::new(style.theme, 0);
+            let terminal = Terminal::watch(source, style, cx);
+            terminal.update(cx, |term, cx| {
+                let text = "🌏かな";
+                for (selection, expected) in [
+                    (Some(2..3), 2..3),
+                    (Some(2..2), 2..2),
+                    (Some(2..8), 4..4),
+                    (None, 4..4),
+                ] {
+                    term.replace_and_mark_text_in_range(None, text, selection, window, cx);
+                    assert_eq!(term.marked_text_range(window, cx), Some(0..4));
+                    let selected = term.selected_text_range(false, window, cx).unwrap();
+                    assert_eq!(selected.range, expected);
+                }
+                term.unmark_text(window, cx);
+                assert_eq!(term.marked_text_range(window, cx), None);
+                let selected = term.selected_text_range(false, window, cx).unwrap();
+                assert_eq!(selected.range, 0..0);
+
+                term.replace_and_mark_text_in_range(None, text, Some(2..3), window, cx);
+                term.replace_text_in_range(None, "仮名", window, cx);
+                assert_eq!(term.marked_text_range(window, cx), None);
+                let selected = term.selected_text_range(false, window, cx).unwrap();
+                assert_eq!(selected.range, 0..0);
+            });
+            feed.take_input();
+            assert_eq!(feed.unsent.make_contiguous(), "仮名".as_bytes());
+        });
+    }
 
     #[gpui::test]
     fn every_pair_of_terminal_colors_can_be_read(cx: &mut TestAppContext) {

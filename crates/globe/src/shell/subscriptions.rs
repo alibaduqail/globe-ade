@@ -49,6 +49,13 @@ enum State {
     Incomplete,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Readiness {
+    Checking,
+    Unavailable,
+    Ready(Provider),
+}
+
 struct Login {
     cancel: Arc<AtomicBool>,
     finished: async_channel::Receiver<()>,
@@ -119,18 +126,22 @@ impl Subscriptions {
         }
     }
 
-    /// Whether an agent is installed and signed in. Nothing before both checks
-    /// are back.
-    pub fn ready(&self) -> Option<bool> {
-        let mut known = true;
-        for state in [&self.claude, &self.codex] {
+    /// Keep Claude as the first choice when both providers are signed in.
+    pub(super) fn readiness(&self) -> Readiness {
+        let mut result = Readiness::Unavailable;
+        for (provider, state) in [
+            (Provider::Claude, &self.claude),
+            (Provider::Codex, &self.codex),
+        ] {
             match state {
-                State::Ready(Status::SignedIn(_) | Status::ApiKey) => return Some(true),
-                State::Idle | State::Checking => known = false,
+                State::Ready(Status::SignedIn(_) | Status::ApiKey) => {
+                    return Readiness::Ready(provider);
+                }
+                State::Idle | State::Checking => result = Readiness::Checking,
                 _ => {}
             }
         }
-        known.then_some(false)
+        result
     }
 
     /// Looks for a missing CLI every few seconds while the page is on screen.

@@ -8,6 +8,10 @@ use crate::{
 };
 use async_channel::Receiver;
 use globe_host::crash;
+use rustix::{
+    fs::{self, Mode, OFlags},
+    io::Errno,
+};
 use std::path::{Path, PathBuf};
 
 /// What the shell needs from disk. None of it needs a window, so the app
@@ -95,24 +99,33 @@ impl Startup {
     ) -> Self {
         let Opened {
             mut settings,
-            first_run,
+            mut first_run,
             damage,
         } = preferences
             .as_deref()
             .map(Settings::open)
             .unwrap_or_default();
+        if let Some(file) = &preferences
+            && !settings.projects.is_empty()
+        {
+            check_scratch(file, &mut settings);
+            first_run = settings.projects.is_empty();
+        }
         if settings.projects.is_empty() {
             let root = match &preferences {
-                Some(file) => projects_folder(file).join("Untitled"),
+                Some(file) => {
+                    // Keep the intended path even if a link is there. Only Skip
+                    // may create it on a first run.
+                    let root = projects_folder(file).join("Untitled");
+                    if !first_run && make_scratch(&root).is_err() {
+                        first_run = true;
+                    }
+                    root
+                }
                 None => std::env::current_dir().unwrap_or_default(),
             };
-            // On the first run the welcome asks for a project first. Then only
-            // skipping it makes this folder.
-            if !first_run {
-                let _ = std::fs::create_dir_all(&root);
-            }
             settings.projects.push(Project {
-                root: root.canonicalize().unwrap_or(root),
+                root,
                 theme: Theme::for_space(0),
                 profile: Default::default(),
                 last_thread: None,
@@ -138,6 +151,7 @@ impl Startup {
         });
         let threads = worker
             .as_ref()
+            .filter(|_| !first_run)
             .map(|worker| load(&worker.archive, &settings))
             .unwrap_or_default();
         let phone = preferences
@@ -164,7 +178,7 @@ impl Startup {
 pub(super) fn projects_folder(preferences: &Path) -> PathBuf {
     let home = dirs::home_dir()
         // A test keeps to its own folder.
-        .filter(|home| !cfg!(test) || preferences.starts_with(home))
+        .filter(|_| !cfg!(test))
         .or_else(|| Some(preferences.parent()?.to_owned()))
         .unwrap_or_default();
     home.canonicalize().unwrap_or(home).join("GlobeProjects")
@@ -173,11 +187,60 @@ pub(super) fn projects_folder(preferences: &Path) -> PathBuf {
 /// The folders for someone who has not chosen a project. Earlier versions
 /// kept theirs beside the settings.
 pub(super) fn scratch_folders(preferences: &Path) -> [PathBuf; 2] {
-    let before = preferences.with_file_name("Workspace");
+    let data = preferences.parent().unwrap_or(Path::new("."));
     [
         projects_folder(preferences).join("Untitled"),
-        before.canonicalize().unwrap_or(before),
+        data.canonicalize()
+            .unwrap_or_else(|_| data.to_owned())
+            .join("Workspace"),
     ]
+}
+
+fn scratch_available(folder: &Path) -> bool {
+    let directory = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    folder.parent().is_some_and(directory) && directory(folder)
+}
+
+/// Create the leaf exclusively, relative to the directory we opened. A link
+/// swapped in for GlobeProjects cannot redirect the creation.
+pub(super) fn make_scratch(folder: &Path) -> rustix::io::Result<()> {
+    let projects = folder.parent().ok_or(Errno::INVAL)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let home = fs::open(projects.parent().ok_or(Errno::INVAL)?, flags, Mode::empty())?;
+    let name = projects.file_name().ok_or(Errno::INVAL)?;
+    match fs::mkdirat(&home, name, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(error) => return Err(error),
+    }
+    let dir = fs::openat(&home, name, flags, Mode::empty())?;
+    fs::mkdirat(&dir, folder.file_name().ok_or(Errno::INVAL)?, Mode::RWXU)?;
+    if !scratch_available(folder) {
+        return Err(Errno::NOTDIR);
+    }
+    Ok(())
+}
+
+/// Keep a missing or redirected scratch project recoverable by reopening its
+/// original folder. Never load its chats against the replacement.
+fn check_scratch(preferences: &Path, settings: &mut Settings) {
+    let scratch = scratch_folders(preferences);
+    let active = settings.active;
+    for (index, project) in std::mem::take(&mut settings.projects)
+        .into_iter()
+        .enumerate()
+    {
+        if scratch.contains(&project.root) && !scratch_available(&project.root) {
+            if index < active {
+                settings.active -= 1;
+            }
+            settings.removed.push(project);
+        } else {
+            settings.projects.push(project);
+        }
+    }
+    settings.active = settings
+        .active
+        .min(settings.projects.len().saturating_sub(1));
 }
 
 /// The archive reads one project at a time, so the space on screen goes first.
@@ -273,6 +336,30 @@ mod tests {
                 (space.threads.len(), selected.into_owned())
             })
             .collect()
+    }
+
+    #[gpui::test]
+    fn redirected_scratch_folders_are_not_reopened(cx: &mut TestAppContext) {
+        use std::{fs, os::unix::fs::symlink};
+
+        let store = Store::new();
+        let home = store.dir.path().canonicalize().unwrap();
+        let file = home.join("spaces.json");
+        let mut settings = Settings::load(&file).unwrap();
+        fs::create_dir(home.join("Other")).unwrap();
+        fs::create_dir(home.join("Other/Untitled")).unwrap();
+        symlink(home.join("Other"), home.join("GlobeProjects")).unwrap();
+        symlink(home.join("Other"), home.join("Workspace")).unwrap();
+        settings.projects[0].root = home.join("GlobeProjects/Untitled");
+        settings.projects[1].root = home.join("Workspace");
+        settings.save(&file).unwrap();
+
+        let startup = store.begin(cx);
+        assert_eq!(startup.settings.projects, settings.projects[2..]);
+        assert_eq!(startup.settings.active, 0);
+        assert_eq!(startup.threads.len(), 1);
+        // Opening the original folders again can recover their profiles.
+        assert_eq!(startup.settings.removed, settings.projects[..2]);
     }
 
     #[gpui::test]

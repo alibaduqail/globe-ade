@@ -60,8 +60,8 @@ fn ask(chat: &Entity<Chat>, cx: &mut VisualTestContext, prompt: &str) {
     cx.simulate_input(prompt);
     cx.simulate_keystrokes("enter");
     wait(chat, cx, |chat| chat.thread.request_id().is_some());
-    // The window hears of it a moment after the thread has it.
-    wait_for(cx, "the card", |cx| cx.debug_bounds("allow").is_some());
+    // A long request can show Read on instead of Allow.
+    wait_for(cx, "the card", |cx| cx.debug_bounds("request").is_some());
 }
 
 fn answered(chat: &Entity<Chat>, cx: &mut VisualTestContext) {

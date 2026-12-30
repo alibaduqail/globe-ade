@@ -22,15 +22,16 @@ Get the latest version from the [releases page](https://github.com/alibaduqail/g
 
 **Linux on x86-64, with Wayland or X11**
 
-The program needs glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13, and a Vulkan driver.
+The program needs glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13, and a Vulkan driver. In the download folder, set `release` to the exact archive name without `.tar.xz`. This example installs version 0.3.0.
 
 ```sh
 sudo apt install xz-utils sqlite3 libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6
-tar -xf globe-*-linux-x86_64.tar.xz
-./globe-*-linux-x86_64/install.sh
+release=globe-0.3.0-linux-x86_64
+tar -xf "$release.tar.xz"
+./"$release"/install.sh
 ```
 
-Then open **Globe ADE** from your apps. The script copies the program to `~/.local/bin/globe-ade` and adds its launcher and icon, for your account only. To update, do the same with a newer archive. To try Globe without installing it, run `./globe-*-linux-x86_64/globe` in place of the last line. You can name a folder after it to open that project.
+Then open **Globe ADE** from your apps. The script copies the program to `~/.local/bin/globe-ade` and adds its launcher and icon, for your account only. To update, repeat these steps with the new release name. To try Globe without installing it, run `./"$release"/globe` in place of the last line. You can name a folder after it to open that project.
 
 Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 

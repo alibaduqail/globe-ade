@@ -5,8 +5,9 @@ set -eu
 cd "$(dirname "$0")/.."
 profile=${PROFILE:-release}
 folder=$([ "$profile" = dev ] && echo debug || echo "$profile")
-cargo build --locked --profile "$profile" -p globe
-app="target/$folder/Globe ADE.app"
+cargo build --locked --profile "$profile" -p globe >&2
+target=${CARGO_TARGET_DIR:-"$PWD/target"}
+app="$target/$folder/Globe ADE.app"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 icons="$tmp/Globe.iconset"
@@ -17,7 +18,8 @@ for size in 16 32 128 256 512; do
     sips -z "$((2 * size))" "$((2 * size))" assets/icon.png --out "$stem@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Globe.icns"
-cp "target/$folder/globe" "$app/Contents/MacOS/globe"
+cp "$target/$folder/globe" "$app/Contents/MacOS/globe"
+cp assets/providers/LICENSE "$app/Contents/Resources/LICENSE-provider-artwork"
 version=$(cargo pkgid --locked -p globe | sed 's/.*[#@]//')
 # GPUI needs `NSProcessInfoPowerStateDidChangeNotification`, which macOS 12 added. An older
 # macOS reads the minimum here and says so. Without it, Globe would crash as it starts.

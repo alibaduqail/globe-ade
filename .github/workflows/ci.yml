@@ -41,7 +41,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
 
-  # The phone app. It only runs when the app or the recorded exchanges changed.
+  # A manual run checks the phone too, even on main itself.
   mobile:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -50,15 +50,16 @@ jobs:
         with:
           fetch-depth: 0
       - id: changes
+        if: github.event_name != 'workflow_dispatch'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         # A base that git can't read, as after a new branch, counts as a change.
         run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
-      - if: steps.changes.outputs.mobile
+      - if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile
         uses: actions/setup-node@v4
         with:
           node-version: 24
       # corepack reads the pnpm version from mobile/package.json.
-      - if: steps.changes.outputs.mobile
+      - if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile
         run: corepack enable && pnpm install --frozen-lockfile && pnpm check
         working-directory: mobile

@@ -33,13 +33,34 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libxcb1-dev
+      - name: Install desktop and notification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libfreetype-dev libxcb1-dev dbus-daemon dbus-bin dunst \
+            libglib2.0-bin xvfb xauth jq
+      - name: Install the window manager for manual desktop checks
+        if: github.event_name == 'workflow_dispatch'
+        run: sudo apt-get install -y openbox xdotool imagemagick fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
+      - name: Activate a real notification in an isolated Linux session
+        run: scripts/check-linux-notification.sh
+      - name: Check the Linux window at two sizes
+        if: github.event_name == 'workflow_dispatch'
+        run: scripts/check-linux-window.sh
+      - name: Save the isolated desktop captures
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: globe-test-windows
+          path: target/test-windows/*.png
+          if-no-files-found: error
+          retention-days: 7
 
   # A manual run checks the phone too, even on main itself.
   mobile:

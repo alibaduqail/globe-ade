@@ -160,3 +160,32 @@ pub(crate) fn show(news: Notification, clicked: impl FnOnce(String) + Send + 'st
 /// away as the desktop likes.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn clear() {}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "scripts/check-linux-notification.sh supplies a private desktop"]
+fn default_action_routes_the_thread_once() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{env, sync::mpsc, time::Duration};
+
+    // Never send to the user's desktop when someone runs all ignored tests.
+    let bus = env::var("GLOBE_TEST_NOTIFICATION_BUS")?;
+    assert!(!bus.is_empty());
+    assert_eq!(env::var("DBUS_SESSION_BUS_ADDRESS")?, bus);
+
+    const THREAD: &str = "c11e1069-ab09-4b00-bbe8-127cce87cd0f";
+    let news = Notification {
+        thread: THREAD.into(),
+        title: "Check the build".into(),
+        body: "Done · Test project".into(),
+    };
+    let (clicked, opened) = mpsc::sync_channel(1);
+    show(news, move |thread| {
+        let _ = clicked.send(thread);
+    });
+    assert_eq!(opened.recv_timeout(Duration::from_secs(10))?, THREAD);
+    assert_eq!(
+        opened.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    Ok(())
+}

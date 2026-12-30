@@ -1,5 +1,7 @@
 use super::{
     Page, Shell, Space,
+    appearance::rows::List as ThreadList,
+    inbox::{Entry, Shelf},
     pulls::Why,
     startup::Threads,
     status::{Mark, Twins},
@@ -7,15 +9,16 @@ use super::{
 };
 use crate::{
     chat::{
-        Changed, Chat, Closing, Focused, Settled, Summary,
+        Changed, Chat, Closing, Focused, Shelved, Summary,
         again::{BranchOff, OpenParent, Published, ReviewNext, SettleOthers},
         compare::Comparison,
         instructions::Instruct,
+        launches::SiblingRuns,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
     },
     glyph,
-    history::{Listing, Record, millis},
+    history::{Listing, Record, Visibility, millis},
     press::Press,
     ui,
 };
@@ -26,8 +29,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Also how far behind the ages in the sidebar can be.
-const IDLE_CHECK: Duration = Duration::from_secs(10 * 60);
+const MINUTE: Duration = Duration::from_secs(60);
+const IDLE_CHECK_MINUTES: usize = 10;
 const ROW_GAP: Pixels = px(3.);
 
 /// The parts of the thread list, from top to bottom.
@@ -40,23 +43,27 @@ enum Section {
     Review,
     Pinned,
     Threads,
+    Snoozed,
     Settled,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Waiting,
         Self::Drafts,
         Self::Running,
         Self::Review,
         Self::Pinned,
         Self::Threads,
+        Self::Snoozed,
         Self::Settled,
     ];
 
     fn of(chat: &Summary) -> Self {
         if chat.needs_attention {
             Self::Waiting
+        } else if chat.visibility.snoozed() {
+            Self::Snoozed
         } else if chat.at_work {
             Self::Running
         } else if chat.settled {
@@ -80,13 +87,13 @@ impl Section {
             Self::Review => ("To review", "review-threads"),
             Self::Pinned => ("Pinned", "pinned-threads"),
             Self::Threads => ("Threads", "other-threads"),
+            Self::Snoozed => ("Snoozed", "snoozed"),
             Self::Settled => ("Settled", "settled"),
         }
     }
 }
 
-fn heading(section: Section, first: bool) -> Div {
-    let (title, selector) = section.name();
+fn section_title(title: &'static str, selector: &'static str, first: bool) -> Div {
     div()
         .debug_selector(move || selector.into())
         .px(px(10.))
@@ -94,7 +101,7 @@ fn heading(section: Section, first: bool) -> Div {
         .pb(px(4.))
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgba(0xffffffc8))
+        .text_color(ui::SIDE_MUTED)
         .child(title)
 }
 
@@ -164,33 +171,41 @@ fn fold(
 }
 
 impl Space {
-    /// The sidebar rows by section. Groups share one row, and an empty new
-    /// thread has none.
+    /// A split has one row, named by the first pane.
+    pub(super) fn rows<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = Row> + 'a {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, thread)| {
+                let chat = thread.read(cx);
+                if chat.is_side_chat() {
+                    return None;
+                }
+                match self.project.groups.members(chat.id()) {
+                    Some(group) if group.first().is_some_and(|first| first == chat.id()) => {
+                        Some(Row::Group(self.indices(group, cx)))
+                    }
+                    Some(_) => None,
+                    None => Some(Row::Thread(i)),
+                }
+            })
+    }
+
     fn sections(&self, cx: &App) -> [(Section, Vec<Row>); Section::ALL.len()] {
         let mut sections = Section::ALL.map(|section| (section, Vec::new()));
-        for (i, thread) in self.threads.iter().enumerate() {
-            let chat = thread.read(cx);
-            let (place, row) = match self.project.groups.members(chat.id()) {
-                Some(group) if group.first().is_none_or(|first| first != chat.id()) => continue,
-                // A group goes where its most urgent thread belongs.
-                Some(group) => {
-                    let items = self.indices(group, cx);
-                    let of = |i: &usize| {
-                        let chat = self.threads[*i].read(cx);
-                        chat.with_summary(|chat| Section::of(&chat))
-                    };
-                    let place = items.iter().map(of).min();
-                    (place.unwrap_or(Section::Threads), Row::Group(items))
-                }
-                None => {
-                    let place =
-                        chat.with_summary(|chat| (!chat.vacant).then(|| Section::of(&chat)));
-                    let Some(place) = place else {
-                        continue;
-                    };
-                    (place, Row::Thread(i))
-                }
-            };
+        for row in self.rows(cx) {
+            let group = matches!(row, Row::Group(_));
+            let place = row
+                .members()
+                .iter()
+                .filter_map(|&i| {
+                    self.threads[i].read(cx).with_summary(|chat| {
+                        (chat.visibility != Visibility::Archived && (group || !chat.vacant))
+                            .then(|| Section::of(&chat))
+                    })
+                })
+                .min();
+            let Some(place) = place else { continue };
             sections[place as usize].1.push(row);
         }
         // The one that has waited longest is served first.
@@ -212,8 +227,7 @@ impl Space {
         sections
     }
 
-    /// The threads of the sidebar from top to bottom, without the settled
-    /// ones.
+    /// The active threads of the sidebar from top to bottom.
     pub(super) fn listed(&self, cx: &App) -> Vec<usize> {
         let mut listed = Vec::new();
         for (section, rows) in self.sections(cx) {
@@ -231,12 +245,18 @@ impl Space {
 
     /// Whether a section shows its rows, if it is one that folds.
     fn unfolded(&self, section: Section) -> Option<bool> {
-        (section == Section::Settled).then_some(self.show_settled)
+        match section {
+            Section::Snoozed => Some(self.show_snoozed),
+            Section::Settled => Some(self.show_settled),
+            _ => None,
+        }
     }
 
     fn unfold(&mut self, section: Section, open: bool) {
-        if section == Section::Settled {
-            self.show_settled = open;
+        match section {
+            Section::Snoozed => self.show_snoozed = open,
+            Section::Settled => self.show_settled = open,
+            _ => {}
         }
     }
 
@@ -260,7 +280,8 @@ impl Space {
         let threads = self.threads.iter().enumerate();
         let news = threads.filter_map(|(i, thread)| {
             let mark = thread.read(cx).with_summary(|chat| {
-                let mark = Mark::of(&chat).filter(|_| chat.unread);
+                let mark = Mark::of(&chat)
+                    .filter(|_| chat.unread && chat.visibility == Visibility::Visible);
                 mark.filter(|mark| matches!(mark, Mark::Failed | Mark::CutOff | Mark::Done))
             });
             Some((mark?, i))
@@ -285,7 +306,7 @@ impl Space {
             .into_iter()
             .partition::<Vec<_>, _>(|thread| {
                 let chat = thread.read(cx);
-                *thread == selected || !chat.summary().vacant || self.grouped(chat)
+                *thread == selected || !chat.vacant() || self.grouped(chat)
             });
         for thread in dropped {
             // The file can still hold a draft that was cleared a moment ago.
@@ -317,6 +338,28 @@ impl Space {
 }
 
 impl Shell {
+    pub(super) fn contains_chat(&self, chat: &Entity<Chat>) -> bool {
+        self.spaces.iter().any(|s| s.threads.contains(chat))
+    }
+
+    // Reading the shell from a detached window can make GPUI route subscribe_in
+    // there. Only the main window can close the popout and take its chat back.
+    fn on_main<E: 'static>(
+        chat: &Entity<Chat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut handle: impl FnMut(&mut Self, &Entity<Chat>, &E, &mut Window, &mut Context<Self>) + 'static,
+    ) where
+        Chat: EventEmitter<E>,
+    {
+        let owner = cx.weak_entity();
+        window
+            .subscribe(chat, cx, move |chat, event, w, cx| {
+                let _ = owner.update(cx, |shell, cx| handle(shell, &chat, event, w, cx));
+            })
+            .detach();
+    }
+
     pub(super) fn chat(
         &self,
         record: Record,
@@ -331,12 +374,20 @@ impl Shell {
         let chat = cx.new(|cx| {
             let default = project.profile.model.clone();
             let mut chat = Chat::with_default(&self.engine, record, default, environment, graph);
+            chat.label_project(project, cx);
             if project.instructions.is_some() {
                 chat.set_instructions(project.instructions, cx);
             }
             chat
         });
+        self.bind_visuals(&chat, cx);
+        self.bind_side_chat(&chat, window, cx);
+        cx.subscribe_in(&chat, window, Shell::review_thread_reference)
+            .detach();
         cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
+            if shell.popped(&chat) {
+                return;
+            }
             let space = &mut shell.spaces[shell.active];
             if space.page != Page::Chat || space.threads[space.selected] == chat {
                 return;
@@ -354,9 +405,20 @@ impl Shell {
             }
         })
         .detach();
-        cx.subscribe_in(&chat, window, |shell, chat, _: &Changed, window, cx| {
+        Self::on_main(
+            &chat,
+            window,
+            cx,
+            |shell, chat, _: &crate::chat::MoveWindow, w, cx| {
+                shell.toggle_popout(chat.clone(), w, cx);
+            },
+        );
+        cx.subscribe_in(&chat, window, Self::edit_here).detach();
+        cx.subscribe_in(&chat, window, Self::choose_topic).detach();
+        Self::on_main(&chat, window, cx, |shell, chat, _: &Changed, window, cx| {
             let chat_state = chat.read(cx).summary();
             if !chat_state.open() {
+                shell.restore_popout(chat.entity_id(), true, window, cx);
                 shell.remove_closed_member(chat, window, cx);
             }
             let space = &mut shell.spaces[shell.active];
@@ -376,14 +438,13 @@ impl Shell {
             shell.mark_read(window, cx);
             shell.watch_selected(cx);
             cx.notify();
-        })
-        .detach();
+        });
         cx.subscribe(&chat, |shell, chat, _: &Closing, cx| {
             shell.offer_thread(&chat, cx);
         })
         .detach();
-        cx.subscribe_in(&chat, window, |shell, chat, _: &Settled, window, cx| {
-            shell.leave_settled(chat, window, cx);
+        cx.subscribe_in(&chat, window, |shell, chat, _: &Shelved, window, cx| {
+            shell.leave_shelved(chat, window, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenProject, window, cx| {
@@ -399,9 +460,26 @@ impl Shell {
             shell.select_panel(super::Panel::Subscriptions, window, cx);
         })
         .detach();
-        cx.subscribe_in(&chat, window, |shell, chat, BranchOff(turn), window, cx| {
-            shell.branch_off(chat, *turn, window, cx);
-        })
+        cx.subscribe_in(
+            &chat,
+            window,
+            |shell, chat, point: &BranchOff, window, cx| {
+                shell.branch_off(chat, *point, window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &chat,
+            window,
+            |shell, source, runs: &SiblingRuns, window, cx| {
+                if let Some(space) = shell.spaces.iter().position(|s| s.threads.contains(source)) {
+                    for (model, record) in runs.records() {
+                        let chat = shell.list_first(space, record, window, cx);
+                        chat.update(cx, |chat, cx| runs.submit_sibling(chat, model, window, cx));
+                    }
+                }
+            },
+        )
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, pair: &Comparison, w, cx| {
             shell.compare_models(chat, pair, w, cx);
@@ -561,7 +639,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let root = &self.spaces[i].project.root;
-        let listing = match result {
+        let mut listing = match result {
             Ok(listing) => listing,
             Err(error) => {
                 self.unread.unlisted.insert(root.clone(), error);
@@ -572,8 +650,24 @@ impl Shell {
         if self.unread.unlisted.remove(root).is_some() {
             cx.notify();
         }
+        // Engine::adopt reuses a live UUID. An old import in a different
+        // project can have that UUID too. Never attach its row to the other chat.
+        let before = listing.records.len();
+        listing.records.retain(|record| {
+            self.engine.thread(&record.id).is_none_or(|existing| {
+                existing.read(|thread| thread.record().project == record.project)
+            })
+        });
+        listing.unreadable += before - listing.records.len();
         if self.unread.threads(root, &listing) && i == self.active {
             cx.notify();
+        }
+        if self.spaces[i].origin == super::Origin::Scratch
+            && listing.records.is_empty()
+            && listing.unreadable == 0
+            && self.scratch_draft.is_none()
+        {
+            self.scratch_draft = Some(self.spaces[i].id());
         }
         let records = listing.records;
         let space = &self.spaces[i];
@@ -600,11 +694,16 @@ impl Shell {
         let switched = shown != self.shown_spaces(width, cx);
         let project = &self.spaces[i].project;
         let last = project.last_thread.as_deref();
-        let shows = |r: &Record| !r.bare() || project.groups.members(&r.id).is_some();
+        let shows = |r: &Record| {
+            r.visibility == Visibility::Visible
+                && r.side_chat_parent().is_none()
+                && !r.settled
+                && (!r.bare() || project.groups.members(&r.id).is_some())
+        };
         let newest = records
             .iter()
-            .position(|r| shows(r) && !r.settled && Some(r.id.as_str()) == last)
-            .or_else(|| records.iter().position(|r| shows(r) && !r.settled));
+            .position(|r| shows(r) && Some(r.id.as_str()) == last)
+            .or_else(|| records.iter().position(shows));
         let project = &self.spaces[i].project;
         let chats = records
             .into_iter()
@@ -618,10 +717,10 @@ impl Shell {
         if self.spaces[i].wake_loaded(&chats, cx) {
             self.save();
         }
-        // Only a visible inbox also lists threads from off-screen projects.
+        // Both cross-project lists can show background threads.
         let redraw = switched
             || i == self.active
-            || self.inbox.open
+            || (self.all_projects() || self.in_inbox())
                 && self.panel.is_none()
                 && self.finder.is_none()
                 && self.welcome.is_none()
@@ -661,6 +760,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(chat) = self.spaces[self.active]
+            .threads
+            .iter()
+            .find(|chat| chat.entity_id() == id)
+            && self.reveal_popout(chat, cx)
+        {
+            return;
+        }
         let from = self.open_now();
         if from.entity_id() != id {
             self.last = Some(from);
@@ -670,6 +777,7 @@ impl Shell {
             return;
         };
         space.restore_latest = false;
+        space.choose_subagent_panel(index, window, cx);
         space.selected = index;
         space.drop_vacant(cx);
         // `show` redraws below.
@@ -682,8 +790,11 @@ impl Shell {
         self.show(Page::Chat, window, cx);
     }
 
-    pub(super) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn new_in_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
+        if space.origin == super::Origin::Scratch {
+            return self.new_scratch(window, cx);
+        }
         let current = &space.threads[space.selected];
         // A shortcut can arrive while the panel is open. The model just picked in it stays.
         current.update(cx, |chat, cx| chat.close_picker(cx));
@@ -702,26 +813,57 @@ impl Shell {
         );
         let id = chat.entity_id();
         self.spaces[self.active].threads.insert(0, chat);
+        self.spaces[self.active].selected += 1;
         self.select_thread(id, window, cx);
     }
 
-    /// Opens the thread below the one that was just settled, or an empty one
-    /// when the list is clear.
-    fn leave_settled(&mut self, chat: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
-        let space = &self.spaces[self.active];
-        if space.page != Page::Chat || space.threads[space.selected] != *chat {
+    /// Keep a background project ready to open without taking the keyboard away
+    /// from the current composer.
+    fn leave_shelved(&mut self, chat: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .spaces
+            .iter()
+            .position(|space| space.threads[space.selected] == *chat)
+        else {
             return;
-        }
+        };
+        let space = &self.spaces[index];
         let sections = space.sections(cx);
         let rows = &sections[Section::Threads as usize].1;
         let below = rows.iter().find(|row| row.first() > space.selected);
-        match below.or(rows.last()) {
-            Some(row) => {
-                let next = space.threads[row.first()].entity_id();
-                self.select_thread(next, window, cx);
+        let next = below.or(rows.last()).map(Row::first);
+        if index == self.active && space.page == Page::Chat {
+            match next {
+                Some(i) => self.select_thread(space.threads[i].entity_id(), window, cx),
+                None => self.new_in_project(window, cx),
             }
-            None => self.new_thread(window, cx),
+            return;
         }
+        // A settled thread can still be opened normally.
+        if chat.read(cx).summary().visibility == Visibility::Visible {
+            return;
+        }
+        let selected = match next {
+            Some(i) => i,
+            None => {
+                let replacement = self.chat(
+                    space.project.new_thread(),
+                    &space.project,
+                    space.environment.clone(),
+                    space.graph.clone(),
+                    window,
+                    cx,
+                );
+                self.spaces[index].threads.insert(0, replacement);
+                0
+            }
+        };
+        let space = &mut self.spaces[index];
+        space.selected = selected;
+        space.project.last_thread = Some(space.threads[selected].read(cx).id().to_owned());
+        space.restore_latest = false;
+        self.save();
+        cx.notify();
     }
 
     pub(super) fn settle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,9 +876,21 @@ impl Shell {
     /// Globe can stay open for weeks, so launching is not the only time to look.
     pub(super) fn settle_idle_threads(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(IDLE_CHECK).await;
-                if this.update(cx, Self::settle_every_idle).is_err() {
+            for minute in (1..=IDLE_CHECK_MINUTES).cycle() {
+                cx.background_executor().timer(MINUTE).await;
+                let result = this.update(cx, |shell, cx| {
+                    if minute == IDLE_CHECK_MINUTES {
+                        shell.settle_every_idle(cx);
+                    } else if shell.panel.is_none()
+                        && shell.welcome.is_none()
+                        && (!shell.sidebar_collapsed || shell.peek.is_some())
+                    {
+                        // Refresh relative times without redrawing the rest of the window.
+                        let column = shell.spaces[shell.active].column.entity_id();
+                        gpui::App::notify(cx, column);
+                    }
+                });
+                if result.is_err() {
                     break;
                 }
             }
@@ -762,24 +916,29 @@ impl Shell {
     /// Marks the replies on screen as seen, if anybody is looking.
     pub(super) fn mark_read(&self, window: &Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        let looking = window.is_window_active() && self.welcome.is_none();
+        let looking = window.is_window_active() && self.welcome.is_none() && self.editor.is_none();
         let thread = &space.threads[space.selected];
         // A split can scroll even its selected pane out of view. Its panes
         // mark their own replies read when they are painted.
         if looking
             && self.panel.is_none()
             && space.page == Page::Chat
+            && !self.popped(thread)
             && !space.grouped(thread.read(cx))
+            && space.side_chat_panes(cx).is_none()
         {
             thread.update(cx, Chat::mark_read);
         }
     }
 
     pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        if self.all_projects() {
+            return self.inbox_list(cx);
+        }
         let space = &self.spaces[index];
         let mut list = div().flex().flex_col().gap(ROW_GAP).pb(px(10.));
         let mut first = true;
-        let twins = Rc::new(space.twins(cx));
+        let details = Rc::new(ThreadList::new(self, Some(index), space.twins(cx), cx));
         for (section, mut rows) in space.sections(cx) {
             if rows.is_empty() {
                 continue;
@@ -791,14 +950,113 @@ impl Shell {
                     rows.retain(|row| space.page == Page::Chat && row.first() == space.selected);
                 }
             } else if section != Section::Threads || !first {
-                list = list.child(heading(section, first));
+                let (title, id) = section.name();
+                list = list.child(section_title(title, id, first));
             }
             first = false;
             if rows.is_empty() {
                 continue;
             }
-            let rows = rows.into_iter().map(|row| (row.height(), row)).collect();
-            list = list.child(self.thread_rows(index, rows, twins.clone(), cx));
+            let rows = rows
+                .into_iter()
+                .map(|row| Entry {
+                    project: index,
+                    row,
+                })
+                .collect();
+            list = list.child(self.thread_rows(index, rows, details.clone(), cx));
+        }
+        list
+    }
+
+    pub(super) fn thread_scroll_handle(&self, index: usize) -> &ScrollHandle {
+        if self.all_projects() {
+            &self.inbox.scroll
+        } else {
+            &self.spaces[index].list_scroll
+        }
+    }
+
+    fn inbox_list(&self, cx: &Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().min_h_full().gap(ROW_GAP).pb(px(6.));
+        let mut bottom = false;
+        let mut first = true;
+        // The project and branch lines distinguish otherwise similar global rows.
+        let details = Rc::new(ThreadList::new(self, None, Twins::new(), cx));
+        for (shelf, mut rows) in self.inbox_rows(cx) {
+            if rows.is_empty() {
+                if shelf == Shelf::Settled && !first {
+                    list = list.child(
+                        div()
+                            .debug_selector(|| "settled-empty".into())
+                            .when(!bottom, |s| s.mt_auto())
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .h(px(30.))
+                            .text_size(ui::pt(12.))
+                            .text_color(ui::SIDE_MUTED)
+                            .child("Settled")
+                            .child(div().flex_1())
+                            .child("0")
+                            .child(glyph::CLOSED.draw(px(14.), ui::SIDE_MUTED).ml(px(5.))),
+                    );
+                }
+                continue;
+            }
+            let (title, id, open) = match shelf {
+                Shelf::Attention => ("Needs you", "waiting-threads", None),
+                Shelf::Pinned => ("Pinned", "pinned-threads", None),
+                Shelf::Active => ("Active", "other-threads", None),
+                Shelf::Working => ("Working", "running-threads", Some(self.inbox.show_working)),
+                Shelf::Snoozed => ("Snoozed", "snoozed", Some(self.inbox.show_snoozed)),
+                Shelf::Settled => ("Settled", "settled", Some(self.inbox.show_settled)),
+            };
+            if let Some(open) = open {
+                let count = rows.len();
+                let command = if open { "Collapse" } else { "Expand" };
+                let toggle = ui::button(id, format!("{command} {title}, {count}"))
+                    .when(!bottom, |s| s.mt_auto())
+                    .quiet()
+                    .w_full()
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .text_color(ui::SIDE_MUTED)
+                    .text_size(ui::pt(12.))
+                    .child(title)
+                    .child(div().flex_1())
+                    .child(count.to_string())
+                    .child(
+                        if open { glyph::OPEN } else { glyph::CLOSED }
+                            .draw(px(14.), ui::SIDE_MUTED),
+                    )
+                    .acts_on((id, if open { "fold" } else { "expand" }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match shelf {
+                            Shelf::Working => this.inbox.show_working = !open,
+                            Shelf::Snoozed => this.inbox.show_snoozed = !open,
+                            Shelf::Settled => this.inbox.show_settled = !open,
+                            _ => return,
+                        }
+                        cx.notify();
+                    }));
+                list = list.child(toggle);
+                bottom = true;
+                if !open {
+                    let active = &self.spaces[self.active];
+                    rows.retain(|entry| {
+                        entry.project == self.active
+                            && active.page == Page::Chat
+                            && entry.row.members().contains(&active.selected)
+                    });
+                }
+            } else if shelf != Shelf::Active || !first {
+                list = list.child(section_title(title, id, first));
+            }
+            first = false;
+            if !rows.is_empty() {
+                list = list.child(self.thread_rows(self.active, rows, details.clone(), cx));
+            }
         }
         list
     }
@@ -807,24 +1065,27 @@ impl Shell {
     fn thread_rows(
         &self,
         index: usize,
-        rows: Vec<(Pixels, Row)>,
-        twins: Rc<Twins>,
+        rows: Vec<Entry>,
+        details: Rc<ThreadList>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let shell = cx.entity();
-        let total = rows.iter().fold(-ROW_GAP, |sum, row| sum + row.0 + ROW_GAP);
+        let total = rows.iter().fold(-ROW_GAP, |sum, entry| {
+            sum + entry.row.height(entry.project, &details) + ROW_GAP
+        });
         let space = &self.spaces[index];
         let reveal = space.reveal.then_some(space.selected);
-        let scroll = space.list_scroll.clone();
+        let scroll = self.thread_scroll_handle(index).clone();
         canvas(
             move |bounds, window, cx| {
                 let view = window.content_mask().bounds;
                 let mut top = bounds.top();
                 let mut drawn = Vec::new();
-                for (height, row) in rows {
+                for Entry { project, row } in rows {
+                    let height = row.height(project, &details);
                     let origin = point(bounds.left(), top);
                     top += height + ROW_GAP;
-                    if reveal.is_some_and(|i| row.holds(i)) {
+                    if index == project && reveal.is_some_and(|i| row.members().contains(&i)) {
                         shell.update(cx, |shell, _| shell.spaces[index].reveal = false);
                         bring_into_view(&scroll, origin.y, height, view, window);
                     }
@@ -833,11 +1094,11 @@ impl Shell {
                     }
                     let mut row = shell.update(cx, |shell, cx| match row {
                         Row::Thread(i) => {
-                            let row = shell.thread_row(index, i, false, &twins, cx);
+                            let row = shell.thread_row(project, i, false, &details, cx);
                             row.into_any_element()
                         }
                         Row::Group(items) => shell
-                            .group_row(index, &items, &twins, cx)
+                            .group_row(project, &items, &details, cx)
                             .into_any_element(),
                     });
                     let room = size(bounds.size.width, height).map(AvailableSpace::Definite);

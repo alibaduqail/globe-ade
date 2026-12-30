@@ -1,19 +1,16 @@
 //! What Globe shows of a file: its text, its picture, or why it shows neither.
 use super::count;
 use crate::pictures;
+use globe_core::workspace_files::{self, MAX_TEXT, packed};
 use gpui::RenderImage;
 use image::ImageFormat;
-use rustix::fs::{Mode, OFlags, open, openat};
 use std::{
     fs::{self, File},
     io::{self, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-const MAX_TEXT: usize = 4 * 1024 * 1024;
-/// Text whose lines are this long is data or packed code, and slow to lay out.
-const LONG_LINE: usize = 10_000;
 const MAX_PACKED: usize = 128 * 1024;
 const MAX_PICTURE: u64 = 64 * 1024 * 1024;
 /// Larger pictures are made smaller. Every graphics card takes this size.
@@ -40,25 +37,8 @@ pub(crate) struct Preview {
     pub cut: bool,
 }
 
-// Walk descriptors instead of reopening a canonical path. Even a directory changed
-// into a symlink after scanning must not redirect a preview outside the checkout.
 pub(crate) fn open_relative(root: &Path, path: &Path) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
-    let mut components = path.components().peekable();
-    while let Some(Component::Normal(name)) = components.next() {
-        if components.peek().is_none() {
-            let file = File::from(openat(&dir, name, flags, Mode::empty())?);
-            if file.metadata()?.is_file() {
-                return Ok(file);
-            }
-            break;
-        }
-        dir = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty())?;
-    }
-    Err(io::Error::other(
-        "Choose a regular file inside this folder.",
-    ))
+    workspace_files::open_relative(&workspace_files::open_root(root)?, path)
 }
 
 /// The first bytes of a file inside the folder, if no link leads out of it.
@@ -146,10 +126,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
             cut: false,
         });
     }
-    let packed = data
-        .split(|byte| *byte == b'\n')
-        .any(|line| line.len() > LONG_LINE);
-    let most = if packed { MAX_PACKED } else { MAX_TEXT };
+    let most = if packed(&data) { MAX_PACKED } else { MAX_TEXT };
     let cut = data.len() > most;
     if cut {
         data.truncate(most);

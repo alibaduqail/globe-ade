@@ -7,7 +7,8 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::runtime::Permissions;
-use globe_engine::thread::{Action, Message, Thread, counted};
+use globe_core::session::{Command, Picture, TurnState};
+use globe_engine::thread::{Action, Message, Refusal, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 
@@ -17,19 +18,186 @@ pub(super) struct Rewriting {
     field: Entity<TextareaState>,
     /// What the field says, for when no context is at hand to read it.
     text: String,
-    /// How many it shows. They stay with it.
-    pictures: usize,
+    attachments: Option<String>,
 }
 
 impl Rewriting {
     fn blank(&self) -> bool {
-        self.text.trim().is_empty() && self.pictures == 0
+        self.text.trim().is_empty() && self.attachments.is_none()
     }
 }
 
 impl Chat {
+    fn follow_up_available(&self, cx: &App) -> bool {
+        matches!(self.page, super::Page::Chat)
+            && !self.on_board()
+            && self.picker.is_none()
+            && self.rename.is_none()
+            && self.rewriting.is_none()
+            && !self.mentions.visible
+            && !self.bringing()
+            && !self.branching
+            && self.asked.is_none()
+            && self.thread.request_id().is_none()
+            && self.run_models.is_empty()
+            && !self.pictures.adding()
+            && !self.pictures.sending()
+            && self.draft_field().is_some_and(|field| {
+                let field = field.read(cx);
+                field.is_editable() && !field.is_composing()
+            })
+    }
+
+    pub(crate) fn edit_last_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.draft_focused(window, cx)
+            || !self.follow_up_available(cx)
+            || self.outgoing.is_some()
+            || !self
+                .draft_field()
+                .is_some_and(|field| field.read(cx).selected_range() == (0..0))
+        {
+            return false;
+        }
+        let queue = self.thread.queue();
+        let Some((number, ..)) = queue.previews().last() else {
+            return false;
+        };
+        if queue.message(number).is_none() {
+            return false;
+        }
+        self.rewrite_queued(number, window, cx);
+        true
+    }
+
+    pub(crate) fn empty_for_steer(&self, cx: &App) -> bool {
+        self.draft_value(cx).trim().is_empty()
+            && self.pictures.list.is_empty()
+            && !self.pictures.adding()
+    }
+
+    pub(crate) fn send_alternate(
+        &mut self,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.draft_focused(window, cx) {
+            return false;
+        }
+        let turn = self.thread.read(|t| {
+            t.busy().then(|| {
+                let starting = t.can_queue()
+                    && (t.preparing().is_some()
+                        || matches!(t.pending(), Some(Command::Prompt(_)))
+                        || t.record()
+                            .session
+                            .turns()
+                            .last()
+                            .is_some_and(|last| last.state == TurnState::Queued));
+                (
+                    t.record().turn_count(),
+                    starting,
+                    t.queue().live_turn().map(str::to_owned),
+                )
+            })
+        });
+        // The field emits its Enter event after key dispatch. Even a refused
+        // steer must never fall through to an ordinary send or enqueue.
+        self.keys.press_taken = turn.is_some() || held || self.drafted_during_turn;
+        let Some((turn, starting, target)) = turn else {
+            return self.keys.press_taken;
+        };
+        if held || !self.follow_up_available(cx) || self.empty_for_steer(cx) || self.hold() {
+            return true;
+        }
+        // An outgoing prompt has no reply to interrupt yet. Words written
+        // while answering a request also belong after its reply.
+        if starting || self.reply_to.is_some() {
+            self.enqueue(window, cx);
+            return true;
+        }
+        if self.outgoing.is_some() || self.local_command(window, cx) {
+            return true;
+        }
+        let sent = self.send_draft(window, cx, |message| Action::Steer {
+            turn,
+            target: target.clone(),
+            message,
+        });
+        if let Err(why) = sent {
+            self.steer_refused(why, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn steer_queued(
+        &mut self,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = self.thread.read(|t| {
+            let (number, ..) = t.queue().previews().next()?;
+            Some((
+                t.busy().then(|| t.record().turn_count()),
+                number,
+                t.queue().live_turn().map(str::to_owned),
+            ))
+        });
+        let Some((turn, number, target)) = target else {
+            return false;
+        };
+        self.keys.press_taken = true;
+        if !held && self.outgoing.is_none() && self.follow_up_available(cx) {
+            self.promote_queued(turn, number, target, window, cx);
+        }
+        true
+    }
+
+    fn promote_queued(
+        &mut self,
+        turn: Option<usize>,
+        number: usize,
+        target: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hold() {
+            return;
+        }
+        self.expect_same_models(cx);
+        let sent = self.thread.desk_if_heard(Action::SteerQueued {
+            turn,
+            target,
+            number,
+        });
+        self.hear(window, cx);
+        match sent {
+            Some(Ok(_)) => self.show_end(cx),
+            Some(Err(why)) => self.steer_refused(why, cx),
+            None => self.steer_refused(Refusal::Outdated, cx),
+        }
+        cx.notify();
+    }
+
+    fn steer_refused(&mut self, why: Refusal, cx: &mut Context<Self>) {
+        let note = match why {
+            Refusal::SettingsChanged => {
+                "The workspace or agent settings changed. Check your selection before steering."
+            }
+            Refusal::Failed(why) => return self.stash_note(why, cx),
+            Refusal::Paused | Refusal::Sending | Refusal::Held => {
+                "Check the queued messages before steering."
+            }
+            Refusal::Unsaved => "The thread could not be saved. Try again once saving works.",
+            _ => "The reply or queue changed. Check the thread before steering again.",
+        };
+        self.stash_note(note, cx);
+    }
+
     pub(super) fn enqueue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.waits_for_pictures(Action::Enqueue) {
+        if !self.local_command(window, cx) && !self.waits_for_pictures(Action::Enqueue, cx) {
             let _ = self.send_draft(window, cx, Action::Enqueue);
         }
     }
@@ -82,7 +250,8 @@ impl Chat {
         });
         let end = text.len();
         field.update(cx, |field, cx| field.set_selected_range(end..end, cx));
-        cx.subscribe_in(
+        Self::subscribe_here(
+            cx,
             &field,
             window,
             |this, field, event: &InputEvent, w, cx| match event {
@@ -103,20 +272,37 @@ impl Chat {
             number,
             field,
             text,
-            pictures: pictures.len(),
+            attachments: (!pictures.is_empty()).then(|| crate::pictures::label(&pictures)),
         });
         cx.notify();
     }
 
     /// Saves the new words of the message that is being rewritten.
     pub(super) fn keep_rewriting(&mut self) {
-        if let Some(Rewriting { number, text, .. }) = self.rewriting.take() {
+        if let Some(Rewriting { number, text, .. }) = self.rewriting.take()
+            && globe_engine::side_chat::question(&text).is_none()
+        {
             let _ = self.thread.desk(Action::RewriteQueued { number, text });
         }
     }
 
     fn end_rewriting(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if keep && let Some(rewriting) = &mut self.rewriting {
+            rewriting.text = rewriting.field.read(cx).value().to_string();
+        }
         if keep && self.rewriting.as_ref().is_some_and(Rewriting::blank) {
+            return;
+        }
+        if keep
+            && self
+                .rewriting
+                .as_ref()
+                .is_some_and(|r| globe_engine::side_chat::question(&r.text).is_some())
+        {
+            let _ = self.thread.desk(Action::Report(
+                "Start a side chat from the composer, outside the queue.".into(),
+            ));
+            cx.notify();
             return;
         }
         self.hold();
@@ -161,12 +347,40 @@ impl Chat {
     /// The engine died with the queue in its hands, and the next one gives the
     /// messages new numbers. New words for one of them go to the composer.
     pub(crate) fn link_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_visuals(None, cx);
         let Some(Rewriting { number, text, .. }) = self.rewriting.take() else {
             return;
         };
         let queue = self.thread.queue();
         if queue.message(number).is_none_or(|old| old.text != text) {
             self.append_draft(&text, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn can_move_queued(&self, cx: &App) -> bool {
+        self.rewriting.is_none()
+            && self.thread.read(|thread| {
+                thread.queue().len() > 1
+                    && thread.check_queue_change(cx.global::<Catalog>()).is_ok()
+            })
+    }
+
+    pub(crate) fn move_queued(
+        &mut self,
+        number: usize,
+        before: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .thread
+            .desk(Action::MoveQueued { number, before })
+            .is_err()
+        {
+            self.stash_note(
+                "The queue changed. Check its order before moving this message again.",
+                cx,
+            );
         }
         cx.notify();
     }
@@ -203,6 +417,24 @@ impl Chat {
         let catalog = cx.global::<Catalog>();
         let other = |thread: &Thread| !thread.queue().sending() && !thread.all_match(catalog);
         let other = self.thread.read(other);
+        let steer = queue.previews().next().and_then(|(number, ..)| {
+            if other
+                || queue.paused()
+                || queue.message(number).is_none()
+                || !self.follow_up_available(cx)
+            {
+                return None;
+            }
+            self.thread.read(|thread| {
+                (thread.can_queue() && thread.pending().is_none() && thread.preparing().is_none())
+                    .then(|| {
+                        (
+                            (Serial(thread.record().turn_count()), Serial(number)),
+                            thread.queue().live_turn().map(str::to_owned),
+                        )
+                    })
+            })
+        });
         let asks = |thread: &Thread| {
             matches!(
                 thread.record().permissions,
@@ -215,8 +447,8 @@ impl Chat {
             .filter(|_| other);
         let why = if other {
             Some(match &taken {
-                Some(when) => format!("The model, effort, permissions or your own setup changed since these were written, so they won’t continue {when}."),
-                None => "The model, effort, permissions or your own setup changed since these were written.".into(),
+                Some(when) => format!("The workspace, model, effort, plan mode, permissions, history sharing or setup changed since you queued these messages, so they won’t continue {when}."),
+                None => "The workspace, model, effort, plan mode, permissions, history sharing or setup changed since you queued these messages.".into(),
             })
         } else if later.is_some() && self.thread.read(asks) {
             Some("The agent stops at its first question until you answer.".into())
@@ -236,15 +468,33 @@ impl Chat {
                     .child(format!("{label} · {}", queue.len())),
             )
             .child(div().min_w_0().flex_1().children(why))
+            .when_some(steer, |title, target| {
+                title.child(
+                    button("queue-steer", "Steer")
+                        .small()
+                        .name("Steer with the first queued message")
+                        .tip(if target.1.is_some() {
+                            "Send the first queued message to the active turn"
+                        } else {
+                            "Stop this reply and send the first queued message now"
+                        })
+                        .acts_on(target)
+                        .on_click(cx.listener(|this, ((Serial(turn), Serial(number)), target): &((Serial, Serial), Option<String>), w, cx| {
+                            if this.follow_up_available(cx) {
+                                this.promote_queued(Some(*turn), *number, target.clone(), w, cx);
+                            }
+                        })),
+                )
+            })
             .when(other, |title| {
                 title.child(
                     button("queue-adopt", "Use what is selected now")
                         .small()
                         .tip(match &taken {
-                            Some(when) => format!("They continue {when}, with the model, effort and permissions beside the message"),
-                            None => "Sends all of these with the model, effort and permissions beside the message".into(),
+                            Some(when) => format!("They continue {when}, with the selected workspace, model, effort, plan mode, permissions and history sharing"),
+                            None => "Sends all of these with the selected workspace, model, effort, plan mode, permissions and history sharing".into(),
                         })
-                        .acts_on(Fixed)
+                        .acts_on(self.thread.read(Thread::workspace_choice))
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.change_time(Action::UseSelection, w, cx);
                         })),
@@ -280,16 +530,22 @@ impl Chat {
                         ),
                 )
             });
-        let rows = queue
-            .previews()
-            .enumerate()
-            .map(|(i, (number, preview, pictures))| match &self.rewriting {
+        let movable = self.can_move_queued(cx);
+        let mut previous = None;
+        let mut entries = queue.previews().peekable();
+        let rows = std::iter::from_fn(|| {
+            let (number, preview, pictures) = entries.next()?;
+            let prior = previous.replace(number);
+            let next = entries.peek().map(|(n, ..)| *n);
+            Some(match &self.rewriting {
                 Some(rewriting) if rewriting.number == number => self.rewriting_row(rewriting, cx),
                 _ => {
-                    let sending = i == 0 && queue.sending();
-                    queue_row(number, preview, pictures.len(), sending, cx)
+                    let sending = prior.is_none() && queue.sending();
+                    let neighbors = if movable { (prior, next) } else { (None, None) };
+                    queue_row(number, preview, pictures, sending, neighbors, cx)
                 }
-            });
+            })
+        });
         waits.then(|| {
             div()
                 .debug_selector(|| "queue-bar".into())
@@ -310,8 +566,8 @@ impl Chat {
                             .pb(px(4.))
                             .text_color(ui::WARNING)
                             .child(
-                                "Globe stopped while sending the first one. \
-                                 The agent may have it already.",
+                                "The agent may already have the first message. \
+                                 Check before sending it again.",
                             ),
                     )
                 })
@@ -333,9 +589,10 @@ impl Chat {
     fn rewriting_row(&self, rewriting: &Rewriting, cx: &mut Context<Self>) -> Div {
         let number = Serial(rewriting.number);
         let chat = cx.entity().downgrade();
-        let shows = (rewriting.pictures > 0).then(|| counted(rewriting.pictures));
+        let shows = rewriting.attachments.clone();
         let empty = rewriting.blank();
         div()
+            .key_context("QueueEdit")
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -389,12 +646,13 @@ impl Chat {
 fn queue_row(
     number: usize,
     preview: &str,
-    pictures: usize,
+    pictures: &[Picture],
     sending: bool,
+    neighbors: (Option<usize>, Option<usize>),
     cx: &mut Context<Chat>,
 ) -> Div {
     let mut preview: String = preview.chars().take(200).collect();
-    let shows = (pictures > 0).then(|| counted(pictures));
+    let shows = (!pictures.is_empty()).then(|| crate::pictures::label(pictures));
     if preview.is_empty() {
         preview = shows.clone().unwrap_or_default();
     }
@@ -408,6 +666,32 @@ fn queue_row(
         .pl(px(8.))
         .child(div().min_w_0().flex_1().truncate().child(preview.clone()))
         .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
+        .children(
+            [
+                ("queue-up", "↑", "Move up", neighbors.0.map(|n| (number, n))),
+                (
+                    "queue-down",
+                    "↓",
+                    "Move down",
+                    neighbors.1.map(|n| (n, number)),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(id, label, title, pair)| {
+                let (moved, before) = pair?;
+                Some(
+                    button((id, number), label)
+                        .small()
+                        .quiet()
+                        .name(format!("{title} “{preview}”"))
+                        .tip(title)
+                        .acts_on((Serial(moved), Serial(before)))
+                        .on_click(cx.listener(|this, &(Serial(n), Serial(before)), _, cx| {
+                            this.move_queued(n, Some(before), cx);
+                        })),
+                )
+            }),
+        )
         .when(!sending, |row| {
             row.child(
                 button(("queue-edit", number), "Edit")

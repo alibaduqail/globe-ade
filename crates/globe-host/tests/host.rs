@@ -11,18 +11,19 @@ use async_tungstenite::tungstenite::{self, Message, WebSocket};
 use common::{HALF, limited, replay, talker};
 use globe_engine::{
     archive::Worker,
-    engine::{Engine, Feed, Left, Space, ThreadHandle, greet},
+    engine::{Engine, Feed, Left, Space, ThreadHandle, cli, greet},
     history::{History, Record, millis},
     models::Model,
     thread::{Action, State},
 };
 use globe_host::{
-    Say,
+    Say, build_id,
     phone::{Ask, Link, Pairing, Status},
 };
 use serde_json::Value;
 use std::{
     env, fs,
+    io::{BufRead, BufReader, Write},
     net::TcpStream,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -31,7 +32,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const BUILD: &str = "test";
 const DATA: &str = "GLOBE_TEST_HOST_DATA";
 const AGENT: &str = "GLOBE_TEST_HOST_AGENT";
 const IDLE: &str = "GLOBE_TEST_HOST_IDLE_MS";
@@ -51,7 +51,7 @@ fn host_process() -> ExitCode {
     globe_host::run(globe_host::Options {
         shown: Some(data.join(SHOWN)),
         data,
-        build: BUILD.into(),
+        build: build_id(),
         idle: Duration::from_millis(idle),
         program: env::var_os(AGENT).map(PathBuf::from),
         tailscale: env::var_os(TAILSCALE).map_or_else(|| "/no-tailscale".into(), PathBuf::from),
@@ -112,7 +112,7 @@ fn window(data: &Path) -> Engine {
 fn link(window: &Engine, data: &Path) {
     until("host", || {
         let stream = globe_host::connect(data);
-        stream.is_ok_and(|stream| window.connect(stream, BUILD).is_ok())
+        stream.is_ok_and(|stream| window.connect(stream, &build_id()).is_ok())
     });
 }
 
@@ -142,10 +142,17 @@ fn saved(data: &Path) -> Vec<Record> {
     History::new(data.to_owned()).load(&project(data)).unwrap()
 }
 
-/// Every process whose command line names `folder`, such as its fake agents.
+/// Ask only about processes the scripted providers registered at startup.
+/// Their short-lived children can share their command line until exec.
 fn agents(folder: &Path) -> Vec<String> {
-    let mut ps = Command::new("ps");
-    ps.args(["-A", "-o", "pid=,args="])
+    let registered = fs::read_to_string(folder.join("agent.pids")).expect("agent startup records");
+    let ids = registered
+        .lines()
+        .map(|id| id.parse::<u32>().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(!ids.is_empty());
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-p", &ids.join(","), "-o", "pid=,pgid=,stat="])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
     let out = globe_core::process::capture(
@@ -156,12 +163,15 @@ fn agents(folder: &Path) -> Vec<String> {
         |_| false,
     )
     .unwrap();
-    let script = folder.join("agent");
-    let script = script.to_str().unwrap();
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter(|line| line.contains(script))
-        .map(|line| line.split_whitespace().next().unwrap().to_owned())
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?;
+            let group = fields.next()?;
+            let state = fields.next()?;
+            (pid == group && !state.starts_with('Z')).then(|| pid.to_owned())
+        })
         .collect()
 }
 
@@ -180,7 +190,9 @@ impl Fixture {
         let data = dir.path().canonicalize().unwrap();
         fs::create_dir(data.join("project")).unwrap();
         let talk = talker(&project(&data));
-        globe_testing::script(&data.join("agent"), script.unwrap_or(&talk));
+        let (shell, body) = script.unwrap_or(&talk).split_once('\n').unwrap();
+        let registered = format!("{shell}\nprintf '%s\\n' \"$$\" >>\"$0.pids\"\n{body}");
+        globe_testing::script(&data.join("agent"), &registered);
         let started = Vec::new();
         Self { dir, data, started }
     }
@@ -258,13 +270,39 @@ impl Drop for Fixture {
             let _ = child.kill();
             let _ = child.wait();
         }
-        for pid in agents(self.dir.path()).iter().chain(&agents(&self.data)) {
-            let _ = Command::new("kill").args(["-9", pid]).status();
+        // On a failed test use the host's crash recovery. It checks start
+        // times against the stored spawn records before ending a group.
+        for folder in [self.dir.path(), self.data.as_path()] {
+            if fs::read_dir(folder.join("running")).is_ok_and(|mut it| it.next().is_some()) {
+                drop(Worker::start(folder.to_owned()));
+            }
         }
         if let Ok(socket) = globe_host::socket_path(&self.data) {
             let _ = fs::remove_file(socket);
         }
     }
+}
+
+#[test]
+fn host_status_does_not_follow_another_profiles_lock_or_create_a_missing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let path = data.join("lock");
+    assert!(!globe_host::taken(data));
+    assert!(!path.exists());
+    let other = data.join("other");
+    let held = fs::File::create(&other).unwrap();
+    held.lock().unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert!(!globe_host::taken(data));
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(data.join("background-lock"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!globe_host::background_active(data));
 }
 
 #[test]
@@ -380,7 +418,9 @@ fn a_killed_host_leaves_no_agent_to_the_next_and_loses_under_two_seconds() {
     let mut greeted = None;
     until("host", || {
         let stream = globe_host::connect(&fixture.data);
-        greeted = stream.ok().and_then(|s| greet(s, BUILD, Vec::new()).ok());
+        greeted = stream
+            .ok()
+            .and_then(|s| greet(s, &build_id(), Vec::new()).ok());
         greeted.is_some()
     });
     assert!(
@@ -411,6 +451,9 @@ fn a_host_that_is_told_to_end_by_the_system_saves_and_ends_its_agents() {
     for thread in &threads {
         until("half a reply", || said(thread).contains(HALF));
     }
+    threads[0]
+        .desk(Action::Enqueue("Then this".into()))
+        .unwrap();
     let pid = i32::try_from(fixture.started[host].id()).unwrap();
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
@@ -418,13 +461,32 @@ fn a_host_that_is_told_to_end_by_the_system_saves_and_ends_its_agents() {
     assert_eq!(agents(&fixture.data), [""; 0]);
     let records = saved(&fixture.data);
     assert_eq!(records.len(), 10);
-    for record in records {
+    for record in &records {
         let text = format!("{:?}", record.session.turns());
         assert!(text.contains(HALF), "the reply was lost: {text}");
     }
     let running = fs::read_dir(fixture.data.join("running")).unwrap();
     assert_eq!(running.count(), 0);
     first.shutdown();
+
+    let next = fixture.host();
+    let window = window(&fixture.data);
+    let queued = records
+        .into_iter()
+        .find(|r| r.id == threads[0].id())
+        .unwrap();
+    let restored = window.adopt(queued, Model::default());
+    restored.read(|thread| {
+        let texts: Vec<_> = thread
+            .queue()
+            .prompts()
+            .map(|(_, prompt)| &*prompt.text)
+            .collect();
+        assert_eq!(texts, ["Then this"]);
+        assert!(thread.queue().paused());
+    });
+    window.leave(Left::End { now: true });
+    assert!(fixture.ended(next));
 }
 
 #[test]
@@ -497,6 +559,133 @@ fn a_window_that_closes_takes_an_idle_host_with_it() {
     let host = fixture.host();
     let window = window(&fixture.data);
     window.leave(Left::Bye);
+    assert!(fixture.ended(host));
+}
+
+#[test]
+fn web_dist_pairs_on_the_listener_and_issues_read_only_guests() {
+    use globe_host::service::{
+        self, Access, AuthAction, AuthResult, CredentialKind, Endpoint, Options,
+        Pairing as LinkKind, Publication,
+    };
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let data = &fixture.data;
+    let window = window(data);
+    let root = project(data);
+    window.loaded(&root);
+    window.sync();
+    let dist = tempfile::tempdir().unwrap();
+    fs::create_dir(dist.path().join("assets")).unwrap();
+    fs::write(dist.path().join("index.html"), "<main>Test</main>").unwrap();
+    let access = Access {
+        operate: true,
+        files: true,
+        ..Access::default()
+    };
+    let options = Options {
+        project_id: globe_engine::engine::space_id(&root),
+        access,
+        token_digest: service::token_digest(&service::fresh_token().unwrap()).unwrap(),
+    };
+    let origin = "https://workspace.example:8443";
+    let route = Publication::Direct(Endpoint::Proxy {
+        origin: origin.into(),
+        port: 0,
+    });
+    let mut controller = service::acquire_configured(
+        globe_host::connect(data).unwrap(),
+        &build_id(),
+        options,
+        &route,
+        Some(dist.path()),
+        || panic!("a linked window already owns the project list"),
+    )
+    .unwrap()
+    .unwrap();
+    let check = |url: &str| {
+        let (address, code) = url.split_once("#token=").unwrap();
+        assert_eq!(address, format!("{origin}/pair"));
+        assert!(!code.is_empty() && !address.contains(code));
+    };
+    for kind in [LinkKind::Web, LinkKind::Guest] {
+        check(&controller.pairing(kind).unwrap());
+        let link = service::pair(data, kind, None, false).unwrap();
+        check(&link.url);
+        let action = AuthAction::List(CredentialKind::Pairing);
+        let AuthResult::Listed(pending) = service::manage_auth(data, action).unwrap() else {
+            panic!("expected a pairing grant");
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, link.id);
+        assert_eq!(pending[0].guest, kind == LinkKind::Guest);
+        let expected = if kind == LinkKind::Guest {
+            Access::default()
+        } else {
+            access
+        };
+        assert_eq!(pending[0].access.scopes(), expected.scopes());
+        assert_eq!(link.target.access.scopes(), expected.scopes());
+    }
+    assert!(service::pair(data, LinkKind::Guest, Some(access), false).is_err());
+    drop(controller);
+    until("share to stop", || {
+        matches!(service::share_status(data), Ok(None))
+    });
+    window.leave(Left::Bye);
+    assert!(fixture.ended(host));
+}
+
+#[test]
+fn closing_the_last_window_finishes_a_cli_reply_larger_than_the_socket() {
+    let words = "x".repeat(1 << 20);
+    let text = include_str!("../../../fixtures/claude-code/text.jsonl").replace(HALF, &words);
+    let mut fixture = Fixture::new(Some(&replay(&text, &[])));
+    let host = fixture.host();
+    let window = window(&fixture.data);
+    let root = project(&fixture.data);
+    let thread = window.adopt(Record::new(root.clone()), Model::default());
+    window.loaded(&root);
+    window.sync();
+
+    let socket = globe_host::socket_path(&fixture.data).unwrap();
+    // A normal reader can drain the entire answer while the host finishes saving.
+    let mut input = BufReader::with_capacity(8, globe_host::connect(&fixture.data).unwrap());
+    input
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let greeting = serde_json::json!({"Command": {"build": build_id()}});
+    writeln!(input.get_mut(), "{greeting}").unwrap();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    serde_json::from_str::<Result<(), String>>(&line)
+        .unwrap()
+        .unwrap();
+    let send = cli::Command::Send {
+        thread: thread.id().into(),
+        prompt: "Explain worktrees".into(),
+        wait: true,
+    };
+    writeln!(input.get_mut(), "{}", serde_json::to_string(&send).unwrap()).unwrap();
+
+    // Read the start of the answer, then leave the writer blocked until shutdown.
+    assert!(!input.fill_buf().unwrap().is_empty());
+    window.leave(Left::Bye);
+    until("host shutdown", || !socket.exists());
+    line.clear();
+    let bytes = input.read_line(&mut line).unwrap();
+    assert!(
+        line.ends_with('\n'),
+        "CLI reply cut off after {bytes} bytes"
+    );
+    let reply = serde_json::from_str::<Result<cli::Reply, String>>(&line)
+        .unwrap()
+        .unwrap();
+    let cli::Reply::Finished(result) = reply else {
+        panic!("expected the completed CLI reply");
+    };
+    assert!(result.reply.unwrap().contains(&words));
     assert!(fixture.ended(host));
 }
 
@@ -773,6 +962,13 @@ fn phone_on(fixture: &mut Fixture) -> (usize, Phone, u16, String) {
     let host = fixture.host();
     let first = window(&data);
     let feed = first.feed();
+    let project = project(&data);
+    first.loaded(&project);
+    let team = globe_engine::board::Say::Team {
+        space: globe_engine::engine::space_id(&project),
+        team: globe_engine::board::Team::default(),
+    };
+    ask(&first, globe_host::Ask::Board(Box::new(team)));
     let ask = |what: Ask| ask(&first, globe_host::Ask::Phone(what));
     ask(Ask::Switch(true));
     let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
@@ -786,6 +982,10 @@ fn phone_on(fixture: &mut Fixture) -> (usize, Phone, u16, String) {
         code
     };
     let mut phone = Phone::connect(port);
+    let hello = phone.until(|m| m["type"] == "hello");
+    let features = hello["features"].as_array().unwrap();
+    assert!(features.iter().any(|feature| feature == "board"));
+    assert!(features.iter().any(|feature| feature == "board_actions"));
     phone.pair(&code());
     phone.until(|m| m["result"]["kind"] == "paired");
     let another = code();
@@ -825,9 +1025,20 @@ fn a_phone_stays_connected_and_gets_its_reply_when_the_window_is_killed() {
 #[test]
 fn with_phone_access_on_the_host_stays_when_nothing_else_keeps_it() {
     let mut fixture = Fixture::new(None);
-    let (host, _phone, port, code) = phone_on(&mut fixture);
+    let (host, mut phone, port, code) = phone_on(&mut fixture);
     thread::sleep(Duration::from_millis(700));
     assert!(fixture.running(host));
+    // The same board service still answers a paired phone after the window leaves.
+    phone.send(2, serde_json::json!({"op": "watch_boards"}));
+    let boards = phone.until(|m| m["type"] == "boards");
+    let space = globe_engine::engine::space_id(&project(&fixture.data));
+    assert_eq!(boards["boards"][0]["space"], space);
+    phone.send(
+        3,
+        serde_json::json!({"op": "set_username", "username": "sam"}),
+    );
+    let updated = phone.until(|m| m["type"] == "boards");
+    assert_eq!(updated["username"], "sam");
     // The window that showed this code is gone, and so is the code.
     let mut other = Phone::connect(port);
     other.pair(&code);

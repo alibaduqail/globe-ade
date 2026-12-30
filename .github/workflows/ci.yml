@@ -7,6 +7,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -14,7 +17,7 @@ concurrency:
 jobs:
   check:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml selects the compiler, rustfmt and clippy.
@@ -27,10 +30,16 @@ jobs:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
+      - name: Exercise native browser, capture and speech helpers
+        run: |
+          scripts/build-browser.sh --test
+          scripts/build-snapshots.sh --test
+          scripts/build-voice.sh "$RUNNER_TEMP/globe-voice"
+          codesign --verify --strict "$RUNNER_TEMP/globe-voice"
 
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
       - name: Install desktop and notification dependencies
@@ -41,13 +50,29 @@ jobs:
             libglib2.0-bin xvfb xauth jq
       - name: Install the window manager for manual desktop checks
         if: github.event_name == 'workflow_dispatch'
-        run: sudo apt-get install -y openbox x11-utils xdotool imagemagick fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            openbox x11-utils xdotool imagemagick fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
+      - name: Test web pairing, guest access and reconnect against Globe
+        run: GLOBE_WEB_BINARY="$PWD/target/debug/globe" node --test web/test/*.test.mjs
+      - name: Test archive installation for WSL
+        run: python3 -B windows/test_wsl.py
+      - name: Exercise the server and desktop through a local test relay
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          corepack enable
+          (cd relay && pnpm install --frozen-lockfile)
+          cargo test --workspace --locked --test connect --test online --test board -- --ignored --test-threads=1
       - name: Activate a real notification in an isolated Linux session
         run: scripts/check-linux-notification.sh
       - name: Check the Linux window at two sizes
@@ -75,7 +100,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         # A base that git can't read, as after a new branch, counts as a change.
-        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
+        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol fixtures/globe-connect relay || echo "mobile=true" >> "$GITHUB_OUTPUT"
       - if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile
         uses: actions/setup-node@v4
         with:
@@ -84,3 +109,48 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile
         run: corepack enable && pnpm install --frozen-lockfile && pnpm check
         working-directory: mobile
+
+      - name: Check relay sign-in, devices, notifications and webhooks
+        if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: pnpm install --frozen-lockfile && pnpm check
+        working-directory: relay
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and package the Windows launcher
+        shell: pwsh
+        run: ./windows/build.ps1 -Test -Package
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: globe-windows-launcher
+          path: target/dist/globe-*-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \
+            xvfb xauth dbus-x11 fonts-dejavu-core
+      - run: /usr/bin/python3 -B -m unittest discover -s linux/browser
+      - name: Run WebKit on a private desktop
+        run: dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1050x24' /usr/bin/python3 -B linux/browser/smoke.py .verify/globe/linux-browser
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: globe-browser-windows
+          path: .verify/globe/linux-browser/*.png
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

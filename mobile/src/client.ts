@@ -1,12 +1,25 @@
-// Everything the screens use: one paired computer, its thread list, the open
-// threads and the prompts on their way. `subscribe` and `getState` fit React's
-// `useSyncExternalStore`. Nothing here writes to a log.
+// Everything the screens use: the computers, the threads of all of them, the
+// account of Globe Connect, and every action, which goes to the one computer it
+// is for. `subscribe` and `getState` fit React's `useSyncExternalStore`.
+// Nothing here writes to a log.
 
-import { createActs, type Act, type ActOp, type ActReply } from './acts.ts';
+import type { Act, ActReply } from './acts.ts';
+import {
+  LOCAL_ALERTS_KEY,
+  configure,
+  deviceAlerts,
+  watching,
+  type AlertSink,
+  type LocalAlerts,
+} from './alerts.ts';
+import { createAccount, type ConnectState } from './connect/account.ts';
+import type { AlertsPhone } from './connect/alerts.ts';
+import type { Device } from './connect/list.ts';
+import type { RelayDeps } from './connect/relay.ts';
+import { createComputer, type Computer, type PlaceView, type ThreadView } from './computer.ts';
 import {
   TIMINGS,
   chooseVersion,
-  createConnection,
   versionRefusal,
   type ConnectionDeps,
   type ConnectionState,
@@ -14,208 +27,551 @@ import {
   type Reply,
   type Socket,
 } from './connection.ts';
-import { createOutbox, type OutboxItem, type PromptOp } from './outbox.ts';
+import type { OutboxItem } from './outbox.ts';
+import { startDraftKey } from './drafts.ts';
 import { isAllowedUrl } from './pairing-link.ts';
 import {
   LIMITS,
-  byteLength,
   parseHostMessage,
   type Answer,
+  type Board,
   type HostError,
-  type Op,
+  type Organize,
   type Settings,
   type Space,
   type Thread,
-  type Turn,
+  type PostMark,
 } from './protocol.ts';
 import {
+  COMPUTERS_KEY,
   PAIRING_KEY,
-  createCache,
+  SEEN_KEY,
+  USERNAME_KEY,
   createDrafts,
   readJson,
+  scoped,
   type Pairing,
   type Store,
 } from './storage.ts';
-import {
-  applyListPush,
-  applyPush,
-  emptyCopy,
-  prependTurns,
-  type ListPush,
-  type ThreadCopy,
-  type ThreadList,
-  type ThreadPush,
-} from './threads.ts';
+
+export type { PlaceView, ThreadView } from './computer.ts';
+export type { ConnectState, DeviceRow, RequestRow } from './connect/account.ts';
 
 export type ClientDeps = ConnectionDeps & {
   /** Protected storage that stays on this phone. */
   secrets: Store;
   /** Storage for the thread cache and the outbox. */
   data: Store;
+  /** Without it, Globe Connect is not offered. */
+  relay?: RelayDeps;
+  /** Without it, this phone has no alerts. */
+  alerts?: AlertsPhone;
+  /** Local Android notifications. These never use the iOS push service. */
+  notifications?: AlertSink;
 };
 
-export type ThreadView = ThreadCopy & {
-  /** False while what is shown may be old. */
+export type ComputerState = {
+  /** Names the computer in every call here. `computerOf` finds it from an id. */
+  key: string;
+  name: string;
+  kind: 'computer' | 'server';
+  /** `connect` is over Globe Connect, `pairing` is over Tailscale. */
+  via: 'pairing' | 'connect';
+  /** Its id for `connect.remove`. `null` for a paired one, which `unpair` ends. */
+  device: string | null;
+  connection: ConnectionState;
+  /** Globe is not running there, as far as the relay knows. */
+  off: boolean;
+  /** False while its threads may be old. */
   live: boolean;
-  /** The status is up to date, which can be before the turns are. Requests can be answered. */
-  statusLive: boolean;
-  /** Why the computer refused to show the thread. */
-  error: HostError | null;
+  /** Cached board questions cannot be answered until this connection has its own list. */
+  boardsLive: boolean;
+  lastContact: number | null;
+  /** The key of the paired computer that this one says it is. */
+  sameAs: string | null;
+  /** The optional parts it has, by name. An older Globe has none. */
+  features: readonly string[];
+  localAlerts?: LocalAlerts;
+  /** What agents call the user there. Missing if it was never asked, or has no boards. */
+  username?: string;
 };
 
 export type ClientState = {
-  /** The paired computer, or `null` before pairing. */
+  /** The first computer, or `null` before there is one. */
   host: { name: string } | null;
+  /** Of the computer that is best connected. Each one's own is in `computers`. */
   connection: ConnectionState;
+  computers: ComputerState[];
+  /** Globe Connect, as this phone sees it. */
+  connect: ConnectState;
+  /** Of all computers. */
   spaces: Space[];
   threads: Thread[];
+  /** One for each space that has a team. */
+  boards: Board[];
+  /** The places on them that are open, by `placeKey`. */
+  places: Readonly<Record<string, PlaceView>>;
+  /** What the person said that agents should call them. `null` before they were asked. */
+  username: { name: string } | null;
+  /** The mentions that were on this screen, by space. */
+  seen: Readonly<Record<string, readonly number[]>>;
+  /** Whether any computer keeps its threads up to date. */
   listLive: boolean;
   /** The threads that are open, by id. */
   open: Readonly<Record<string, ThreadView>>;
   outbox: readonly OutboxItem[];
   /** Answers and Stops whose result is not known yet. */
   acts: readonly Act[];
-  /** When the computer was last heard from, for text that says what may be old. */
+  /** When the computer of `connection` was last heard from. */
   lastContact: number | null;
 };
 
 export type HostFound = { id: string; name: string };
 
-type Open = { refs: number; watch: string | null; view: ThreadView; savedAt: number };
+type Member = {
+  key: string;
+  store: Store;
+  notices?: ReturnType<typeof deviceAlerts>;
+  computer: Computer;
+  pairing: Pairing | null;
+  device: Device | null;
+  /** The id it gives itself. Only good for showing that two may be one. */
+  host: string | null;
+  /** It told this phone that the pairing is over. The name is for saying so. */
+  removed: string | null;
+  /** A computer of Globe Connect is being kept connected. */
+  linked: boolean;
+  /** The relay knows of no reason that it can't be reached. */
+  reachable: boolean;
+  scope: ReturnType<typeof createScope>;
+};
 
-const busy = (error: HostError) => error.code === 'busy';
+/**
+ * The first paired computer. Its ids and its saved data have no prefix, so that
+ * what was saved before there could be several is still found.
+ */
+const MAIN = 'main';
 
-/** How often a streaming reply is written to the cache. */
-const SAVE_EVERY = 2_000;
+const PREFIX = 'at:';
 
-const CONTACT_KEY = 'contact.v1';
+/** An id of a computer as the screens see it. Two computers never share one. */
+export function scopeId(key: string, id: string): string {
+  return key === MAIN && !id.startsWith(PREFIX) ? id : `${PREFIX}${key}/${id}`;
+}
+
+function readId(id: string): { key: string; id: string } {
+  if (!id.startsWith(PREFIX)) return { key: MAIN, id };
+  const slash = id.indexOf('/');
+  return { key: id.slice(PREFIX.length, slash), id: id.slice(slash + 1) };
+}
+
+/** The `key` of the computer that a thread or a space is on, from its id. */
+export const computerOf = (id: string): string => readId(id).key;
+
+/** Puts a computer's ids into scope, and gives the same object for the same one. */
+function createScope(key: string) {
+  const made = new WeakMap<object, unknown>();
+  function once<A extends object, B>(value: A, make: (value: A) => B): B {
+    if (!made.has(value)) made.set(value, make(value));
+    return made.get(value) as B;
+  }
+  const id = (own: string) => scopeId(key, own);
+  const item = (own: OutboxItem): OutboxItem => {
+    const { message } = own;
+    return {
+      ...own,
+      message:
+        'thread' in message
+          ? { ...message, thread: id(message.thread) }
+          : { ...message, space: id(message.space) },
+      ...(own.thread !== undefined && { thread: id(own.thread) }),
+    };
+  };
+  const each =
+    <T extends object>(change: (value: T) => T) =>
+    (list: readonly T[]) =>
+      once(list, () => list.map((value) => once(value, change)));
+  return {
+    spaces: each<Space>((space) => ({ ...space, id: id(space.id) })),
+    threads: each<Thread>((one) => ({ ...one, id: id(one.id), space: id(one.space) })),
+    outbox: each<OutboxItem>(item),
+    acts: each<Act>(({ message, ...act }) => ({
+      ...act,
+      message:
+        'thread' in message
+          ? { ...message, thread: id(message.thread) }
+          : { ...message, space: id(message.space) },
+    })),
+    boards: each<Board>((board) => {
+      const inScope = <T extends { thread?: string }>(one: T): T =>
+        one.thread === undefined ? one : { ...one, thread: id(one.thread) };
+      return {
+        ...board,
+        space: id(board.space),
+        main: inScope(board.main),
+        tasks: board.tasks.map(inScope),
+      };
+    }),
+  };
+}
+
+/** One array out of several, and the same one until any of them changes. */
+function createFlat<T>() {
+  let parts: readonly T[][] = [];
+  let all: T[] = [];
+  return (next: readonly T[][]): T[] => {
+    if (next.length !== parts.length || next.some((part, at) => part !== parts[at])) {
+      parts = next;
+      all = next.flat();
+    }
+    return all;
+  };
+}
+
+const NO_BOARDS: readonly Board[] = [];
 
 const unreachable: Refusal = { code: 'unreachable', message: "Couldn't reach your computer." };
 const cancelled: Refusal = { code: 'cancelled', message: 'Pairing was cancelled.' };
-const tooLarge: HostError = { code: 'too_large', message: 'That message is too large to send.' };
+const alreadyPaired: Refusal = {
+  code: 'already_paired',
+  message: 'This phone is paired with that computer. Unpair it first.',
+};
+const gone: HostError = {
+  code: 'computer_gone',
+  message: 'This phone has no access to that computer any more.',
+};
+
+const BEST: ConnectionState['phase'][] = [
+  'connected',
+  'connecting',
+  'waiting',
+  'offline',
+  'refused',
+  'stopped',
+];
 
 function deviceName(name: string): string {
   const clean = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
   return [...clean].slice(0, LIMITS.deviceNameChars).join('') || 'Phone';
 }
 
+type SavedPairing = Pairing & { member: string };
+
+/** One pairing is saved as it was before there could be several. */
+function readPairings(secrets: Store): SavedPairing[] {
+  const saved = readJson<Pairing | SavedPairing[]>(secrets, PAIRING_KEY);
+  if (!saved) return [];
+  return Array.isArray(saved) ? saved : [{ ...saved, member: MAIN }];
+}
+
+/** Protected storage can't be read while the phone is locked. */
+function isReadable(secrets: Store): boolean {
+  try {
+    secrets.get(PAIRING_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createClient(deps: ClientDeps) {
   const { clock, secrets, data, dev = false } = deps;
-  const cache = createCache(data);
+  const readable = isReadable(secrets);
   const drafts = createDrafts(data);
-  let lastContact = readJson<number>(data, CONTACT_KEY);
-  let pairing = readJson<Pairing>(secrets, PAIRING_KEY);
-  let pairingWith: Omit<Pairing, 'device' | 'key'> | null = null;
-  let pairingDone: ((refusal: Refusal | null) => void) | null = null;
-  let list: ThreadList | null = cache.readList();
-  let listLive = false;
-  let listRefs = 0;
-  let listWatch: string | null = null;
-  let listError: HostError | null = null;
-  const open = new Map<string, Open>();
+  const members = new Map<string, Member>();
   const listeners = new Set<() => void>();
-  const outbox = createOutbox(data, changed);
-  const acts = createActs(changed, ({ message }, reply) => {
-    const thread = open.get(message.thread);
-    if (message.op !== 'answer' || reply.kind !== 'result' || !thread?.view.status) return;
-    // The computer took the answer, so the request is closed before a status says so.
-    const { status } = thread.view;
-    const requests = status.requests.filter((request) => request.id !== message.request);
-    thread.view = { ...thread.view, status: { ...status, requests } };
-  });
+  let attempt: {
+    member: Member;
+    host: Omit<Pairing, 'device' | 'key'>;
+    done(refusal: Refusal | null): void;
+  } | null = null;
+  let listRefs = 0;
+  // A retained screen, draft or confirmation can still name the first pairing
+  // after unpairing. Its unprefixed ids must never address a replacement.
+  let mainUsed = false;
+  let foreground = true;
+  let online = true;
+  let wasCut = false;
+  const flatSpaces = createFlat<Space>();
+  const flatThreads = createFlat<Thread>();
+  const flatOutbox = createFlat<OutboxItem>();
+  const flatActs = createFlat<Act>();
+  const flatBoards = createFlat<Board>();
+  let username = readJson<{ name: string }>(data, USERNAME_KEY);
+  let seen = readJson<ClientState['seen']>(data, SEEN_KEY) ?? {};
 
-  function saveContact() {
-    lastContact = connection.lastReceivedAt();
+  // The computers.
+
+  function add(key: string): Member {
+    if (key !== MAIN) noteComputers([...savedComputers(), key]);
+    const store = key === MAIN ? data : scoped(data, `${PREFIX}${key}/`);
+    const computer = createComputer(
+      { ...deps, data: store },
+      {
+        changed,
+        listed(before, after) {
+          member.notices?.list(member.scope.threads(before?.threads ?? []), member.scope.threads(after.threads));
+        },
+        connected: () => attempt?.member === member && endAttempt(null),
+        refused(refusal) {
+          // The computer no longer knows this phone, so the phone forgets it too.
+          if (member.pairing && refusal.code === 'device_removed') {
+            member.removed = member.pairing.hostName;
+            forgetPairing(member);
+          }
+          if (attempt?.member === member) endAttempt(refusal);
+        },
+        paired(device, key) {
+          if (attempt?.member !== member) return;
+          member.pairing = { ...attempt.host, device, key };
+          try {
+            savePairings();
+            if (member.key === MAIN) mainUsed = true;
+            attachAlerts(member);
+          } catch {
+            member.pairing = null;
+            computer.disconnect();
+            endAttempt({
+              code: 'could_not_save',
+              message: "The phone couldn't save its key. Show a new code and pair again.",
+            });
+          }
+        },
+        hello(host) {
+          member.host = host.id;
+        },
+        unnamed() {
+          // Whoever skipped the question here may still be asked there.
+          if (!username?.name) return;
+          void computer.request({ op: 'set_username', username: username.name });
+        },
+      },
+    );
+    const member: Member = {
+      key,
+      store,
+      computer,
+      pairing: null,
+      device: null,
+      host: null,
+      removed: null,
+      linked: false,
+      reachable: true,
+      scope: createScope(key),
+    };
+    if (!foreground) computer.setForeground(false);
+    if (!online) computer.setOnline(false);
+    computer.setListOpen(listRefs > 0);
+    members.set(key, member);
+    return member;
+  }
+
+  function attachAlerts(member: Member) {
+    if (!deps.notifications || member.notices) return;
+    const owner = member.pairing
+      ? JSON.stringify([member.pairing.hostId, member.pairing.device])
+      : member.key;
+    member.notices = deviceAlerts(member.store, deps.notifications, owner, deps.newId);
+  }
+
+  function updateAlerts(key: string, id: string, change: (held: LocalAlerts) => LocalAlerts) {
+    const member = members.get(key);
+    const notices = member?.notices;
+    // The permission dialog may have stayed open through removal or re-pairing.
+    if (!member || !notices || notices.options.id !== id) return false;
     try {
-      data.set(CONTACT_KEY, JSON.stringify(lastContact));
+      notices.update(change(notices.options), member.scope.threads(member.computer.list.threads));
+    } catch {
+      return false;
+    }
+    changed();
+    return true;
+  }
+
+  /** The computers that may have something saved under their prefix. */
+  const savedComputers = () => readJson<string[]>(data, COMPUTERS_KEY) ?? [];
+  function noteComputers(keys: string[]) {
+    try {
+      if (keys.length === 0) data.delete(COMPUTERS_KEY);
+      else data.set(COMPUTERS_KEY, JSON.stringify([...new Set(keys)]));
+    } catch {
+      // Nothing else can be saved either.
+    }
+  }
+
+  const isInUse = (member: Member) => member.pairing !== null || member.device !== null;
+  const inUse = () => [...members.values()].filter(isInUse);
+
+  function savePairings() {
+    const kept = [...members.values()].flatMap(({ key, pairing }) =>
+      pairing ? [{ ...pairing, member: key }] : [],
+    );
+    if (kept.length === 0) secrets.delete(PAIRING_KEY);
+    else if (kept.length > 1 || !main.pairing) secrets.set(PAIRING_KEY, JSON.stringify(kept));
+    else secrets.set(PAIRING_KEY, JSON.stringify(main.pairing));
+  }
+
+  /** Losing it only shows a mention again. */
+  function saveSeen(next: ClientState['seen']) {
+    seen = next;
+    try {
+      data.set(SEEN_KEY, JSON.stringify(seen));
     } catch {}
   }
 
-  const connection = createConnection(deps, {
-    state(next) {
-      if (next.phase !== 'connected') {
-        if (state.connection.phase === 'connected') saveContact();
-        listLive = false;
-        listWatch = null;
-        listError = null;
-        for (const thread of open.values()) {
-          thread.watch = null;
-          thread.view = { ...thread.view, live: false, statusLive: false, error: null };
-        }
-      }
-      if (next.phase === 'refused') {
-        // The computer no longer knows this phone, so the phone forgets it too.
-        if (next.refusal.code === 'device_removed') wipe();
-        finishPairing(next.refusal);
-      }
-      changed();
-    },
-    connected() {
-      finishPairing(null);
-      for (const { id, lost } of acts.all()) {
-        if (!lost) continue;
-        connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) =>
-          acts.outcome(id, reply),
-        );
-      }
-      for (const item of outbox.items()) {
-        if (item.state !== 'queued' && item.state !== 'unknown') continue;
-        connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) =>
-          outbox.answered(item.id, reply),
-        );
-      }
-      syncWatches();
-    },
-    pong() {
-      // A busy computer may finish loading without sending a list change.
-      if (syncWatches(busy)) changed();
-    },
-    paired(device, key) {
-      if (!pairingWith) return;
-      pairing = { ...pairingWith, device, key };
-      try {
-        secrets.set(PAIRING_KEY, JSON.stringify(pairing));
-      } catch {
-        pairing = null;
-        connection.disconnect();
-        finishPairing({
-          code: 'could_not_save',
-          message: "The phone couldn't save its key. Show a new code and pair again.",
-        });
-      }
-    },
-    push(push) {
-      if (
-        push.type === 'early_status' ||
-        push.type === 'snapshot' ||
-        push.type === 'changes' ||
-        push.type === 'status'
-      ) {
-        for (const [id, thread] of open) {
-          if (thread.watch === push.watch) return applyToThread(id, thread, push);
-        }
-      } else if (push.watch === listWatch) {
-        applyToList(push);
-      }
-    },
-    invalid() {
-      // What can't be read may be a change that was missed, so start over.
-      for (const thread of open.values()) thread.view = { ...thread.view, cursor: null };
-    },
-  });
+  /** Removes the chats, the prompts and the drafts of a computer. */
+  function wipe(member: Member) {
+    const others = inUse().length > 0;
+    member.notices?.clear();
+    member.notices = undefined;
+    try {
+      member.store.delete(LOCAL_ALERTS_KEY);
+    } catch {}
+    const edits = new Set(member.computer.outbox.map(({ id }) => startDraftKey(id)));
+    member.computer.wipe(others ? gone : null);
+    try {
+      // The text for a new thread belongs to no computer until it is sent.
+      drafts.clear((id) => {
+        if (!others) return true;
+        if (id === 'new') return false;
+        if (id.startsWith('new.')) return edits.has(id);
+        return computerOf(id) === member.key;
+      });
+    } catch {}
+    const kept = Object.entries(seen).filter(([space]) => computerOf(space) !== member.key);
+    if (kept.length < Object.keys(seen).length) saveSeen(Object.fromEntries(kept));
+    if (member.key === MAIN) return;
+    noteComputers(savedComputers().filter((key) => key !== member.key));
+    release(member);
+  }
 
-  let state = build();
+  /** Lets go of a computer that is gone, once no screen shows a thread of it. */
+  function release(member: Member) {
+    if (member.key === MAIN || isInUse(member) || member.removed || attempt?.member === member) return;
+    const { open, places } = member.computer;
+    if (open.length + places.length === 0) members.delete(member.key);
+  }
+
+  /** Forgets the key first, so that a phone that dies here can't connect again. */
+  function forgetPairing(member: Member) {
+    member.pairing = null;
+    try {
+      savePairings();
+    } catch {}
+    wipe(member);
+  }
+
+  function endAttempt(refusal: Refusal | null) {
+    if (!attempt) return;
+    const { member, done } = attempt;
+    attempt = null;
+    if (refusal && member.key !== MAIN && !isInUse(member)) {
+      member.computer.disconnect();
+      wipe(member);
+    }
+    done(refusal);
+  }
+
+  function openChannel(member: Member) {
+    const { device } = member;
+    if (!device) return;
+    member.linked = true;
+    member.computer.connect({ channel: (events) => account.openComputer(device.id, events) });
+  }
+
+  /** Does what a change of the account means for its computers. */
+  function follow() {
+    connect = account.state();
+    const listed = account.computers();
+    for (const member of [...members.values()]) {
+      if (!member.device || listed.some((device) => device.id === member.device!.id)) continue;
+      member.device = null;
+      member.linked = false;
+      member.computer.disconnect();
+      wipe(member);
+    }
+    // The relay may be lying, so only what can be had again goes.
+    const isCut = connect.phase === 'cut_off' && connect.reason !== 'forked';
+    for (const device of listed) {
+      const key = `c.${device.id}`;
+      const member = members.get(key) ?? add(key);
+      member.device = device;
+      attachAlerts(member);
+      if (isCut && !wasCut) member.computer.forgetChats();
+      const reachable = account.reachable(device.id);
+      if (reachable === null) {
+        if (member.linked) member.computer.disconnect();
+        member.linked = false;
+        continue;
+      }
+      if (reachable !== member.reachable) {
+        member.reachable = reachable;
+        member.computer.setOnline(online && reachable);
+      }
+      if (!member.linked) openChannel(member);
+    }
+    wasCut = isCut;
+    changed();
+  }
+
+  // The state.
+
+  function show(member: Member): ComputerState {
+    const { key, computer, pairing, device, removed } = member;
+    const twin = device && inUse().find((one) => one.pairing?.hostId === member.host);
+    return {
+      key,
+      name: device?.name ?? pairing?.hostName ?? removed ?? '',
+      kind: device?.kind === 'server' ? 'server' : 'computer',
+      via: device ? 'connect' : 'pairing',
+      device: device?.id ?? null,
+      connection: computer.connection,
+      off: device !== null && !member.reachable,
+      live: computer.listLive,
+      boardsLive: computer.boardsLive,
+      lastContact: computer.lastContact,
+      sameAs: twin?.key ?? null,
+      features: computer.features,
+      localAlerts: member.notices?.options,
+      username: computer.boards?.username,
+    };
+  }
+
+  function best(): Member {
+    const rank = ({ computer }: Member) => BEST.indexOf(computer.connection.phase);
+    const [first, ...rest] = inUse();
+    if (first) return rest.reduce((a, b) => (rank(b) < rank(a) ? b : a), first);
+    return attempt?.member ?? [...members.values()].find((one) => one.removed) ?? main;
+  }
 
   function build(): ClientState {
+    const all = [...members.values()];
+    const computers = all.filter((one) => isInUse(one) || one.removed).map(show);
+    const [first] = inUse();
+    const { connection, lastContact } = best().computer;
     return {
-      host: pairing && { name: pairing.hostName },
-      connection: connection.state(),
-      spaces: list?.spaces ?? [],
-      threads: list?.threads ?? [],
-      listLive,
-      open: Object.fromEntries([...open].map(([id, thread]) => [id, thread.view])),
-      outbox: outbox.items(),
-      acts: acts.all(),
+      host: first ? { name: show(first).name } : null,
+      connection,
+      computers,
+      connect,
+      spaces: flatSpaces(all.map(({ scope, computer }) => scope.spaces(computer.list.spaces))),
+      threads: flatThreads(all.map(({ scope, computer }) => scope.threads(computer.list.threads))),
+      boards: flatBoards(all.map(({ scope, computer }) => scope.boards(computer.boards?.boards ?? NO_BOARDS))),
+      places: Object.fromEntries(
+        all.flatMap(({ key, computer }) =>
+          computer.places.map(([place, view]) => [scopeId(key, place), view]),
+        ),
+      ),
+      username,
+      seen,
+      listLive: all.some(({ computer }) => computer.listLive),
+      open: Object.fromEntries(
+        all.flatMap(({ key, computer }) =>
+          computer.open.map(([id, view]) => [scopeId(key, id), view]),
+        ),
+      ),
+      outbox: flatOutbox(all.map(({ scope, computer }) => scope.outbox(computer.outbox))),
+      acts: flatActs(all.map(({ scope, computer }) => scope.acts(computer.acts))),
       lastContact,
     };
   }
@@ -225,163 +581,50 @@ export function createClient(deps: ClientDeps) {
     for (const listener of listeners) listener();
   }
 
-  function finishPairing(refusal: Refusal | null) {
-    const done = pairingDone;
-    pairingDone = null;
-    done?.(refusal);
-  }
-
-  /** Removes the key and every saved chat of the computer. */
-  function wipe() {
-    pairing = null;
-    list = null;
-    listLive = false;
-    lastContact = null;
-    for (const thread of open.values()) {
-      thread.view = { ...emptyCopy, live: false, statusLive: false, error: null };
-    }
-    acts.clear();
-    // One store that fails must not keep the others from being emptied.
-    for (const erase of [
-      () => secrets.delete(PAIRING_KEY),
-      () => data.delete(CONTACT_KEY),
-      cache.clear,
-      outbox.clear,
-      drafts.clear,
-    ]) {
-      try {
-        erase();
-      } catch {}
-    }
-  }
-
-  function request(op: Op): Promise<Reply> {
-    return new Promise((resolve) => connection.send(deps.newId(), op, resolve));
-  }
-
-  function act(message: ActOp): Promise<ActReply> | null {
-    const id = deps.newId();
-    return acts.start(id, message, () =>
-      connection.send(id, message, (reply) => acts.replied(id, reply)),
-    );
-  }
-
-  function unwatch(watch: string) {
-    connection.send(deps.newId(), { op: 'unwatch', watch });
-  }
-
-  /** Keep the newest chats and reserve a slot for the list. Returns whether a view changed. */
-  function syncWatches(retry?: (error: HostError, id: string | null) => boolean) {
-    if (connection.state().phase !== 'connected') return false;
-    let updated = false;
-    const room = LIMITS.watches - (listRefs > 0 ? 1 : 0);
-    let remaining = open.size;
-    for (const [id, thread] of open) {
-      if (remaining-- > room) {
-        if (!thread.watch) continue;
-        unwatch(thread.watch);
-        thread.watch = null;
-        thread.view = { ...thread.view, live: false, statusLive: false };
-        updated = true;
-      } else if (!thread.watch && (!thread.view.error || retry?.(thread.view.error, id))) {
-        watchThread(id, thread);
-        updated = true;
+  const account = createAccount(deps, {
+    changed: follow,
+    reopen() {
+      // One that is opening may have sent the list as it was before.
+      for (const member of members.values()) {
+        const { phase } = member.computer.connection;
+        if (phase === 'connected' || phase === 'connecting') openChannel(member);
       }
-    }
-    // The thread on screen gets its requests before the potentially long list.
-    if (listRefs > 0 && !listWatch && (!listError || retry?.(listError, null))) watchList();
-    return updated;
+    },
+  });
+  let connect = account.state();
+
+  const main = add(MAIN);
+  for (const { member, ...pairing } of readPairings(secrets)) {
+    const paired = members.get(member) ?? add(member);
+    paired.pairing = pairing;
+    if (member === MAIN) mainUsed = true;
+    attachAlerts(paired);
+  }
+  let state: ClientState;
+  follow();
+
+  // Finding the computer that an action is for.
+
+  /** The computer of a thread or a space, and its own id for it. */
+  function find(scopedId: string): { member: Member | undefined; id: string } {
+    const { key, id } = readId(scopedId);
+    return { member: members.get(key), id };
   }
 
-  function watchList() {
-    if (connection.state().phase !== 'connected') return;
-    const watch = deps.newId();
-    listWatch = watch;
-    listError = null;
-    connection.send(watch, { op: 'watch_threads' }, (reply) => {
-      if (reply.kind !== 'error' || listWatch !== watch) return;
-      listWatch = null;
-      listError = reply.error;
-    });
+  /** The same, for text that must not get lost. The screen keeps it on a throw. */
+  function mustFind(scopedId: string): { computer: Computer; id: string } {
+    const { member, id } = find(scopedId);
+    if (!member || !isInUse(member)) throw new Error('no such computer');
+    return { computer: member.computer, id };
   }
 
-  function watchThread(id: string, thread: Open) {
-    if (connection.state().phase !== 'connected') return;
-    const watch = deps.newId();
-    thread.watch = watch;
-    thread.view = { ...thread.view, live: false, statusLive: false, error: null };
-    const after = thread.view.cursor ?? undefined;
-    connection.send(watch, { op: 'watch_thread', thread: id, after }, (reply) => {
-      if (reply.kind !== 'error' || thread.watch !== watch) return;
-      thread.watch = null;
-      thread.view = { ...thread.view, error: reply.error };
-      if (reply.error.code === 'not_found') cache.deleteThread(id);
-      changed();
-    });
-  }
+  const holding = (item: string) =>
+    [...members.values()].find(({ computer }) => computer.outbox.some((one) => one.id === item));
 
-  function save(id: string, thread: Open) {
-    const { turns, earlier, cursor, status } = thread.view;
-    if (!cursor) return;
-    cache.writeThread(id, { turns, earlier, cursor, status });
-    thread.savedAt = clock.now();
-  }
+  /** A button hands over its event, which names no computer. */
+  const named = (key: unknown) => (typeof key === 'string' ? members.get(key) : undefined);
 
-  /** A turn that names a prompt proves that the computer has its text. */
-  function seen(turns: Turn[]) {
-    outbox.seen(turns.map((turn) => turn.prompt_id));
-  }
-
-  function applyToList(push: ListPush) {
-    const next = applyListPush(list, push);
-    if (!next) return;
-    const previous = list;
-    list = next;
-    if (push.type === 'list') {
-      listLive = true;
-      cache.keepOnly(next.threads);
-    }
-    if (push.type === 'remove_thread') cache.deleteThread(push.thread);
-    cache.writeList(next);
-    if (push.type === 'list' || push.type === 'put_thread') {
-      syncWatches((error, id) => {
-        if (id === null || (!busy(error) && error.code !== 'not_found')) return false;
-        if (push.type === 'list') return push.threads.some((thread) => thread.id === id);
-        return push.thread.id === id && !previous?.threads.some((thread) => thread.id === id);
-      });
-    }
-    changed();
-  }
-
-  function applyToThread(id: string, thread: Open, push: ThreadPush) {
-    const next = applyPush(thread.view, push);
-    if (next === 'rewatch') {
-      unwatch(push.watch);
-      thread.view = { ...thread.view, cursor: null };
-      watchThread(id, thread);
-      changed();
-      return;
-    }
-    // A status ends the catching up that a new watch starts with.
-    const live = thread.view.live || push.type === 'status';
-    const statusLive = thread.view.statusLive || live || push.type === 'early_status';
-    thread.view = { ...thread.view, ...next, live, statusLive };
-    if (push.type !== 'changes' || clock.now() - thread.savedAt >= SAVE_EVERY) save(id, thread);
-    seen(thread.view.turns);
-    changed();
-  }
-
-  /** Saves the text first, then sends it once. Returns the item's id. */
-  function submit(message: PromptOp, id = deps.newId(), replacing?: string): string | null {
-    if (!message.text.trim()) return null;
-    outbox.add({ id, message, state: 'sending' }, replacing);
-    if (byteLength(message.text) > LIMITS.textBytes) {
-      outbox.replied(id, { kind: 'error', error: tooLarge });
-    } else {
-      connection.send(id, message, (reply) => outbox.replied(id, reply));
-    }
-    return id;
-  }
+  const notSent: Reply = { kind: 'not_sent' };
 
   return {
     getState: () => state,
@@ -390,28 +633,50 @@ export function createClient(deps: ClientDeps) {
       return () => void listeners.delete(listener);
     },
 
-    /** Connects, if the phone is paired. */
+    /** Connects to every computer that this phone knows. */
     start() {
-      if (!pairing) return;
-      const { url, hostId, device, key } = pairing;
-      connection.connect({ url, hostId, auth: { kind: 'device', device, key } });
-    },
-    setForeground(active: boolean) {
-      connection.setForeground(active);
-      if (active) return;
-      if (state.connection.phase === 'connected') {
-        saveContact();
-        changed();
+      for (const { computer, pairing } of [...members.values()]) {
+        if (!pairing) continue;
+        const { url, hostId, device, key } = pairing;
+        computer.connect({ url, hostId, auth: { kind: 'device', device, key } });
       }
-      for (const [id, thread] of open) save(id, thread);
+      account.start();
+      if (!readable) return;
+      // The app was killed after a computer was forgotten and before its data was.
+      if (!main.pairing) wipe(main);
+      for (const key of savedComputers()) if (!members.has(key)) wipe(add(key));
+      changed();
     },
-    setOnline: (online: boolean) => connection.setOnline(online),
-    retry() {
-      if (state.connection.phase !== 'connected') connection.retry();
-      else if (syncWatches(() => true)) changed();
+    setForeground(active: boolean, backgroundAlerts = false) {
+      foreground = active;
+      const keep = (member: Member) =>
+        backgroundAlerts && !!member.notices && watching(member.notices.options);
+      account.setForeground(active || inUse().some((member) => member.device && keep(member)));
+      for (const member of members.values()) member.computer.setForeground(active, keep(member));
     },
-    reloadThread(id: string) {
-      if (syncWatches((_, thread) => thread === id)) changed();
+    setLocalAlerts(key: string, id: string, enabled: boolean, thread?: string) {
+      if (thread !== undefined && computerOf(thread) !== key) return false;
+      return updateAlerts(key, id, (held) => ({ ...configure(held, enabled, thread), id }));
+    },
+    stopReplyAlerts(key: string, id: string) {
+      return updateAlerts(key, id, (held) => ({ ...held, replies: [] }));
+    },
+    viewingThread(thread: string | null) {
+      for (const member of members.values()) {
+        member.notices?.view(thread, member.scope.threads(member.computer.list.threads));
+      }
+    },
+    setOnline(next: boolean) {
+      online = next;
+      account.setOnline(next);
+      for (const { computer, reachable } of members.values()) computer.setOnline(next && reachable);
+    },
+    /** Tries one computer again, or without a `key` all that are not connected. */
+    retry(key?: unknown) {
+      const one = named(key);
+      if (!one && typeof key === 'string') return;
+      for (const { computer } of one ? [one] : [...members.values()]) computer.retry();
+      if (!one && connect.phase === 'joined') account.actions.retry();
     },
 
     /** Reads who answers at an address, for the user to confirm. Sends nothing. */
@@ -449,15 +714,17 @@ export function createClient(deps: ClientDeps) {
       host: HostFound;
       name: string;
     }): Promise<Refusal | null> {
-      if (pairing) {
-        return Promise.resolve({ code: 'already_paired', message: 'Unpair this phone first.' });
-      }
       const { url, code, host, name } = input;
-      return new Promise((resolve) => {
-        finishPairing(cancelled);
-        pairingDone = resolve;
-        pairingWith = { url, hostId: host.id, hostName: host.name };
-        connection.connect({
+      if (inUse().some(({ pairing }) => pairing?.hostId === host.id)) {
+        return Promise.resolve(alreadyPaired);
+      }
+      return new Promise((done) => {
+        endAttempt(cancelled);
+        const key = mainUsed ? `p.${deps.newId()}` : MAIN;
+        const member = members.get(key) ?? add(key);
+        member.removed = null;
+        attempt = { member, host: { url, hostId: host.id, hostName: host.name }, done };
+        member.computer.connect({
           url,
           hostId: host.id,
           auth: { kind: 'pair', code, name: deviceName(name) },
@@ -466,122 +733,197 @@ export function createClient(deps: ClientDeps) {
     },
     /** Returns whether the computer may have paired this phone already. */
     cancelPairing(): boolean {
-      if (!pairingDone) return false;
-      const asked = connection.disconnect();
-      finishPairing(cancelled);
+      if (!attempt) return false;
+      const asked = attempt.member.computer.disconnect();
+      endAttempt(cancelled);
       return asked;
     },
-    /** `confirmed` is false when the computer still lists this phone. */
-    unpair(): Promise<{ confirmed: boolean }> {
-      return new Promise((resolve) => {
-        connection.send(deps.newId(), { op: 'unpair' }, (reply) => {
-          connection.disconnect();
-          finishPairing(cancelled);
-          wipe();
-          changed();
-          resolve({ confirmed: reply.kind === 'result' });
-        });
-      });
+    /** Ends pairing with one computer, or with the first one when no key is supplied. */
+    async unpair(key?: unknown): Promise<{ confirmed: boolean }> {
+      const paired = [...members.values()].find((one) => one.pairing || one.removed);
+      const member = typeof key === 'string' ? named(key) : paired ?? attempt?.member ?? main;
+      if (!member || member.device) return { confirmed: false };
+      const reply = await member.computer.request({ op: 'unpair' });
+      member.computer.disconnect();
+      if (attempt?.member === member) endAttempt(cancelled);
+      member.removed = null;
+      forgetPairing(member);
+      changed();
+      return { confirmed: reply.kind === 'result' };
     },
+    /** Globe Connect: signing in, joining, approving, removing and leaving. */
+    connect: account.actions,
 
-    /** Watches the thread list until the returned function is called. */
+    /** Watches the thread lists until the returned function is called. */
     openList(): () => void {
       listRefs += 1;
-      if (listRefs === 1 && syncWatches()) changed();
+      const tell = () => {
+        for (const { computer } of members.values()) computer.setListOpen(listRefs > 0);
+      };
+      tell();
       let closed = false;
       return () => {
         if (closed) return;
         closed = true;
         listRefs -= 1;
-        if (listRefs > 0) return;
-        if (listWatch) unwatch(listWatch);
-        listWatch = null;
-        listError = null;
-        listLive = false;
-        syncWatches(busy);
-        changed();
+        tell();
       };
     },
     /** Watches a thread until the returned function is called. */
-    openThread(id: string): () => void {
-      let thread = open.get(id);
-      if (!thread) {
-        const cached = cache.readThread(id) ?? emptyCopy;
-        thread = {
-          refs: 0,
-          watch: null,
-          savedAt: 0,
-          view: { ...cached, live: false, statusLive: false, error: null },
-        };
-      } else {
-        // A retained screen that comes back goes to the end, with the newest chats.
-        open.delete(id);
-      }
-      open.set(id, thread);
-      const opened = thread;
-      opened.refs += 1;
-      syncWatches();
-      if (opened.refs === 1) seen(opened.view.turns);
-      changed();
-      let closed = false;
+    openThread(thread: string): () => void {
+      const { member, id } = find(thread);
+      if (!member) return () => {};
+      const close = member.computer.openThread(id);
       return () => {
-        if (closed) return;
-        closed = true;
-        opened.refs -= 1;
-        if (opened.refs > 0) return;
-        open.delete(id);
-        if (opened.watch) unwatch(opened.watch);
-        opened.watch = null;
-        save(id, opened);
-        syncWatches(busy);
-        changed();
+        close();
+        release(member);
       };
     },
-    async loadEarlier(id: string): Promise<void> {
-      const thread = open.get(id);
-      const before = thread?.view.turns[0]?.id;
-      if (!thread?.view.earlier || before === undefined) return;
-      const reply = await request({ op: 'load_earlier', thread: id, before });
-      if (reply.kind !== 'result' || reply.result.kind !== 'earlier_turns') return;
-      const { turns, earlier } = reply.result;
-      thread.view = { ...thread.view, ...prependTurns(thread.view, before, turns, earlier) };
-      seen(turns);
+    reloadThread(thread: string) {
+      const { member, id } = find(thread);
+      member?.computer.reloadThread(id);
+    },
+    async loadEarlier(thread: string): Promise<void> {
+      const { member, id } = find(thread);
+      await member?.computer.loadEarlier(id);
+    },
+
+    /** Watches a place of a board until the returned function is called. */
+    openPlace(space: string, task?: number): () => void {
+      const { member, id } = find(space);
+      if (!member) return () => {};
+      const close = member.computer.openPlace(id, task);
+      return () => {
+        close();
+        release(member);
+      };
+    },
+    /** The person looked at a place, so what mentions them there no longer waits. */
+    seePlace(space: string, task?: number) {
+      const board = state.boards.find((one) => one.space === space);
+      const before = seen[space] ?? [];
+      // Only those that the computer still lists, so that this can't grow.
+      const now = (board?.mentions ?? [])
+        .filter((one) => one.task === task || (task === undefined && one.in_main) || before.includes(one.id))
+        .map((one) => one.id);
+      if (now.every((id) => before.includes(id))) return;
+      saveSeen({ ...seen, [space]: now });
+      changed();
+    },
+    async loadEarlierPosts(space: string, task?: number): Promise<void> {
+      const { member, id } = find(space);
+      await member?.computer.loadEarlierPosts(id, task);
+    },
+    sendPost(space: string, task: number | undefined, text: string, reply?: number): string | null {
+      const { computer, id } = mustFind(space);
+      return computer.sendPost(id, task, text, reply);
+    },
+    markPost(space: string, mark: PostMark): Promise<Reply> {
+      const { member, id } = find(space);
+      if (!member || !member.computer.features.includes('board_actions')) return Promise.resolve(notSent);
+      return member.computer.markPost(id, mark);
+    },
+    choose(space: string, question: number, choice: number): Promise<ActReply> | null {
+      const { member, id } = find(space);
+      return member ? member.computer.choose(id, question, choice) : Promise.resolve(notSent);
+    },
+    /**
+     * What agents call the person, kept here and told to every computer that
+     * is connected. Empty is to go without. Says what the computers answered,
+     * by the computer's key.
+     */
+    async setUsername(name: string): Promise<Map<string, Reply>> {
+      username = { name };
+      data.set(USERNAME_KEY, JSON.stringify(username));
+      changed();
+      const asked = inUse()
+        .filter(({ computer }) => computer.features.includes('board'))
+        .map(async ({ key, computer }): Promise<[string, Reply]> => [
+          key,
+          await computer.request({ op: 'set_username', username: name }),
+        ]);
+      return new Map(await Promise.all(asked));
+    },
+    /** The person was asked and goes on without telling. */
+    skipUsername() {
+      username = { name: '' };
+      data.set(USERNAME_KEY, JSON.stringify(username));
       changed();
     },
 
     /** `seen` is what the thread showed when the user pressed send. */
-    sendPrompt: (thread: string, text: string, settings: Settings, seen: Settings) =>
-      submit({ op: 'send_prompt', thread, text, settings, seen }),
-    startThread: (space: string, text: string, settings: Settings, replacing?: string) =>
-      submit({ op: 'start_thread', space, text, settings }, undefined, replacing),
+    sendPrompt(thread: string, text: string, settings: Settings, seen: Settings): string | null {
+      const { computer, id } = mustFind(thread);
+      return computer.sendPrompt(id, text, settings, seen);
+    },
+    startThread(space: string, text: string, settings: Settings, replacing?: string): string | null {
+      const { computer, id } = mustFind(space);
+      const original = replacing && holding(replacing);
+      const sent = computer.startThread(id, text, settings, replacing);
+      // When the person chooses a space on another computer, save there first.
+      if (sent && replacing && original && original.computer !== computer) {
+        original.computer.discard(replacing);
+      }
+      return sent;
+    },
     /**
      * Only the user calls this. While the computer may have the message, it
      * goes again unchanged under the same id. A refused message is new, so it
      * takes a new id and the settings in `update`.
      */
-    sendAgain(id: string, update?: { settings: Settings; seen: Settings }): string | null {
-      const item = outbox.items().find((other) => other.id === id);
-      if (!item || (item.state !== 'not_sent' && item.state !== 'unknown')) return null;
-      if (state.connection.phase !== 'connected') return null;
-      if (!item.error) return submit(item.message, item.id);
-      return submit({ ...item.message, ...update }, deps.newId(), item.id);
-    },
-    discard: (id: string) => outbox.remove(id),
+    sendAgain: (item: string, update?: { settings: Settings; seen: Settings }): string | null =>
+      holding(item)?.computer.sendAgain(item, update) ?? null,
+    discard: (item: string) => holding(item)?.computer.discard(item),
     /** Unsent text by thread id, or `new` for a new thread. */
     draft: drafts.get,
     setDraft: drafts.set,
 
-    /** `null` while an earlier answer to this request is on its way. */
-    answer(thread: string, requestId: string, answer: Answer): Promise<ActReply> | null {
-      if (answer.kind === 'deny' && byteLength(answer.message ?? '') > LIMITS.textBytes) {
-        return Promise.resolve({ kind: 'error', error: tooLarge });
-      }
-      return act({ op: 'answer', thread, request: requestId, answer });
+    answer(thread: string, request: string, answer: Answer): Promise<ActReply> | null {
+      const { member, id } = find(thread);
+      return member ? member.computer.answer(id, request, answer) : Promise.resolve(notSent);
     },
     /** `turn` is the running turn that the user sees. */
-    stopTurn: (thread: string, turn: string) => act({ op: 'stop', thread, turn }),
-    markRead: (thread: string) => request({ op: 'mark_read', thread }),
-    listModels: () => request({ op: 'list_models' }),
+    stopTurn(thread: string, turn: string): Promise<ActReply> | null {
+      const { member, id } = find(thread);
+      return member ? member.computer.stopTurn(id, turn) : Promise.resolve(notSent);
+    },
+    async markRead(thread: string): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.markRead(id) ?? notSent;
+    },
+    /** Only for a computer whose `features` have `organize`. */
+    async organize(thread: string, what: Organize): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.organize(id, what) ?? notSent;
+    },
+    /** Takes a prompt out of the queue. Its text comes with `returned`. */
+    async takeBack(thread: string, entry: string, text: string): Promise<Reply> {
+      const { computer, id } = mustFind(thread);
+      return computer.takeBack(id, entry, text);
+    },
+    /** Text that came back from the queue, for the composer. Call `received` after. */
+    returned(thread: string): { id: string; text: string }[] {
+      const { member, id } = find(thread);
+      return member?.computer.taken.filter((one) => one.back && one.thread === id) ?? [];
+    },
+    received(thread: string, item: string) {
+      find(thread).member?.computer.received(item);
+    },
+    /** Which files the agent changed. Only for a computer whose `features` have `changes`. */
+    async listChanges(thread: string): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.request({ op: 'list_changes', thread: id }) ?? notSent;
+    },
+    /** The diff of one of them, by its id in that list. */
+    async readChange(thread: string, change: string): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.request({ op: 'read_change', thread: id, change }) ?? notSent;
+    },
+    /** The models of one computer, or without a `key` of the best connected one. */
+    async listModels(key?: unknown): Promise<Reply> {
+      const member = typeof key === 'string' ? named(key) : best();
+      return member?.computer.request({ op: 'list_models' }) ?? notSent;
+    },
   };
 }
 

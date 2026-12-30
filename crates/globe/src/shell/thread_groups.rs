@@ -1,13 +1,15 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
 use super::{
     Page, Shell, Space,
+    appearance::rows::{List as ThreadList, Parts},
     pane::reusable,
-    status::{self, Mark, Twins},
+    status::{self, Mark},
 };
 use crate::{
     chat::{self, Chat, State},
     glyph,
     history::millis,
+    logo,
     press::Press,
     ui::{self, Tip, button},
     work::{self, Part},
@@ -16,9 +18,8 @@ use gpui::{prelude::*, *};
 use std::{collections::HashSet, time::SystemTime};
 
 pub(super) const DROP_HINT: u32 = 0xf2f1f7;
-/// Every thread has a second line, so its row never changes height under the
-/// pointer.
-const THREAD: Pixels = px(49.);
+/// Reserve the project, title and branch lines before the row is in view.
+const THREAD: Pixels = px(74.);
 const GROUP_GAP: Pixels = px(2.);
 const GROUP_HEADER: Pixels = px(26.);
 /// The padding and the border of a group, on one side.
@@ -31,28 +32,30 @@ pub(super) enum Row {
 }
 
 impl Row {
-    pub(super) fn first(&self) -> usize {
+    pub(super) fn members(&self) -> &[usize] {
         match self {
-            Self::Thread(i) => *i,
-            Self::Group(items) => items[0],
+            Self::Thread(i) => std::slice::from_ref(i),
+            Self::Group(items) => items,
         }
     }
 
-    pub(super) fn holds(&self, index: usize) -> bool {
-        match self {
-            Self::Thread(i) => *i == index,
-            Self::Group(items) => items.contains(&index),
-        }
+    pub(super) fn first(&self) -> usize {
+        self.members()[0]
     }
 
     /// The list places rows without laying out the ones out of view, so this
     /// must match what `thread_row` and `group_row` draw.
-    pub(super) fn height(&self) -> Pixels {
+    pub(super) fn height(&self, project: usize, list: &ThreadList) -> Pixels {
+        let height = |&i| {
+            list.custom
+                .get(&(project, i))
+                .map_or(THREAD, |r| r.height())
+        };
         match self {
-            Self::Thread(_) => THREAD,
-            Self::Group(items) => {
-                GROUP_HEADER + GROUP_EDGE * 2. + (GROUP_GAP + THREAD) * items.len() as f32
-            }
+            Self::Thread(i) => height(i),
+            Self::Group(items) => items.iter().fold(GROUP_HEADER + GROUP_EDGE * 2., |sum, i| {
+                sum + GROUP_GAP + height(i)
+            }),
         }
     }
 }
@@ -109,6 +112,9 @@ impl Space {
     }
 
     pub(super) fn panes(&self, cx: &App) -> Vec<usize> {
+        if let Some(pair) = self.side_chat_panes(cx) {
+            return pair;
+        }
         let id = self.threads[self.selected].read(cx).id();
         self.project
             .groups
@@ -179,8 +185,11 @@ impl Shell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let space = &mut self.spaces[self.active];
-        if source.space != space.id() || source.thread == target {
+        let Some(project) = self.find(source.space) else {
+            return;
+        };
+        let space = &mut self.spaces[project];
+        if source.thread == target {
             return;
         }
         let live = |id| {
@@ -193,24 +202,29 @@ impl Shell {
         let (Some(from), Some(to)) = (live(source.thread), live(target)) else {
             return;
         };
+        if from.read(cx).is_side_chat() || to.read(cx).is_side_chat() {
+            return;
+        }
         if space
             .project
             .groups
             .join(from.read(cx).id(), to.read(cx).id())
         {
-            for thread in [from, to] {
+            for thread in [&from, &to] {
                 thread.update(cx, |chat, cx| chat.remember_group_member(cx));
             }
-            self.select_thread(source.thread, w, cx);
+            self.open_thread(&from, w, cx);
         }
     }
 
     pub(super) fn detach_thread(&mut self, id: EntityId, w: &mut Window, cx: &mut Context<Self>) {
-        let space = &mut self.spaces[self.active];
-        if let Some(thread) = space.threads.iter().find(|t| t.entity_id() == id)
-            && space.project.groups.detach(thread.read(cx).id())
-        {
-            self.select_thread(id, w, cx);
+        for space in &mut self.spaces {
+            if let Some(thread) = space.threads.iter().find(|t| t.entity_id() == id).cloned()
+                && space.project.groups.detach(thread.read(cx).id())
+            {
+                self.open_thread(&thread, w, cx);
+                return;
+            }
         }
     }
 
@@ -272,6 +286,10 @@ impl Shell {
         let space = &self.spaces[index];
         let panes = space.panes(cx);
         if panes.len() < 2 {
+            let chat = &space.threads[space.selected];
+            if self.popped(chat) {
+                return self.popout_placeholder(chat, cx);
+            }
             space.threads[space.selected].update(cx, |chat, cx| chat.stand_back(false, cx));
             return div()
                 .size_full()
@@ -348,6 +366,17 @@ impl Shell {
         for (pos, i) in panes.filter(|(pos, _)| !one || selected == Some(*pos)) {
             let thread = &space.threads[i];
             let front = selected == Some(pos);
+            if self.popped(thread) {
+                strip = strip.child(
+                    div()
+                        .flex_grow(1.)
+                        .flex_shrink_0()
+                        .min_w(px(300.))
+                        .h_full()
+                        .child(self.popout_placeholder(thread, cx)),
+                );
+                continue;
+            }
             let chat = thread.downgrade();
             let focus = thread.update(cx, |chat, cx| {
                 chat.stand_back(!front, cx);
@@ -448,7 +477,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(keep_in_view)
-            .child(bar)
+            .when(space.side_chat_panes(cx).is_none(), |s| s.child(bar))
             .child(strip)
     }
 
@@ -456,11 +485,12 @@ impl Shell {
         &self,
         index: usize,
         items: &[usize],
-        twins: &Twins,
+        list: &ThreadList,
         cx: &mut Context<Self>,
     ) -> Div {
         let space = &self.spaces[index];
-        let active = space.page == Page::Chat && items.contains(&space.selected);
+        let active =
+            self.active == index && space.page == Page::Chat && items.contains(&space.selected);
         let mut group = div()
             .debug_selector(|| "thread-group".into())
             .w_full()
@@ -472,7 +502,8 @@ impl Shell {
             .border_color(rgba(if active { 0xffffff54 } else { 0xffffff25 }))
             .bg(rgba(if active { 0xffffff15 } else { 0x00000014 }))
             .p(GROUP_EDGE - px(1.));
-        let first = space.threads[items[0]].entity_id();
+        let open = space.threads[items[0]].clone();
+        let first = open.entity_id();
         let header = div()
             .id(("group", first))
             .debug_selector(|| format!("thread-group-{}", items[0]))
@@ -492,10 +523,10 @@ impl Shell {
             .child(div().flex_1())
             .child(items.len().to_string())
             .acts_on(first)
-            .on_click(cx.listener(|this, first, w, cx| this.select_thread(*first, w, cx)));
+            .on_click(cx.listener(move |this, _, w, cx| this.open_thread(&open, w, cx)));
         group = group.child(self.drop_target(header, index, items[0], cx));
         for &i in items {
-            group = group.child(self.thread_row(index, i, true, twins, cx));
+            group = group.child(self.thread_row(index, i, true, list, cx));
         }
         group
     }
@@ -513,7 +544,9 @@ impl Shell {
         let id = space.threads[i].entity_id();
         let groups = &space.project.groups;
         let group = groups.members(space.threads[i].read(cx).id());
-        let lifted = self.lifted.filter(|_| cx.has_active_drag());
+        let lifted = self.lifted.filter(|&id| {
+            cx.has_active_drag() && space.threads.iter().any(|thread| thread.entity_id() == id)
+        });
         let verb = match group {
             None => "Split",
             Some(ids) => {
@@ -572,7 +605,7 @@ impl Shell {
         index: usize,
         i: usize,
         grouped: bool,
-        twins: &Twins,
+        list: &ThreadList,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         work::drew(Part::ThreadRow);
@@ -584,33 +617,209 @@ impl Shell {
         let state = status::state(&chat);
         let title = chat.title.to_string();
         let now = millis(SystemTime::now());
+        let twins = &list.twins;
         let line = status::line(&chat, twins.get(&i), now, cx);
-        let waits = chat.needs_attention;
-        let waiting = rgb(chat::color(State::Waiting));
+        let active = self.active == index;
+        let selected = active && space.page == Page::Chat && space.selected == i;
         let lifted = self.lifted == Some(id) && cx.has_active_drag();
+        let name = space.project.name();
+        let provider = chat.model.provider;
+        let mut label = format!("{name}, {title}, {state}, {line}, {}", provider.name());
+        let topic = chat
+            .group
+            .as_ref()
+            .map(|group| globe_core::readable::visible(&group.name));
+        if let Some(topic) = &topic {
+            label.push_str(", topic ");
+            label.push_str(topic);
+        }
+        if let Some(branch) = chat.branch.as_deref()
+            && !line.contains(branch)
+        {
+            label.push_str(", branch ");
+            label.push_str(branch);
+        }
+        if chat.bypass {
+            label.push_str(", never asks for permission");
+        }
+        let heading = div()
+            .debug_selector(move || format!("thread-title-{index}-{i}"))
+            .text_size(ui::pt(14.))
+            .line_height(ui::pt(20.))
+            .text_color(if selected || chat.unread {
+                ui::STRONG
+            } else {
+                ui::TEXT
+            })
+            .when(selected || chat.unread || chat.needs_attention, |s| {
+                s.font_weight(FontWeight::MEDIUM)
+            })
+            .child(title.clone());
+        let icon = space.project.monogram(16.);
+        let project = div()
+            .debug_selector(move || format!("thread-project-{index}-{i}"))
+            .flex_1()
+            .min_w_0();
+        let project = match topic {
+            None => project.truncate().child(name.clone()),
+            Some(topic) => project
+                .flex()
+                .gap(px(5.))
+                .child(div().min_w_0().truncate().child(name.clone()))
+                .child(
+                    div()
+                        .debug_selector(move || format!("thread-topic-{index}-{i}"))
+                        .min_w_0()
+                        .truncate()
+                        .text_color(ui::TEXT)
+                        .child(format!("#{topic}")),
+                ),
+        };
+        let provider = logo::mark(provider, px(14.))
+            .debug_selector(move || format!("thread-provider-{index}-{i}"))
+            .opacity(0.75);
+        let time = match mark {
+            Some(mark) => div()
+                .id(("thread-status", id))
+                .debug_selector(move || {
+                    if active {
+                        format!("thread-status-{i}")
+                    } else {
+                        format!("thread-status-{index}-{i}")
+                    }
+                })
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(mark.ink())
+                .child(mark.icon(px(13.), cx))
+                .child(mark.caption())
+                .into_any_element(),
+            None => div()
+                .debug_selector(move || format!("thread-age-{index}-{i}"))
+                .flex_shrink_0()
+                .child(status::elapsed(chat.used_ms, now))
+                .into_any_element(),
+        };
+        let warning = chat.bypass.then(|| {
+            div()
+                .id(("thread-bypass", id))
+                .debug_selector(move || format!("thread-bypass-{i}"))
+                .flex_shrink_0()
+                .tooltip(Tip::view("Never asks for permission"))
+                .child(chat::never_asks(px(13.)))
+        });
+        let custom = list.custom.get(&(index, i));
+        let content = if let Some(row) = custom {
+            row.arrange(
+                &list.layout,
+                Parts {
+                    title: heading,
+                    icon,
+                    project,
+                    time,
+                    status: mark.is_some(),
+                    provider: provider.into_any_element(),
+                    warning: warning.map(IntoElement::into_any_element),
+                    branch: chat.branch.as_deref().map(str::to_owned),
+                },
+            )
+        } else {
+            let metadata = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(18.))
+                .line_height(ui::pt(16.))
+                .text_size(ui::pt(12.))
+                .text_color(ui::SIDE_MUTED)
+                .child(icon)
+                .child(project)
+                .child(time);
+            let detail = match chat.branch.as_deref() {
+                _ if chat.visibility.snoozed() => line,
+                Some(branch) => branch.to_owned(),
+                None if twins.contains_key(&i)
+                    || chat.note.is_some()
+                    || chat.queued > 0
+                    || chat.unsent
+                    || chat.outside > 0
+                    || chat.pull.is_some()
+                    || chat.goes_on_ms.is_some() =>
+                {
+                    line
+                }
+                None => crate::models::name(&chat.model, cx),
+            };
+            let lower = div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(17.))
+                .text_size(ui::pt(12.))
+                .line_height(ui::pt(16.))
+                .text_color(ui::SIDE_MUTED)
+                .when(chat.branch.is_some(), |s| {
+                    s.child(glyph::BRANCH.draw(px(13.), ui::SIDE_MUTED))
+                })
+                .child(
+                    div()
+                        .debug_selector(move || {
+                            if active {
+                                format!("thread-line-{i}")
+                            } else {
+                                format!("thread-line-{index}-{i}")
+                            }
+                        })
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(detail),
+                )
+                .children(warning)
+                .child(provider);
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .overflow_hidden()
+                .child(metadata)
+                .child(heading.truncate())
+                .child(lower)
+        };
         let menu_for = thread.clone();
+        let open = thread.clone();
         let row = div()
             .id(("thread", id))
-            .debug_selector(move || format!("thread-{i}"))
-            .role(Role::Button)
-            .aria_label(match chat.bypass {
-                true => format!("{title}, {state}, {line}, never asks for permission"),
-                false => format!("{title}, {state}, {line}"),
+            .debug_selector(move || {
+                if active {
+                    format!("thread-{i}")
+                } else {
+                    format!("thread-{index}-{i}")
+                }
             })
-            // It would lie over the menu that a right click opens.
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_selected(selected)
             .when(self.thread_menu.is_none(), |row| {
-                row.tooltip(Tip::view(status::tip(&chat, now, cx)))
+                row.tooltip(Tip::view(format!(
+                    "{name}\n{}",
+                    status::tip(&chat, now, cx)
+                )))
             })
             .w_full()
-            .h(THREAD)
+            .h(custom.map_or(THREAD, |r| r.height()))
             .flex_shrink_0()
             .px(px(10.))
             .flex()
             .items_center()
-            .gap(px(8.))
-            .rounded(px(8.))
+            .gap(px(6.))
+            .rounded(px(7.))
             .cursor_pointer()
-            .when(waits, |s| s.bg(waiting.opacity(0.16)))
             .when(chat.drafted, |s| {
                 let ink = rgb(chat::color(State::Draft));
                 s.relative().child(
@@ -625,46 +834,12 @@ impl Shell {
                         .bg(ink),
                 )
             })
-            .map(|s| match space.page == Page::Chat && space.selected == i {
+            .map(|s| match selected {
                 true => s.bg(ui::SIDE_SELECTED),
                 false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
             })
             .when(lifted, |s| s.opacity(0.45))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(div().truncate().child(title.clone()))
-                    .child(
-                        div()
-                            .debug_selector(move || format!("thread-line-{i}"))
-                            .truncate()
-                            .text_size(px(11.))
-                            .map(|s| match waits {
-                                true => s.text_color(waiting),
-                                false => s.text_color(ui::SIDE_MUTED),
-                            })
-                            .child(line),
-                    ),
-            )
-            .when(chat.bypass, |row| {
-                row.child(
-                    div()
-                        .id(("thread-bypass", id))
-                        .debug_selector(move || format!("thread-bypass-{i}"))
-                        .flex_shrink_0()
-                        .tooltip(Tip::view("Never asks for permission"))
-                        .child(chat::never_asks(px(13.))),
-                )
-            })
-            .children(mark.map(|mark| {
-                div()
-                    .id(("thread-status", id))
-                    .debug_selector(move || format!("thread-status-{i}"))
-                    .flex_shrink_0()
-                    .child(mark.icon(px(15.), cx))
-            }))
+            .child(content)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, w, cx| {
@@ -673,8 +848,8 @@ impl Shell {
                     this.open_thread_menu(&menu_for, event.position, w, cx);
                 }),
             )
-            .acts_on(id)
-            .on_click(cx.listener(|this, id, w, cx| this.select_thread(*id, w, cx)));
+            .acts_on((space.id(), id))
+            .on_click(cx.listener(move |this, _, w, cx| this.open_thread(&open, w, cx)));
         if !chat.open() {
             return row;
         }

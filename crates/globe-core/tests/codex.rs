@@ -4,6 +4,11 @@
 // Fixtures write plain files. See `clippy.toml`.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "codex/goals.rs"]
+mod goals;
+#[path = "codex/steer.rs"]
+mod steer;
+
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -87,18 +92,24 @@ fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Re
 }
 
 /// The sandbox a thread asks for, the one Codex reports, when it asks and who answers.
-fn rules(permissions: Permissions) -> [&'static str; 4] {
+fn rules(permissions: Permissions) -> (&'static str, &'static str, Value, &'static str) {
     match permissions {
-        Permissions::Plan | Permissions::Manual | Permissions::Edits => {
-            ["workspace-write", "workspaceWrite", "on-request", "user"]
+        Permissions::Plan | Permissions::Manual => {
+            ("read-only", "readOnly", json!("untrusted"), "user")
         }
-        Permissions::Auto => [
-            "workspace-write",
+        Permissions::Edits => ("read-only", "workspaceWrite", json!("on-request"), "user"),
+        Permissions::Auto => (
+            "read-only",
             "workspaceWrite",
-            "on-request",
+            json!("on-request"),
             "auto_review",
-        ],
-        Permissions::Bypass => ["danger-full-access", "dangerFullAccess", "never", "user"],
+        ),
+        Permissions::Bypass => (
+            "danger-full-access",
+            "dangerFullAccess",
+            json!({"granular":{"mcp_elicitations":true,"request_permissions":false,"rules":false,"sandbox_approval":false,"skill_approval":false}}),
+            "user",
+        ),
     }
 }
 
@@ -110,10 +121,20 @@ fn start_with_settings(
     body: &str,
     applied: Permissions,
 ) -> (Runtime, Receiver<Update>) {
-    let [_, sandbox, approval, reviewer] = rules(applied);
+    let (load, _, approval, reviewer) = rules(applied);
+    let sandbox = if load == "read-only" {
+        "readOnly"
+    } else {
+        "dangerFullAccess"
+    };
     let program = dir.join("mock codex");
+    let board = settings
+        .bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.env.iter().any(|(key, _)| key == "GLOBE_BOARD"));
+    let provider = if board { "openai" } else { "local" };
     let config = json!({
-        "thread":{"id":"thread"}, "model":settings.model,"modelProvider":"local", "cwd":dir,
+        "thread":{"id":"thread"}, "model":settings.model,"modelProvider":provider, "cwd":dir,
         "sandbox":{"type":sandbox},"approvalPolicy":approval,"approvalsReviewer":reviewer
     });
     let script = r#"#!/bin/sh
@@ -125,9 +146,18 @@ recv
 echo '{"id":0,"result":{"userAgent":"codex"}}'
 recv
 recv
-echo '{"id":1,"result":CONFIG}'
-recv
-echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+case "$msg" in
+    *config/read*)
+        echo '{"id":1,"result":{"config":{"mcp_servers":{"ambient":{"command":"do-not-forward"}},"plugins":{"some@place":{"enabled":true}}}}}'
+        recv
+        echo '{"id":2,"result":CONFIG}'
+        recv
+        echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}' ;;
+    *)
+        echo '{"id":1,"result":CONFIG}'
+        recv
+        echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}' ;;
+esac
 echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
 "#.replace("CONFIG",&config.to_string());
     globe_testing::script(&program, &(script + body));
@@ -136,7 +166,7 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
         checked(dir),
         session,
         session.info().map(|i| i.id.clone()),
-        Some("local".into()),
+        (!board).then(|| "local".into()),
         settings,
         Box::new(|_| Ok(())),
     );
@@ -164,7 +194,12 @@ fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl F
         let event = match update {
             Update::Error(error) => panic!("{error}"),
             Update::Event(event) => event,
-            Update::Spent(_) | Update::Limits(_) | Update::Reached(_) => continue,
+            Update::SteerReady(_)
+            | Update::Spent(_)
+            | Update::Limits(_)
+            | Update::Reached(_)
+            | Update::Suggestion(_) => continue,
+            Update::SteerRejected { reason, .. } => panic!("{reason}"),
         };
         let exited = matches!(event, Event::ProcessExited { code: Some(0) });
         on_event(&event);
@@ -198,6 +233,7 @@ fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
 cat <<'JSON'
 {"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}
 {"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"t","itemId":"a","delta":"another thread"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"earlier","itemId":"a","delta":"another turn"}}
 {"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"a","delta":"Hi"}}
 {"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Hi"}}}
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}
@@ -224,7 +260,7 @@ JSON
             }
         );
         assert_eq!(lines[2]["params"]["modelProvider"], "local");
-        assert_eq!(lines[2]["params"]["sandbox"], "workspace-write");
+        assert_eq!(lines[2]["params"]["sandbox"], "read-only");
         // Codex reads settings, with commands in them, from the folder and from
         // each one above it, unless the user is said not to trust it.
         let real = dir.path().canonicalize().expect("real folder");
@@ -248,17 +284,23 @@ JSON
             effort.map(Value::from).as_ref()
         );
         assert_eq!(lines[3]["params"]["threadId"], "thread");
+        assert_eq!(lines[3]["params"]["collaborationMode"]["mode"], "default");
+        assert_eq!(
+            lines[3]["params"]["collaborationMode"]["settings"]["model"],
+            model
+        );
+        assert_eq!(
+            lines[3]["params"]["collaborationMode"]["settings"].get("reasoning_effort"),
+            effort.map(Value::from).as_ref()
+        );
         assert_eq!(
             lines[3]["params"]["input"][0]["text"],
             "prompt\nwith newline"
         );
-        assert_eq!(
-            lines[3]["params"]["sandboxPolicy"]["type"],
-            "workspaceWrite"
-        );
+        assert_eq!(lines[3]["params"]["sandboxPolicy"]["type"], "readOnly");
         for line in &lines[2..] {
             assert_eq!(line["params"]["model"], model);
-            assert_eq!(line["params"]["approvalPolicy"], "on-request");
+            assert_eq!(line["params"]["approvalPolicy"], "untrusted");
             assert_eq!(line["params"]["approvalsReviewer"], "user");
             assert_eq!(line["params"]["cwd"], json!(dir.path()));
         }
@@ -375,7 +417,9 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
         } = event
         {
             assert_eq!(questions[0].options[0].label, "Blue");
+            assert!(!questions[0].allow_custom_answer);
             assert!(questions[1].options.is_empty());
+            assert!(questions[1].allow_custom_answer);
             let decision =
                 claude::answer_questions(input, &[("Anything else?", notes), ("Color?", "Blue")]);
             runtime
@@ -540,9 +584,99 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
 }
 
 #[test]
+fn portable_history_uses_native_roles_and_only_falls_back_on_unknown_method() {
+    use globe_core::runtime::{HistoricalMessage, Preamble};
+    for response in [
+        json!({"id":2,"result":{}}),
+        json!({"id":2,"error":{"code":-32601}}),
+        json!({"id":2,"error":{"code":-32602}}),
+    ] {
+        let dir = tempdir().expect("worktree");
+        let program = dir.path().join("mock");
+        let config = json!({"thread":{"id":"thread"},"model":"m","cwd":dir.path(),"sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted","approvalsReviewer":"user"});
+        let script = r#"#!/bin/sh
+set -eu
+recv() { IFS= read -r msg; printf '%s\n' "$msg" >> received; }
+recv
+echo '{"id":0,"result":{"userAgent":"codex"}}'
+recv
+recv
+echo '{"id":1,"result":CONFIG}'
+recv
+echo 'RESPONSE'
+recv
+echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#.replace("CONFIG", &config.to_string()).replace("RESPONSE",&response.to_string());
+        globe_testing::script(&program, &script);
+        let (runtime, updates) = start_codex(
+            program,
+            checked(dir.path()),
+            &Session::new(),
+            None,
+            None,
+            Settings::default(),
+            Box::new(|_| Ok(())),
+        );
+        let mut order = Order::from(Command::Prompt("Continue".into()));
+        order.preamble = Some(Preamble::History(vec![
+            HistoricalMessage::User("First request\n".into()),
+            HistoricalMessage::Assistant("Earlier work".into()),
+        ]));
+        runtime.send(order).expect("queue prompt");
+        let mut sent = Vec::new();
+        let mut error = None;
+        while let Ok(update) = updates.recv_blocking() {
+            match update {
+                Update::Error(why) => error = Some(why),
+                Update::Event(Event::Sent(Command::Prompt(prompt))) => sent.push(prompt),
+                Update::Event(Event::ProcessExited { .. }) => break,
+                _ => {}
+            }
+        }
+        let wire = received(dir.path());
+        assert_eq!(wire[3]["method"], "thread/inject_items");
+        assert_eq!(
+            wire[3]["params"]["items"],
+            json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"First request\n"}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Earlier work"}]}
+            ])
+        );
+        if response["error"]["code"] == -32602 {
+            assert!(sent.is_empty() && error.is_some());
+            assert_eq!(wire.len(), 4);
+            continue;
+        }
+        assert_eq!(sent, ["Continue"]);
+        assert_eq!(wire[4]["method"], "turn/start");
+        let text = if response["error"]["code"] == -32601 {
+            "First request\nEarlier work\n\nContinue"
+        } else {
+            "Continue"
+        };
+        assert_eq!(
+            wire[4]["params"]["input"],
+            json!([{"type":"text","text":text}])
+        );
+    }
+}
+
+#[test]
 fn pictures_go_to_codex_as_files_before_the_words() {
     let dir = tempdir().expect("worktree");
     fs::write(dir.path().join("a.png"), "a").expect("picture");
+    let document = Picture::document(
+        "214804ad-d344-4f39-904d-4691ba0f6905",
+        "report.pdf".into(),
+        4,
+    )
+    .unwrap();
+    let path = document.path(dir.path()).unwrap();
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let copy = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    fs::write(copy.path(), b"%PDF").unwrap();
+    copy.persist(&path).unwrap();
     let mut session = Session::new();
     let (runtime, updates) = start(
         dir.path(),
@@ -557,13 +691,16 @@ echo "$done"
 "#,
     );
     let picture = Picture {
+        document: None,
         file: "a.png".into(),
         width: 1,
         height: 1,
     };
     let mut order = Some(Order {
+        suggestions: None,
         command: Command::Prompt("Look".into()),
-        pictures: vec![picture.clone()],
+        preamble: None,
+        pictures: vec![picture.clone(), document.clone()],
         folder: dir.path().into(),
     });
     drain(&updates, &mut session, |event| {
@@ -577,15 +714,50 @@ echo "$done"
         received(dir.path())[4]["params"]["input"],
         json!([
             {"type":"localImage","path":dir.path().join("a.png")},
-            {"type":"text","text":"Look"},
+            {"type":"text","text":format!("Look\n\nAttached file \"report.pdf\": {}", serde_json::to_string(&path).unwrap())},
         ])
     );
-    assert_eq!(session.turns()[1].pictures, [picture]);
+    assert_eq!(session.turns()[1].prompt.as_deref(), Some("Look"));
+    assert_eq!(session.turns()[1].pictures, [picture, document]);
+}
+
+#[test]
+fn planning_preserves_the_chosen_permission_mode_and_clears_on_resume() {
+    use globe_core::runtime::InteractionMode;
+    let dir = tempdir().expect("project");
+    let mut session = Session::new();
+    for (mode, expected) in [
+        (InteractionMode::Plan, "plan"),
+        (InteractionMode::Default, "default"),
+    ] {
+        let settings = Settings {
+            model: Some("selected".into()),
+            permissions: Permissions::Edits,
+            interaction: mode,
+            ..Settings::default()
+        };
+        let done = r#"echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'"#;
+        let (_cli, updates) =
+            start_with_settings(dir.path(), &session, settings, done, Permissions::Edits);
+        drain(&updates, &mut session, |_| {});
+        let requests = received(dir.path());
+        assert_eq!(requests[2]["params"]["sandbox"], "read-only");
+        let turn = &requests[3]["params"];
+        assert_eq!(turn["collaborationMode"]["mode"], expected);
+        assert_eq!(turn["collaborationMode"]["settings"]["model"], "selected");
+        assert_eq!(turn["sandboxPolicy"]["type"], "workspaceWrite");
+        assert_eq!(turn["approvalPolicy"], "on-request");
+    }
 }
 
 #[test]
 fn a_prompt_runs_only_under_the_permissions_chosen_for_it() {
-    let all = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
+    let all = [
+        Permissions::Manual,
+        Permissions::Edits,
+        Permissions::Auto,
+        Permissions::Bypass,
+    ];
     for (chosen, applied) in all.iter().flat_map(|a| all.iter().map(move |b| (*a, *b))) {
         let dir = tempdir().expect("worktree");
         let settings = Settings {
@@ -607,7 +779,7 @@ fn a_prompt_runs_only_under_the_permissions_chosen_for_it() {
             }
         }
         let lines = received(dir.path());
-        let [sandbox, policy, approval, reviewer] = rules(chosen);
+        let (sandbox, policy, approval, reviewer) = rules(chosen);
         assert_eq!(lines[2]["params"]["sandbox"], sandbox);
         for line in &lines[2..] {
             assert_eq!(line["params"]["approvalPolicy"], approval);
@@ -700,9 +872,176 @@ fn a_turn_says_what_it_used_and_a_plan_says_what_is_left() {
             // This test's backend is one of the user's own.
             Update::Limits(limits) => panic!("{limits:?}"),
             Update::Reached(place) => panic!("{place}"),
+            Update::SteerReady(_) => {}
+            Update::SteerRejected { reason, .. } => panic!("{reason}"),
+            Update::Suggestion(_) => panic!("unexpected suggestion"),
         }
     }
     // Before the end of the turn, so that quitting right after it loses nothing.
     assert_eq!(told, ["small 90 10", "test 90 10", "finished"]);
     assert_eq!(session.context().and_then(|c| c.percent()), Some(25));
+}
+
+#[test]
+fn codex_turn_errors_keep_the_reason_without_echoing_mcp_credentials() {
+    let dir = tempdir().unwrap();
+    let mut session = Session::new();
+    fs::write(dir.path().join(globe_core::runtime::servers::FILE),
+        r#"{"mcpServers":{"svc":{"url":"https://example.org/mcp","headers":{"Authorization":"Bearer ${HOME}"}}}}"#).unwrap();
+    let settings = Settings {
+        model: Some("selected".to_owned()),
+        permissions: Permissions::Edits,
+        bridge: Some(globe_core::runtime::Bridge {
+            command: "/bin/echo".into(),
+            args: vec![],
+            env: vec![("GLOBE_SESSION".into(), "private-session-number".into())],
+        }),
+        tools: Some(std::sync::Arc::new(
+            globe_core::runtime::servers::Config::read(dir.path())
+                .unwrap()
+                .effective(None),
+        )),
+        ..Settings::default()
+    };
+    let body = r#"printf '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"failed","error":{"message":"server rejected private-session-number and Bearer %s"}}}}\n' "$HOME""#;
+    let (_cli, updates) =
+        start_with_settings(dir.path(), &session, settings, body, Permissions::Edits);
+    drain(&updates, &mut session, |_| {});
+    let TurnState::Finished(Outcome::Failed { errors }) = &session.turns()[0].state else {
+        panic!("missing failure");
+    };
+    assert!(errors[0].contains("server rejected"));
+    assert!(!errors[0].contains("private-session-number"));
+    assert!(!errors[0].contains(&std::env::var("HOME").unwrap()));
+}
+
+#[test]
+fn globe_tools_are_scoped_to_a_codex_thread_on_start_and_resume() {
+    use globe_core::runtime::{Bridge, InteractionMode};
+    let dir = tempdir().expect("project");
+    fs::write(dir.path().join(globe_core::runtime::servers::FILE), r#"{
+        "mcpServers":{
+            "local":{"command":"/bin/echo","args":["literal *"],"env":{"EXAMPLE":"${HOME}"}},
+            "remote":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${env:HOME}"}}
+        },
+        "disabledSkills":["review"]
+    }"#).unwrap();
+    let mut session = Session::new();
+    for (method, permissions, interaction, allowed) in [
+        (
+            "thread/start",
+            Permissions::Edits,
+            InteractionMode::Default,
+            true,
+        ),
+        (
+            "thread/resume",
+            Permissions::Edits,
+            InteractionMode::Default,
+            true,
+        ),
+        (
+            "thread/resume",
+            Permissions::Manual,
+            InteractionMode::Default,
+            false,
+        ),
+        (
+            "thread/resume",
+            Permissions::Edits,
+            InteractionMode::Plan,
+            false,
+        ),
+    ] {
+        let settings = Settings {
+            permissions,
+            interaction,
+            model: Some("selected".into()),
+            tools: Some(std::sync::Arc::new(
+                globe_core::runtime::servers::Config::read(dir.path())
+                    .unwrap()
+                    .effective(None),
+            )),
+            bridge: Some(Bridge {
+                command: "/Applications/Globe ADE.app/Contents/MacOS/globe".into(),
+                args: vec!["mcp".into()],
+                env: vec![("GLOBE_SESSION".into(), method.into())],
+            }),
+            ..Settings::default()
+        };
+        let done = r#"echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'"#;
+        let (_cli, updates) =
+            start_with_settings(dir.path(), &session, settings, done, permissions);
+        drain(&updates, &mut session, |_| {});
+        let requests = received(dir.path());
+        let connect = &requests[2];
+        assert_eq!(connect["method"], method);
+        let config = &connect["params"]["config"];
+        assert!(config["projects"].is_object());
+        let server = &config["mcp_servers"]["globe"];
+        assert_eq!(server["args"], serde_json::json!(["mcp"]));
+        assert_eq!(server["env"]["GLOBE_SESSION"], method);
+        if allowed {
+            assert_eq!(config["mcp_servers"]["local"]["args"][0], "literal *");
+            assert_eq!(
+                config["mcp_servers"]["local"]["env"]["EXAMPLE"],
+                std::env::var("HOME").unwrap()
+            );
+            assert_eq!(
+                config["mcp_servers"]["remote"]["http_headers"]["Authorization"],
+                format!("Bearer {}", std::env::var("HOME").unwrap())
+            );
+        } else {
+            assert_eq!(config["mcp_servers"].as_object().unwrap().len(), 1);
+        }
+        assert_eq!(
+            config["skills"]["config"],
+            serde_json::json!([{"name":"review","enabled":false}])
+        );
+        assert!(requests[3]["params"].get("config").is_none());
+    }
+}
+
+#[test]
+fn board_tools_use_the_globe_bridge_without_automatic_shell_approvals() {
+    use globe_core::runtime::Bridge;
+    let dir = tempdir().unwrap();
+    let mut session = Session::new();
+    for method in ["thread/start", "thread/resume"] {
+        let settings = Settings {
+            model: Some("selected".into()),
+            permissions: Permissions::Manual,
+            bridge: Some(Bridge {
+                command: "/bin/globe".into(),
+                args: vec!["mcp".into()],
+                env: vec![("GLOBE_BOARD".into(), "main".into())],
+            }),
+            ..Settings::default()
+        };
+        let done = r#"echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'"#;
+        let (_cli, updates) =
+            start_with_settings(dir.path(), &session, settings, done, Permissions::Manual);
+        drain(&updates, &mut session, |_| {});
+        let requests = received(dir.path());
+        assert_eq!(requests[2]["method"], "config/read");
+        assert_eq!(requests[3]["method"], method);
+        let params = &requests[3]["params"];
+        assert_eq!(params["modelProvider"], "openai");
+        assert!(!params.to_string().contains("do-not-forward"));
+        let config = &params["config"];
+        assert_eq!(config["agents"]["enabled"], false);
+        assert_eq!(config["mcp_servers"]["ambient"], json!({"enabled":false}));
+        assert_eq!(config["plugins"]["some@place"]["enabled"], false);
+        assert_eq!(config["features"]["hooks"], false);
+        assert_eq!(config["features"]["memories"], false);
+        let globe = &config["mcp_servers"]["globe"];
+        assert_eq!(globe["default_tools_approval_mode"], "approve");
+        assert_eq!(globe["env"]["GLOBE_BOARD"], "main");
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(requests[4]["params"]["sandboxPolicy"]["type"], "readOnly");
+        assert_eq!(
+            requests[4]["params"]["approvalPolicy"],
+            rules(Permissions::Manual).2
+        );
+    }
 }

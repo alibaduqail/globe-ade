@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/[!.]*"]
+# `cargo run` opens the desktop even though the headless server is also a binary.
+default-members = ["crates/globe"]
 exclude = ["vendor/gpui-rio"]
 
 [workspace.package]
@@ -48,3 +50,7 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.server]
+inherits = "release"
+strip = true

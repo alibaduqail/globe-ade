@@ -1,11 +1,11 @@
-// Prompts that the user sent, kept with their text until the result is known.
+// Prompts and posts that the user sent, kept with their text until the result is known.
 // Nothing here sends anything, so nothing is ever sent twice by itself.
 
 import type { Reply } from './connection.ts';
 import type { HostError, Op } from './protocol.ts';
 import { readJson, type Store } from './storage.ts';
 
-export type PromptOp = Extract<Op, { op: 'send_prompt' | 'start_thread' }>;
+export type PromptOp = Extract<Op, { op: 'send_prompt' | 'start_thread' | 'post' }>;
 
 export type OutboxState = 'sending' | 'queued' | 'started' | 'not_sent' | 'unknown';
 
@@ -33,7 +33,10 @@ export function settle(item: OutboxItem, reply: Reply): OutboxItem {
   if (reply.kind === 'error') return { id, message, state: 'not_sent', error: reply.error };
   const { result } = reply;
   if (result.kind === 'queued') return { id, message, state: 'queued' };
-  if (result.kind === 'started') return { id, message, state: 'started' };
+  // A post stays until its place shows it, like a prompt that started.
+  if (result.kind === 'started' || (message.op === 'post' && result.kind === 'done')) {
+    return { id, message, state: 'started' };
+  }
   if (result.kind === 'thread_started') {
     return { id, message, state: 'started', thread: result.thread };
   }

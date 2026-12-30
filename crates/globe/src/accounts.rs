@@ -1,12 +1,15 @@
 //! Reads and starts sign-ins through the official Claude Code and Codex CLIs.
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
+pub(crate) mod maintenance;
 
 use globe_core::{
     login_shell,
     process::{Leftovers, Limit, capture},
 };
-pub(crate) use globe_engine::accounts::{Provider, command};
+pub(crate) use globe_engine::accounts::Provider;
+#[cfg(test)]
+use globe_engine::accounts::command;
 use serde::Deserialize;
 use std::{
     path::PathBuf,
@@ -53,8 +56,11 @@ pub(crate) fn status(provider: Provider) -> Status {
     let Some(program) = installed(provider) else {
         return Status::Missing;
     };
-    let mut command = command(program);
+    let Ok(mut command) = provider.command(program) else {
+        return Status::Unavailable;
+    };
     let parse: fn(&str) -> Status = match provider {
+        Provider::Acp => return Status::Unavailable,
         Provider::Claude => {
             command
                 .args(["auth", "status", "--json"])
@@ -77,10 +83,13 @@ pub(crate) fn login(provider: Provider, cancelled: &AtomicBool) -> Status {
     let Some(program) = provider.program() else {
         return Status::Missing;
     };
-    let mut command = command(program);
+    let Ok(mut command) = provider.command(program) else {
+        return Status::Unavailable;
+    };
     match provider {
         Provider::Claude => command.args(["auth", "login", "--claudeai"]),
         Provider::Codex => command.arg("login"),
+        Provider::Acp => return Status::Unavailable,
     };
     // Claude Code can also read a pasted code. An open pipe never signals end of input to it.
     command.stdin(Stdio::piped());

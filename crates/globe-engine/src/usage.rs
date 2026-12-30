@@ -2,6 +2,10 @@
 //! and names, and nothing of what was said. What happens to a thread later changes
 //! nothing here.
 
+pub mod limits;
+mod prices;
+pub use prices::Prices;
+
 use crate::{accounts::Provider, saved_file};
 use globe_core::usage::Tokens;
 use serde::{Deserialize, Serialize};
@@ -49,8 +53,10 @@ pub struct Entry {
 }
 
 /// Everything counted so far.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ledger {
+    pub prices: Prices,
+    pub cached_limits: std::collections::BTreeMap<Provider, limits::Snapshot>,
     /// Oldest first.
     pub entries: Vec<Entry>,
     /// The lines that can't be read. They stay in the file.
@@ -85,16 +91,29 @@ fn ends_in_a_line(path: &Path) -> io::Result<bool> {
 }
 
 /// Reads all of it, so never call this on the UI thread.
-pub(crate) fn read(root: &Path) -> io::Result<Ledger> {
+pub fn read(root: &Path) -> io::Result<Ledger> {
+    let settings = prices::Settings::read(root)?;
+    let mut ledger = Ledger {
+        prices: settings.prices(root),
+        ..Ledger::default()
+    };
+    for provider in [Provider::Claude, Provider::Codex] {
+        if let Ok(Some(plan)) = limits::read(root, provider) {
+            ledger.cached_limits.insert(provider, plan);
+        }
+    }
     let text = match std::fs::read(root.join(FILE)) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Ledger::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ledger),
         Err(error) => return Err(error),
     };
-    let mut ledger = Ledger::default();
     for line in text.split(|byte| *byte == b'\n').filter(|l| !l.is_empty()) {
         match serde_json::from_slice(line) {
-            Ok(entry) => ledger.entries.push(entry),
+            Ok(mut entry) => {
+                if settings.include(&mut entry) {
+                    ledger.entries.push(entry)
+                }
+            }
             Err(_) => ledger.unreadable += 1,
         }
     }
@@ -130,6 +149,37 @@ mod tests {
         let line = r#"{"at_ms":7,"project":"/work/bakery","thread":"t","provider":"Codex","model":"gpt-6.3-astra","input":1,"output":2,"cache_read":3,"cache_write":4}"#;
         assert_eq!(serde_json::to_string(&entry(7)).unwrap(), line);
         assert_eq!(serde_json::from_str::<Entry>(line).unwrap(), entry(7));
+    }
+
+    #[test]
+    fn model_aliases_preserve_backend_identity_on_old_and_new_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE);
+        let mut row = entry(1);
+        append(root.path(), &row).unwrap();
+        row.backend = Backend::BuiltIn;
+        append(root.path(), &row).unwrap();
+        row.backend = Backend::Custom("local".into());
+        append(root.path(), &row).unwrap();
+        let original = fs::read(&file).unwrap();
+        fs::write(
+            root.path().join("usage-prices.json"),
+            r#"{"usageModelAliases":{"gpt-6.3-astra":"alias"}}"#,
+        )
+        .unwrap();
+        let ledger = read(root.path()).unwrap();
+        assert_eq!(ledger.unreadable, 0);
+        assert!(ledger.entries.iter().all(|e| e.model == "alias"));
+        let backends: Vec<_> = ledger.entries.into_iter().map(|e| e.backend).collect();
+        assert_eq!(
+            backends,
+            [
+                Backend::Unknown,
+                Backend::BuiltIn,
+                Backend::Custom("local".into())
+            ]
+        );
+        assert_eq!(fs::read(file).unwrap(), original);
     }
 
     #[test]

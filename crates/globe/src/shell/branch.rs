@@ -1,6 +1,6 @@
-//! A new thread that goes on from an earlier prompt of another one.
+//! A new thread that goes on from a prompt or a completed reply.
 use super::Shell;
-use crate::chat::Chat;
+use crate::chat::{Chat, again::BranchOff};
 use globe_core::git::Stop;
 use gpui::*;
 use std::{
@@ -44,15 +44,17 @@ impl Shell {
         }
     }
 
-    /// Makes the thread and opens it, with the prompt of this turn as its draft. The
-    /// other thread goes on as it was.
+    /// The parent can keep running while the new thread is prepared.
     pub(super) fn branch_off(
         &mut self,
         chat: &Entity<Chat>,
-        turn: usize,
+        point: BranchOff,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.deleting_project() {
+            return;
+        }
         let mut spaces = self.spaces.iter();
         let Some(space) = spaces.find(|space| space.threads.contains(chat)) else {
             return;
@@ -61,12 +63,12 @@ impl Shell {
         let taken: Vec<_> = threads
             .map(|chat| chat.read(cx).summary().title.to_string())
             .collect();
-        let branch = chat.read(cx).branch_off(turn, &taken);
-        let (Some(branch), Some(archive)) = (branch, self.engine.archive()) else {
+        let branch = chat.read(cx).branch_off(point, &taken);
+        let Some(branch) = branch else {
             return;
         };
         let project = space.project.root.clone();
-        let read = project.clone();
+        let engine = self.engine.clone();
         let making = Making::default();
         self.making
             .retain(|old| Arc::strong_count(&old.running) > 1);
@@ -74,14 +76,9 @@ impl Shell {
         // It can copy a whole project.
         let made = cx.background_spawn(async move {
             making.running.store(true, Ordering::Release);
-            let id = branch.make(&making.stop);
+            let record = branch.make(&engine, &making.stop);
             making.running.store(false, Ordering::Release);
-            let id = id?;
-            let listing = archive.load(read, Some(id.clone())).recv().await;
-            let listing = listing.map_err(|_| "Globe storage stopped.")??;
-            let mut records = listing.records.into_iter();
-            let record = records.find(|record| record.id == id);
-            record.ok_or_else(|| "Couldn’t read the new thread.".to_owned())
+            record
         });
         chat.update(cx, |chat, cx| chat.start_branching(cx));
         let chat = chat.downgrade();

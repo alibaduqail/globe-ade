@@ -1,5 +1,6 @@
 //! A folder browser and a read-only preview share the chat's working directory.
 use crate::{
+    document::Edit,
     files::{
         Edited, Folder, Listing,
         preview::{Content, Preview, preview},
@@ -7,7 +8,7 @@ use crate::{
     glyph,
     live::Coloured,
     open::{self, Kind, Task as Handover},
-    press::{Fixed, Press, Subject},
+    press::{Fixed, Press, Serial, Subject},
     search::Key,
     ui::{self, button},
 };
@@ -24,6 +25,22 @@ use std::{
 #[derive(Clone)]
 pub(crate) struct Attach(pub PathBuf);
 impl EventEmitter<Attach> for Explorer {}
+impl EventEmitter<Edit> for Explorer {}
+
+pub(crate) enum Navigate {
+    Browse,
+    Open(PathBuf, Option<usize>),
+}
+impl EventEmitter<Navigate> for Explorer {}
+
+/// A reload can replace the text under a click or an open command bar.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EditTarget {
+    pub path: PathBuf,
+    editor: EntityId,
+    revision: Serial,
+}
+impl Subject for EditTarget {}
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Entry {
@@ -50,6 +67,8 @@ pub(crate) struct Explorer {
     scroll: UniformListScrollHandle,
     preview: Option<Opened>,
     preview_focus: FocusHandle,
+    tabbed: bool,
+    edit_blocked: Option<&'static str>,
 }
 
 /// The file on screen.
@@ -66,7 +85,8 @@ struct Opened {
     refused: Option<String>,
     // Opening something else drops it. A late result can no longer update the
     // view, even when reopening the same file.
-    _task: Task<()>,
+    loading: Option<Task<()>>,
+    revision: Serial,
 }
 
 impl Opened {
@@ -154,7 +174,10 @@ impl Explorer {
         })
         .detach();
         cx.on_release(|this, cx| this.drop_picture(cx)).detach();
-        let mut this = Self {
+        // File tabs start a preview before the first frame. They share folder
+        // updates with the picker, but never need a copy of its rows.
+        cx.defer_in(window, |this, _, cx| this.listed(cx));
+        Self {
             cwd,
             name,
             window: window.window_handle(),
@@ -168,10 +191,14 @@ impl Explorer {
             scroll: UniformListScrollHandle::new(),
             preview: None,
             preview_focus: cx.focus_handle(),
-        };
-        // The graph may have listed the folder already, and says nothing more.
-        this.listed(cx);
-        this
+            tabbed: false,
+            edit_blocked: None,
+        }
+    }
+
+    pub(crate) fn in_tabs(mut self) -> Self {
+        self.tabbed = true;
+        self
     }
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -231,7 +258,7 @@ impl Explorer {
         self.load(path, Some(line), false, cx);
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         if let Some(opened) = &self.preview {
             self.load(opened.path.clone(), None, true, cx);
         }
@@ -277,7 +304,8 @@ impl Explorer {
             });
         });
         if again && let Some(opened) = &mut self.preview {
-            opened._task = task;
+            opened.loading = Some(task);
+            cx.notify();
             return;
         }
         self.drop_picture(cx);
@@ -289,7 +317,8 @@ impl Explorer {
             note: String::new(),
             cut: false,
             refused: None,
-            _task: task,
+            loading: Some(task),
+            revision: Serial(0),
         });
         cx.notify();
     }
@@ -306,6 +335,8 @@ impl Explorer {
         let Some(opened) = &mut self.preview else {
             return;
         };
+        opened.loading = None;
+        opened.revision.0 += 1;
         cx.notify();
         let (content, note) = match found {
             Ok(preview) => {
@@ -378,6 +409,9 @@ impl Explorer {
     fn filter(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         self.finding = None;
+        if self.tabbed && self.preview.is_some() {
+            return;
+        }
         let Some(listing) = self.shown.clone() else {
             self.rows.clear();
             return;
@@ -463,7 +497,12 @@ impl Explorer {
             self.cursor = i;
         }
         let typed = self.search.read(cx).value();
-        match split_line(typed.trim()).1 {
+        let line = split_line(typed.trim()).1;
+        if self.tabbed {
+            cx.emit(Navigate::Open(entry.path.clone(), line));
+            return;
+        }
+        match line {
             Some(line) => self.open_at(entry.path.clone(), line, cx),
             None => self.open(entry.path.clone(), cx),
         }
@@ -651,6 +690,10 @@ impl Explorer {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabbed {
+            cx.emit(Navigate::Browse);
+            return;
+        }
         self.drop_picture(cx);
         self.preview = None;
         self.focus_handle(cx).focus(window, cx);
@@ -693,6 +736,78 @@ impl Explorer {
         self.report(done, cx);
     }
 
+    pub(crate) fn block_edit(&mut self, reason: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.edit_blocked != reason {
+            self.edit_blocked = reason;
+            cx.notify();
+        }
+    }
+
+    // A tab can finish reading a link before the folder lists it.
+    fn is_link(&self, opened: &Opened) -> bool {
+        opened.target.is_some()
+            || self
+                .shown
+                .as_ref()
+                .is_some_and(|list| list.links.contains_key(&opened.path))
+    }
+
+    fn preview_target(&self) -> Option<EditTarget> {
+        let opened = self.preview.as_ref()?;
+        let View::Text(editor) = opened.view.as_ref()? else {
+            return None;
+        };
+        if opened.cut || self.is_link(opened) {
+            return None;
+        }
+        Some(EditTarget {
+            path: opened.path.clone(),
+            editor: editor.entity_id(),
+            revision: opened.revision,
+        })
+    }
+
+    fn edit_unavailable(&self) -> Option<&'static str> {
+        if self.preview.as_ref()?.loading.is_some() {
+            Some("Wait for the preview to refresh.")
+        } else {
+            self.edit_blocked
+        }
+    }
+
+    pub(crate) fn edit_target(&self) -> Option<EditTarget> {
+        self.preview_target()
+            .filter(|_| self.edit_unavailable().is_none())
+    }
+
+    /// The command can travel through the chat while a watcher refreshes the preview.
+    pub(crate) fn still_previews(&self, edit: &Edit, cx: &App) -> bool {
+        self.cwd == edit.root
+            && self
+                .edit_target()
+                .is_some_and(|target| target.path == edit.path)
+            && matches!(
+                self.preview.as_ref().and_then(|p| p.view.as_ref()),
+                Some(View::Text(editor)) if editor.read(cx).text() == &*edit.preview
+            )
+    }
+
+    pub(crate) fn edit_here(&self, target: &EditTarget, cx: &mut Context<Self>) {
+        if self.edit_target().as_ref() != Some(target) {
+            return;
+        }
+        if let Some(View::Text(editor)) = self.preview.as_ref().and_then(|p| p.view.as_ref()) {
+            let editor = editor.read(cx);
+            let edit = Edit {
+                root: self.cwd.clone(),
+                path: target.path.clone(),
+                preview: editor.value(),
+                line: editor.cursor_position().line as usize + 1,
+            };
+            cx.emit(edit);
+        }
+    }
+
     /// What can be done with the file, and how much of it is on screen.
     fn actions(&self, opened: &Opened, cx: &mut Context<Self>) -> Div {
         let path = &opened.path;
@@ -700,11 +815,7 @@ impl Explorer {
         let failed = matches!(opened.view, None | Some(View::Failed(_)));
         let editor = open::editor(cx).filter(|_| text);
         let kind = open::kind(path);
-        let link = self
-            .shown
-            .as_ref()
-            .is_some_and(|l| l.links.contains_key(path));
-        let can_open = !failed && !link && (kind.is_some() || editor.is_none());
+        let can_open = !failed && !self.is_link(opened) && (kind.is_some() || editor.is_none());
         div()
             .flex()
             .flex_wrap()
@@ -740,6 +851,13 @@ impl Explorer {
                         })),
                 )
             })
+            .children(self.preview_target().map(|target| {
+                button("explorer-edit-here", "Edit here")
+                    .small()
+                    .when_some(self.edit_unavailable(), |button, why| button.off(why))
+                    .acts_on(target)
+                    .on_click(cx.listener(|this, target, _, cx| this.edit_here(target, cx)))
+            }))
             .when(can_open, |s| {
                 let title = match kind {
                     Some(Kind::Page) => "Open in browser",
@@ -854,6 +972,16 @@ impl Explorer {
 
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window != window.window_handle() {
+            self.window = window.window_handle();
+            if self
+                .preview
+                .as_ref()
+                .is_some_and(|opened| opened.loading.is_some())
+            {
+                self.reload(cx);
+            }
+        }
         // The folder is followed for as long as this is drawn in every frame.
         let folder = self.folder.clone();
         window.use_keyed_state("explorer-files", cx, |_, cx| {

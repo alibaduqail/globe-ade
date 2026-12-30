@@ -43,6 +43,7 @@ impl Seen {
             ListChange::SpaceRemoved(id) => drop(self.spaces.remove(&id)),
             ListChange::ThreadRemoved(id) => drop(self.threads.remove(&id)),
             ListChange::Thread(now) => {
+                let now = *now;
                 let before = self.threads.insert(now.id.clone(), now.clone())?;
                 let alert = now.summary.alert(&before.summary)?;
                 let project = self.spaces.get(&now.space).map_or("", String::as_str);
@@ -63,6 +64,7 @@ pub(crate) fn follow(
     engine: Engine,
     wanted: Arc<AtomicBool>,
     show: impl Fn(Notification) + Send + 'static,
+    changed: impl Fn() + Send + 'static,
 ) -> io::Result<()> {
     let follow = thread::Builder::new().name("notifications".into());
     follow.spawn(move || {
@@ -73,7 +75,9 @@ pub(crate) fn follow(
             watch.spaces.iter().for_each(|space| seen.space(space));
             let threads = watch.threads.into_iter();
             seen.threads = threads.map(|t| (t.id.clone(), t)).collect();
+            changed();
             while let Ok(change) = watch.changes.recv_blocking() {
+                changed();
                 let news = seen.hear(change);
                 if let Some(news) = news
                     && wanted.load(Ordering::Relaxed)

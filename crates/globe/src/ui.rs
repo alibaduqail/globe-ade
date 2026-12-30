@@ -8,42 +8,66 @@
 use crate::{
     glyph::Glyph,
     press::{self, Subject},
-    theme::Theme,
+    theme::{
+        Theme,
+        appearance::{BUILT_INS, Colors, Tone},
+        paint::{Paint, Role as ColorRole},
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
-use std::{cell::Cell, panic::Location, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    panic::Location,
+    path::Path,
+    rc::Rc,
+};
 
 pub(crate) use crate::text_size::{pt, reading};
+
+pub(crate) async fn prompt_choice<E>(
+    answer: impl Future<Output = Result<usize, E>>,
+    cx: &AsyncWindowContext,
+) -> Option<usize> {
+    let choice = answer.await.ok()?;
+    // AppKit completes the sheet before GPUI dispatches the parent's activation.
+    // Recheck the original window and chat after that event, even for approval.
+    cx.foreground_executor()
+        .spawn(async move { Some(choice) })
+        .await
+}
 
 /// A colour by what it is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Shade {
     /// As RGBA, then the same with Increase Contrast on.
     Fixed(u32, u32),
+    Themed(ColorRole, u32, u32),
+    /// A translucent layer drawn with the foreground color.
+    Overlay(u32, u32),
     /// The bright colour of the space, this opaque, under the second colour.
     Space(f32, u32),
 }
 
 /// Titles, and text that has to be read.
-pub(crate) const STRONG: Shade = Shade::Fixed(0xf2f1f7ff, 0xffffffff);
+pub(crate) const STRONG: Shade = Shade::Themed(ColorRole::Strong, 0xf4f4f5ff, 0xffffffff);
 /// Everything else that is text.
-pub(crate) const TEXT: Shade = Shade::Fixed(0xdddce5ff, 0xffffffff);
+pub(crate) const TEXT: Shade = Shade::Themed(ColorRole::Text, 0xe2e2e5ff, 0xffffffff);
 /// Explanations, paths and other text beside what matters.
-pub(crate) const MUTED: Shade = Shade::Fixed(0xb0adbdff, 0xe4e2ecff);
+pub(crate) const MUTED: Shade = Shade::Themed(ColorRole::Muted, 0xa6a6adff, 0xe4e2ecff);
 /// Text that may be overlooked, and what can't be pressed now.
-pub(crate) const FAINT: Shade = Shade::Fixed(0x9f9badff, 0xc8c5d2ff);
+pub(crate) const FAINT: Shade = Shade::Themed(ColorRole::Faint, 0x939399ff, 0xc8c5d2ff);
 
 /// The card that holds a page.
-pub(crate) const CARD: Shade = Shade::Fixed(0x1b1b1fff, 0x1b1b1fff);
+pub(crate) const CARD: Shade = Shade::Themed(ColorRole::Card, 0x0c0c0eff, 0x0c0c0eff);
 /// Lists, code and output, a little below the card.
-pub(crate) const SUNKEN: Shade = Shade::Fixed(0x17171bff, 0x101013ff);
+pub(crate) const SUNKEN: Shade = Shade::Themed(ColorRole::Sunken, 0x09090bff, 0x101013ff);
 /// Boxes on the card, such as the composer and a comment.
-pub(crate) const RAISED: Shade = Shade::Fixed(0x26262cff, 0x26262cff);
+pub(crate) const RAISED: Shade = Shade::Themed(ColorRole::Raised, 0x19191cff, 0x19191cff);
 /// Lines between parts, and around boxes.
-pub(crate) const BORDER: Shade = Shade::Fixed(0xffffff16, 0xffffff80);
+pub(crate) const BORDER: Shade = Shade::Overlay(0xffffff1e, 0xffffff80);
 /// Behind the row under the pointer, unless it is selected.
-pub(crate) const HOVER: Shade = Shade::Fixed(0xffffff12, 0xffffff24);
+pub(crate) const HOVER: Shade = Shade::Overlay(0xffffff12, 0xffffff24);
 /// Behind the selected row or tab.
 pub(crate) const SELECTED: Shade = Shade::Space(0.15, 0);
 
@@ -51,22 +75,21 @@ pub(crate) const SELECTED: Shade = Shade::Space(0.15, 0);
 /// [`ON_ACCENT`]. Sentences and names don't take it, because in some spaces it
 /// is close to [`DANGER`] or [`WARNING`].
 pub(crate) const ACCENT: Shade = Shade::Space(1., 0);
-pub(crate) const ON_ACCENT: Shade = Shade::Fixed(0x17171cff, 0x000000ff);
+pub(crate) const ON_ACCENT: Shade = Shade::Themed(ColorRole::OnAccent, 0x17171cff, 0x000000ff);
 /// Behind what the user said.
-pub(crate) const BUBBLE: Shade = Shade::Space(0.16, 0);
+pub(crate) const BUBBLE: Shade = Shade::Themed(ColorRole::Bubble, 0x222225ff, 0x36363aff);
 /// Around what waits for an answer.
 pub(crate) const ASKS: Shade = Shade::Space(0.45, 0);
 /// Errors, and what removes or ends something.
-pub(crate) const DANGER: Shade = Shade::Fixed(0xffafa8ff, 0xffd2ceff);
+pub(crate) const DANGER: Shade = Shade::Themed(ColorRole::Danger, 0xffafa8ff, 0xffd2ceff);
 /// What the user should know before going on.
-pub(crate) const WARNING: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
+pub(crate) const WARNING: Shade = Shade::Themed(ColorRole::Warning, 0xf0ce84ff, 0xffe0a0ff);
 /// Done, added or signed in.
-pub(crate) const GOOD: Shade = Shade::Fixed(0x9fe3bdff, 0xc0f5d6ff);
+pub(crate) const GOOD: Shade = Shade::Themed(ColorRole::Good, 0x9fe3bdff, 0xc0f5d6ff);
 
-/// The sign and the counts of lines that a change adds. Blue, and orange for the
-/// ones it removes, because about one man in twelve can't tell green from red.
-pub(crate) const ADDED: Shade = Shade::Fixed(0x9cc4ffff, 0xc6deffff);
-pub(crate) const REMOVED: Shade = Shade::Fixed(0xffb87aff, 0xffd6b0ff);
+/// Keep the signs as well as the colors so additions and removals are distinguishable.
+pub(crate) const ADDED: Shade = Shade::Themed(ColorRole::Added, 0x9cc4ffff, 0xc6deffff);
+pub(crate) const REMOVED: Shade = Shade::Themed(ColorRole::Removed, 0xffb87aff, 0xffd6b0ff);
 /// Behind a whole line that was added or removed. The text on it is [`TEXT`].
 pub(crate) const ADDED_LINE: Shade = Shade::Fixed(0x4a8dff3d, 0x4a8dff52);
 pub(crate) const REMOVED_LINE: Shade = Shade::Fixed(0xff9a3d33, 0xff9a3d47);
@@ -78,28 +101,29 @@ pub(crate) const ODD: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
 /// Behind words that a search found, and behind the ones it is at. The text on
 /// them keeps its colour.
 pub(crate) const FOUND: Shade = Shade::Fixed(0xf0ce8440, 0xf0ce8466);
-pub(crate) const FOUND_HERE: Shade = Shade::Fixed(0x9a5b00ff, 0x8a4b00ff);
+pub(crate) const FOUND_HERE: Shade = Shade::Themed(ColorRole::FoundHere, 0x9a5b00ff, 0x8a4b00ff);
 /// Whatever floats over a page: menus, pickers, the command bar and tooltips. Lighter than
 /// the page, because light falls on what is nearer.
-pub(crate) const FLOATING: Shade = Shade::Fixed(0x24242dff, 0x24242dff);
+pub(crate) const FLOATING: Shade = Shade::Themed(ColorRole::Floating, 0x202023ff, 0x202023ff);
 /// What a click opens, in text.
-pub(crate) const LINK: Shade = Shade::Fixed(0x8ebcffff, 0xbcd7ffff);
+pub(crate) const LINK: Shade = Shade::Themed(ColorRole::Link, 0x8ebcffff, 0xbcd7ffff);
 /// Words of a language, texts, numbers, types and calls in code. A comment is
 /// [`FAINT`].
-pub(crate) const CODE_WORD: Shade = Shade::Fixed(0xc9adffff, 0xdfceffff);
-pub(crate) const CODE_TEXT: Shade = Shade::Fixed(0xa9d8a0ff, 0xc8ecc1ff);
-pub(crate) const CODE_NUMBER: Shade = Shade::Fixed(0xf2bd8bff, 0xffd9b5ff);
-pub(crate) const CODE_TYPE: Shade = Shade::Fixed(0x86d3e0ff, 0xb3e9f2ff);
-pub(crate) const CODE_CALL: Shade = Shade::Fixed(0x9fc3ffff, 0xc7dcffff);
+pub(crate) const CODE_WORD: Shade = Shade::Themed(ColorRole::CodeWord, 0xc9adffff, 0xdfceffff);
+pub(crate) const CODE_TEXT: Shade = Shade::Themed(ColorRole::CodeText, 0xa9d8a0ff, 0xc8ecc1ff);
+pub(crate) const CODE_NUMBER: Shade = Shade::Themed(ColorRole::CodeNumber, 0xf2bd8bff, 0xffd9b5ff);
+pub(crate) const CODE_TYPE: Shade = Shade::Themed(ColorRole::CodeType, 0x86d3e0ff, 0xb3e9f2ff);
+pub(crate) const CODE_CALL: Shade = Shade::Themed(ColorRole::CodeCall, 0x9fc3ffff, 0xc7dcffff);
 
 /// Second lines, headings and shortcuts in the sidebar.
-pub(crate) const SIDE_MUTED: Shade = Shade::Fixed(0xffffffc4, 0xffffffff);
+pub(crate) const SIDE_MUTED: Shade = Shade::Themed(ColorRole::SideMuted, 0xffffffc4, 0xffffffff);
 /// No background of its own.
 pub(crate) const NONE: Shade = Shade::Fixed(0x00000000, 0x00000000);
 /// Behind the sidebar row under the pointer, unless it is selected.
-pub(crate) const SIDE_HOVER: Shade = Shade::Fixed(0xffffff19, 0xffffff33);
-/// Behind the selected sidebar row. Dark, because the text on it is light.
-pub(crate) const SIDE_SELECTED: Shade = Shade::Fixed(0x00000055, 0x00000099);
+pub(crate) const SIDE_HOVER: Shade = Shade::Overlay(0xffffff19, 0xffffff33);
+pub(crate) const SIDEBAR: Shade = Shade::Themed(ColorRole::Sidebar, 0x111113ff, 0x101013ff);
+pub(crate) const SIDE_SELECTED: Shade =
+    Shade::Themed(ColorRole::SideSelected, 0x29292dff, 0x34343aff);
 
 /// The line along the top of a pane. One height, so that lines meet in a split.
 pub(crate) const HEADER: Pixels = px(44.);
@@ -107,13 +131,33 @@ pub(crate) const HEADER: Pixels = px(44.);
 impl From<Shade> for Rgba {
     fn from(shade: Shade) -> Self {
         let contrast = sight().contrast;
-        match shade {
-            Shade::Fixed(usual, clear) => rgba(if contrast { clear } else { usual }),
-            Shade::Space(part, over) => {
-                let part = if contrast { part * 1.5 } else { part };
-                SPACE.get().blend(rgba(over)).opacity(part.min(1.))
+        PAINT.with_borrow(|paint| {
+            let paint = paint.as_ref();
+            let light = paint.is_some_and(|p| p.tone == Tone::Light);
+            match shade {
+                Shade::Fixed(usual, clear) => rgba(if contrast { clear } else { usual }),
+                Shade::Themed(role, usual, clear) => paint.map_or_else(
+                    || rgba(if contrast { clear } else { usual }),
+                    |p| p.get(role),
+                ),
+                Shade::Overlay(usual, clear) => {
+                    let value = if contrast { clear } else { usual };
+                    rgba(if light { value & 255 } else { value })
+                }
+                Shade::Space(part, over) => {
+                    let part = if contrast { part * 1.5 } else { part };
+                    let over = if light && over != 0 {
+                        over ^ 0xffffff00
+                    } else {
+                        over
+                    };
+                    paint
+                        .map_or_else(|| PROJECT.get().1, |p| p.accent)
+                        .blend(rgba(over))
+                        .opacity(part.min(1.))
+                }
             }
-        }
+        })
     }
 }
 
@@ -142,12 +186,40 @@ pub(crate) struct Sight {
 // context, so these aren't GPUI globals.
 thread_local! {
     static SIGHT: Cell<Sight> = const { Cell::new(Sight { contrast: false, opaque: false }) };
-    static SPACE: Cell<Rgba> = Cell::new(Theme::for_space(0).palette().ink);
+    static PAINT: RefCell<Option<Paint>> = const { RefCell::new(None) };
+    static PROJECT: Cell<(Theme, Rgba)> = {
+        let project = Theme::for_space(0);
+        Cell::new((project, project.palette().ink))
+    };
 }
 
 /// The shell says which space is on screen before it draws.
 pub(crate) fn enter(space: Theme) {
-    SPACE.set(space.palette().ink);
+    let (project, _) = PROJECT.get();
+    if project.top == space.top && project.bottom == space.bottom {
+        return;
+    }
+    PROJECT.set((space, space.palette().ink));
+    PAINT.with_borrow_mut(|paint| {
+        if let Some(p) = paint
+            && p.source.accent.is_none()
+        {
+            *p = preview_palette(p.tone, p.source);
+        }
+    });
+}
+
+pub(crate) fn preview_palette(tone: Tone, colors: Colors) -> Paint {
+    Paint::new(tone, colors, PROJECT.get().0, sight().contrast)
+}
+
+pub(crate) fn set_palette(tone: Tone, colors: Colors) {
+    let original = tone == Tone::Dark && colors == BUILT_INS[0].2;
+    PAINT.replace((!original).then(|| preview_palette(tone, colors)));
+}
+
+pub(crate) fn text_font(cx: &App) -> SharedString {
+    cx.theme().font_family.clone()
 }
 
 pub(crate) fn sight() -> Sight {
@@ -386,11 +458,11 @@ impl RenderOnce for Button {
 
         let ready = self.off.is_none();
         let (rest, hover, pressed) = match self.kind {
-            _ if !ready => (Shade::Fixed(0xffffff0a, 0xffffff14), HOVER, HOVER),
+            _ if !ready => (Shade::Overlay(0xffffff0a, 0xffffff14), HOVER, HOVER),
             _ if self.switched == Some(false) => (
-                Shade::Fixed(0xffffff2e, 0xffffff60),
-                Shade::Fixed(0xffffff45, 0xffffff78),
-                Shade::Fixed(0xffffff20, 0xffffff48),
+                Shade::Overlay(0xffffff2e, 0xffffff60),
+                Shade::Overlay(0xffffff45, 0xffffff78),
+                Shade::Overlay(0xffffff20, 0xffffff48),
             ),
             _ if self.switched == Some(true) => (
                 ACCENT,
@@ -403,9 +475,9 @@ impl RenderOnce for Button {
                 (on, on, on)
             }
             Kind::Plain => (
-                Shade::Fixed(0xffffff12, 0xffffff1f),
-                Shade::Fixed(0xffffff24, 0xffffff3d),
-                Shade::Fixed(0xffffff0b, 0xffffff14),
+                Shade::Overlay(0xffffff12, 0xffffff1f),
+                Shade::Overlay(0xffffff24, 0xffffff3d),
+                Shade::Overlay(0xffffff0b, 0xffffff14),
             ),
             Kind::Main => (
                 ACCENT,
@@ -419,8 +491,8 @@ impl RenderOnce for Button {
             ),
             Kind::Quiet => (
                 NONE,
-                Shade::Fixed(0xffffff18, 0xffffff30),
-                Shade::Fixed(0xffffff0b, 0xffffff14),
+                Shade::Overlay(0xffffff18, 0xffffff30),
+                Shade::Overlay(0xffffff0b, 0xffffff14),
             ),
         };
         let ink = match self.kind {
@@ -480,7 +552,7 @@ impl RenderOnce for Button {
             .px(pt(side - 1.))
             .rounded(px(radius))
             .border_1()
-            .border_color(Shade::Fixed(0x00000000, 0xffffffa0))
+            .border_color(Shade::Overlay(0x00000000, 0xffffffa0))
             .whitespace_nowrap()
             .text_size(pt(size))
             .font_weight(FontWeight::MEDIUM)
@@ -553,7 +625,7 @@ impl Tip {
 }
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .debug_selector(|| "tip".into())
             .rounded(px(8.))
@@ -564,7 +636,7 @@ impl Render for Tip {
             .border_color(BORDER)
             .max_w(px(320.))
             .text_color(STRONG)
-            .font_family(".SystemUIFont")
+            .font_family(text_font(cx))
             .text_size(px(12.))
             .child(self.0.clone())
     }
@@ -572,3 +644,7 @@ impl Render for Tip {
 
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) const BOARD_MENTION: Shade = Shade::Fixed(0xf0b2321c, 0xf0b23245);
+pub(crate) const BOARD_AGENT: Shade = Shade::Fixed(0x325bc9ff, 0x2647a0ff);
+pub(crate) const BOARD_NAME: Shade = Shade::Fixed(0xbccdffff, 0xe0e8ffff);
+pub(crate) const BOARD_PILL: Shade = Shade::Fixed(0x3d6ae04d, 0x3d6ae075);

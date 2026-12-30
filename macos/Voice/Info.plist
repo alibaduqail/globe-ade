@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>app.globe-ade.voice</string>
+    <key>CFBundleName</key><string>Globe ADE</string>
+    <key>CFBundleExecutable</key><string>globe-voice</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Record your voice while you dictate into an Globe ADE draft.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Turn speech into editable text on this Mac. Globe ADE never sends the recording to an agent.</string>
+</dict>
+</plist>

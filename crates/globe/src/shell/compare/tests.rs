@@ -4,7 +4,7 @@ use crate::{
         State,
         tests::{
             wait_for,
-            worktrees::{agent, codex, git, project},
+            worktrees::{agent, codex, git, idle, project},
         },
     },
     history::History,
@@ -13,10 +13,10 @@ use crate::{
         tests::{click, setup},
     },
 };
-use globe_core::runtime::Permissions;
+use globe_core::runtime::{InteractionMode, Permissions};
 use globe_engine::{
     engine::ThreadHandle,
-    thread::{Action, Thread},
+    thread::{Action, Thread, WorkspaceChoice},
 };
 use gpui::{
     ClipboardItem, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
@@ -78,6 +78,7 @@ fn threads(shell: &Entity<Shell>, w: &VisualTestContext) -> Vec<ThreadHandle> {
 
 fn choose(w: &mut VisualTestContext, side: &'static str, model: &'static str, level: &'static str) {
     click(w, side);
+    assert!(w.debug_bounds("multi-model-hint").is_none());
     click(w, model);
     click(w, level);
     w.simulate_keystrokes("escape");
@@ -98,9 +99,7 @@ fn review(w: &mut VisualTestContext, prompt: &str) {
 }
 
 fn finished(w: &mut VisualTestContext, runs: &[ThreadHandle]) {
-    wait_for(w, "scripted runs to finish", |_| {
-        runs.iter().all(|run| !run.busy() && run.agent().is_none())
-    });
+    wait_for(w, "scripted runs to finish", |_| runs.iter().all(idle));
     w.run_until_parked();
 }
 
@@ -116,6 +115,11 @@ fn sent_once(
     assert_eq!(record.session.turns().len(), 1);
     assert_eq!(record.session.turns()[0].prompt.as_deref(), Some(prompt));
     assert_eq!(record.permissions, Permissions::Manual);
+    assert_eq!(record.interaction, InteractionMode::Default);
+    assert_eq!(
+        run.read(Thread::workspace_choice),
+        WorkspaceChoice::NewWorktree
+    );
     assert!(record.draft.is_empty());
     assert!(run.queue().is_empty());
     assert!(run.read(|thread| thread.comparison_pin().is_none()));
@@ -142,6 +146,11 @@ fn only_confirmation_launches_two_manual_runs_at_the_reviewed_commit(cx: &mut Te
     let (shell, w, root) = open(cx, temp.path());
     let before = git(&root, &["rev-parse", "HEAD"]);
     let original = threads(&shell, w).remove(0);
+    click(w, "workspace-local");
+    assert_eq!(
+        original.read(Thread::workspace_choice),
+        WorkspaceChoice::Project
+    );
     original
         .desk(Action::ChangePermissionsAtTheComputer(Permissions::Auto))
         .unwrap();
@@ -280,8 +289,17 @@ fn one_failed_checkout_keeps_its_draft_and_only_that_pane_retries(cx: &mut TestA
     assert!(w.debug_bounds("split-right").is_some());
     assert!(w.debug_bounds("comparison-base").is_some());
     assert!(w.debug_bounds("git-setup").is_none());
+    assert!(w.debug_bounds("git-repositories-setup").is_none());
+    assert!(w.debug_bounds("workspace-local").is_none());
     assert!(w.debug_bounds("compare-models").is_none());
     assert!(w.debug_bounds("thread-error").is_some());
+    click(w, "choose-model");
+    assert!(w.debug_bounds("model-picker").is_some());
+    assert!(w.debug_bounds("multi-model-hint").is_none());
+    w.simulate_keystrokes("escape");
+    w.run_until_parked();
+    assert_eq!(failed.record().draft, "Try this once");
+    assert!(w.debug_bounds("comparison-base").is_some());
     fs::rename(&path, temp.path().join("aside")).unwrap();
     git(&root, &["commit", "-am", "Move main"]);
     click(w, "send");
@@ -293,6 +311,40 @@ fn one_failed_checkout_keeps_its_draft_and_only_that_pane_retries(cx: &mut TestA
         fs::read_to_string(root.join("module")).unwrap(),
         "user changes"
     );
+}
+
+#[gpui::test]
+fn multiple_runs_and_local_commands_cannot_leak_into_a_comparison(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (shell, w, root) = open(cx, temp.path());
+    click(w, "choose-model");
+    assert!(w.debug_bounds("multi-model-hint").is_some());
+    let opus = w.debug_bounds("model-opus").unwrap().center();
+    w.simulate_click(
+        opus,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    w.simulate_keystrokes("escape");
+    w.run_until_parked();
+    assert!(w.debug_bounds("model-runs-2").is_some());
+    assert!(w.debug_bounds("compare-models").is_none());
+    click(w, "one-model");
+    review(w, "Compare only this draft");
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("/side private question");
+    w.run_until_parked();
+    click(w, "compare-start");
+    w.run_until_parked();
+    assert!(w.debug_bounds("compare-review").is_some());
+    click(w, "compare-cancel");
+    let runs = threads(&shell, w);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].record().draft, "/side private question");
+    assert!(runs[0].record().worktree().is_none());
+    assert!(!root.join("called").exists());
 }
 
 #[gpui::test]

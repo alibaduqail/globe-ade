@@ -134,17 +134,22 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 /// protocol already refuses control characters. This also takes out the other
 /// line breaks and the marks that change which way text runs.
 fn clean(name: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}')
-    };
-    let line: String = name.chars().filter(|c| !hidden(*c)).collect();
-    let name: String = line.trim().chars().take(DEVICE_NAME_CHARS).collect();
+    let name = one_line(name);
     if name.is_empty() {
         "Phone".into()
     } else {
         name
     }
+}
+
+/// Untrusted text as one plain line, which may be empty.
+pub fn one_line(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}')
+    };
+    let line: String = name.chars().filter(|c| !hidden(*c)).collect();
+    line.trim().chars().take(DEVICE_NAME_CHARS).collect()
 }
 
 /// Replaces `folder/name`, and returns only once it is on disk.
@@ -160,6 +165,9 @@ fn write(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 /// The id that tells a phone this is the computer it paired with. It is made
 /// once. It has its own file, so that a damaged device list does not change it.
 pub(crate) fn host_id(folder: &Path) -> io::Result<String> {
+    // The listener and Globe Connect may both start now, and need the same one.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Ok(saved) = fs::read_to_string(folder.join(HOST_ID))
         && let Ok(id) = Uuid::try_parse(saved.trim())
     {

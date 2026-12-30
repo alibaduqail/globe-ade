@@ -21,6 +21,14 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Output already includes reasoning.
+    pub fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
     pub fn is_zero(&self) -> bool {
         *self == Self::default()
     }
@@ -32,6 +40,58 @@ impl AddAssign for Tokens {
         self.output = self.output.saturating_add(more.output);
         self.cache_read = self.cache_read.saturating_add(more.cache_read);
         self.cache_write = self.cache_write.saturating_add(more.cache_write);
+    }
+}
+
+/// API-equivalent USD per million tokens. An unpublished cache rate is distinct
+/// from a published rate equal to the input price.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rates {
+    pub input: f64,
+    pub cache_read: Option<f64>,
+    pub cache_write: f64,
+    pub output: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Estimate {
+    pub cost: f64,
+    pub savings: f64,
+    pub records: usize,
+    pub unpriced: usize,
+    pub priced_cache: u64,
+    unknown_cache: bool,
+}
+
+impl Estimate {
+    pub fn add(&mut self, tokens: Tokens, records: usize, rates: Option<Rates>) {
+        self.records = self.records.saturating_add(records);
+        self.unknown_cache |=
+            tokens.cache_read > 0 && rates.and_then(|rate| rate.cache_read).is_none();
+        let Some(rate) = rates else {
+            self.unpriced = self.unpriced.saturating_add(records);
+            return;
+        };
+        let million = 1_000_000.;
+        self.cost += (tokens.input as f64 * rate.input
+            + tokens.cache_read as f64 * rate.cache_read.unwrap_or(rate.input)
+            + tokens.cache_write as f64 * rate.cache_write
+            + tokens.output as f64 * rate.output)
+            / million;
+        if let Some(read) = rate.cache_read {
+            self.priced_cache = self.priced_cache.saturating_add(tokens.cache_read);
+            self.savings += tokens.cache_read as f64 * (rate.input - read).max(0.) / million;
+        }
+    }
+
+    pub fn savings_status(&self) -> &'static str {
+        if self.records == 0 || self.unknown_cache && self.priced_cache == 0 {
+            "unavailable"
+        } else if self.unknown_cache {
+            "partial"
+        } else {
+            "complete"
+        }
     }
 }
 
@@ -123,6 +183,14 @@ impl Limit {
     /// Whether it has started again since this was said, so that `used` is over.
     pub fn over(&self, now: i64) -> bool {
         self.resets.is_some_and(|at| at <= now)
+    }
+
+    pub fn used_at(&self, now: i64) -> u8 {
+        if self.over(now) {
+            0
+        } else {
+            self.used.min(100)
+        }
     }
 }
 

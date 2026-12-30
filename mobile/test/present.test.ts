@@ -79,6 +79,22 @@ test('a search looks at titles and branches, in any case', () => {
   assert.deepEqual(found('nothing'), []);
 });
 
+test('attention takes priority over running, even with a space and branch search', () => {
+  const list = [
+    thread('ask', 'waiting', { needs_attention: true, branch: 'fix/ui' }),
+    thread('busy', 'running', { branch: 'fix/ui' }),
+    thread('other', 'running', { branch: 'fix/ui', space: 'space-2' }),
+    thread('done', 'done'),
+  ];
+  assert.deepEqual(sections(list, 'space-1', 'ui', 'Needs you'), [
+    { title: 'Needs you', data: [list[0]] },
+  ]);
+  assert.deepEqual(sections(list, 'space-1', 'ui', 'Running'), [
+    { title: 'Running', data: [list[1]] },
+  ]);
+  assert.deepEqual(sections(list, null, 'busy', 'Needs you'), []);
+});
+
 test('unread and pinned filters respect space, search and settled groups', () => {
   const list = [
     thread('busy', 'running', { pinned: true, branch: 'fix/search' }),

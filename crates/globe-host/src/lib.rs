@@ -10,16 +10,73 @@
     clippy::indexing_slicing
 )]
 
+pub mod alerts;
 mod awake;
+mod board;
+pub mod collaboration;
+pub mod connect;
 pub mod crash;
+mod far;
 mod host;
 mod log;
 mod notify;
 pub mod phone;
+pub mod server;
+pub mod service;
+mod settings;
 mod socket;
+mod spaces;
 
-pub use host::{Options, main, run, taken};
+pub use far::{Carrier, dial};
+pub use host::{Options, background, background_active, main, main_of_server, run, taken};
 pub use socket::{connect, socket_path};
+pub use spaces::Spaces;
+pub use {Ask as Asked, Say as Said};
+
+/// Run the foreground controller protocol on a test window's in-process
+/// host. Production serializes the same events on the host's main loop.
+#[cfg(feature = "test-support")]
+pub fn serve_window_for_test(engine: &globe_engine::engine::Engine) {
+    let leases = std::sync::Mutex::new(service::Service::default());
+    engine.on_service(move |engine, input| {
+        service::serve(engine, input, |event| {
+            leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .handle(engine, event, false);
+            true
+        });
+    });
+}
+
+/// Keep the board owner alive for a linked-window integration test.
+#[cfg(feature = "test-support")]
+pub fn serve_board_for_test(
+    engine: &globe_engine::engine::Engine,
+    root: &Path,
+) -> io::Result<impl Drop + use<>> {
+    struct Guard(std::sync::Arc<board::Boards>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.drain();
+            self.0.shutdown();
+        }
+    }
+    let boards = board::Boards::start(
+        engine.clone(),
+        root,
+        log::Log(root.join("host.log")),
+        std::sync::Arc::default(),
+        |_| {},
+    )?;
+    let guard = Guard(boards.clone());
+    engine.on_window_ask(move |ask| {
+        if let Ok(Ask::Board(ask)) = serde_json::from_value(ask) {
+            let _ = boards.say(*ask);
+        }
+    });
+    Ok(guard)
+}
 
 use globe_core::login_shell;
 use serde::{Deserialize, Serialize};
@@ -34,7 +91,9 @@ use std::{
 /// What a window asks of the host itself, beyond its threads.
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
+    Board(Box<globe_engine::board::Say>),
     Phone(phone::Ask),
+    Connect(connect::Ask),
     /// Whether to tell the user about threads once this window is gone. Until
     /// then the window does.
     Notify(bool),
@@ -45,7 +104,9 @@ pub enum Ask {
 /// What the host tells its window.
 #[derive(Serialize, Deserialize)]
 pub enum Say {
+    Board(globe_engine::board::Told),
     Phone(phone::Status),
+    Connect(connect::Status),
     /// The user clicked the notification about this thread.
     Open(String),
 }

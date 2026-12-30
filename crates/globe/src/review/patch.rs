@@ -2,6 +2,7 @@
 use crate::{
     live::{CodeSide, Ink},
     readable::{Side, inside},
+    split_diff::{Kind, Split, hunk},
 };
 use globe_core::readable::{changed_words, written_out};
 use gpui::SharedString;
@@ -17,6 +18,27 @@ pub(crate) enum Row {
     /// Something about the file and not in it.
     Note(SharedString),
     Line(Line),
+}
+
+impl Row {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Gap(_) | Self::Note(_) => Kind::Header,
+            Self::Line(line) if line.old.is_none() && line.new.is_none() => Kind::Continuation,
+            Self::Line(line) => match line.side {
+                Side::Same => Kind::Context,
+                Side::Removed => Kind::Removed,
+                Side::Added => Kind::Added,
+            },
+        }
+    }
+
+    pub(super) fn text(&self) -> &SharedString {
+        match self {
+            Self::Gap(text) | Self::Note(text) => text,
+            Self::Line(line) => &line.text,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +60,8 @@ pub(crate) struct Line {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Patch {
     pub rows: Arc<[Row]>,
+    pub split: Split,
+    pub bytes: usize,
     /// How many digits the largest line number has.
     pub digits: usize,
 }
@@ -84,7 +108,9 @@ impl Patch {
             }
         }
         Self {
+            split: Split::new(rows.iter().map(Row::kind)),
             rows: rows.into(),
+            bytes: diff.len(),
             digits: last.max(1).ilog10() as usize + 1,
         }
     }
@@ -118,18 +144,6 @@ impl Whole {
             start = end;
         }
     }
-}
-
-/// `@@ -12,7 +12,9 @@ fn name()`, as the first line and the number of lines on
-/// both sides, and the name.
-fn hunk(line: &str) -> Option<([(u32, u32); 2], &str)> {
-    let (places, name) = line.strip_prefix("@@ -")?.split_once(" @@")?;
-    let (old, new) = places.split_once(" +")?;
-    let side = |place: &str| {
-        let (start, count) = place.split_once(',').unwrap_or((place, "1"));
-        Some((start.parse().ok()?, count.parse().ok()?))
-    };
-    Some(([side(old)?, side(new)?], name.trim()))
 }
 
 fn read(diff: &str) -> Vec<Part> {

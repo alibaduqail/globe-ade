@@ -1,7 +1,7 @@
 //! Reducer rules that no recording exercises.
 
 use globe_core::session::{
-    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Event, ItemContent,
+    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Diagnostics, Event, ItemContent,
     Outcome, Picture, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
 };
 use std::sync::Arc;
@@ -139,6 +139,73 @@ fn the_saved_form_does_not_show_that_turns_are_shared() {
 }
 
 #[test]
+fn saved_choice_questions_stay_closed_to_written_answers() {
+    let saved = serde_json::json!({
+        "text":"Which?", "header":null, "multi_select":false,
+        "options":[{"label":"One","description":null}]
+    });
+    let mut question: globe_core::session::Question =
+        serde_json::from_value(saved.clone()).unwrap();
+    assert!(!question.allow_custom_answer);
+    assert_eq!(serde_json::to_value(&question).unwrap(), saved);
+
+    question.allow_custom_answer = true;
+    let encoded = serde_json::to_value(&question).unwrap();
+    assert_eq!(encoded["allow_custom_answer"], true);
+    assert_eq!(
+        serde_json::from_value::<globe_core::session::Question>(encoded).unwrap(),
+        question
+    );
+}
+
+#[test]
+fn interrupted_imports_keep_their_history_without_reopening_a_tool() {
+    use globe_core::session::{ImportedItem, ToolResult};
+    let mut session = Session::new();
+    let tool = |result| ImportedItem::Tool {
+        name: "Read".into(),
+        input: serde_json::json!({"file_path":"notes.txt"}),
+        result,
+    };
+    session.import_turn(
+        "Read notes".into(),
+        [ImportedItem::Text("Partial reply".into()), tool(None)],
+        Outcome::Interrupted,
+    );
+    let saved = serde_json::to_string(&session).unwrap();
+    let mut loaded: Session = serde_json::from_str(&saved).unwrap();
+    let result = ToolResult {
+        output: "Done".into(),
+        is_error: false,
+    };
+    loaded.import_turn(
+        "Retry".into(),
+        [tool(Some(result.clone()))],
+        Outcome::Completed,
+    );
+
+    let [first, second] = loaded.turns() else {
+        panic!("expected both turns");
+    };
+    assert_eq!(first.state, TurnState::Finished(Outcome::Interrupted));
+    assert_eq!(second.state, TurnState::Finished(Outcome::Completed));
+    assert_eq!(text(&loaded, 0, 0), "Partial reply");
+    assert_eq!(first.items[1].state, BlockState::Aborted);
+    assert_ne!(first.items[1].block, second.items[0].block);
+    let (ItemContent::ToolCall(old), ItemContent::ToolCall(new)) =
+        (&first.items[1].content, &second.items[0].content)
+    else {
+        panic!("expected both calls");
+    };
+    assert_ne!(old.call, new.call);
+    assert!(old.result.is_none());
+    assert_eq!(new.result.as_ref(), Some(&result));
+    assert!(loaded.requests().is_empty());
+    assert_eq!(loaded.status(), Status::Idle);
+    assert_eq!(loaded.diagnostics(), Diagnostics::default());
+}
+
+#[test]
 fn a_loaded_session_still_finds_its_blocks_and_open_turns() {
     let mut session: Session = serde_json::from_str(SAVED).unwrap();
     assert_eq!(session.status(), Status::Working);
@@ -222,6 +289,7 @@ fn a_question_keeps_what_the_user_chose() {
 #[test]
 fn a_prompt_keeps_its_pictures_wherever_it_moves() {
     let picture = |file: &str| Picture {
+        document: None,
         file: file.into(),
         width: 2,
         height: 1,

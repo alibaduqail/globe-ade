@@ -134,6 +134,26 @@ fn roots(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
 }
 
 #[gpui::test]
+fn changing_projects_preserves_connect_settings_and_inbox_snoozes(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let elsewhere = serde_json::json!([{
+        "computer": "desk", "root": "/other", "last_thread": "remote", "used_ms": 7
+    }]);
+    store.edit(|saved| {
+        saved["username"] = "baker".into();
+        saved["elsewhere"] = elsewhere.clone();
+        saved["projects"][1]["snoozed"] = serde_json::json!(["waiting"]);
+    });
+    let (shell, cx) = open(cx, &store.file());
+    add_folder(&shell, cx, &store.projects[0]);
+    let saved = Settings::load(&store.file()).unwrap();
+    assert_eq!(saved.active, 0);
+    assert_eq!(saved.username, "baker");
+    assert_eq!(serde_json::to_value(saved.elsewhere).unwrap(), elsewhere);
+    assert!(saved.projects[1].snoozed.contains("waiting"));
+}
+
+#[gpui::test]
 fn a_damaged_spaces_file_is_kept_and_is_not_a_first_run(cx: &mut TestAppContext) {
     let store = Store::new();
     let original = store.write("{\"projects\": [");
@@ -287,7 +307,7 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
     assert!(spaces_message(&named).starts_with("Couldn’t read the project /work/bakery."));
     assert_eq!(
         spaces_message(&damage(None, kept)),
-        "Couldn’t read your saved spaces. Add your folders again to get their threads back. \
+        "Couldn’t read your saved projects. Add your folders again to get their threads back. \
          The earlier file is kept at /data/spaces-unreadable-1.json"
     );
     assert!(
@@ -301,7 +321,7 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
     );
     assert_eq!(
         spaces_message(&damage(None, None)),
-        "Couldn’t read your saved spaces or copy the file, so changes to spaces won’t be saved. \
+        "Couldn’t read your saved projects or copy the file, so changes to spaces won’t be saved. \
          Check /data/spaces.json, then restart Globe."
     );
     let folder = dirs::home_dir().unwrap().join("threads");

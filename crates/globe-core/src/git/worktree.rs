@@ -1,7 +1,8 @@
 use super::{
     Area, Change, Changes, Checked, Repository, Stop, Target, Unusable, Workspace, Worktree,
     changes::status,
-    command::{LONG, Store, error, git, git_long, git_with, run, text},
+    command::{LONG, Store, TRIES, error, git, git_long, git_with, met_half_made, run, text},
+    guard::read_small,
     keep::Kept,
 };
 use serde::{Deserialize, Serialize};
@@ -9,22 +10,192 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs,
+    io::{Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+pub mod external;
+mod remote;
+mod sparse;
+use remote::RemoteHandoff;
+pub use sparse::SparseCheckout;
+
 #[cfg(test)]
 mod tests;
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Checkout {
     pub root: PathBuf,
-    git_dir: PathBuf,
-    common: PathBuf,
+    pub(super) git_dir: PathBuf,
+    pub(super) common: PathBuf,
     subdir: PathBuf,
     /// Nothing before the first commit.
-    head: Option<String>,
+    pub(super) head: Option<String>,
     branch: Option<String>,
+}
+
+/// A repository picker must not follow a renamed folder or fall through to
+/// the containing repository when a child loses its .git marker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepositoryScope {
+    pub(super) root: PathBuf,
+    folder: (u64, u64),
+    admin: (u64, u64),
+    linked: Option<Box<LinkedScope>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LinkedScope {
+    outer: Target,
+    source: super::Workspace,
+    child: Target,
+    admin: PathBuf,
+}
+
+impl RepositoryScope {
+    pub(crate) fn pinned(root: PathBuf, folder: (u64, u64), admin: (u64, u64)) -> Self {
+        Self {
+            root,
+            folder,
+            admin,
+            linked: None,
+        }
+    }
+
+    pub(super) fn open(root: &Path) -> Result<Self, String> {
+        Self::resolve(root).map(|(scope, _)| scope)
+    }
+
+    fn identity(path: &Path) -> Result<(u64, u64), String> {
+        let stale = "The selected repository changed. Refresh Repositories and select it again.";
+        let info = path.symlink_metadata().map_err(|_| stale)?;
+        info.is_dir()
+            .then(|| (info.dev(), info.ino()))
+            .ok_or_else(|| stale.into())
+    }
+
+    pub(super) fn nested(
+        outer: &Target,
+        source: super::Workspace,
+        child: Target,
+    ) -> Result<Self, String> {
+        let admin = canonical(&Checkout::open(&child.root)?.git_dir)?;
+        Ok(Self {
+            root: child.root.clone(),
+            folder: Self::identity(&child.root)?,
+            admin: Self::identity(&admin)?,
+            linked: Some(Box::new(LinkedScope {
+                outer: outer.clone(),
+                source,
+                child,
+                admin,
+            })),
+        })
+    }
+
+    fn resolve(root: &Path) -> Result<(Self, Checkout), String> {
+        let stale = "The selected repository changed. Refresh Repositories and select it again.";
+        let marker = root.join(".git");
+        let kind = marker.symlink_metadata().map_err(|_| stale)?;
+        if !(kind.is_dir() || kind.is_file() && kind.len() <= 1 << 20) || canonical(root)? != root {
+            return Err(stale.into());
+        }
+        let checkout = Checkout::open(root)?;
+        if checkout.root != root || checkout.git_dir != checkout.common {
+            return Err(stale.into());
+        }
+        let admin = canonical(&checkout.git_dir)?;
+        if kind.is_dir() {
+            if admin != marker {
+                return Err(stale.into());
+            }
+        } else {
+            // A gitfile is allowed only for a checked-out submodule. Linked
+            // worktrees belong to their own threads and carry a common dir.
+            let owner = root.parent().and_then(checkout_root).ok_or(stale)?;
+            let parent = Checkout::open(owner)?;
+            let modules = canonical(&parent.git_dir)?.join("modules");
+            let path = root.strip_prefix(owner).map_err(|_| stale)?;
+            if !admin.starts_with(&modules) {
+                return Err(stale.into());
+            }
+            let index = git(
+                owner,
+                &[
+                    "ls-files".as_ref(),
+                    "--stage".as_ref(),
+                    "-z".as_ref(),
+                    "--".as_ref(),
+                    path.as_os_str(),
+                ],
+            )?;
+            let mut fields = index.splitn(2, |byte| *byte == b'\t');
+            if !fields
+                .next()
+                .is_some_and(|head| head.starts_with(b"160000 ") && head.ends_with(b" 0"))
+                || fields.next().and_then(|name| name.strip_suffix(b"\0"))
+                    != Some(path.as_os_str().as_bytes())
+            {
+                return Err(stale.into());
+            }
+        }
+        Ok((
+            Self::pinned(
+                root.to_owned(),
+                Self::identity(root)?,
+                Self::identity(&admin)?,
+            ),
+            checkout,
+        ))
+    }
+
+    pub(super) fn place(&self) -> Result<Place, String> {
+        if let Some(link) = &self.linked {
+            let outer = validate(&link.outer)?;
+            if outer.cwd != link.outer.root.join(&link.outer.tree.subdir)
+                || canonical(&self.root)? != self.root
+                || Self::identity(&self.root)? != self.folder
+                || Self::identity(&link.admin)? != self.admin
+            {
+                return Err("The nested checkout was replaced. Refresh Repositories.".into());
+            }
+            link.outer.companion_at(&self.root)?;
+            link.source.check()?;
+            return validate(&link.child).map_err(String::from);
+        }
+        let (now, checkout) = Self::resolve(&self.root)?;
+        if now != *self {
+            return Err("The selected repository was replaced. Refresh Repositories.".into());
+        }
+        Ok(Place {
+            root: checkout.root,
+            cwd: self.root.clone(),
+            branch: checkout.branch,
+            head: checkout.head,
+        })
+    }
+}
+
+/// Compare the checkout, branch and commit across a long-lived edit. An unborn
+/// branch has no commit, a detached commit has no branch and a plain folder
+/// has no checkout. None of these require a status scan.
+#[derive(PartialEq, Eq)]
+pub struct CheckoutIdentity {
+    checkout: Checkout,
+    directory: (u64, u64),
+}
+
+pub fn checkout_identity(dir: &Path) -> Result<Option<CheckoutIdentity>, String> {
+    let Some(checkout) = Checkout::find(dir)? else {
+        return Ok(None);
+    };
+    let directory = fs::metadata(&checkout.git_dir).map_err(|e| e.to_string())?;
+    Ok(Some(CheckoutIdentity {
+        checkout,
+        directory: (directory.dev(), directory.ino()),
+    }))
 }
 
 /// The closest potential checkout, including an unreadable or broken marker.
@@ -115,6 +286,22 @@ impl Checkout {
         Self::find(dir)?.ok_or_else(|| "The Git checkout is missing.".into())
     }
 
+    fn linked_at(&self, root: &Path, common: &Path) -> Result<bool, String> {
+        if self.root != root
+            || canonical(&self.common)? != common
+            || canonical(&self.git_dir)?.parent() != Some(common.join("worktrees").as_path())
+        {
+            return Ok(false);
+        }
+        // A copied gitfile would otherwise share the original's index and branch.
+        let link = read_small(&self.git_dir.join("gitdir"), 64 * 1024)?;
+        let Some(link) = link.and_then(|bytes| String::from_utf8(bytes).ok()) else {
+            return Ok(false);
+        };
+        let marker = self.git_dir.join(link.trim_end_matches('\n'));
+        Ok(canonical(&marker).ok() == Some(root.join(".git")))
+    }
+
     pub fn head(&self) -> Result<String, String> {
         self.head.clone().ok_or_else(|| NO_COMMIT.into())
     }
@@ -159,6 +346,14 @@ fn dirty(dir: &Path) -> Result<bool, String> {
         ],
     )?
     .is_empty())
+}
+
+/// Git status hides edits behind assume-unchanged and skip-worktree.
+fn full_index_visible(root: &Path) -> Result<bool, String> {
+    let flags = git(root, &["ls-files", "-v", "-z"].map(OsStr::new))?;
+    Ok(flags
+        .split(|b| *b == 0)
+        .all(|path| path.is_empty() || path.starts_with(b"H ")))
 }
 
 pub fn discover(project: &Path) -> Result<Option<Repository>, String> {
@@ -235,7 +430,9 @@ impl Pin {
     fn verify_target(&self, target: &Target) -> Result<(), String> {
         let checkout = Checkout::open(&target.project)?;
         self.verify(&target.project, &checkout)?;
-        if target.tree.start != self.commit
+        if target.tree.sparse.is_some()
+            || !target.tree.companions.is_empty()
+            || target.tree.start != self.commit
             || target.tree.base.as_ref() != Some(&self.branch)
             || target.tree.branch == self.branch
             || target.tree.subdir != checkout.subdir
@@ -264,6 +461,7 @@ impl Pin {
             || place.branch.as_ref() != Some(&target.tree.branch)
             || place.cwd != place.root.join(&target.tree.subdir)
             || dirty(&place.root)?
+            || !full_index_visible(&place.root)?
         {
             return Err(Unusable::Other(
                 "This copy changed before the comparison started. Restore it to the selected commit and try again.".into(),
@@ -307,6 +505,363 @@ fn lock_worktrees(project: &Path, stop: &Stop) -> Result<fs::File, String> {
     }
 }
 
+const HANDOFF_CHANGED: &str =
+    "The managed checkout no longer matches the pending worktree handoff.";
+
+pub struct PendingHandoff {
+    pub target: Target,
+    pub fresh: bool,
+    folder: (u64, u64),
+    marker: PathBuf,
+    intent: Vec<u8>,
+}
+
+impl PendingHandoff {
+    // Write the claim before exposing the empty directory at the thread path.
+    // A crash before the no-replace rename cannot block another attempt.
+    fn publish(&self, stage: tempfile::TempDir) -> std::io::Result<()> {
+        use rustix::fs::{RenameFlags, renameat_with};
+        let root = &self.target.root;
+        let parent = root.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let directory = crate::workspace_files::open_physical_root(parent)?;
+        let mut marker = tempfile::NamedTempFile::new_in(parent)?;
+        marker.write_all(&self.intent)?;
+        marker.as_file().sync_all()?;
+        marker.persist_noclobber(&self.marker)?;
+        directory.sync_all()?;
+        renameat_with(
+            &directory,
+            stage
+                .path()
+                .file_name()
+                .ok_or(std::io::ErrorKind::InvalidInput)?,
+            &directory,
+            root.file_name().ok_or(std::io::ErrorKind::InvalidInput)?,
+            RenameFlags::NOREPLACE,
+        )?;
+        let _ = stage.keep();
+        directory.sync_all()
+    }
+
+    fn owned_parent(&self) -> Result<fs::File, String> {
+        use crate::workspace_files::{open_file, open_physical_root};
+        let parent = open_physical_root(self.marker.parent().ok_or(HANDOFF_CHANGED)?)
+            .map_err(|_| HANDOFF_CHANGED)?;
+        let file = open_file(&parent, self.marker.file_name().ok_or(HANDOFF_CHANGED)?)
+            .map_err(|_| HANDOFF_CHANGED)?;
+        let info = file.metadata().map_err(|_| HANDOFF_CHANGED)?;
+        let mut bytes = Vec::new();
+        if info.mode() & 0o077 != 0
+            || info.uid() != rustix::process::geteuid().as_raw()
+            || info.nlink() != 1
+            || file
+                .take(self.intent.len() as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            || bytes != self.intent
+            || RepositoryScope::identity(&self.target.root)? != self.folder
+        {
+            return Err(HANDOFF_CHANGED.into());
+        }
+        Ok(parent)
+    }
+
+    pub fn verify_handoff_target(&self) -> Result<(), String> {
+        self.owned_parent()?;
+        let target = &self.target;
+        let checked = super::Workspace::from(target)
+            .check()
+            .map_err(String::from)?;
+        if !checked.matches_handoff(&target.root, &target.tree) {
+            return Err(HANDOFF_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub fn verify_handoff(&self) -> Result<(), String> {
+        self.verify_handoff_target()?;
+        let target = &self.target;
+        if let Some(selection) = &target.tree.sparse {
+            selection.verify_index(&target.root)?;
+        }
+        let args = [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ]
+        .map(OsStr::new);
+        let status = super::repositories::inspect(&target.root, &args)?;
+        if !super::command::succeeded(status, &args)?.is_empty() {
+            return Err(
+                "The pending checkout contains changes. Review them before retrying.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn recover(&self) -> Result<(), String> {
+        self.verify_handoff()?;
+        let root = &self.target.root;
+        refuse_unfinished(root)?;
+        if self.target.tree.sparse.is_some() {
+            return Ok(());
+        }
+        if !full_index_visible(root)? {
+            return Err(HANDOFF_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub fn finish_handoff(&self) {
+        if let Ok(parent) = self.owned_parent()
+            && let Some(name) = self.marker.file_name()
+        {
+            let _ = rustix::fs::unlinkat(&parent, name, rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+impl CheckoutIdentity {
+    pub fn local_handoff_commit(
+        &self,
+        branch: &str,
+        requested: Option<&str>,
+    ) -> Result<String, String> {
+        let base = self.handoff_base(branch, requested)?;
+        tip(&self.checkout.root, base)?
+            .ok_or_else(|| "Select an existing local base branch.".into())
+    }
+
+    fn handoff_base<'a>(
+        &'a self,
+        branch: &str,
+        requested: Option<&'a str>,
+    ) -> Result<&'a str, String> {
+        let base = requested
+            .filter(|name| *name != "HEAD")
+            .or(self.checkout.branch.as_deref())
+            .ok_or("The project has a detached HEAD. Supply a base branch.")?;
+        for name in [base, branch] {
+            if name.is_empty()
+                || name.len() > 1024
+                || name.starts_with('-')
+                || name == "HEAD"
+                || name.chars().any(char::is_control)
+                || text(
+                    &self.checkout.root,
+                    &["check-ref-format", "--branch", name].map(OsStr::new),
+                )
+                .as_deref()
+                    != Ok(name)
+            {
+                return Err("Enter a valid branch name.".into());
+            }
+        }
+        Ok(base)
+    }
+
+    /// A retry may finish only the checkout reserved for this thread and request.
+    pub fn create_handoff(
+        &self,
+        project: &Path,
+        root: &Path,
+        branch: &str,
+        requested_base: Option<&str>,
+        remote: Option<&RemoteHandoff>,
+        sparse: Option<(&SparseCheckout, &str)>,
+    ) -> Result<PendingHandoff, String> {
+        let _exclusive = lock_now(project)?;
+        let source = &self.checkout;
+        if source.root != project
+            || source.git_dir != project.join(".git")
+            || source.common != source.git_dir
+            || !source.git_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !root.is_absolute()
+            || root.starts_with(project)
+            || checkout_identity(project)?.as_ref() != Some(self)
+        {
+            return Err(
+                "Choose a local repository root with an unused managed worktree path.".into(),
+            );
+        }
+        let current = source.head()?;
+        let base = self.handoff_base(branch, requested_base)?;
+        let names = text(
+            project,
+            &[
+                "for-each-ref",
+                "--format=%(refname:lstrip=2)",
+                "refs/heads/",
+            ]
+            .map(OsStr::new),
+        )?;
+        let local = names.lines().any(|name| name == base);
+        if !local && remote.is_none() {
+            return Err("Select an existing local base branch.".into());
+        }
+        let start = match remote {
+            Some(review) => review.commit.clone(),
+            None => tip(project, base)?.ok_or("Select an existing local base branch.")?,
+        };
+        if let Some((selection, reviewed)) = sparse {
+            if start != reviewed {
+                return Err(HANDOFF_CHANGED.into());
+            }
+            selection.check_tree(project, &start)?;
+        }
+        let recheck = || -> Result<(), String> {
+            if sparse.is_some() {
+                SparseCheckout::check_project(project)?;
+            }
+            if checkout_identity(project)?.as_ref() != Some(self) {
+                return Err(HANDOFF_CHANGED.into());
+            }
+            if let Some(review) = remote {
+                if review.source.base != base || review.source.local_tip.is_some() != local {
+                    return Err(HANDOFF_CHANGED.into());
+                }
+                review.source.recheck(project)?;
+            } else if (source.branch.as_deref() == Some(base) && current != start)
+                || tip(project, base)?.as_ref() != Some(&start)
+            {
+                return Err("The project or local base branch changed before checkout.".into());
+            }
+            Ok(())
+        };
+        let pending = |path: &Path| -> Result<PendingHandoff, String> {
+            let folder = RepositoryScope::identity(path)?;
+            let created = path.symlink_metadata().and_then(|info| info.created()).ok();
+            let tree = Worktree {
+                branch: branch.to_owned(),
+                // Merge targets must be local branches, never a tracking ref.
+                base: local.then(|| base.to_owned()),
+                start: start.clone(),
+                subdir: PathBuf::new(),
+                sparse: sparse.map(|(selection, _)| selection.clone()),
+                companions: Vec::new(),
+            };
+            // Keep the original local-only marker readable across upgrades.
+            let request = match remote {
+                Some(review) => serde_json::json!([requested_base, review.marker()]),
+                None => serde_json::json!(requested_base),
+            };
+            let intent = serde_json::to_vec(&(
+                project,
+                RepositoryScope::identity(project)?,
+                self.directory,
+                &source.branch,
+                &current,
+                root,
+                folder,
+                created,
+                request,
+                &tree,
+            ))
+            .map_err(|e| e.to_string())?;
+            Ok(PendingHandoff {
+                // Only a newly staged folder can request setup. Even an empty
+                // directory recovered from a previous claim is a retry.
+                fresh: path != root,
+                target: Target {
+                    project: project.to_owned(),
+                    root: root.to_owned(),
+                    tree,
+                },
+                folder,
+                marker: root.with_extension(format!("handoff-{}-{}", folder.0, folder.1)),
+                intent,
+            })
+        };
+        if let Some(entry) = registration(project, root)? {
+            if field(&entry, BRANCH) != Some(branch)
+                || field(&entry, "HEAD ") != Some(start.as_str())
+                || entry
+                    .lines()
+                    .any(|line| line.starts_with("locked") || line.starts_with("prunable"))
+            {
+                return Err(HANDOFF_CHANGED.into());
+            }
+            let claim = pending(root)?;
+            claim.recover()?;
+            recheck()?;
+            return Ok(claim);
+        }
+        if names.lines().any(|name| {
+            name.eq_ignore_ascii_case(branch)
+                || name
+                    .strip_prefix(branch)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+                || branch
+                    .strip_prefix(name)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        }) || tip(project, branch)?.is_some()
+            || beside_globe(project, branch)? != branch
+        {
+            return Err("That branch already exists or conflicts with another branch.".into());
+        }
+        let mut args = vec![
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "--quiet".as_ref(),
+            "--no-track".as_ref(),
+            "-b".as_ref(),
+            branch.as_ref(),
+            "--".as_ref(),
+            root.as_os_str(),
+            start.as_ref(),
+        ];
+        if sparse.is_some() {
+            args.insert(2, OsStr::new("--no-checkout"));
+        }
+        let mut cmd = super::command::saved(project, &args, None);
+        super::repositories::without_filters(project, &mut cmd)?;
+        recheck()?;
+        let claim = match root.symlink_metadata() {
+            Ok(info) if info.is_dir() => pending(root)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent = root.parent().ok_or(HANDOFF_CHANGED)?;
+                let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+                let claim = pending(stage.path())?;
+                claim.publish(stage).map_err(|e| e.to_string())?;
+                claim
+            }
+            _ => return Err(HANDOFF_CHANGED.into()),
+        };
+        claim.owned_parent()?;
+        if canonical(root)? != root
+            || !root
+                .read_dir()
+                .is_ok_and(|mut entries| entries.next().is_none())
+        {
+            return Err("The managed worktree folder changed during checkout.".into());
+        }
+        let output = super::command::bounded(&mut cmd, "Git", std::time::Duration::from_secs(45))?;
+        super::command::succeeded(output, &args)?;
+        if let Some((selection, _)) = sparse {
+            claim.owned_parent()?;
+            recheck()?;
+            selection.populate(&claim.target)?;
+        }
+        claim.verify_handoff()?;
+        if let Some(review) = remote {
+            review.source.recheck(project)?;
+        }
+        Ok(claim)
+    }
+}
+
+impl Worktree {
+    pub(super) fn require_full_checkout(&self) -> Result<(), String> {
+        if self.sparse.is_some() {
+            return Err("Globe cannot merge, fork or recreate a sparse worktree. Review the complete branch in Git.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Makes the folder of a thread, on a new branch.
 pub fn create<'a>(
     project: &Path,
@@ -332,6 +887,8 @@ pub fn create<'a>(
         branch: branch_name.to_owned(),
         base,
         subdir: checkout.subdir.clone(),
+        sparse: None,
+        companions: Vec::new(),
         start: start.clone(),
     };
     make(project, &checkout, root, tree, &start, stop, None)
@@ -348,9 +905,11 @@ pub(super) fn create_at(
     stop: &Stop,
     files: Option<(&str, &Store)>,
 ) -> Result<Worktree, String> {
+    old.tree.require_full_checkout()?;
     let _registration = lock_worktrees(&old.project, stop)?;
     let tree = Worktree {
         branch: branch.to_owned(),
+        companions: Vec::new(),
         ..old.tree.clone()
     };
     let checkout = Checkout::open(&old.project)?;
@@ -404,39 +963,28 @@ fn make(
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
     let branch_name = beside_globe(project, branch_name)?;
-    let taken = tip(project, &branch_name)?.is_some();
-    let mut options = vec!["--no-track", "-b", &branch_name];
-    if files.is_some() {
-        options.push("--no-checkout");
-    }
-    add(project, root, &options, head, stop)
-        .inspect_err(|_| {
-            // Git makes the branch before the folder, and a branch left behind
-            // would fail every later try. This removes it only as Git made it.
-            if !taken {
-                delete_branch(project, &branch_name, head);
-            }
-        })
-        .map_err(|why| {
-            if why.contains("cannot lock ref") && why.contains("' exists") {
-                format!(
-                    "The name {branch_name} clashes with a branch you have. Choose another name."
-                )
-            } else if why.contains("Permission denied") || why.contains("Read-only file system") {
-                // Git names what it couldn't write. The copies are in Globe's own folder.
-                let copies = why.contains(&*parent.to_string_lossy());
-                let (what, folder) = match copies {
-                    true => ("make a copy in", parent),
-                    false => ("add a branch to", checkout.common.as_path()),
-                };
-                format!(
-                    "Globe can’t {what} {}. Allow changes to that folder, then try again.",
-                    folder.display()
-                )
-            } else {
-                why
-            }
-        })?;
+    let options: &[_] = match files {
+        Some(_) => &["--no-checkout"],
+        None => &[],
+    };
+    add(project, root, Some(&branch_name), options, head, stop).map_err(|why| {
+        if why.contains("cannot lock ref") && why.contains("' exists") {
+            format!("The name {branch_name} clashes with a branch you have. Choose another name.")
+        } else if why.contains("Permission denied") || why.contains("Read-only file system") {
+            // Git names what it couldn't write. The copies are in Globe's own folder.
+            let copies = why.contains(&*parent.to_string_lossy());
+            let (what, folder) = match copies {
+                true => ("make a copy in", parent),
+                false => ("add a branch to", checkout.common.as_path()),
+            };
+            format!(
+                "Globe can’t {what} {}. Allow changes to that folder, then try again.",
+                folder.display()
+            )
+        } else {
+            why
+        }
+    })?;
     let target = Target {
         project: project.to_owned(),
         root: root.to_owned(),
@@ -493,6 +1041,8 @@ pub struct Again {
     pub tree: Worktree,
     /// Why the files that weren't committed aren't, although they were kept.
     pub without: Option<String>,
+    /// Only a new checkout requested by its desktop owner can run project setup.
+    pub setup: Option<Result<(), String>>,
 }
 
 /// A missing copy can resume with saved files, or start a pending comparison.
@@ -515,6 +1065,10 @@ pub fn recreate(
     restore: Option<Restore<'_>>,
     stop: &Stop,
 ) -> Result<Again, String> {
+    target.tree.require_full_checkout()?;
+    if !target.tree.companions.is_empty() {
+        return Err("A single worktree cannot recreate the attached repositories.".into());
+    }
     let Target {
         project,
         root,
@@ -549,7 +1103,12 @@ pub fn recreate(
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
     // They take the place of a checkout. On top of one, a file that the thread had
     // deleted would be there again.
-    let files = match kept.map(|(kept, stores)| (kept.open(stores, project, stop), kept)) {
+    let files = match kept.map(|(kept, stores)| {
+        let files = kept
+            .single_repository()
+            .and_then(|()| kept.primary.open(stores, project, stop));
+        (files, &kept.primary)
+    }) {
         Some((Ok(Some(_)), kept)) if tip.as_ref() != Some(&kept.head) => Err(match tip {
             Some(_) => "The branch has moved on since Globe kept them.".into(),
             None => "The thread’s branch is gone.".into(),
@@ -566,16 +1125,16 @@ pub fn recreate(
             Ok(Some(_)) => &["--no-checkout", "--lock"],
             _ => &[],
         };
-        (add(project, root, empty, &branch, stop), start.to_owned())
+        (
+            add(project, root, None, empty, &branch, stop),
+            start.to_owned(),
+        )
     } else {
         let start = match restore {
             Some(Restore::Pinned(pin)) => pin.commit.clone(),
             _ => base_now(project, tree)?.unwrap_or(start.to_owned()),
         };
-        // Git makes the branch first, and one left behind would be taken for the
-        // thread's own the next time.
-        let made = add(project, root, &["--no-track", "-b", &branch], &start, stop)
-            .inspect_err(|_| delete_branch(project, &branch, &start));
+        let made = add(project, root, Some(&branch), &[], &start, stop);
         (made, start)
     };
     made.map_err(|why| {
@@ -613,7 +1172,11 @@ pub fn recreate(
         start,
         ..tree.clone()
     };
-    Ok(Again { tree, without })
+    Ok(Again {
+        tree,
+        without,
+        setup: None,
+    })
 }
 
 /// What Git writes down about a folder that `git worktree add --lock` made.
@@ -648,23 +1211,44 @@ fn last_branch(target: &Target) -> String {
     branch.unwrap_or(&target.tree.branch).to_owned()
 }
 
-/// `git worktree add`, which leaves nothing behind when it fails. The caller has
-/// checked that nothing is at `root`.
+/// `git worktree add`, on a `new` branch if it has a name, and otherwise on the one
+/// in `from`. It leaves nothing behind when it fails. The caller has checked that
+/// nothing is at `root`.
 fn add(
     project: &Path,
     root: &Path,
+    new: Option<&str>,
     options: &[&str],
     from: &str,
     stop: &Stop,
 ) -> Result<(), String> {
+    let new = match new {
+        Some(name) => Some((name, tip(project, name)?.is_some())),
+        None => None,
+    };
     // Its progress would be taken for the reason of a failure.
     let mut args = ["worktree", "add", "--quiet"].map(OsStr::new).to_vec();
+    if let Some((name, _)) = new {
+        args.extend(["--no-track", "-b", name].map(OsStr::new));
+    }
     args.extend(options.iter().map(OsStr::new));
     args.extend(["--".as_ref(), root.as_os_str(), from.as_ref()]);
-    git_long(project, &args, stop).map(drop).inspect_err(|_| {
+    let mut tries = TRIES;
+    loop {
+        let Err(why) = git_long(project, &args, stop) else {
+            return Ok(());
+        };
         // Git cleans up by itself, unless it was killed.
-        unregister(project, root)
-    })
+        unregister(project, root);
+        // It makes the branch before the folder, and one left behind would fail every
+        // later try. This removes it only as Git made it.
+        if let Some((name, false)) = new {
+            delete_branch(project, name, from);
+        }
+        if stop.stopped() || !met_half_made(&why, &mut tries) {
+            return Err(why);
+        }
+    }
 }
 
 /// Makes Git forget a worktree and deletes what is left of its folder. Only for
@@ -800,6 +1384,8 @@ pub fn linked_target(project: &Path, cwd: &Path, expected: Option<&str>) -> Resu
             base: None,
             start,
             subdir: Checkout::open(project)?.subdir,
+            sparse: None,
+            companions: Vec::new(),
         },
     };
     let project = Checkout::open(project)?;
@@ -820,7 +1406,7 @@ pub(super) struct Place {
     pub cwd: PathBuf,
     /// Nothing in the middle of a rebase.
     pub branch: Option<String>,
-    head: Option<String>,
+    pub(super) head: Option<String>,
 }
 
 impl Place {
@@ -828,6 +1414,7 @@ impl Place {
         Checked {
             folder: self.cwd,
             branch: self.branch,
+            head: self.head,
         }
     }
 
@@ -886,30 +1473,14 @@ pub(super) fn validate(target: &Target) -> Result<Place, Unusable> {
     if !target.root.is_absolute() || target.root.is_symlink() || root.join(".git").is_symlink() {
         return Err(foreign());
     }
-    // The folder is a checkout itself. A plain folder inside some other checkout
-    // would let the agent work there.
-    if place.root != root {
+    if root == project_root || !place.linked_at(&root, &common)? {
         return Err(foreign());
     }
-    // It belongs to this project's repository and to no other.
-    if canonical(&place.common)? != common {
-        return Err(foreign());
+    if let Some(sparse) = &tree.sparse {
+        sparse.verify(&place)?;
     }
-    // It is a linked worktree, never the folder the user works in.
-    if root == project_root
-        || canonical(&place.git_dir)?.parent() != Some(common.join("worktrees").as_path())
-    {
-        return Err(foreign());
-    }
-    // Git knows it at this place. A copy of a worktree's folder would share the
-    // index and the branch with the original.
-    let back_link = fs::read_to_string(place.git_dir.join("gitdir")).map_err(|_| foreign())?;
-    let back_link = place.git_dir.join(back_link.trim_end_matches('\n'));
-    if canonical(&back_link).ok() != Some(root.join(".git")) {
-        return Err(foreign());
-    }
-    let locked = fs::read_to_string(place.git_dir.join("locked"));
-    if locked.is_ok_and(|why| why.trim_end() == HALF_MADE) {
+    let locked = read_small(&place.git_dir.join("locked"), 64 * 1024)?;
+    if locked.is_some_and(|why| why.trim_ascii_end() == HALF_MADE.as_bytes()) {
         return Err(Unusable::Gone(
             "Globe closed before this thread’s copy was complete. Nobody has worked in it.".into(),
         ));
@@ -954,7 +1525,7 @@ pub(super) fn project_place(project: &Path) -> Result<Place, String> {
 /// The root of a project's checkout, the repository it belongs to, and where
 /// the project is in it. The usual project has its repository in `.git`, which
 /// needs no Git process to find.
-fn repository_of(project: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+pub(super) fn repository_of(project: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let dir = canonical(project)?;
     let marker = checkout_root(&dir).ok_or("The project is no longer in a Git repository.")?;
     let git = marker.join(".git");
@@ -1226,6 +1797,10 @@ fn merge_as(
     leaves: bool,
     stop: &Stop,
 ) -> Result<Option<Merged>, String> {
+    target.tree.require_full_checkout()?;
+    if !matches!(&reviewed.workspace, Workspace::Worktree(here) if here == target) {
+        return Err("The repository changed. Review the changes again before merging.".into());
+    }
     let base = target.tree.base.as_deref().ok_or(
         "This thread started from a commit without a branch, so there is no branch to merge into.",
     )?;
@@ -1358,6 +1933,13 @@ pub(super) fn lock_now(project: &Path) -> Result<fs::File, String> {
 /// Refuses a commit in the user's own checkout that would finish something they began
 /// there, or that no branch would have.
 pub(super) fn refuse_unfinished(project: &Path) -> Result<(), String> {
+    if refuse_in_progress(project)?.branch.is_none() {
+        return Err("Your project isn’t on a branch right now, so this commit would be lost once you switch to one. Switch first, or commit in Terminal.".into());
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_in_progress(project: &Path) -> Result<Checkout, String> {
     let checkout = Checkout::open(project)?;
     let began = [
         ("MERGE_HEAD", "a merge"),
@@ -1371,13 +1953,10 @@ pub(super) fn refuse_unfinished(project: &Path) -> Result<(), String> {
         .find(|(name, _)| checkout.git_dir.join(name).exists());
     if let Some((_, what)) = open {
         return Err(format!(
-            "You are in the middle of {what} in your project, and this commit would become a part of it. Finish that first, or commit in Terminal."
+            "You are in the middle of {what} in your project. Finish it before committing or switching branches."
         ));
     }
-    if checkout.branch.is_none() {
-        return Err("Your project isn’t on a branch right now, so this commit would be lost once you switch to one. Switch first, or commit in Terminal.".into());
-    }
-    Ok(())
+    Ok(checkout)
 }
 
 /// Puts the project's folder back to how it was before a merge. The thread keeps its

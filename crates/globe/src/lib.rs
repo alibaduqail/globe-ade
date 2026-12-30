@@ -5,7 +5,12 @@
 
 mod accounts;
 mod chat;
+mod cli;
+mod collaboration;
+pub(crate) mod diagnostics;
+mod diff_find;
 mod discovery;
+mod document;
 mod effort;
 mod environment;
 mod explorer;
@@ -37,6 +42,7 @@ mod search;
 mod shell;
 mod spaces;
 mod split;
+mod split_diff;
 mod terminal;
 mod text_size;
 mod theme;
@@ -151,24 +157,31 @@ fn begin() -> (Startup, bool) {
 /// these signals end the process at once, as a crash does. Agents at work go on,
 /// unless the host gets the signal too.
 fn quit_on_signals(cx: &App) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     let Ok(mut signals) = Signals::new([SIGINT, SIGTERM]) else {
         return;
     };
     let (ask, asked) = async_channel::bounded(1);
+    let pending = Arc::new(AtomicBool::new(false));
+    let again = pending.clone();
     std::thread::spawn(move || {
-        let mut again = false;
         for signal in signals.forever() {
-            if again {
+            if again.swap(true, Ordering::Relaxed) {
                 // Quitting got stuck, and whoever asks means it.
                 let _ = low_level::emulate_default_handler(signal);
             }
-            again = true;
             let _ = ask.try_send(());
         }
     });
     cx.spawn(async move |cx| {
-        if asked.recv().await.is_ok() {
+        while asked.recv().await.is_ok() {
             cx.update(shell::close_all);
+            // A responsive window can decline to quit while an edit is unsaved.
+            pending.store(false, Ordering::Relaxed);
         }
     })
     .detach();
@@ -188,10 +201,18 @@ fn wants_x11(variable: impl Fn(&str) -> Option<String>) -> bool {
         && variable("GPUI_HEADLESS").is_none()
 }
 
-/// Starts the app and blocks until it quits. It opens on `thread` if there is one.
-pub fn run(thread: Option<String>) {
+/// Run the requested native command or start the desktop app.
+pub fn run() -> std::process::ExitCode {
+    cli::run()
+}
+
+fn desktop(thread: Option<String>, mut launch: cli::Launch) {
     let started = std::time::Instant::now();
-    let (startup, already_open) = begin();
+    let (mut startup, already_open) = begin();
+    let initial_prompt = launch.prompt_link.take();
+    #[cfg(target_os = "linux")]
+    let initial_pages = std::mem::take(&mut launch.pages);
+    startup.set_launch(launch);
     let resumes = startup.resumes();
     #[cfg(target_os = "linux")]
     let app = if wants_x11(|name| std::env::var(name).ok()) {
@@ -201,11 +222,41 @@ pub fn run(thread: Option<String>) {
     };
     #[cfg(not(target_os = "linux"))]
     let app = gpui_platform::application();
+    enum Open {
+        Prompt(String),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Pages(Vec<String>),
+    }
+    let (offer, links) = async_channel::bounded(8);
+    if let Some(link) = initial_prompt {
+        let _ = offer.try_send(Open::Prompt(link));
+    }
+    #[cfg(target_os = "linux")]
+    if !initial_pages.is_empty() {
+        let _ = offer.try_send(Open::Pages(initial_pages));
+    }
+    app.on_open_urls(move |urls| {
+        if let Some(link) = urls.iter().find(|url| shell::prompt_links::recognizes(url)) {
+            let _ = offer.try_send(Open::Prompt(link.to_owned()));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let pages: Vec<_> = urls
+                .into_iter()
+                .filter(|url| {
+                    !shell::prompt_links::recognizes(url) && Shell::accepts_browser_url(url)
+                })
+                .take(8)
+                .collect();
+            if !pages.is_empty() {
+                let _ = offer.try_send(Open::Pages(pages));
+            }
+        }
+    });
     app.run(move |cx: &mut App| {
         initialize(cx);
         shell::expect_click(thread, resumes, cx);
         quit_on_signals(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
         let (bounds, display_id) = placement::choose(startup.placement(), cx);
         let opened = cx.open_window(
             WindowOptions {
@@ -213,7 +264,7 @@ pub fn run(thread: Option<String>) {
                 display_id,
                 window_min_size: Some(placement::LEAST),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("globe".into()),
+                    title: Some("Globe ADE".into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: Some(point(px(10.), px(15.))),
                 }),
@@ -223,8 +274,42 @@ pub fn run(thread: Option<String>) {
                 ..Default::default()
             },
             move |window, cx| {
+                let main = window.window_handle().window_id();
+                cx.on_window_closed(move |cx, closed| {
+                    if closed == main {
+                        cx.quit();
+                    }
+                })
+                .detach();
                 report_launch(started, window);
                 let shell = cx.new(|cx| Shell::new(startup, window, cx));
+                if !already_open {
+                    let recipient = shell.downgrade();
+                    window
+                        .spawn(cx, async move |cx| {
+                            while let Ok(link) = links.recv().await {
+                                if recipient
+                                    .update_in(cx, |shell, window, cx| {
+                                        cx.activate(true);
+                                        window.activate_window();
+                                        match link {
+                                            Open::Prompt(text) => {
+                                                shell.open_prompt_link(&text, window, cx)
+                                            }
+                                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                            Open::Pages(urls) => {
+                                                shell.open_browser_urls(urls, window, cx)
+                                            }
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                }
                 if already_open {
                     let told = window.prompt(
                         PromptLevel::Info,

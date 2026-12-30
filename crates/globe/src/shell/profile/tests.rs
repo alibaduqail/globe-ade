@@ -33,6 +33,90 @@ fn pick(cx: &mut VisualTestContext, line: &'static str) {
     click(cx, line);
 }
 
+#[gpui::test]
+fn project_workspace_overrides_are_explicit_and_inheritance_refreshes_on_reopen(
+    cx: &mut TestAppContext,
+) {
+    use crate::spaces::ThreadEnvMode;
+    use globe_engine::thread::WorkspaceChoice::{NewWorktree, Project};
+    use std::fs;
+
+    let (shell, w) = setup(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("project");
+    fs::create_dir(&folder).unwrap();
+    let config = folder.join("t3.json");
+    fs::write(&config, r#"{"defaultThreadEnvMode":"local","permissions":"Bypass","scripts":[{"name":"Setup","command":"touch ran","runOnWorktreeCreate":true}]}"#).unwrap();
+    let file = dir.path().join("spaces.json");
+    shell.update(w, |s, _| s.preferences = Some(file.clone()));
+    click(w, "space-menu");
+    click(w, "open-folder");
+    w.simulate_path_prompt_response(|_| Some(vec![folder.clone()]));
+    w.run_until_parked();
+    let selected = |w: &VisualTestContext| {
+        shell.read_with(w, |s, cx| {
+            let space = &s.spaces[s.active];
+            let thread = s
+                .engine
+                .thread(space.threads[space.selected].read(cx).id())
+                .unwrap();
+            thread.read(|t| (t.workspace_choice(), t.record().permissions, t.vacant()))
+        })
+    };
+    let saved = || Settings::load(&file).unwrap().projects[1].profile.workspace;
+    let choose = |w: &mut VisualTestContext, button: &'static str, save: bool| {
+        click(w, "space-menu");
+        click(w, "profile");
+        click(w, button);
+        click(
+            w,
+            if save {
+                "profile-save"
+            } else {
+                "profile-cancel"
+            },
+        );
+        w.run_until_parked();
+    };
+    let new_thread = |w: &mut VisualTestContext| {
+        w.update(|window, cx| shell.update(cx, |s, cx| s.new_in_project(window, cx)));
+        w.run_until_parked();
+    };
+    assert_eq!(selected(w), (Project, Permissions::Manual, true));
+    assert_eq!(saved(), None);
+    choose(w, "profile-workspace-worktree", false);
+    assert_eq!(selected(w).0, Project);
+    assert_eq!(saved(), None);
+    choose(w, "profile-workspace-worktree", true);
+    assert_eq!(selected(w), (NewWorktree, Permissions::Manual, true));
+    assert_eq!(saved(), Some(ThreadEnvMode::Worktree));
+    choose(w, "profile-workspace-local", true);
+    assert_eq!(saved(), Some(ThreadEnvMode::Local));
+    fs::write(&config, r#"{"defaultThreadEnvMode":"worktree"}"#).unwrap();
+    choose(w, "profile-workspace-inherit", true);
+    assert_eq!(saved(), None);
+    assert_eq!(
+        selected(w).0,
+        Project,
+        "the open project keeps its original snapshot"
+    );
+
+    w.simulate_input("Keep my draft");
+    w.run_until_parked();
+    choose(w, "profile-workspace-worktree", true);
+    assert_eq!(selected(w), (Project, Permissions::Manual, false));
+    new_thread(w);
+    assert_eq!(selected(w), (NewWorktree, Permissions::Manual, true));
+    choose(w, "profile-workspace-inherit", true);
+    assert_eq!(selected(w).0, Project);
+    w.update(|window, cx| shell.update(cx, |s, cx| s.remove(s.spaces[s.active].id(), window, cx)));
+    w.run_until_parked();
+    click(w, "undo");
+    w.run_until_parked();
+    assert_eq!(selected(w), (NewWorktree, Permissions::Manual, true));
+    assert!(!folder.join("ran").exists());
+}
+
 /// Somebody who always plans first says so once.
 #[gpui::test]
 fn new_threads_start_on_what_the_space_says(cx: &mut TestAppContext) {
@@ -67,7 +151,7 @@ fn new_threads_start_on_what_the_space_says(cx: &mut TestAppContext) {
     assert_eq!(threads(cx), [Permissions::Auto, Permissions::Plan]);
     choose(cx, &["profile-Plan"]);
 
-    // Codex has neither of these, and with Claude Code all threads go back to it.
+    // Codex supports auto-accept edits. Claude’s native plan permission is provider specific.
     let newest = |cx: &VisualTestContext| threads(cx)[0];
     for (button, chosen) in [
         ("profile-Plan", Permissions::Plan),
@@ -76,7 +160,12 @@ fn new_threads_start_on_what_the_space_says(cx: &mut TestAppContext) {
         choose(cx, &[button]);
         assert_eq!(threads(cx), [chosen, Permissions::Plan]);
         choose(cx, &["profile-model", "model-gpt-6.3-astra"]);
-        assert_eq!(threads(cx), [Permissions::Manual; 2]);
+        let supported = if chosen == Permissions::Edits {
+            Permissions::Edits
+        } else {
+            Permissions::Manual
+        };
+        assert_eq!(threads(cx), [supported, Permissions::Manual]);
         choose(cx, &["profile-model", "model-opus"]);
         assert_eq!(threads(cx), [chosen, Permissions::Plan]);
     }
@@ -164,6 +253,52 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     assert_eq!(reset.name(), original.name());
     assert!(reset.profile.symbol.is_empty());
     assert_eq!(reset.profile.model.provider, Provider::Codex);
+}
+
+#[gpui::test]
+fn a_profile_opened_during_a_rename_keeps_the_confirmed_title_unless_edited(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::project_save::Change;
+    use globe_engine::engine::{cli::project_update::Edit, space_id};
+
+    let (shell, w) = setup(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    w.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.use_storage(storage.path().to_owned(), window, cx);
+            s.preferences = Some(file.clone());
+        })
+    });
+    for (title, typed) in [("Reviewed", None), ("Second rename", Some("My edit"))] {
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let project = &s.spaces[s.active].project;
+                let rename = Edit {
+                    project: space_id(&project.root),
+                    before: project.name(),
+                    title: Some(title.into()),
+                    model: None,
+                };
+                s.save_project_change(Change::Update(Box::new(rename)), window, cx, |r| r.unwrap());
+                s.open_profile(window, cx);
+                if let Some(text) = typed {
+                    s.profile.as_ref().unwrap().name.update(cx, |field, cx| {
+                        field.set_value(text, window, cx);
+                    });
+                }
+            })
+        });
+        w.run_until_parked();
+        assert_eq!(Settings::load(&file).unwrap().projects[0].name(), title);
+        click(w, "profile-symbol-9");
+        click(w, "profile-save");
+        w.run_until_parked();
+        let saved = Settings::load(&file).unwrap().projects.remove(0);
+        assert_eq!(saved.name(), typed.unwrap_or(title));
+        assert_eq!(saved.profile.symbol, "⚑");
+    }
 }
 
 #[gpui::test]
@@ -289,7 +424,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     assert_eq!(selected(w).0, 1);
     assert!(!selected(w).2);
     assert!(w.debug_bounds("pinned-threads").is_none());
-    w.simulate_keystrokes("secondary-1");
+    w.simulate_keystrokes("secondary-alt-1");
     assert_eq!(selected(w), first);
     click(w, "choose-model");
     click(w, "model-gpt-6.2-sol");
@@ -297,9 +432,9 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     assert!(w.debug_bounds("model-picker").is_some());
     w.simulate_keystrokes("escape");
     assert_eq!((selected(w).0, selected(w).1), (0, Provider::Codex));
-    w.simulate_keystrokes("ctrl-tab");
+    w.simulate_keystrokes("f6");
     assert_eq!(selected(w).0, 1);
-    w.simulate_keystrokes("ctrl-shift-tab");
+    w.simulate_keystrokes("shift-f6");
     assert_eq!(selected(w).0, 0);
     assert!(selected(w).2);
     pick(w, "pin");

@@ -21,7 +21,14 @@ impl Chat {
             self.escape_turn_map(window, cx);
             return true;
         }
-        if let Page::Review(review) = &self.page {
+        if self.tools.active == Some(Tool::Launcher) {
+            self.dismiss_launcher(window, cx);
+            return true;
+        }
+        if self.tools.active == Some(Tool::Diff)
+            && let Some(review) = &self.tools.review
+            && (!self.beside() || !self.draft_focused(window, cx))
+        {
             // It has questions and a filter that close first, and stays while Git writes.
             if !review.update(cx, |review, cx| review.escape(window, cx)) {
                 self.back_to_chat(window, cx);
@@ -124,7 +131,10 @@ impl Chat {
         if let Page::TurnMap(map) = &self.page {
             return map.find(window, cx);
         }
-        if let Page::Review(review) = &self.page {
+        if self.tools.active == Some(Tool::Diff)
+            && let Some(review) = &self.tools.review
+            && (!self.beside() || !self.draft_focused(window, cx))
+        {
             review.update(cx, |review, cx| review.find(window, cx));
             return true;
         }
@@ -145,6 +155,21 @@ impl Chat {
         let live = self.live(window, cx);
         live.update(cx, |live, cx| live.open_find(window, cx));
         true
+    }
+
+    pub(crate) fn allows_thread_link(&self, target: &Self, turn: Option<usize>) -> bool {
+        self.thread.allows_thread_link(&target.thread, turn)
+    }
+
+    pub(crate) fn show_turn(&mut self, turn: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_picker(cx);
+        if self.reviewing(cx) {
+            self.back_to_chat(window, cx);
+        }
+        self.show_conversation();
+        self.live(window, cx)
+            .update(cx, |live, cx| live.show_turn(turn, cx));
+        cx.notify();
     }
 
     /// Shows the conversation at a place, with these words found in it.
@@ -168,7 +193,8 @@ impl Chat {
     }
 
     pub(crate) fn tool_open(&self, cx: &App) -> bool {
-        self.tools.active.is_some() || self.reviewing(cx) || matches!(self.page, Page::TurnMap(_))
+        matches!(self.page, Page::TurnMap(_))
+            || (self.tools.active.is_some() && self.can_open_tool(cx))
     }
 
     /// Leaves Changes, or else the tool that is open.
@@ -214,8 +240,6 @@ impl Chat {
         if matches!(self.page, Page::TurnMap(_)) {
             self.page = Page::Chat;
             self.hold();
-        } else if matches!(self.page, Page::Review(_)) {
-            self.page = Page::Chat;
         }
         if !self.beside() {
             self.tools.active = None;

@@ -9,15 +9,16 @@
 )]
 
 use super::link::{self, Down, Has, Hold, LinkError, Noted, Sent, Up, Update, Wire};
-use super::{By, Engine, Feed, Left, Notice, Space, ThreadHandle, lock};
+use super::{By, Engine, Feed, Left, Notice, Space, ThreadHandle, lock, spaces::Review};
 use crate::{
     archive::Worker,
     history::Record,
     thread::{Acted, Action, Done, Message, Refusal, Thread},
 };
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use std::{
     collections::{HashMap, VecDeque},
-    io::BufReader,
+    io::{self, BufReader},
     os::unix::net::UnixStream,
     sync::{
         Arc, Mutex,
@@ -31,7 +32,7 @@ use std::{
 /// The longest the window's thread waits for an answer. Then the link counts as
 /// lost.
 const WAIT: Duration = Duration::from_secs(2);
-/// The longest a picture may take to reach the disk. Nothing on screen waits for it.
+/// The longest a save may take to reach the disk. Nothing on screen waits for it.
 const SAVING: Duration = Duration::from_secs(30);
 /// The lines the engine may fall behind by. A launch holds every saved thread
 /// at once.
@@ -77,6 +78,16 @@ impl Greeted {
 /// of its own. `build` must be the engine's. The engine has read the threads of
 /// `spaces` once this returns.
 pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Greeted, LinkError> {
+    greet_with(stream, build, || Ok(spaces))
+}
+
+/// After Welcome the previous window can no longer commit a profile. Resolve
+/// any missing save receipt here, before publishing the first list of projects.
+pub fn greet_with(
+    stream: UnixStream,
+    build: &str,
+    spaces: impl FnOnce() -> io::Result<Vec<Space>>,
+) -> Result<Greeted, LinkError> {
     let broken = || LinkError::Broken("no greeting".into());
     stream.set_read_timeout(Some(LOADING))?;
     stream.set_write_timeout(Some(STUCK))?;
@@ -92,7 +103,7 @@ pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Gree
         Some(Down::Refused(why)) => return Err(why),
         _ => return Err(broken()),
     };
-    link::write(&mut &stream, &Up::Spaces(spaces))?;
+    link::write(&mut &stream, &Up::Spaces(spaces()?))?;
     link::write(&mut &stream, &Up::Ping { ask: READY })?;
     // The engine offers new threads again when the window says which it holds.
     // The host sends a notification click only once.
@@ -123,7 +134,7 @@ pub(super) struct Linked {
     asks: AtomicU64,
 }
 
-struct Conn {
+pub(super) struct Conn {
     wire: Wire<Up>,
     writer: Mutex<Option<JoinHandle<()>>>,
     run: String,
@@ -151,12 +162,67 @@ pub(super) struct Mirror {
 }
 
 impl Linked {
+    pub(super) fn current(&self, conn: &Arc<Conn>) -> bool {
+        !conn.wire.ended()
+            && lock(&self.conn)
+                .as_ref()
+                .is_some_and(|now| Arc::ptr_eq(now, conn))
+    }
+
+    pub(super) fn save_spaces(
+        &self,
+        engine: &Engine,
+        conn: &Arc<Conn>,
+        bytes: &[u8],
+        spaces: Vec<Space>,
+        registration: Option<&Review>,
+    ) -> io::Result<()> {
+        let snapshot = BASE64_STANDARD.encode(bytes);
+        let reply = self.ask(conn, SAVING, |ask| Up::SaveSpaces {
+            ask,
+            snapshot,
+            spaces: spaces.clone(),
+            registration: registration.cloned().map(Box::new),
+        });
+        match reply.flatten() {
+            Some(Ok(Done::Yes)) => {
+                let current = lock(&self.conn);
+                if !current.as_ref().is_some_and(|now| Arc::ptr_eq(now, conn)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "The previous host saved this profile. Globe has since reconnected.",
+                    ));
+                }
+                engine.publish_spaces(spaces);
+                Ok(())
+            }
+            Some(Err(Refusal::Failed(error))) => Err(io::Error::other(error)),
+            _ => {
+                conn.wire.end();
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Globe lost the host's reply. The profile may have been saved.",
+                ))
+            }
+        }
+    }
+
     /// Sends a line that the engine answers, and waits for the answer. Nothing
     /// when none comes.
     fn ask(
         &self,
         conn: &Conn,
         wait: Duration,
+        line: impl FnOnce(u64) -> Up,
+    ) -> Option<Option<Acted>> {
+        self.ask_until(conn, wait, None, line)
+    }
+
+    fn ask_until(
+        &self,
+        conn: &Conn,
+        wait: Duration,
+        stop: Option<&globe_core::git::Stop>,
         line: impl FnOnce(u64) -> Up,
     ) -> Option<Option<Acted>> {
         let ask = self.asks.fetch_add(1, Ordering::Relaxed);
@@ -167,7 +233,28 @@ impl Linked {
             return None;
         }
         conn.wire.push(line(ask));
-        let answer = answered.recv_timeout(wait).ok();
+        let answer = if let Some(stop) = stop {
+            let until = std::time::Instant::now() + wait;
+            let mut cancelling = false;
+            loop {
+                let remaining = until.saturating_duration_since(std::time::Instant::now());
+                if !cancelling && (stop.stopped() || remaining.is_zero()) {
+                    conn.wire.push(Up::CancelRepository { ask });
+                    cancelling = true;
+                }
+                if remaining.is_zero() {
+                    lock(&conn.waiting).remove(&ask);
+                    break None;
+                }
+                match answered.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                    Ok(value) => break Some(value),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                }
+            }
+        } else {
+            answered.recv_timeout(wait).ok()
+        };
         #[cfg(feature = "test-support")]
         if test_pair::wanted() {
             conn.folders_checked();
@@ -177,6 +264,24 @@ impl Linked {
 }
 
 impl Engine {
+    pub(super) fn request_copy(
+        &self,
+        project: String,
+        copy: globe_core::portable::ThreadCopy,
+    ) -> super::remote::Verdict {
+        use super::{Accepted, Rejection};
+        let (Some(linked), Some(conn)) = (&self.0.linked, self.conn()) else {
+            return Err(Rejection::NotFound);
+        };
+        let reply = linked.ask(&conn, SAVING, |ask| Up::CopyThread { project, ask, copy });
+        match reply.flatten() {
+            Some(Ok(Done::Copied(id))) => Ok(Accepted::ThreadStarted(id)),
+            Some(Err(Refusal::NotOpen)) => Err(Rejection::NotFound),
+            Some(Err(_)) => Err(Rejection::CouldNotSave),
+            _ => Err(Rejection::OutcomeUnknown),
+        }
+    }
+
     /// A window's engine. Each of its threads is a copy of one that an engine
     /// in another process owns. [`Engine::connect`] links the two. `worker` is
     /// for reading saved threads: the copies save nothing.
@@ -229,6 +334,8 @@ impl Engine {
             engine.follow(&follower, input);
         });
 
+        conn.wire
+            .push(Up::ThreadGroups(self.thread_groups_enabled()));
         conn.wire.push(Up::Models(self.models()));
         let (spaces, loaded) = {
             let lists = lock(&self.0.lists);
@@ -254,10 +361,12 @@ impl Engine {
     /// Says how the window goes, then ends the link: it closes, or everything
     /// is to stop.
     pub fn leave(&self, how: Left) {
-        self.tell_engine(|| match how {
+        let message = match how {
             Left::End { now } => Up::End { now },
             Left::Bye | Left::Lost => Up::Bye,
-        });
+            Left::Command => return,
+        };
+        self.tell_engine(|| message);
         self.shutdown();
     }
 
@@ -278,7 +387,7 @@ impl Engine {
         })
     }
 
-    fn conn(&self) -> Option<Arc<Conn>> {
+    pub(super) fn conn(&self) -> Option<Arc<Conn>> {
         lock(&self.0.linked.as_ref()?.conn).clone()
     }
 
@@ -331,6 +440,10 @@ impl Engine {
                     }
                 }
                 Down::Created(sent) => self.created(sent.record()),
+                Down::Visuals { thread } => self.tell_desk(Feed::Visuals { thread }),
+                Down::DesktopTool { id, thread, action } => {
+                    self.tell_desk(Feed::DesktopTool { id, thread, action })
+                }
                 Down::Host(value) => self.tell_desk(Feed::Host(value)),
                 Down::Limits(provider, limits) => self.tell_desk(Feed::Limits(provider, limits)),
                 Down::Welcome { .. } | Down::Refused(_) => break,
@@ -406,8 +519,11 @@ impl Engine {
                     differs |= !inner.thread.record().same_head(&head);
                     inner.thread.mirror_head(*head);
                 }
-                if let Some(live) = update.live.as_ref().filter(|_| !stale) {
-                    inner.thread.mirror_queue(live);
+                if let Some(live) = &update.live {
+                    inner.thread.mirror_pending_capture(live);
+                    if !stale {
+                        inner.thread.mirror_queue(live);
+                    }
                 }
                 for event in update.events {
                     inner.thread.mirror_event(event);
@@ -571,16 +687,27 @@ impl ThreadHandle {
         })
     }
 
-    /// Hands the file of a picture to the engine, which keeps it.
-    pub(super) fn send_picture(&self, file: &str, data: Vec<u8>) -> Result<(), String> {
+    pub(super) fn request_save(&self, what: link::Save) -> Result<(), String> {
+        self.save_with_stop(what, None)
+    }
+
+    pub(super) fn save_with_stop(
+        &self,
+        what: link::Save,
+        stop: Option<&globe_core::git::Stop>,
+    ) -> Result<(), String> {
         let (Some(linked), Some(conn)) = (&self.engine.0.linked, self.engine.conn()) else {
             return Err(LOST.into());
         };
-        let answer = linked.ask(&conn, SAVING, |ask| Up::Picture {
+        let timeout = if stop.is_some() {
+            Duration::from_secs(660)
+        } else {
+            SAVING
+        };
+        let answer = linked.ask_until(&conn, timeout, stop, |ask| Up::Save {
             thread: self.id().to_owned(),
             ask,
-            file: file.to_owned(),
-            data,
+            what,
         });
         match answer.flatten() {
             Some(Ok(_)) => Ok(()),
@@ -603,7 +730,10 @@ impl ThreadHandle {
         // So are the settings of the space, which a window sets before it has a link.
         if matches!(
             action,
-            Action::SetDefault(_) | Action::StartOn(_) | Action::SetInstructions(_)
+            Action::SetDefault(_)
+                | Action::StartOn(_)
+                | Action::StartWorkspace(_)
+                | Action::SetInstructions(_)
         ) {
             return self.act(By::Desk, |inner| {
                 let catalog = self.engine.catalog();
@@ -631,7 +761,8 @@ impl ThreadHandle {
     /// not wait: the window closes empty threads by itself, at launch too.
     pub(super) fn close_copy(&self) {
         self.lock().closed = true;
-        lock(&self.engine.0.lists).threads.remove(&self.slot.id);
+        let parent = self.read(|t| t.record().side_chat_parent().map(str::to_owned));
+        lock(&self.engine.0.lists).remove_thread(self.id(), parent.as_deref());
         if let Some(conn) = self.engine.conn() {
             let thread = self.slot.id.clone();
             conn.wire.push(Up::Close { thread });
@@ -809,10 +940,14 @@ mod tests {
 
         let _engine = greeted(&window, &[]);
         let earlier = window.conn().unwrap();
+        let queued = window.prepare_spaces_save();
+        assert!(queued.available());
         window.apply(&earlier, update());
         assert_eq!(count(), 1);
 
         let _engine = greeted(&window, &[]);
+        assert!(!queued.available());
+        assert!(queued.commit(b"{}".to_vec(), vec![], None).is_err());
         window.apply(&earlier, update());
         assert_eq!(count(), 1, "the event was applied again");
         window.apply(&window.conn().unwrap(), update());

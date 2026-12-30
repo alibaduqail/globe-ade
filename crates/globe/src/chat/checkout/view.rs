@@ -1,74 +1,171 @@
 use super::{Chat, Page, Setup};
 use crate::{
     glyph,
-    press::{Fixed, Press},
+    press::{Fixed, Press, Subject},
     ui::{self, button},
 };
-use globe_engine::thread::{Action, Thread};
+use globe_engine::thread::{Action, Thread, WorkspaceChoice};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
+
+impl Subject for WorkspaceChoice {}
 
 impl Chat {
     /// Where the thread works, in one quiet line under the composer.
     pub(in crate::chat) fn checkout_line(&self, cx: &mut Context<Self>) -> Option<Div> {
         let pin = self.thread.read(|thread| thread.comparison_pin().cloned());
         if matches!(self.picker, Some(crate::chat::Picker::Compare(_)))
+            || self.in_scratch(cx)
             || (pin.is_none() && !self.thread.repository())
         {
             return None;
         }
-        let line = div()
+        let mut line = div()
             .debug_selector(|| "git-bar".into())
             .flex()
             .items_center()
             .flex_shrink_0()
-            .px(px(6.))
-            .gap(px(6.))
-            .h(ui::pt(18.))
+            .gap(px(4.))
+            .h(ui::pt(25.))
             .text_size(ui::pt(12.))
-            .text_color(ui::MUTED)
-            .child(glyph::BRANCH.draw(ui::pt(16.), ui::ACCENT));
-        let name = |name: String| div().min_w_0().truncate().child(name);
-        let can_edit = !self.thread.busy() && self.rename.is_none();
-        let branch = self
+            .text_color(ui::MUTED);
+        let making = self.branching.then_some("Making the new thread…");
+        let step = self
             .thread
-            .read(|thread| thread.record().worktree().map(|tree| tree.branch.clone()));
-        let line = if let Some(pin) = pin {
-            let title = if can_edit {
+            .preparing()
+            .or(making)
+            .map(|step| div().debug_selector(|| "preparing".into()).child(step));
+        if let Some(pin) = pin {
+            let title = if self.unsent() && step.is_none() {
                 "Retry this run at"
             } else {
                 "Copy at"
             };
-            line.child(crate::chat::compare::base_line(&pin, title).min_w_0())
-        } else if let Some(branch) = branch {
-            line.child(name(branch))
-        } else if self.thread.read(Thread::can_branch) {
-            let branch = self.thread.read(Thread::default_branch);
-            line.child(name(match self.base_now() {
-                Some(base) => format!("New branch {branch} from {base}"),
-                None => format!("New branch {branch}"),
-            }))
-            .when(can_edit, |line| {
-                line.child(
-                    button("git-setup", "Change branch…")
+            return Some(
+                line.child(crate::chat::compare::base_line(&pin, title).min_w_0())
+                    .children(step),
+            );
+        }
+        let (draft, choice, can_branch, has_worktree) = self.thread.read(|thread| {
+            let record = thread.record();
+            (
+                record.unsent(),
+                thread.workspace_choice(),
+                thread.can_branch(),
+                record.worktree().is_some(),
+            )
+        });
+        let locked = self.workspace_locked(cx);
+        if draft && !has_worktree {
+            for (mode, id, label, tip) in [
+                (
+                    WorkspaceChoice::Project,
+                    "workspace-local",
+                    "Local",
+                    "Work directly in your project folder, including uncommitted changes.",
+                ),
+                (
+                    WorkspaceChoice::NewWorktree,
+                    "workspace-worktree",
+                    "New worktree",
+                    "Create a separate branch and folder for this thread.",
+                ),
+            ] {
+                line = line.child(
+                    button(id, label)
                         .quiet()
                         .small()
-                        // The line is 18 high, and a pointer needs 24.
-                        .my(px(-4.))
-                        .px(px(4.))
-                        .text_color(ui::LINK)
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
-                )
-            })
+                        .selected(choice == mode)
+                        .when(
+                            !self.run_models.is_empty() && mode == WorkspaceChoice::Project,
+                            |button| button.off("Choose one model to work in the project folder."),
+                        )
+                        .tip(tip)
+                        .when_some(locked.filter(|_| choice != mode), |button, why| {
+                            button.off(why)
+                        })
+                        .acts_on(mode)
+                        .on_click(cx.listener(|this, mode, window, cx| {
+                            this.choose_workspace(*mode, window, cx)
+                        })),
+                );
+            }
         } else {
-            line.child(name("Works directly in your project folder".into()))
+            let label = if has_worktree {
+                "Worktree"
+            } else if can_branch {
+                "New worktree"
+            } else {
+                "Local"
+            };
+            line = line.child(label);
+        }
+        let name = |name: String| div().min_w_0().truncate().child(name);
+        let line = if can_branch && locked.is_none() {
+            let branch = self.thread.read(Thread::default_branch);
+            let base = self.checkout_branch().unwrap_or_else(|| "HEAD".into());
+            line.child(
+                button("git-setup", "Choose a branch and base")
+                    .quiet()
+                    .small()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .gap(px(4.))
+                    .tip(format!(
+                        "Create {branch} from {base}, or choose another branch and base."
+                    ))
+                    .child(glyph::BRANCH.draw(ui::pt(15.), ui::MUTED))
+                    .child(name(format!("From {base}")))
+                    .child(glyph::OPEN.draw(ui::pt(14.), ui::MUTED))
+                    .acts_on((branch, base.to_owned()))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
+            )
+        } else {
+            line.child(glyph::BRANCH.draw(ui::pt(15.), ui::MUTED))
+                .child(name(
+                    self.checkout_branch().unwrap_or_else(|| "HEAD".into()),
+                ))
         };
-        let making = self.branching.then_some("Making the new thread…");
-        let step = self.thread.preparing().or(making);
-        Some(line.when_some(step, |line, step| {
-            line.child(div().debug_selector(|| "preparing".into()).child(step))
-        }))
+        let line = line.when(
+            draft
+                && (can_branch || has_worktree)
+                && !self.behind
+                && !self.detached
+                && !self.is_side_chat()
+                && !self.on_board()
+                && self.run_models.is_empty(),
+            |line| {
+                let (id, tip) = if has_worktree {
+                    (
+                        "git-repositories",
+                        "Choose Other repositories to add nested checkouts before sending.",
+                    )
+                } else {
+                    (
+                        "git-repositories-setup",
+                        "Create the thread worktree first, then choose nested repositories.",
+                    )
+                };
+                line.child(
+                    button(id, "Repositories…")
+                        .quiet()
+                        .small()
+                        .when(self.narrow, |b| b.icon(glyph::FOLDER_PLUS))
+                        .tip(tip)
+                        .when_some(locked, |button, reason| button.off(reason))
+                        .acts_on(cx.entity().entity_id())
+                        .on_click(cx.listener(move |chat, _, window, cx| {
+                            if has_worktree {
+                                window
+                                    .dispatch_action(Box::new(crate::shell::OpenRepositories), cx);
+                            } else {
+                                chat.open_setup(window, cx);
+                            }
+                        })),
+                )
+            },
+        );
+        Some(line.children(step))
     }
 
     /// The way on from a worktree that somebody deleted.
@@ -147,7 +244,7 @@ impl Chat {
                         div()
                             .text_size(ui::pt(22.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("A copy for this thread"),
+                            .child("New worktree"),
                     ),
             )
             .child(
@@ -158,7 +255,33 @@ impl Chat {
                     .text_color(ui::MUTED)
                     .child(ui::path(&repo.root)),
             )
-            .child("Name of its branch")
+            .child("New branch")
+            .when(!creating, |card| {
+                let id = form.name.entity_id();
+                card.children(crate::shell::generation::branch_suggestion(
+                    &form.name,
+                    move |chat: &Chat, cx| {
+                        let Page::Setup(form) = &chat.page else {
+                            return None;
+                        };
+                        if form.name.entity_id() != id || chat.thread.preparing().is_some() {
+                            return None;
+                        }
+                        let draft = chat.draft_value(cx);
+                        chat.thread.read(|thread| {
+                            let record = thread.record();
+                            if !draft.trim().is_empty() {
+                                Some(draft.to_string())
+                            } else if !record.untitled() {
+                                Some(record.title.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    },
+                    cx,
+                ))
+            })
             .child(
                 div().debug_selector(|| "git-branch-name".into()).child(
                     Input::new(&form.name)
@@ -172,7 +295,10 @@ impl Chat {
                 div()
                     .text_color(if repo.dirty { ui::WARNING } else { ui::MUTED })
                     .text_size(ui::pt(13.))
-                    .child(note),
+                    .child(note)
+                    .when(!self.detached && self.run_models.is_empty() && self.unsent(), |note| {
+                        note.child("After creation, choose Repositories below your draft to add nested checkouts.")
+                    }),
             )
             .when_some(self.thread.error(), |s, err| {
                 s.child(
@@ -215,11 +341,11 @@ impl Chat {
                             if creating {
                                 "Creating…"
                             } else {
-                                "Create copy"
+                                "Create worktree"
                             },
                         )
                         .main()
-                        .acts_on(Fixed)
+                        .acts_on((form.name.read(cx).value(), form.base.clone()))
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.confirm_setup(w, cx);
                         })),
@@ -227,6 +353,7 @@ impl Chat {
             );
         div()
             .debug_selector(|| "git-setup-view".into())
+            .track_focus(&form.focus)
             .size_full()
             .p(px(25.))
             .flex()
@@ -258,7 +385,7 @@ impl Setup {
             .clone()
             .unwrap_or_else(|| format!("HEAD · {}", &self.repo.head[..8]));
         div()
-            .id(("base", i))
+            .id(SharedString::from(format!("git-base-{label}")))
             .debug_selector(move || format!("git-base-{i}"))
             .role(Role::RadioButton)
             .aria_label(label.clone())

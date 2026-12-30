@@ -379,6 +379,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         if button == "question" {
             click(view, "allow");
             assert!(view.debug_bounds("request").is_some());
+            view.simulate_keystrokes("up");
             click(view, "choice-0-0");
             click(view, "allow");
         } else {
@@ -444,6 +445,7 @@ fn release_over_replacement(
     assert!(view.debug_bounds("request").is_some());
 }
 
+mod acp_forms;
 mod allowed;
 mod background;
 mod composer;
@@ -452,8 +454,10 @@ mod pictures;
 mod questions;
 mod readable;
 mod replies;
+mod terminal_tabs;
 mod turn_map;
 mod typing;
+mod working;
 pub(crate) mod worktrees;
 
 #[gpui::test]

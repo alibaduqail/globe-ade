@@ -7,19 +7,20 @@
 //! deletes what is kept nor trips over it.
 use super::{
     Stop, Target, Worktree,
-    command::{Store, git_saved, git_with, text},
-    worktree::{create_at, remove_new, tip, validate},
+    command::{Store, git_with, saved, stoppable, text},
+    worktree::{Place, create_at, remove_new, tip, validate},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    os::unix::ffi::OsStrExt,
-    path::Path,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+pub(super) mod scope;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +40,18 @@ const MOST_STORED: u64 = 1024 * 1024 * 1024;
 /// wasn't committed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
+    #[serde(flatten)]
+    pub(super) primary: Image,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) repositories: BTreeMap<String, Image>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Image {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) identity: Option<scope::Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) subfolder: Option<(u64, u64)>,
     /// The name of the store. A thread that goes on from another one has prompts whose
     /// files are in the store of that one.
     store: String,
@@ -62,16 +75,63 @@ pub fn keep(
     stop: &Stop,
 ) -> Result<Kept, String> {
     let until = Instant::now() + PATIENCE;
-    let store = &stores.join(name);
+    let store = &store_folder(stores, name)?;
+    let nested = scope::discover(target, stop)?;
+    if stored(&store.join("objects")) > MOST_STORED {
+        if !before {
+            return Err("What Globe keeps of this thread is full.".into());
+        }
+        fs::remove_dir_all(store).map_err(|e| e.to_string())?;
+    }
+    let primary = capture(target, store, name, stop, until, &nested)?;
+    let mut repositories = BTreeMap::new();
+    for (relative, child) in &nested {
+        let image = capture(child, store, name, stop, until, &BTreeMap::new())?;
+        repositories.insert(relative.clone(), image);
+    }
+    if !nested.is_empty() && scope::discover(target, stop)? != nested {
+        return Err(scope::CHANGED.into());
+    }
+    Ok(Kept {
+        primary,
+        repositories,
+    })
+}
+
+impl Place {
+    pub(super) fn subfolder_id(&self) -> Result<Option<(u64, u64)>, String> {
+        if self.cwd == self.root {
+            return Ok(None);
+        }
+        let info = self.cwd.symlink_metadata().map_err(|_| scope::CHANGED)?;
+        if !info.is_dir() {
+            return Err(scope::CHANGED.into());
+        }
+        Ok(Some((info.dev(), info.ino())))
+    }
+}
+
+fn capture(
+    target: &Target,
+    store: &Path,
+    name: &str,
+    stop: &Stop,
+    until: Instant,
+    nested: &BTreeMap<String, Target>,
+) -> Result<Image, String> {
     let place = validate(target).map_err(|why| why.to_string())?;
+    let subfolder = place.subfolder_id()?;
     let (root, head) = (&place.root, place.head()?);
-    let run = |args: &[&str], store: Option<&Store>| -> Result<Vec<u8>, String> {
-        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+    let command = |args: &[&OsStr], store: Option<&Store>| -> Result<Vec<u8>, String> {
         let left = until.saturating_duration_since(Instant::now());
-        git_with(root, &args, store, stop, left).map_err(|why| {
+        git_with(root, args, store, stop, left).map_err(|why| {
             let late = !stop.stopped() && Instant::now() >= until;
             if late { TOO_SLOW.into() } else { why }
         })
+    };
+    let run = |args: &[&str], store: Option<&Store>| {
+        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+        command(&args, store)
     };
     // Git would leave out what is outside of the part that is checked out.
     let sparse = ["config", "--type=bool", "--get", "core.sparseCheckout"];
@@ -87,20 +147,25 @@ pub fn keep(
         "-z",
     ];
     let changed = run(&changed, None)?;
-    small_enough(root, &changed)?;
-    if stored(&store.join("objects")) > MOST_STORED {
-        if !before {
-            return Err("What Globe keeps of this thread is full.".into());
-        }
-        fs::remove_dir_all(store).map_err(|e| e.to_string())?;
-    }
+    let names = changed
+        .split(|b| *b == 0)
+        .filter(|bytes| !bytes.is_empty() && !scope::child(nested, target, bytes))
+        .collect::<BTreeSet<_>>();
+    small_enough(root, &names)?;
     let index = root.join(text(
         root,
         &["rev-parse", "--git-path", "index"].map(OsStr::new),
     )?);
+    let identity = scope::Identity::read(target, &index, place.branch.clone())?;
     let own = Store::new(root, store)?.with_index(&index)?;
-    if !changed.is_empty() {
-        run(&["add", "--all", "--", "."], Some(&own))?;
+    if !names.is_empty() {
+        if nested.is_empty() {
+            run(&["add", "--all", "--", "."], Some(&own))?;
+        } else {
+            let mut args = ["add", "--all", "--"].map(OsStr::new).to_vec();
+            args.extend(names.into_iter().map(OsStr::from_bytes));
+            command(&args, Some(&own))?;
+        }
     }
     let files = line(run(&["write-tree"], Some(&own))?);
     let committed = line(run(&["rev-parse", &format!("{head}^{{tree}}")], None)?);
@@ -127,7 +192,16 @@ pub fn keep(
     {
         return Err(NESTED.into());
     }
-    Ok(Kept {
+    let now = validate(target)?;
+    if now.head()? != head
+        || now.subfolder_id()? != subfolder
+        || scope::Identity::read(target, &index, now.branch)? != identity
+    {
+        return Err(scope::CHANGED.into());
+    }
+    Ok(Image {
+        identity: Some(identity),
+        subfolder,
         store: name.to_owned(),
         head,
         all: Some(files.clone()),
@@ -135,9 +209,7 @@ pub fn keep(
     })
 }
 
-fn small_enough(root: &Path, names: &[u8]) -> Result<(), String> {
-    let names = names.split(|b| *b == 0).filter(|name| !name.is_empty());
-    let names: BTreeSet<_> = names.collect();
+fn small_enough(root: &Path, names: &BTreeSet<&[u8]>) -> Result<(), String> {
     // Git would write down a repository in the copy as nothing but a number.
     if names.iter().any(|name| name.ends_with(b"/")) {
         return Err(NESTED.into());
@@ -164,64 +236,73 @@ fn stored(objects: &Path) -> u64 {
 
 const GONE: &str = "Git no longer has the files as they were then.";
 
+fn object_id(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Keep both new and existing snapshot stores below the selected folder.
+/// A missing directory can be created on a write, never on a read.
+fn store_folder(stores: &Path, name: &str) -> Result<PathBuf, String> {
+    if Path::new(name).file_name() != Some(OsStr::new(name)) {
+        return Err(GONE.into());
+    }
+    let folder = stores.join(name);
+    for path in [stores, &folder, &folder.join("objects")] {
+        match path.symlink_metadata() {
+            Ok(info) if info.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return Err(GONE.into()),
+        }
+    }
+    Ok(folder)
+}
+
 /// The store that has these files, if it still does.
 fn store_with(
     files: &str,
-    kept: &Kept,
+    kept: &Image,
     stores: &Path,
     project: &Path,
     stop: &Stop,
 ) -> Result<Store, String> {
-    // It is read from a file, and must not lead out of the folder.
-    let plain = Path::new(&kept.store).file_name() == Some(OsStr::new(&kept.store));
-    let store = &stores.join(plain.then_some(&kept.store).ok_or(GONE)?);
-    let own = Store::new(project, store)?;
-    let known = ["cat-file", "-e", files].map(OsStr::new);
-    git_with(project, &known, Some(&own), stop, PATIENCE).map_err(|_| GONE)?;
+    let store = &store_folder(stores, &kept.store)?;
+    if !object_id(files) || !store.join("objects").is_dir() {
+        return Err(GONE.into());
+    }
+    let own = Store::open(project, store)?;
+    verify_tree(project, files, Some(&own), stop)?;
     Ok(own)
 }
 
-impl Kept {
-    /// A turn in a fork can still name the parent thread's store.
-    pub fn belongs_to(&self, thread: &str) -> bool {
-        self.store == thread && Path::new(thread).file_name() == Some(OsStr::new(thread))
+fn verify_tree(
+    project: &Path,
+    tree: &str,
+    store: Option<&Store>,
+    stop: &Stop,
+) -> Result<(), String> {
+    let known = ["cat-file", "-t", tree].map(OsStr::new);
+    let mut probe = saved(project, &known, store);
+    match stoppable(&mut probe, "Git", PATIENCE, stop) {
+        Ok(found) if found.status.success() && found.stdout == b"tree\n" => Ok(()),
+        _ if stop.stopped() => Err("Stopped.".into()),
+        _ => Err(GONE.into()),
+    }
+}
+
+impl Image {
+    pub(super) fn clean_tree(&self) -> Result<&str, String> {
+        self.all
+            .as_deref()
+            .filter(|tree| self.files.is_none() && object_id(tree) && object_id(&self.head))
+            .ok_or_else(|| "A checkpoint has uncommitted or unverifiable files.".into())
     }
 
-    /// Both snapshots must belong to the same store. Clean trees already live in Git.
-    pub(super) fn turn_store(
-        &self,
-        after: &Self,
-        root: &Path,
-        stores: &Path,
-    ) -> Result<Option<Store>, String> {
-        if !self.belongs_to(&after.store) {
-            return Err("These saved files don’t belong to the same thread.".into());
-        }
-        if self.files.is_none() && after.files.is_none() {
-            return Ok(None);
-        }
-        let folder = stores.join(&self.store);
-        for path in [stores, &folder, &folder.join("objects")] {
-            if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-                return Err(GONE.into());
-            }
-        }
-        Store::open(root, &folder).map(Some)
-    }
-
-    /// Only full object IDs from this repository's hash format may reach Git. A
-    /// damaged snapshot that says HEAD would otherwise follow later commits.
-    pub(super) fn saved_tree(
-        &self,
-        root: &Path,
-        hash_len: usize,
-        store: Option<&Store>,
-        stop: &Stop,
-    ) -> Result<String, String> {
-        let valid = |id: &str| id.len() == hash_len && id.bytes().all(|b| b.is_ascii_hexdigit());
-        let tree = self.files.as_ref().or(self.all.as_ref());
-        if !valid(&self.head)
-            || tree.is_some_and(|id| !valid(id))
+    /// A saved comparison must never follow a moving name such as HEAD from a
+    /// damaged record. Older records name a clean tree by its commit alone.
+    pub(super) fn saved_tree(&self) -> Result<String, String> {
+        let id = self.files.as_ref().or(self.all.as_ref());
+        if !object_id(&self.head)
+            || id.is_some_and(|tree| tree.len() != self.head.len() || !object_id(tree))
             || self
                 .files
                 .as_ref()
@@ -230,35 +311,27 @@ impl Kept {
         {
             return Err("The saved Git snapshot is damaged.".into());
         }
-        // An older build only recorded the commit for a clean copy.
-        let tree = tree.cloned().unwrap_or_else(|| self.tree());
-        let args = ["cat-file", "-t", &tree].map(OsStr::new);
-        match git_saved(root, &args, store, stop, PATIENCE, &tree) {
-            Ok(kind) if kind == b"tree\n" => Ok(tree),
-            _ if stop.stopped() => Err("Stopped.".into()),
-            _ => Err(GONE.into()),
+        Ok(id
+            .cloned()
+            .unwrap_or_else(|| format!("{}^{{tree}}", self.head)))
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        stores: &Path,
+        root: &Path,
+        hash_len: usize,
+        stop: &Stop,
+    ) -> Result<(String, Option<Store>), String> {
+        if self.head.len() != hash_len {
+            return Err("The saved Git snapshot is damaged.".into());
         }
-    }
-
-    /// Whether something wasn't committed then, and a new folder for the thread would have
-    /// it again. Once the branch went on, it is older than what was done since.
-    pub fn can_come_back(&self, target: &Target) -> bool {
-        let at = tip(&target.project, &target.tree.branch);
-        self.files.is_some() && at.is_ok_and(|at| at.as_ref() == Some(&self.head))
-    }
-
-    /// Whether every file was the same. Another commit can hold the same files.
-    pub fn same_files(&self, other: &Self) -> bool {
-        match (&self.all, &other.all) {
-            (Some(files), Some(others)) => files == others,
-            _ => self == other,
+        let tree = self.saved_tree()?;
+        let store = self.open(stores, root, stop)?.map(|(_, store)| store);
+        if store.is_none() {
+            verify_tree(root, &tree, None, stop)?;
         }
-    }
-
-    /// Every file as it was, by a name that Git knows.
-    pub(super) fn tree(&self) -> String {
-        let committed = || format!("{}^{{tree}}", self.head);
-        self.files.clone().unwrap_or_else(committed)
+        Ok((tree, store))
     }
 
     /// The files that weren't committed then, with the store that has them. Nothing if
@@ -277,6 +350,55 @@ impl Kept {
     }
 }
 
+impl Kept {
+    /// A fork can still refer to a parent thread's saved files.
+    pub fn belongs_to(&self, thread: &str) -> bool {
+        self.primary.store == thread
+            && Path::new(thread).file_name() == Some(OsStr::new(thread))
+            && self
+                .repositories
+                .values()
+                .all(|image| image.store == thread)
+    }
+
+    pub(super) fn same_store(&self, other: &Self) -> bool {
+        self.belongs_to(&other.primary.store) && other.belongs_to(&self.primary.store)
+    }
+
+    pub fn single_repository(&self) -> Result<(), String> {
+        if self.repositories.is_empty() {
+            Ok(())
+        } else {
+            Err(
+                "This checkpoint spans several repositories. A single checkout cannot recreate it."
+                    .into(),
+            )
+        }
+    }
+
+    pub fn can_come_back(&self, target: &Target) -> bool {
+        self.repositories.is_empty()
+            && self.primary.files.is_some()
+            && tip(&target.project, &target.tree.branch)
+                .is_ok_and(|at| at.as_ref() == Some(&self.primary.head))
+    }
+
+    pub fn same_files(&self, other: &Self) -> bool {
+        let same = |a: &Image, b: &Image| match (&a.all, &b.all) {
+            (Some(left), Some(right)) => left == right,
+            _ => a == b,
+        };
+        same(&self.primary, &other.primary)
+            && self.repositories.len() == other.repositories.len()
+            && self.repositories.iter().all(|(name, image)| {
+                other
+                    .repositories
+                    .get(name)
+                    .is_some_and(|other| same(image, other))
+            })
+    }
+}
+
 /// Makes the folder of a new thread as the copy of `old` was then, on a new branch.
 /// What wasn't committed is there again and still isn't. If this fails, nothing of it
 /// is left.
@@ -288,10 +410,15 @@ pub fn create_from(
     branch: &str,
     stop: &Stop,
 ) -> Result<Worktree, String> {
-    let gone = GONE;
-    let commit = format!("{}^{{commit}}", kept.head);
-    let known = ["cat-file", "-e", &commit].map(OsStr::new);
-    text(&old.project, &known).map_err(|_| gone)?;
+    kept.single_repository()?;
+    let kept = &kept.primary;
+    kept.saved_tree()?;
+    let known = ["cat-file", "-t", &kept.head].map(OsStr::new);
+    let mut probe = saved(&old.project, &known, None);
+    let found = stoppable(&mut probe, "Git", PATIENCE, stop)?;
+    if !found.status.success() || found.stdout != b"commit\n" {
+        return Err(GONE.into());
+    }
     let Some(files) = &kept.files else {
         return create_at(old, root, branch, &kept.head, stop, None);
     };
@@ -301,5 +428,5 @@ pub fn create_from(
 
 /// Takes back what [`create_from`] made or was making, because no thread came of it.
 pub fn remove_unused(project: &Path, root: &Path, branch: &str, kept: &Kept) {
-    remove_new(project, root, branch, &kept.head);
+    remove_new(project, root, branch, &kept.primary.head);
 }

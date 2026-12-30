@@ -1,11 +1,12 @@
-//! Takes back the last thread that was settled, or the last space that was
-//! removed.
+//! Restores a removed thread, topic membership or project.
 use super::{Shell, TakeBack, shortcuts};
 use crate::{
     chat::Chat,
     groups::ThreadGroups,
+    history::Visibility,
     ui::{self, button},
 };
+use globe_core::thread_group::ThreadGroup;
 use gpui::{prelude::*, *};
 use std::{
     path::PathBuf,
@@ -18,8 +19,13 @@ const OFFERED: Duration = Duration::from_secs(10);
 const REPEAT: Duration = Duration::from_secs(1);
 
 enum Taken {
+    Topic {
+        chat: Entity<Chat>,
+        group: ThreadGroup,
+    },
     Thread {
         chat: Entity<Chat>,
+        visibility: Visibility,
         /// It was on screen, so it returns there.
         shown: bool,
         /// The groups of its space, before and after it left.
@@ -63,7 +69,40 @@ impl Shell {
         cx.notify();
     }
 
-    /// Call it before the thread leaves its group.
+    pub(super) fn clear_topic_undo(&mut self) {
+        let taken = self.undo.as_ref().map(|undo| &undo.taken);
+        if matches!(taken, Some(Taken::Topic { .. })) {
+            self.undo = None;
+        }
+    }
+
+    pub(super) fn leave_topic(
+        &mut self,
+        chat: &Entity<Chat>,
+        group: &ThreadGroup,
+        cx: &mut Context<Self>,
+    ) {
+        if self.contains_chat(chat)
+            && chat
+                .read(cx)
+                .with_summary(|s| s.open() && s.group.as_deref() == Some(group))
+            && chat.update(cx, |chat, cx| chat.set_topic(Some(group.clone()), None, cx))
+        {
+            self.offer(
+                Taken::Topic {
+                    chat: chat.clone(),
+                    group: group.clone(),
+                },
+                format!(
+                    "Left topic “{}”",
+                    globe_core::readable::visible(&group.name)
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// Call it before the thread leaves its split view.
     pub(super) fn offer_thread(&mut self, chat: &Entity<Chat>, cx: &mut Context<Self>) {
         let Some(space) = self.spaces.iter().find(|s| s.threads.contains(chat)) else {
             return;
@@ -71,19 +110,26 @@ impl Shell {
         let before = space.project.groups.clone();
         let mut after = before.clone();
         after.detach(chat.read(cx).id());
+        let summary = chat.read(cx).summary();
         let taken = Taken::Thread {
             chat: chat.clone(),
-            shown: space.threads[space.selected] == *chat,
+            visibility: summary.visibility,
+            shown: space.id() == self.spaces[self.active].id()
+                && space.threads[space.selected] == *chat,
             groups: (before, after),
         };
-        let summary = chat.read(cx).summary();
         // First, because the end of a long title is cut.
         let outside = match summary.outside {
             0 => "",
             1 => "1 file not added · ",
             n => &format!("{n} files not added · "),
         };
-        let message = format!("{outside}Settled “{}”", summary.title);
+        let action = match summary.visibility {
+            Visibility::Visible => "Settled",
+            Visibility::Snoozed { .. } => "Snoozed",
+            Visibility::Archived => "Archived",
+        };
+        let message = format!("{outside}{action} “{}”", summary.title);
         self.offer(taken, message, cx);
     }
 
@@ -146,6 +192,9 @@ impl Shell {
         let Some(undo) = &mut self.undo else {
             return false;
         };
+        if matches!(undo.taken, Taken::Topic { .. }) {
+            return false;
+        }
         let again = now - undo.pressed < REPEAT;
         undo.pressed = now;
         again
@@ -157,8 +206,18 @@ impl Shell {
         };
         cx.notify();
         match undo.taken {
+            Taken::Topic { chat, group } => {
+                if self.contains_chat(&chat)
+                    && chat
+                        .read(cx)
+                        .with_summary(|s| s.open() && s.group.is_none())
+                {
+                    chat.update(cx, |chat, cx| chat.set_topic(None, Some(group), cx));
+                }
+            }
             Taken::Thread {
                 chat,
+                visibility,
                 shown,
                 groups: (before, after),
             } => {
@@ -166,10 +225,15 @@ impl Shell {
                 let Some(index) = self.spaces.iter().position(holds) else {
                     return;
                 };
-                if chat.read(cx).summary().open() {
+                let current = chat.read(cx).summary();
+                if current.visibility != visibility || current.open() {
                     return;
                 }
-                chat.update(cx, |chat, cx| chat.toggle_settled(cx));
+                if visibility == Visibility::Visible {
+                    chat.update(cx, |chat, cx| chat.toggle_settled(cx));
+                } else if !chat.update(cx, |chat, cx| chat.restore(cx)) {
+                    return;
+                }
                 let groups = &mut self.spaces[index].project.groups;
                 if *groups == after {
                     *groups = before;
@@ -186,7 +250,7 @@ impl Shell {
                 groups: (before, after),
             } => {
                 for chat in &chats {
-                    if !chat.read(cx).summary().open() {
+                    if chat.read(cx).summary().settled {
                         chat.update(cx, |chat, cx| chat.toggle_settled(cx));
                     }
                 }
@@ -201,15 +265,16 @@ impl Shell {
                 self.save();
             }
             Taken::Space { root, index } => {
-                self.open_folders(vec![root.clone()], window, cx);
-                let last = self.spaces.len() - 1;
-                if self.spaces[last].project.root == root && index < last {
-                    let space = self.spaces.remove(last);
-                    self.spaces.insert(index, space);
-                    self.active = index;
-                    self.slide = None;
-                    self.save();
-                }
+                self.open_selected(vec![root.clone()], window, cx, move |shell, _, _| {
+                    let last = shell.spaces.len() - 1;
+                    if shell.spaces[last].project.root == root && index < last {
+                        let space = shell.spaces.remove(last);
+                        shell.spaces.insert(index, space);
+                        shell.active = index;
+                        shell.slide = None;
+                        shell.save();
+                    }
+                });
             }
         }
     }
@@ -237,6 +302,10 @@ impl Shell {
 
     pub(super) fn undo_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let undo = self.undo.as_ref()?;
+        let target = match &undo.taken {
+            Taken::Thread { chat, .. } | Taken::Topic { chat, .. } => Some(chat.entity_id()),
+            _ => None,
+        };
         Some(
             div()
                 .debug_selector(|| "undo-bar".into())
@@ -265,7 +334,7 @@ impl Shell {
                     button("undo", "Undo")
                         .small()
                         .tip(format!("Undo  {}", shortcuts::label(&TakeBack, cx)))
-                        .acts_on(undo.message.clone())
+                        .acts_on((target, undo.message.clone()))
                         .on_click(cx.listener(|this, _, window, cx| this.take_back(window, cx))),
                 ),
         )

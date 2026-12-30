@@ -7,6 +7,7 @@ use super::{Live, Shown};
 use crate::{
     files,
     press::Fixed,
+    shell::prompt_links::LocalThread,
     ui::{self, button},
 };
 use globe_core::{readable::visible, session::BlockId};
@@ -25,12 +26,23 @@ pub(crate) struct OpenFile {
     pub line: Option<usize>,
 }
 
+impl OpenFile {
+    pub(crate) fn from_link(address: &str, folder: &Path) -> Option<Self> {
+        match Target::of(address, folder)? {
+            Target::File(file) => Some(file),
+            Target::Away(_) | Target::Local(_) => None,
+        }
+    }
+}
+
 impl EventEmitter<OpenFile> for Live {}
+impl EventEmitter<LocalThread> for Live {}
 
 /// Where a click goes.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Target {
+pub(crate) enum Target {
     Away(SharedString),
+    Local(LocalThread),
     File(OpenFile),
 }
 
@@ -52,6 +64,7 @@ impl Target {
                     Some(Self::Away(address.to_owned().into()))
                 }
                 ("mailto", None) => Some(Self::Away(address.to_owned().into())),
+                ("globe", Some(_)) => LocalThread::parse(address).map(Self::Local),
                 ("file", Some(path)) if path.starts_with('/') => Self::file(path, folder),
                 _ => None,
             },
@@ -87,6 +100,10 @@ impl Target {
     fn told(&self) -> SharedString {
         match self {
             Self::Away(address) => address.clone(),
+            Self::Local(target) => match target.turn {
+                Some(turn) => format!("Review turn {turn} in {}", target.thread).into(),
+                None => format!("Review thread {}", target.thread).into(),
+            },
             Self::File(OpenFile { path, line }) => match line {
                 Some(line) => format!("Open {} at line {line}", path.display()).into(),
                 None => format!("Open {}", path.display()).into(),
@@ -259,7 +276,7 @@ pub(super) fn picture(address: &str, folder: &Path, reply: BlockId) -> ImageSour
     let place = match Target::of(address, folder) {
         Some(target @ Target::File(_)) if target.is_picture() => match target {
             Target::File(file) => Some((folder.to_owned(), file.path, reply)),
-            Target::Away(_) => None,
+            Target::Away(_) | Target::Local(_) => None,
         },
         _ => None,
     };
@@ -302,6 +319,7 @@ impl Live {
         }
         match Target::of(address, folder) {
             Some(Target::File(file)) => cx.emit(file),
+            Some(Target::Local(link)) => cx.emit(link),
             Some(Target::Away(address)) => {
                 if Shown::new(row, folder).is_clear(&address) {
                     self.asked = None;
@@ -383,6 +401,28 @@ mod tests {
     use super::{OpenFile, Target, read};
     use std::{fs, os::unix::fs::symlink, path::Path};
 
+    #[test]
+    fn internal_references_never_become_file_or_external_actions() {
+        let target = "globe://threads/8f552606-9577-5212-90ff-055276523aa3/7662d24e-6685-4f21-bfeb-4eba392af765";
+        let folder = Path::new("/work");
+        for suffix in ["", "?turn=3"] {
+            let address = format!("{target}{suffix}");
+            assert!(matches!(
+                Target::of(&address, folder),
+                Some(Target::Local(_))
+            ));
+            assert!(OpenFile::from_link(&address, folder).is_none());
+        }
+        for suffix in [
+            "?turn=0",
+            "?turn=2&send=1",
+            "?prompt=test",
+            "/extra",
+            "#target",
+        ] {
+            assert!(Target::of(&format!("{target}{suffix}"), folder).is_none());
+        }
+    }
     #[test]
     fn a_link_opens_the_web_or_a_file_of_the_project_and_nothing_else() {
         let folder = Path::new("/work/bakery");

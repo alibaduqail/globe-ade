@@ -2,7 +2,10 @@
 //! watched by what shows their files, and only while it is on screen.
 
 use crate::{
-    chat::Chat,
+    chat::{
+        Chat,
+        scratch::{Origin, Scratch},
+    },
     glyph::{self, Glyph},
     graph::{Graph, OpenFile},
     icon::Icon,
@@ -16,6 +19,7 @@ use crate::{
     ui::{self, button},
     work::{self, Part},
 };
+use connect::{Asking, GlobeConnect};
 use globe_core::{login_shell, runtime::Own};
 use globe_engine::engine::{Engine, Feed};
 use globe_host::Say;
@@ -26,6 +30,7 @@ pub(crate) use notify::expect_click;
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
+use startup::OpenedFolder;
 pub(crate) use startup::Startup;
 use std::{
     cell::{Cell, RefCell},
@@ -36,19 +41,33 @@ use std::{
     time::{Duration, Instant},
 };
 use subscriptions::Subscriptions;
+pub(crate) use switcher::project_badge;
 use usage::{OpenThread, UsageView};
 
 actions!(
     globe,
     [
         OpenCommands,
+        OpenBoard,
         OpenSettings,
+        OpenSchedules,
+        OpenWorkflows,
+        OpenRepositories,
+        OpenIssues,
+        PopOutThread,
+        ChangeTheme,
+        ChangeAppearance,
+        OpenDevices,
+        OpenRenders,
+        OpenUpdates,
+        OpenTools,
         GitHubSettings,
         ImportProjects,
         ShowWelcome,
         ToggleSidebar,
         ToggleTerminal,
         NewThread,
+        NewScratch,
         SettleThread,
         PreviousSpace,
         NextSpace,
@@ -60,6 +79,8 @@ actions!(
         PaneLeft,
         PaneRight,
         EditSpace,
+        SendBackground,
+        DelegateDraft,
         AllowRequest,
         DenyRequest,
         StopReply,
@@ -69,6 +90,14 @@ actions!(
         StopAndQuit
     ]
 );
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+actions!(globe, [OpenBrowser]);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, PartialEq, Action)]
+#[action(no_json)]
+pub(crate) struct PreviewAddress(pub String);
 
 /// The keys that allow a request, as its button shows them.
 pub(crate) fn allow_keys(cx: &App) -> String {
@@ -94,34 +123,69 @@ pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| leave::quit(cx));
     cx.on_action(|_: &StopAndQuit, cx| leave::stop_and_quit(cx));
+    refresh_menus(cx);
+}
+
+fn refresh_menus(cx: &App) {
     use gpui_base::input::{Copy, Cut, Paste, SelectAll};
     cx.set_menus([
-        Menu::new("globe").items([
+        Menu::new("Globe ADE").items([
             MenuItem::action("Command bar…", OpenCommands),
+            MenuItem::action("Message board", OpenBoard),
             MenuItem::action("New thread", NewThread),
+            MenuItem::action("New thread without a project", NewScratch),
+            MenuItem::action("Stash or restore prompt", stash::StashPrompt),
+            MenuItem::action("Open prompt link…", prompt_links::OpenPromptLink),
+            MenuItem::action("Copy prompt link", prompt_links::CopyPromptLink),
+            MenuItem::action(
+                "Copy prompt link with repository and model",
+                prompt_links::CopyPromptLinkWithRepo,
+            ),
+            MenuItem::action("Delegate draft…", DelegateDraft),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("Start or stop dictation", voice::ToggleVoice),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("Read latest reply aloud or stop", voice::ToggleReadAloud),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("Pause or resume reading", voice::PauseReadAloud),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("Attach window snapshot…", snapshots::TakeSnapshot),
+            MenuItem::action("Go back", navigation::GoBack),
+            MenuItem::action("Go forward", navigation::GoForward),
             MenuItem::action("Next thread", NextThread),
             MenuItem::action("Previous thread", PreviousThread),
             MenuItem::action("Next thread that needs you", NextWaiting),
             MenuItem::action("Last thread", LastThread),
             MenuItem::action("Settle or reopen thread", SettleThread),
             MenuItem::action("Toggle terminal", ToggleTerminal),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            MenuItem::action("Open browser…", OpenBrowser),
+            MenuItem::action("Repositories…", OpenRepositories),
+            MenuItem::action("Issues…", OpenIssues),
+            MenuItem::action("Devices…", OpenDevices),
+            MenuItem::action("Tools and skills…", OpenTools),
+            MenuItem::action("Updates…", OpenUpdates),
+            MenuItem::action("Visuals…", OpenRenders),
+            MenuItem::action("Scheduled tasks…", OpenSchedules),
+            MenuItem::action("Workflows…", OpenWorkflows),
             MenuItem::action("Find in thread…", reading::Find),
             MenuItem::action("Find in all threads…", reading::FindEverywhere),
             MenuItem::action("Larger text", LargerText),
             MenuItem::action("Smaller text", SmallerText),
             MenuItem::action("Usual text size", UsualTextSize),
             MenuItem::action("Import projects…", ImportProjects),
-            MenuItem::action("Welcome to Globe…", ShowWelcome),
+            MenuItem::action("Switch environment", server::SwitchEnvironment),
+            MenuItem::action("Welcome to Globe ADE…", ShowWelcome),
             MenuItem::action("Toggle sidebar", ToggleSidebar),
-            MenuItem::action("Next space", NextSpace),
-            MenuItem::action("Previous space", PreviousSpace),
-            MenuItem::action("Edit space…", EditSpace),
+            MenuItem::action("Next project", NextSpace),
+            MenuItem::action("Previous project", PreviousSpace),
+            MenuItem::action("Edit project…", EditSpace),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Keyboard shortcuts", ShowShortcuts),
             MenuItem::separator(),
             MenuItem::action("Close window", CloseWindow),
             MenuItem::action("Stop All Agents and Quit", StopAndQuit),
-            MenuItem::action("Quit Globe", Quit),
+            MenuItem::action("Quit Globe ADE", Quit),
         ]),
         Menu::new("Edit").items([
             MenuItem::action("Cut", Cut),
@@ -147,16 +211,22 @@ fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
+    Board(board::Spot),
     Graph,
     Chat,
 }
 
 struct Space {
     project: Project,
+    origin: Origin,
     environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
     page: Page,
+    board: Entity<board::Board>,
+    places: HashMap<board::Place, Entity<board::Channel>>,
+    glance: board::Glance,
     threads: Vec<Entity<Chat>>,
+    side_panel: Option<(EntityId, EntityId)>,
     pane_scroll: ScrollHandle,
     /// How wide the row of panes was when it last drew.
     pane_room: Rc<Cell<Pixels>>,
@@ -167,6 +237,7 @@ struct Space {
     /// click on its row.
     reveal: bool,
     restore_latest: bool,
+    show_snoozed: bool,
     show_settled: bool,
 }
 
@@ -207,27 +278,68 @@ pub struct Shell {
     spaces: Vec<Space>,
     active: usize,
     switcher: Entity<Pane>,
+    needs: board::NeedsPage,
+    older: bool,
+    board_name: String,
+    username: String,
+    elsewhere: Vec<crate::spaces::Elsewhere>,
+    board_save: Option<Task<()>>,
+    inbox: inbox::Inbox,
     icon: Icon,
     sidebar_width: Pixels,
     sidebar_collapsed: bool,
     sidebar_drag_offset: Option<Pixels>,
-    inbox: inbox::Inbox,
     peek: Option<peek::Peek>,
     finder: Option<finder::Finder>,
     thread_menu: Option<thread_menu::ThreadMenu>,
+    popouts: popout::Popouts,
+    visits: navigation::Visits,
+    appearance: appearance::Appearance,
     /// The thread the user is dragging. It outlives the drag.
     lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
     /// Owns every thread and what saves them, or holds copies of the host's.
     engine: Engine,
     host: host::Host,
+    sharing: sharing::Sharing,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
+    servers: server::Servers,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    browser: browser::Browser,
+    #[cfg(target_os = "macos")]
+    voice: voice::Voice,
+    #[cfg(target_os = "macos")]
+    snapshots: snapshots::Snapshots,
+    workflows: workflows::Workflows,
+    repositories: repositories::Repositories,
+    issues: issues::Issues,
+    tools: tools::Tools,
+    updates: updates::Updates,
+    renders: renders::Renders,
+    devices: devices::Devices,
+    ssh: ssh::Ssh,
+    secrets: secrets::Secrets,
+    forge_prompt: Option<String>,
+    peer_handoff: Option<peer_handoff::Review>,
+    approved_setup: Option<peer_handoff::ApprovedSetup>,
+    generation: generation::Generation,
+    prompt_links: prompt_links::PromptLinks,
+    shortcuts: shortcuts::Shortcuts,
+    service: service::Service,
+    schedules: schedules::Schedules,
+    editor: Option<Entity<crate::document::Document>>,
     placeholder: bool,
+    making_scratch: bool,
+    scratch_draft: Option<EntityId>,
+    unavailable_scratch: Vec<Project>,
     new_project: Option<new_project::Form>,
     importing: Option<imports::Import>,
     panel: Option<Panel>,
+    archive: Option<organization::Archive>,
     commands: Option<commands::Commands>,
+    stash: Option<Task<()>>,
+    delegating: std::collections::HashSet<EntityId>,
     /// The search through all threads.
     recall: Option<recall::Open>,
     /// Threads that go on from another one, while their copies are made.
@@ -240,12 +352,16 @@ pub struct Shell {
     profile: Option<profile::Editor>,
     dial: dial::Dial,
     /// The page of Settings that is open.
+    settings_scroll: ScrollHandle,
     page_scroll: ScrollHandle,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
     usage: Entity<UsageView>,
     github_account: Entity<github_account::AccountView>,
     phone: Entity<PhoneAccess>,
+    connect: Entity<GlobeConnect>,
+    asking: Entity<Asking>,
+    peer_computer: Option<Entity<peer_computer::PeerComputer>>,
     swipe: Swipe,
     /// The allow key has been pressed and not yet let go.
     /// The key of the last answer, until it comes up.
@@ -260,6 +376,8 @@ pub struct Shell {
     stayed: limits::Stopped,
     stayed_at: Option<Instant>,
     saver: Saver,
+    project_change: Option<Arc<project_save::Pending>>,
+    save_on_link: bool,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
     placement_rests: Option<Task<()>>,
@@ -268,10 +386,15 @@ pub struct Shell {
     undo: Option<undo::Undo>,
     notify: notify::Notify,
     pulls: pulls::Pulls,
+    pull_request_links_open_in_app: bool,
+    activity: crate::chat::activity::Preferences,
     text_size: TextSize,
     motion: Motion,
     /// What Claude Code gets of the user's own setup, as it was last saved.
     own: Own,
+    environment_workspace: Option<crate::spaces::ThreadEnvMode>,
+    local_agents: Vec<globe_engine::models::LocalAgent>,
+    agent_form: Option<agents::Form>,
 }
 
 impl Shell {
@@ -283,7 +406,11 @@ impl Shell {
     pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let test = cx.background_executor().is_test();
         let Startup {
+            launch,
+            folders,
             preferences,
+            scratch,
+            unavailable_scratch,
             first_run,
             damage,
             settings,
@@ -298,6 +425,7 @@ impl Shell {
             Some(_) => Engine::linked(worker),
             None => Engine::new(worker),
         };
+        engine.set_thread_groups_enabled(settings.thread_groups_enabled);
         let host = host::Host::new(host, claim);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
@@ -306,32 +434,84 @@ impl Shell {
                 cx.on_next_frame(window, |this, _, _| this.icon.apply());
             });
         }
+        let focus = cx.focus_handle();
+        let phone = cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx));
+        let connect = cx.new(|cx| GlobeConnect::new(engine.clone(), phone.clone(), cx));
+        let asking = cx.new(|cx| Asking::new(connect.clone(), focus.clone(), window, cx));
+        cx.subscribe_in(&connect, window, Self::open_computer).detach();
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
             switcher: Self::pane(Self::switcher, cx),
+            needs: board::NeedsPage::new(Self::pane(Self::needs_page, cx)),
+            older: false,
+            board_name: String::new(),
+            username: settings.username,
+            elsewhere: settings.elsewhere,
+            board_save: None,
+            inbox: inbox::Inbox::default(),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
             // A collapsed sidebar would hide what went wrong.
-            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none() && crashed.is_none(),
+            sidebar_collapsed: settings.sidebar_collapsed
+                && damage.is_none()
+                && crashed.is_none()
+                && unavailable_scratch.is_empty(),
             sidebar_drag_offset: None,
-            inbox: inbox::Inbox::default(),
             peek: None,
             finder: None,
             thread_menu: None,
+            popouts: popout::Popouts::new(settings.popout_windows),
+            visits: Default::default(),
+            appearance: Default::default(),
             lifted: None,
-            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx)),
+            phone,
+            connect,
+            asking,
+            peer_computer: None,
             usage: cx.new(|cx| UsageView::new(engine.archive(), cx)),
             engine,
             host,
+            sharing: sharing::Sharing::default(),
             preferences,
             grain: theme::dither(),
             welcome: None,
+            servers: server::Servers::new(settings.server_routes),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            browser: Default::default(),
+            #[cfg(target_os = "macos")]
+            voice: Default::default(),
+            #[cfg(target_os = "macos")]
+            snapshots: Default::default(),
+            workflows: Default::default(),
+            repositories: Default::default(),
+            issues: Default::default(),
+            tools: Default::default(),
+            updates: Default::default(),
+            renders: Default::default(),
+            devices: Default::default(),
+            ssh: ssh::Ssh::new(window, cx),
+            secrets: Default::default(),
+            forge_prompt: None,
+            peer_handoff: None,
+            approved_setup: None,
+            generation: Default::default(),
+            prompt_links: Default::default(),
+            shortcuts: Default::default(),
+            service: Default::default(),
+            schedules: Default::default(),
+            editor: None,
             placeholder: first_run,
+            making_scratch: false,
+            scratch_draft: None,
+            unavailable_scratch,
             new_project: None,
             importing: None,
             panel: None,
+            archive: None,
             commands: None,
+            stash: None,
+            delegating: Default::default(),
             recall: None,
             making: Vec::new(),
             recalled: None,
@@ -340,8 +520,9 @@ impl Shell {
             picker: None,
             profile: None,
             dial: dial::Dial::new(cx),
+            settings_scroll: ScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
-            focus: cx.focus_handle(),
+            focus,
             subscriptions: cx.new(Subscriptions::new),
             github_account: cx.new(github_account::AccountView::new),
             swipe: Swipe::default(),
@@ -354,6 +535,8 @@ impl Shell {
             stayed: Vec::new(),
             stayed_at: None,
             saver: Saver::new(cx.background_executor().clone()),
+            project_change: None,
+            save_on_link: false,
             placement: settings.window,
             placement_rests: None,
             removed: settings.removed,
@@ -361,13 +544,27 @@ impl Shell {
             undo: None,
             notify: notify::Notify::new(settings.notify, settings.stay_awake),
             pulls: pulls::Pulls::default(),
+            pull_request_links_open_in_app: settings.pull_request_links_open_in_app,
+            activity: settings.activity,
             text_size: settings.text_size,
             motion: settings.motion,
             own: settings.own,
+            environment_workspace: settings.workspace,
+            local_agents: settings.local_agents,
+            agent_form: None,
         };
-        cx.update_global(|catalog: &mut Catalog, _| catalog.set_own(settings.own));
+        cx.update_global(|catalog: &mut Catalog, _| {
+            catalog.set_own(settings.own);
+            catalog.set_local_agents(this.local_agents.clone());
+        });
         cx.set_global(this.text_size);
+        cx.set_global(this.activity);
+        this.load_appearance(window, cx);
+        this.follow_popouts(window, cx);
         this.motion.choose(cx);
+        if let Some(scratch) = scratch {
+            cx.set_global(scratch);
+        }
         for project in settings.projects {
             this.insert(project, window, cx);
         }
@@ -382,6 +579,10 @@ impl Shell {
             this.receive_threads(index, reply, window, cx);
         }
         Self::settle_idle_threads(cx);
+        this.load_shortcuts(cx);
+        this.load_hidden_skills(cx);
+        this.load_generation(cx);
+        this.load_suggestions(cx);
         // Outside the settings, only a chat shows model names, and it draws itself.
         crate::models::share(&this.engine, cx);
         this.follow_engine(window, cx);
@@ -432,10 +633,20 @@ impl Shell {
             }
         })
         .detach();
-        cx.observe_window_activation(window, |_, _, cx| Self::see(cx))
-            .detach();
-        cx.observe_window_appearance(window, |_, _, cx| Self::see(cx))
-            .detach();
+        cx.observe_window_activation(window, |shell, window, cx| {
+            Self::see(cx);
+            if !window.is_window_active() {
+                shell.finish_recent(false, window, cx);
+            }
+            shell.sync_appearance(window, cx);
+            shell.look_at_board(window, cx);
+        })
+        .detach();
+        cx.observe_window_appearance(window, |shell, window, cx| {
+            Self::see(cx);
+            shell.sync_appearance(window, cx);
+        })
+        .detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -450,7 +661,16 @@ impl Shell {
             let lost = window.focused(cx);
             cx.defer_in(window, move |shell, window, cx| {
                 if window.focused(cx) == lost {
-                    shell.focus_message(window, cx);
+                    if shell.refocus_connect(window, cx) {
+                        return;
+                    }
+                    if let Some(editor) = &shell.editor {
+                        if shell.question.is_none() {
+                            editor.focus_handle(cx).focus(window, cx);
+                        }
+                    } else {
+                        shell.focus_message(window, cx);
+                    }
                 }
             });
         })
@@ -458,23 +678,23 @@ impl Shell {
         Self::follow_return(window, cx);
         Self::follow_attention(window, cx);
         Self::follow_pulls(window, cx);
-        if let Some(preferences) = &this.preferences {
-            let folders = startup::scratch_folders(preferences);
-            cx.set_global(crate::chat::scratch::Scratch(folders));
+        if launch.missing {
+            this.error = Some("Couldn’t find the folder that Globe ADE was started with");
+        } else if !this.unavailable_scratch.is_empty() {
+            this.error = Some(
+                "Some scratch folders are missing or have been redirected. Restore the original folders and restart Globe to reopen those threads.",
+            );
         }
-        let named = std::env::args_os().skip(1).filter(|_| !cfg!(test));
-        let named = named.filter(|word| !word.as_encoded_bytes().starts_with(b"-"));
-        let (paths, missing): (Vec<_>, Vec<_>) = named.map(PathBuf::from).partition(|p| p.is_dir());
-        if !missing.is_empty() {
-            this.error = Some("Couldn’t find the folder that Globe was started with");
-        }
-        if first_run && paths.is_empty() {
+        if first_run && folders.is_empty() {
             this.welcome_step(welcome::Step::Accounts, window, cx);
         } else {
             this.activate(window, cx);
-            this.open_folders(paths, window, cx);
+            this.add_projects(folders, Default::default(), window, cx);
         }
         this.open_clicked(window, cx);
+        if launch.connect {
+            this.switch_environment(window, cx);
+        }
         this
     }
 
@@ -516,11 +736,114 @@ impl Shell {
                         if let Some(chat) = chat.cloned() {
                             chat.update(cx, |_, cx| cx.notify());
                         }
+                        shell.refresh_secrets(cx);
+                        shell.refresh_device_request(cx);
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
-                    Feed::Lost => shell.lost(window, cx),
+                    Feed::Lost => {
+                        shell.approved_setup = None;
+                        if shell.peer_handoff.is_some() {
+                            shell.clear_handoff();
+                            shell.focus_page(window, cx);
+                        }
+                        shell.forge_prompt = None;
+                        shell.close_devices(cx);
+                        shell.clear_theme_tool(cx);
+                        shell.secrets.clear();
+                        shell.lost(window, cx)
+                    }
+                    Feed::Visuals { thread } => shell.visuals_changed(&thread, window, cx),
+                    Feed::DesktopTool { id, thread, action } => {
+                        use globe_engine::engine::cli::DesktopAction;
+                        match action {
+                            action @ (DesktopAction::Browser(_) | DesktopAction::HtmlPreview(_)) => {
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                shell.request_preview(id, thread, action, window, cx);
+                                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                {
+                                    let _ = (thread, action);
+                                    shell.engine.answer_desktop_tool(id, Err("Browser control requires Linux or macOS.".into()));
+                                }
+                            }
+                            DesktopAction::Forge(request) => {
+                                let host = shell.engine.clone();
+                                shell.confirm_forge(id.clone(), thread, *request, window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::Secret(request) => shell.request_secret(id, thread, *request, window, cx),
+                            DesktopAction::DevicePair { secret_ref } => shell.offer_pairing(id, thread, secret_ref, window, cx),
+                            DesktopAction::EnvironmentPreferences(action) => shell.environment_preferences_tool(id, thread, action, window, cx),
+                            DesktopAction::McpServers(action) => shell.mcp_servers_tool(id, thread, mcp_servers::Review::Settings(action), window, cx),
+                            DesktopAction::PeerLink(action) => shell.mcp_servers_tool(id, thread, mcp_servers::Review::Peer(action), window, cx),
+                            DesktopAction::PeerDestination { project, choices } => {
+                                let host = shell.engine.clone();
+                                let request = peer_handoff::Request::Destination { project, choices };
+                                shell.review_handoff(id.clone(), thread, request, window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::PeerHandoff { project, source_thread, destination, title, copy, continuation_prompt, has_patch } => {
+                                let host = shell.engine.clone();
+                                let request = peer_handoff::Request::Copy { project, source_thread, destination, title, copy, continuation_prompt, has_patch };
+                                shell.review_handoff(id.clone(), thread, request, window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::QueueSetup(request, folder) => {
+                                shell.queue_setup(id, thread, *request, folder, window, cx);
+                            }
+                            DesktopAction::WorktreeSetup(review) => {
+                                let host = shell.engine.clone();
+                                shell.review_handoff(id.clone(), thread, peer_handoff::Request::Setup(review), window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::ProjectDelete(request) => shell.confirm_project_delete(id, thread, *request, window, cx),
+                            DesktopAction::ProjectCreate(request) => shell.confirm_project_create(id, thread, *request, window, cx),
+                            DesktopAction::ProjectClone { project, source, destination } => {
+                                let host = shell.engine.clone();
+                                let request = project_clone::Review { project, source, destination };
+                                shell.confirm_clone(id.clone(), thread, request, window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::ProjectUpdate(request) => {
+                                let host = shell.engine.clone();
+                                shell.confirm_project_update(id.clone(), thread, *request, window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::Devices(request) => shell.request_device(id, thread, *request, window, cx),
+                            DesktopAction::Theme(action) => shell.theme_tool(id, thread, action, window, cx),
+                            DesktopAction::Confirm(request) => {
+                                let host = shell.engine.clone();
+                                shell.confirm_action(id.clone(), thread, *request, window, cx, move |result| {
+                                    host.answer_desktop_tool(id, result);
+                                });
+                            }
+                            DesktopAction::Cancel => {
+                                shell.cancel_setup(&id);
+                                shell.finish_handoff(&id, None, window, cx);
+                                if shell.forge_prompt.as_ref() == Some(&id) {
+                                    shell.forge_prompt = None;
+                                }
+                                shell.cancel_device_request(&id, cx);
+                                shell.cancel_theme_tool(&id, cx);
+                                shell.cancel_secret(&id, cx);
+                                shell.cancel_pairing_request(&id, cx);
+                            }
+                            DesktopAction::Schedule(spec) => {
+                                let result = shell.propose_schedule(*spec, window, cx)
+                                    .map(|()| serde_json::json!({"status":"awaitingUserConfirmation","scheduled":false}));
+                                shell.engine.answer_desktop_tool(id, result);
+                            }
+                        }
+                    }
                     Feed::Limits(provider, limits) => crate::usage::heard(provider, limits, cx),
                     Feed::Host(said) => match serde_json::from_value(said) {
+                        Ok(Say::Board(told)) => shell.hear_board(told, cx),
+                        Ok(Say::Connect(status)) => shell.hear_connect(status, cx),
                         Ok(Say::Phone(status)) => {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
@@ -546,6 +869,9 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             while let Ok(outcome) = outcomes.recv().await {
                 let heard = this.update(cx, |shell, cx| {
+                    if outcome.is_ok() {
+                        shell.link_saved_boards(cx);
+                    }
                     let failed = outcome.err().map(|error| error.kind().to_string());
                     if shell.unread.unsaved != failed {
                         // A hidden sidebar would hide what went wrong.
@@ -577,21 +903,30 @@ impl Shell {
     /// Gives a test shell somewhere to save.
     #[cfg(test)]
     fn use_storage(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.engine = Engine::new(Some(crate::archive::Worker::start(root)));
+        let engine = Engine::new(Some(crate::archive::Worker::start(root)));
+        engine.set_thread_groups_enabled(self.engine.thread_groups_enabled());
+        self.engine = engine;
         self.follow_engine(window, cx);
         crate::models::share(&self.engine, cx);
     }
 
     fn shutdown(&mut self, cx: &mut App) {
         self.notify.closing = true;
-        if self.placement_rests.take().is_some() {
+        if self.placement_rests.take().is_some() || self.board_save.is_some() {
             self.save();
         }
         self.saver.finish();
         for making in self.making.drain(..) {
             making.cancel();
         }
-        // Phones first, so that none asks a stopping engine for anything.
+        // Revoke the window's connections before the engine leaves.
+        self.clear_handoff();
+        self.close_devices(cx);
+        self.close_repositories();
+        self.close_issues();
+        self.secrets.clear();
+        self.sharing.shutdown();
+        self.ssh.shutdown();
         self.phone.update(cx, |phone, _| phone.shutdown());
         // Closing the window leaves everything to the host. Quitting ends it.
         if !(self.host.apart() && self.host.keep) {
@@ -617,7 +952,20 @@ impl Shell {
         }
     }
 
-    fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert(&mut self, mut project: Project, window: &mut Window, cx: &mut Context<Self>) {
+        if Origin::of(&project.root, cx) == Origin::Project {
+            project.profile.environment_workspace = self.environment_workspace;
+        }
+        self.insert_with_draft(project.new_thread(), project, window, cx);
+    }
+
+    fn insert_with_draft(
+        &mut self,
+        draft: crate::history::Record,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let environment = cx.new(|_| project.profile.environment.clone());
         cx.observe(&environment, |shell, settings, cx| {
             if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
@@ -637,7 +985,7 @@ impl Shell {
         })
         .detach();
         let chat = self.chat(
-            project.new_thread(),
+            draft,
             &project,
             environment.clone(),
             graph.clone(),
@@ -645,11 +993,16 @@ impl Shell {
             cx,
         );
         self.spaces.push(Space {
+            board: self.board(&project, window, cx),
+            places: HashMap::new(),
+            glance: board::Glance::default(),
+            origin: Origin::of(&project.root, cx),
             project,
             environment,
             graph,
             page: Page::Chat,
             threads: vec![chat],
+            side_panel: None,
             pane_scroll: ScrollHandle::new(),
             pane_room: Rc::default(),
             column: Self::pane(Self::space_column, cx),
@@ -658,17 +1011,18 @@ impl Shell {
             reveal: false,
             // The thread on screen may be what Globe can't draw.
             restore_latest: self.crashed.is_none(),
+            show_snoozed: false,
             show_settled: false,
         });
     }
 
-    fn set_default(&mut self, model: Model, cx: &mut Context<Self>) {
-        let space = &mut self.spaces[self.active];
+    fn apply_default(&mut self, index: usize, model: Model, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[index];
         space.project.profile.model = model.clone();
         for chat in &space.threads {
             chat.update(cx, |chat, cx| chat.set_space_default(model.clone(), cx));
         }
-        self.save();
+        self.share_teams(cx);
         cx.notify();
     }
 
@@ -677,6 +1031,9 @@ impl Shell {
         space.project.instructions = answer;
         for chat in &space.threads {
             chat.update(cx, |chat, cx| chat.set_instructions(answer, cx));
+        }
+        if let Some(main) = space.places.get(&board::Place::Main) {
+            main.update(cx, |main, cx| main.ask_about(Vec::new(), cx));
         }
         self.save();
         cx.notify();
@@ -688,47 +1045,65 @@ impl Shell {
         if self.placeholder {
             return;
         }
-        let spaces = self.spaces.iter().map(|space| {
-            let project = &space.project;
-            globe_engine::engine::Space {
-                root: project.root.clone(),
-                name: project.name(),
-                symbol: project.profile.symbol.clone(),
-                colors: (
-                    project.theme.top.colors().0,
-                    project.theme.bottom.colors().0,
-                ),
-                model: project.profile.model.clone(),
-                instructions: project.instructions,
-            }
-        });
-        self.engine.set_spaces(spaces.collect());
+        self.engine.set_spaces(
+            self.spaces
+                .iter()
+                .map(|space| project_save::shared(&space.project))
+                .collect(),
+        );
     }
 
     fn save(&mut self) {
-        self.share_spaces();
-        if self.welcome.is_some() {
+        self.board_save = None;
+        let Some(file) = &self.preferences else {
+            self.share_spaces();
+            return;
+        };
+        if self.welcome.is_some() || self.unread.holds_the_only_copy() {
             return;
         }
-        if let Some(file) = &self.preferences
-            && !self.unread.holds_the_only_copy()
-        {
-            let snapshot = Settings {
-                active: self.active,
-                icon: self.icon,
-                sidebar_width: self.sidebar_width,
-                sidebar_collapsed: self.sidebar_collapsed,
-                notify: self.notify.on,
-                stay_awake: self.notify.stay_awake,
-                text_size: self.text_size,
-                motion: self.motion,
-                own: self.own,
-                projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
-                window: self.placement.clone(),
-                removed: self.removed.clone(),
-            };
-            self.saver.save(file.clone(), snapshot);
+        let snapshot = Settings {
+            active: self.active,
+            username: self.username.clone(),
+            elsewhere: self.elsewhere.clone(),
+            icon: self.icon,
+            sidebar_width: self.sidebar_width,
+            sidebar_collapsed: self.sidebar_collapsed,
+            notify: self.notify.on,
+            stay_awake: self.notify.stay_awake,
+            activity: self.activity,
+            pull_request_links_open_in_app: self.pull_request_links_open_in_app,
+            popout_windows: self.popouts.enabled,
+            text_size: self.text_size,
+            motion: self.motion,
+            own: self.own,
+            workspace: self.environment_workspace,
+            thread_groups_enabled: self.engine.thread_groups_enabled(),
+            local_agents: self.local_agents.clone(),
+            server_routes: self.servers.saved.clone(),
+            projects: self
+                .spaces
+                .iter()
+                .map(|s| &s.project)
+                .chain(&self.unavailable_scratch)
+                .cloned()
+                .collect(),
+            window: self.placement.clone(),
+            removed: self.removed.clone(),
+        };
+        // Some tests supply a settings file to an otherwise in-memory shell.
+        if cfg!(test) && self.engine.archive().is_none() {
+            self.share_spaces();
+            let file = file.clone();
+            self.saver.save(move || snapshot.save(&file));
+            return;
         }
+        let ticket = self.engine.prepare_spaces_save();
+        self.save_on_link = !ticket.available();
+        let count = self.spaces.len();
+        let pending = self.project_change.clone();
+        self.saver
+            .save(move || project_save::write(ticket, snapshot, count, pending));
     }
 
     /// Shows the folder of the selected thread in the graph of its space.
@@ -741,6 +1116,8 @@ impl Shell {
     }
 
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_settings_target(cx);
+        self.look_at_board(window, cx);
         self.watch_selected(cx);
         self.focus_page(window, cx);
     }
@@ -757,24 +1134,16 @@ impl Shell {
     }
 
     fn can_slide(&self, cx: &App) -> bool {
-        !self.inbox.open
+        !self.all_projects()
+            && !self.in_inbox()
             && self.panel.is_none()
             && self.sidebar_drag_offset.is_none()
             && !reduce_motion(cx)
     }
 
-    fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.change_space(index, window, cx) {
-            self.activate(window, cx);
-            self.save();
-            cx.notify();
-        }
-    }
-
-    /// A direct jump still has to choose the thread before giving it focus.
-    fn change_space(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn change_project(&mut self, index: usize, cx: &mut Context<Self>) -> Option<usize> {
         if index == self.active || index >= self.spaces.len() {
-            return false;
+            return None;
         }
         self.profile = None;
         self.finder = None;
@@ -783,6 +1152,17 @@ impl Shell {
         self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
+        if self.spaces[index].origin == Origin::Scratch && !self.in_inbox() {
+            self.inbox.scope = inbox::Scope::All;
+        }
+        Some(from)
+    }
+
+    fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.change_project(index, cx) else {
+            return;
+        };
+        self.activate(window, cx);
         self.slide = self.can_slide(cx).then(|| Slide {
             from,
             direction: if index > from { 1. } else { -1. },
@@ -793,22 +1173,45 @@ impl Shell {
                     window.viewport_size().width,
                 )),
         });
-        true
+        self.save();
+        cx.notify();
     }
 
+    /// Tests that set up an entire project in one GPUI update supply the same
+    /// prepared folders as the picker and launcher.
+    #[cfg(test)]
     fn open_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        // While a new project is on screen, the picker asks where it goes.
-        if let (Some(form), Some(path)) = (&mut self.new_project, paths.first()) {
-            form.put_in(path);
-            cx.notify();
-            return;
-        }
-        self.add_projects(paths, Default::default(), window, cx);
+        let folders = OpenedFolder::read(paths, cx.try_global::<Scratch>());
+        self.add_projects(folders, Default::default(), window, cx);
+    }
+
+    fn open_selected(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        opened: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let scratch = cx.try_global::<Scratch>().cloned();
+        let active = self.spaces[self.active].id();
+        let read = cx.background_spawn(async move { OpenedFolder::read(paths, scratch.as_ref()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let folders = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.spaces[shell.active].id() != active || folders.is_empty() {
+                    return;
+                }
+                shell.add_projects(folders, Default::default(), window, cx);
+                opened(shell, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn add_projects(
         &mut self,
-        paths: Vec<PathBuf>,
+        folders: Vec<OpenedFolder>,
         mut profiles: std::collections::BTreeMap<PathBuf, crate::spaces::Profile>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -818,13 +1221,12 @@ impl Shell {
         let from = space.threads[space.selected].clone();
         let mut opened = false;
         let mut target = self.active;
-        for path in paths {
-            let Ok(root) = path.canonicalize() else {
-                continue;
-            };
-            if !root.is_dir() {
-                continue;
-            }
+        for OpenedFolder {
+            root,
+            workspace,
+            initial_workspace,
+        } in folders
+        {
             if self.placeholder && !opened {
                 self.spaces.remove(0).shutdown(cx);
             }
@@ -838,7 +1240,10 @@ impl Shell {
                 let mut project = match known {
                     Some(known) => self.removed.remove(known),
                     None => Project {
-                        profile: self.initial_profile(cx),
+                        profile: crate::spaces::Profile {
+                            workspace: initial_workspace,
+                            ..self.initial_profile(cx)
+                        },
                         root,
                         theme: self.free_theme(),
                         last_thread: None,
@@ -848,9 +1253,13 @@ impl Shell {
                         instructions: None,
                     },
                 };
-                if let Some(profile) = profile {
+                if known.is_none()
+                    && let Some(mut profile) = profile
+                {
+                    profile.workspace = project.profile.workspace;
                     project.profile = profile;
                 }
+                project.profile.inherited_workspace = workspace;
                 self.insert(project, window, cx);
                 self.load_threads(i, window, cx);
                 i
@@ -873,8 +1282,13 @@ impl Shell {
         } else {
             self.switch(target, window, cx);
         }
+        for index in count..self.spaces.len() {
+            if self.spaces[index].project.profile.board.opened {
+                self.enable_board(index, cx);
+            }
+        }
         if let Some(text) = typed {
-            self.new_thread(window, cx);
+            self.new_in_project(window, cx);
             let space = &self.spaces[self.active];
             let chat = space.threads[space.selected].clone();
             chat.update(cx, |chat, cx| chat.give_draft(&text, window, cx));
@@ -892,20 +1306,51 @@ impl Shell {
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(None, window, cx);
+    }
+
+    fn pick_folder(
+        &mut self,
+        purpose: Option<finder::Purpose>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: self.new_project.is_none(),
+            multiple: self.new_project.is_none() && purpose != Some(finder::Purpose::Start),
             prompt: Some(match self.new_project {
                 Some(_) => "Choose".into(),
-                None => "Open in Globe".into(),
+                None => "Open in Globe ADE".into(),
             }),
         });
         cx.spawn_in(window, async move |this, cx| {
             let paths = result.await;
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |shell, cx| match paths {
-                    Ok(Ok(Some(folders))) => shell.open_folders(folders, window, cx),
+                    Ok(Ok(Some(folders))) => {
+                        // The new project form asks for a parent, not a project.
+                        if let (Some(form), Some(path)) = (&mut shell.new_project, folders.first())
+                        {
+                            form.put_in(path);
+                            cx.notify();
+                            return;
+                        }
+                        let single = folders.len() == 1;
+                        shell.open_selected(folders, window, cx, move |shell, window, cx| {
+                            match purpose {
+                                Some(finder::Purpose::Filter) => {
+                                    shell.inbox.scope = if single {
+                                        inbox::Scope::Project
+                                    } else {
+                                        inbox::Scope::All
+                                    };
+                                }
+                                Some(finder::Purpose::Start) => shell.new_in_project(window, cx),
+                                None => {}
+                            }
+                        });
+                    }
                     Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
                         shell.error = Some(no_picker(&error.to_string()));
@@ -924,13 +1369,12 @@ impl Shell {
         self.spaces.iter().position(|s| s.id() == space)
     }
 
-    fn remove(&mut self, space: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.find(space).filter(|_| self.spaces.len() > 1) else {
-            return;
-        };
+    fn detach_space(&mut self, index: usize, cx: &mut Context<Self>) -> Project {
         self.slide = None;
         self.profile = None;
+        let removed_active = self.active == index;
         let space = self.spaces.remove(index);
+        self.sharing.project_removed(&space.project.root);
         for chat in &space.threads {
             chat.update(cx, |chat, _| chat.stay());
         }
@@ -939,9 +1383,42 @@ impl Shell {
             self.active -= 1;
         }
         self.active = self.active.min(self.spaces.len() - 1);
-        let root = space.project.root.clone();
+        if removed_active || self.spaces.len() == 1 {
+            self.inbox.scope = inbox::Scope::All;
+        }
+        space.project
+    }
+
+    fn remove(&mut self, space: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.find(space).filter(|_| self.spaces.len() > 1) else {
+            return;
+        };
+        if self.deleting_project() {
+            return;
+        }
+        let windows: Vec<_> = self.spaces[index]
+            .threads
+            .iter()
+            .filter(|chat| self.popped(chat))
+            .map(|chat| chat.entity_id())
+            .collect();
+        for id in windows {
+            self.restore_popout(id, true, window, cx);
+        }
+        if self.spaces[index]
+            .threads
+            .iter()
+            .any(|chat| self.popped(chat))
+        {
+            self.error =
+                Some("Finish editing in the separate window before removing this project.");
+            cx.notify();
+            return;
+        }
+        let project = self.detach_space(index, cx);
+        let root = project.root.clone();
         self.removed.retain(|project| project.root != root);
-        self.removed.push(space.project);
+        self.removed.push(project);
         let extra = self.removed.len().saturating_sub(REMEMBERED);
         self.removed.drain(..extra);
         self.offer_space(root, index, cx);
@@ -1035,6 +1512,7 @@ impl Shell {
         let space = &mut self.spaces[self.active];
         self.swipe = Swipe::default();
         space.page = page;
+        space.column.update(cx, |_, cx| cx.notify());
         space.graph.update(cx, |g, _| g.stop());
         self.focus_page(window, cx);
         cx.notify();
@@ -1059,9 +1537,10 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(ui::CARD)
-            .rounded(px(12.))
-            .shadow_lg()
             .overflow_hidden();
+        if let Page::Board(spot) = space.page {
+            return card.child(self.talk_content(index, spot, window));
+        }
         if space.page == Page::Chat {
             return card.child(self.thread_content(index, window, cx));
         }
@@ -1191,7 +1670,9 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .pb(px(10.))
+            .bg(ui::SIDEBAR)
+            .border_r_1()
+            .border_color(ui::BORDER)
             .child(panels)
             .when(!self.sidebar_collapsed, |rail| {
                 let bar = self.undo_bar(cx);
@@ -1226,9 +1707,9 @@ fn content_size(window: &Window) -> Size<Pixels> {
 fn no_picker(error: &str) -> &'static str {
     if error.contains("xdg-desktop-portal") {
         "This desktop has no folder picker. Install xdg-desktop-portal-gtk and sign in again, or \
-         start Globe in a terminal with a folder: globe ~/my-project"
+         start Globe ADE in a terminal with a folder: globe ~/my-project"
     } else {
-        "Couldn’t open the folder picker. Try again, or start Globe in a terminal with a folder: \
+        "Couldn’t open the folder picker. Try again, or start Globe ADE in a terminal with a folder: \
          globe ~/my-project"
     }
 }
@@ -1266,7 +1747,19 @@ fn window_button(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self.render_content(window, cx);
+        let content = self
+            .render_content(window, cx)
+            .children(self.recent_overlay(cx))
+            .children(self.chat_announcements(window, cx));
+        #[cfg(target_os = "macos")]
+        let content = self.voice_view(content, window, cx);
+        #[cfg(target_os = "macos")]
+        let content = self.snapshots_view(content, window, cx);
+        let content = self.prompt_links_view(content, window, cx);
+        let content = self.copy_view(content, cx);
+        let content = self.secrets_view(content, window, cx);
+        let content = self.handoff_view(content, cx);
+        let content = self.connect_view(content, cx);
         if !needs_title_bar(window) {
             return content.into_any_element();
         }
@@ -1318,11 +1811,42 @@ impl Render for Shell {
 impl Shell {
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         work::drew(Part::Window);
+        self.record_visit(cx);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         ui::enter(match self.welcome {
             Some(_) if !self.makes_another() => welcome::THEME,
             _ => self.spaces[self.active].project.theme,
         });
+        // A remote thread has no local checkout. Keep every local file,
+        // terminal and thread shortcut out of its focus path.
+        if self.panel == Some(Panel::Phone)
+            && self.question.is_none()
+            && let Some(peer) = &self.peer_computer
+        {
+            return div().size_full().child(peer.clone());
+        }
+        if self.deleting_project() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child("Waiting for Globe to confirm project deletion…")
+                .children(self.host_note(cx))
+                .children(self.question_view(cx));
+        }
+        if let Some(editor) = &self.editor {
+            return div()
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .font_family(ui::text_font(cx))
+                .track_focus(&self.focus)
+                .children(self.question_view(cx))
+                .on_action(|_: &CloseWindow, window, _| leave::close(window))
+                .child(editor.clone());
+        }
         let viewport = content_size(window);
         let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();
@@ -1335,8 +1859,8 @@ impl Shell {
                     px(0.)
                 };
                 if event.click_count == 2
-                    && (pos.y - top < CARD_INSET
-                        || (pos.y - top < SIDEBAR_TOP && (collapsed || pos.x < width)))
+                    && pos.y - top < SIDEBAR_TOP
+                    && (collapsed || pos.x < width)
                 {
                     window.zoom_window();
                 }
@@ -1344,18 +1868,39 @@ impl Shell {
             .size_full()
             .relative()
             .overflow_hidden()
-            .font_family(".SystemUIFont")
-            .text_color(rgb(0xf2f2f4))
+            .font_family(ui::text_font(cx))
+            .text_color(ui::STRONG)
             .track_focus(&self.focus)
             .children(self.question_view(cx))
-            .map(|root| Self::text_size_keys(root, cx));
+            .map(|root| Self::text_size_keys(root, cx))
+            .map(|root| Self::history_keys(root, cx));
         if let Some(import) = &self.importing {
             return self.import_view(import, root, cx);
+        }
+        root = root.on_action(cx.listener(|this, _: &server::SwitchEnvironment, w, cx| {
+            this.switch_environment(w, cx);
+        }));
+        if let Some(server) = self.server_view() {
+            return root.child(server);
+        }
+        if self.question.is_none()
+            && self.new_project.is_none()
+            && !(self.welcome == Some(welcome::Step::Accounts) && self.editing_agent().is_some())
+        {
+            root = root.on_action(cx.listener(|this, _: &NewScratch, w, cx| {
+                this.new_scratch(w, cx);
+            }));
         }
         if let Some(step) = self.welcome {
             return root
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
                     match (step, event.keystroke.key.as_str()) {
+                        (welcome::Step::Accounts, "escape") if this.editing_agent().is_some() => {
+                            this.pause_agent(w, cx);
+                        }
+                        (welcome::Step::Accounts, "enter") if this.editing_agent().is_some() => {
+                            return;
+                        }
                         (welcome::Step::Accounts, "enter") => {
                             this.welcome_step(welcome::Step::Projects, w, cx)
                         }
@@ -1380,12 +1925,61 @@ impl Shell {
                 }))
                 .child(self.welcome_view(step, viewport, cx));
         }
-        let asking = self.question.is_some();
+        let asking = self.question.is_some() || self.asking.read(cx).is_open();
         if !asking {
             root = root
+                .on_action(cx.listener(|this, _: &OpenBoard, w, cx| {
+                    if this.has_board(this.active) {
+                        this.leave_overlays(cx);
+                        if this.panel.is_some() {
+                            this.close_settings(w, cx);
+                        }
+                        this.toggle_talk(w, cx);
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
                     this.leave_overlays(cx);
                     this.open_settings(w, cx)
+                }))
+                .on_action(cx.listener(|this, _: &OpenWorkflows, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_panel(Panel::Workflows, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenDevices, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_panel(Panel::Devices, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ChangeTheme, w, cx| this.open_themes(w, cx)))
+                .on_action(
+                    cx.listener(|this, _: &ChangeAppearance, w, cx| this.cycle_appearance(w, cx)),
+                )
+                .on_action(cx.listener(|this, _: &PopOutThread, w, cx| {
+                    let chat = this.focused_chat(w, cx);
+                    this.toggle_popout(chat, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenIssues, w, cx| {
+                    this.leave_overlays(cx);
+                    this.show_issues(w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenRepositories, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_panel(Panel::Repositories, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenTools, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_panel(Panel::Tools, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenUpdates, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_panel(Panel::Updates, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenRenders, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_renders(w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenSchedules, w, cx| {
+                    this.leave_overlays(cx);
+                    this.open_panel(Panel::Schedules, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
                     this.leave_overlays(cx);
@@ -1415,6 +2009,7 @@ impl Shell {
                     this.recall_for(&words.unwrap_or_default(), w, cx);
                 }));
             root = Self::undo_key(root, cx);
+            root = self.control_bindings(root, cx);
         }
         if let Some(panel) = self.panel {
             let ink = self.spaces[self.active].project.theme.palette().ink;
@@ -1425,6 +2020,21 @@ impl Shell {
                 .child(self.sidebar_handle(width, cx));
         }
         if !self.overlaid() && !asking {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                root = root
+                    .on_action(cx.listener(
+                        |this, action: &shortcuts::preview::BrowserCommand, w, cx| {
+                            this.browser_command(*action, w, cx);
+                        },
+                    ))
+                    .on_action(cx.listener(|this, _: &OpenBrowser, w, cx| {
+                        this.open_browser(None, w, cx);
+                    }))
+                    .on_action(cx.listener(|this, address: &PreviewAddress, w, cx| {
+                        this.open_browser(Some(&address.0), w, cx);
+                    }));
+            }
             root = root
                 .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
                     this.slide = None;
@@ -1434,8 +2044,14 @@ impl Shell {
                     this.open_panel(Panel::Import, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
+                .on_action(
+                    cx.listener(|this, _: &DelegateDraft, w, cx| this.choose_delegate(w, cx)),
+                )
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
                     let chat = this.focused_chat(w, cx);
+                    if this.forward_to_popout(&chat, &ToggleTerminal, cx) {
+                        return;
+                    }
                     if this.spaces[this.active].page != Page::Chat {
                         this.show(Page::Chat, w, cx);
                     }
@@ -1453,21 +2069,10 @@ impl Shell {
                         this.focus_page(w, cx);
                         cx.stop_propagation();
                     }
-                }))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                    let key = &event.keystroke;
-                    if key.modifiers.secondary(cx)
-                        && !key.modifiers.alt
-                        && !key.modifiers.shift
-                        && let Ok(number @ 1..=9) = key.key.parse::<usize>()
-                    {
-                        this.switch(number - 1, w, cx);
-                        cx.stop_propagation();
-                    }
                 }));
             root = Self::keyboard(root, cx);
-            root = Self::answer_keys(root, cx);
-            root = Self::reading_keys(root, cx);
+            root = <Self as answer_keys::ChatWindow>::answer_keys(root, cx);
+            root = reading::reading_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
@@ -1484,9 +2089,8 @@ impl Shell {
             .absolute()
             .size_full(),
         );
-        let left = if collapsed { CARD_INSET } else { width };
         let frame = self.slide_frame(width, window, cx);
-        root.child(frame.palette.backdrop(&self.grain, Some(left)))
+        root.bg(ui::SIDEBAR)
             .child(
                 div()
                     .relative()
@@ -1501,9 +2105,7 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .py(CARD_INSET)
-                            .pr(CARD_INSET)
-                            .when(collapsed, |s| s.pl(CARD_INSET).pt(SIDEBAR_TOP))
+                            .when(collapsed, |s| s.pt(SIDEBAR_TOP))
                             .child(self.content(self.active, window, cx)),
                     ),
             )
@@ -1528,42 +2130,97 @@ impl Shell {
     }
 }
 
+mod agents;
 mod answer_keys;
+mod board;
 mod branch;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod browser;
 mod commands;
 mod compare;
+mod connect;
+mod controls;
+mod devices;
+mod diagnostics;
 mod dial;
+mod editor;
+mod environment_preferences;
 mod finder;
+mod forge;
+pub(crate) mod generation;
 mod github_account;
 mod host;
 mod imports;
 mod inbox;
+mod issues;
 mod keyboard;
 mod leave;
 mod limits;
+mod mcp_servers;
+mod navigation;
 mod new_project;
 mod notify;
+mod organization;
 mod pane;
 mod peek;
+mod peer_handoff;
+mod peer_computer;
 mod phone;
+mod policy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod preview;
 mod profile;
+mod project_clone;
+mod project_create;
+mod project_delete;
+mod project_save;
+mod project_tools;
 mod pulls;
-mod reading;
+pub(crate) mod reading;
 mod recall;
+mod renders;
+mod repositories;
+mod schedules;
+mod scratch;
+mod secrets;
+mod server;
+pub(crate) use server::SavedRoutes;
+mod service;
+mod ssh;
+pub(crate) use server::inspect::{Changes as ReviewedDiff, Patch as ReviewedPatch};
+mod activity;
+mod appearance;
+mod popout;
+pub(crate) mod prompt_links;
 mod settings;
+mod sharing;
 mod shortcuts;
+pub(crate) use shortcuts::ScriptGuard;
+mod side_chat;
 mod sidebar;
 mod startup;
+mod stash;
 mod status;
 mod subscriptions;
+pub(crate) mod suggestions;
 mod switcher;
+mod team;
 mod thread_groups;
+pub(crate) use popout::enabled as popouts_enabled;
 mod thread_menu;
 mod threads;
+mod tools;
+pub(crate) use tools::HiddenSkills;
+#[cfg(target_os = "macos")]
+pub(crate) mod snapshots;
 mod undo;
 mod unread;
+mod updates;
 mod usage;
+#[cfg(target_os = "macos")]
+pub(crate) mod voice;
 mod welcome;
+mod workflows;
 
 #[cfg(test)]
 mod perf;

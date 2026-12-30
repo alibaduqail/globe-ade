@@ -1,7 +1,14 @@
 import type { Client } from './client.ts';
-import type { Answer, Permissions, Space } from './protocol.ts';
-import type { Routes } from './screens/routes.ts';
+import type { Answer, Permissions, Settings, Space } from './protocol.ts';
 import { newThreadSettings } from './threads.ts';
+
+/** Shared with the navigation screen, but also used by the headless relay client. */
+export type NewThreadParams = {
+  space?: string;
+  chosen?: Settings;
+  replacing?: string;
+  sharedText?: string;
+};
 
 /** The field can be ahead of the last render when the user taps Send or Deny. */
 export function createThreadDraft(client: Client, thread: string) {
@@ -72,12 +79,14 @@ export function finishStart(client: Client, id: string, action: 'again' | 'disca
 
 export function newThreadTarget(
   spaces: Space[],
-  params: Routes['NewThread'],
+  params: NewThreadParams | undefined,
   permissions: Permissions,
 ) {
   const { space: id, chosen } = params ?? {};
   // Only a fresh start with no destination may pick the first space.
-  const space = id === undefined ? spaces[0] : spaces.find((s) => s.id === id);
+  const space = id === undefined && params?.sharedText === undefined
+    ? spaces[0]
+    : spaces.find((s) => s.id === id);
   const settings = space ? { ...(chosen ?? newThreadSettings(space.model)), permissions } : null;
   return { space, settings };
 }

@@ -265,9 +265,11 @@ fn restoring_a_group_resolves_persisted_ids_and_settling_detaches_one_member(
     w.simulate_input("Original");
     click(w, "rename-save");
     click(w, "new-thread");
+    click(w, "finder-1");
     w.simulate_input("unsent");
     drag(w, "thread-0", "thread-1");
     click(w, "new-thread");
+    click(w, "finder-1");
     assert!(w.debug_bounds("thread-pane-1").is_none());
     click(w, "thread-1");
     assert!(w.debug_bounds("thread-pane-1").is_some());

@@ -1,21 +1,157 @@
-//! The inbox changes the sidebar, never the project a new message goes to.
-//! Painting and keyboard navigation take the same order from thread summaries.
-use super::{Page, Shell, Space, status};
+//! The sidebar can show grouped threads, a project filter, or an inbox ordered by
+//! what needs attention. The inbox can hide a reply without changing its visibility
+//! in the rest of the app. Each view paints and navigates the same ordered rows.
+use super::{Page, Shell, Space, status, thread_groups::Row};
 use crate::{
     chat::{Chat, State, Summary},
     glyph,
-    history::millis,
+    history::{Visibility, millis},
     ui::{self, button, pt},
     work::{self, Part},
 };
 use gpui::{prelude::*, *};
 use std::{collections::HashMap, time::SystemTime};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Scope {
+    #[default]
+    All,
+    Project,
+    /// Return to the previous list when the inbox closes.
+    Inbox {
+        filtered: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Inbox {
-    pub open: bool,
+    pub scope: Scope,
+    pub scroll: ScrollHandle,
+    pub show_snoozed: bool,
+    pub show_settled: bool,
+    pub show_working: bool,
     expanded: bool,
-    scroll: UniformListScrollHandle,
+    attention_scroll: UniformListScrollHandle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shelf {
+    Attention,
+    Pinned,
+    Active,
+    Working,
+    Snoozed,
+    Settled,
+}
+
+impl Shelf {
+    const ALL: [Self; 6] = [
+        Self::Attention,
+        Self::Pinned,
+        Self::Active,
+        Self::Working,
+        Self::Snoozed,
+        Self::Settled,
+    ];
+}
+
+pub(super) struct Entry {
+    pub project: usize,
+    pub row: Row,
+}
+
+impl Shell {
+    pub(super) fn all_projects(&self) -> bool {
+        self.spaces.len() > 1 && self.inbox.scope == Scope::All
+    }
+
+    pub(super) fn in_inbox(&self) -> bool {
+        matches!(self.inbox.scope, Scope::Inbox { .. })
+    }
+
+    pub(super) fn inbox_rows(&self, cx: &App) -> [(Shelf, Vec<Entry>); Shelf::ALL.len()] {
+        let mut shelves = Shelf::ALL.map(|shelf| (shelf, Vec::new()));
+        for (project, space) in self.spaces.iter().enumerate() {
+            for row in space.rows(cx) {
+                let mut listed = matches!(row, Row::Group(_));
+                let mut asked = None;
+                let mut used = 0;
+                let mut pinned = false;
+                let mut working = false;
+                let mut snoozed = true;
+                let mut settled = true;
+                for &i in row.members() {
+                    space.threads[i].read(cx).with_summary(|chat| {
+                        listed |= !chat.vacant && chat.visibility != Visibility::Archived;
+                        used = used.max(chat.used_ms);
+                        pinned |= chat.pinned;
+                        working |= chat.at_work;
+                        snoozed &= chat.visibility.snoozed();
+                        settled &= chat.settled;
+                        if chat.needs_attention {
+                            let since = chat.asked_ms.unwrap_or(chat.used_ms);
+                            asked = Some(asked.map_or(since, |at: u64| at.min(since)));
+                        }
+                    });
+                }
+                if !listed {
+                    continue;
+                }
+                let shelf = if asked.is_some() {
+                    Shelf::Attention
+                } else if snoozed {
+                    Shelf::Snoozed
+                } else if settled {
+                    Shelf::Settled
+                } else if pinned {
+                    Shelf::Pinned
+                } else if working && matches!(row, Row::Thread(_)) {
+                    Shelf::Working
+                } else {
+                    Shelf::Active
+                };
+                // Oldest outstanding question first, most recent activity elsewhere.
+                let order = asked.unwrap_or(u64::MAX - used);
+                let id = space.threads[row.first()].read(cx).id();
+                let key = (order, &space.project.root, id);
+                shelves[shelf as usize]
+                    .1
+                    .push((key, Entry { project, row }));
+            }
+        }
+        shelves.map(|(shelf, mut rows)| {
+            // A tie must survive switching projects, reloading and late archive replies.
+            rows.sort_unstable_by_key(|(key, _)| *key);
+            (shelf, rows.into_iter().map(|(_, entry)| entry).collect())
+        })
+    }
+
+    pub(super) fn inbox_threads(&self, cx: &App) -> Vec<Entity<Chat>> {
+        let mut threads = Vec::new();
+        for (shelf, rows) in self.inbox_rows(cx) {
+            if matches!(shelf, Shelf::Snoozed | Shelf::Settled) {
+                continue;
+            }
+            for entry in rows {
+                let space = &self.spaces[entry.project];
+                if shelf == Shelf::Working
+                    && !self.inbox.show_working
+                    && (self.active != entry.project
+                        || !entry.row.members().contains(&space.selected))
+                {
+                    continue;
+                }
+                threads.extend(
+                    entry
+                        .row
+                        .members()
+                        .iter()
+                        .map(|&i| space.threads[i].clone()),
+                );
+            }
+        }
+        threads
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +165,9 @@ enum Kind {
 
 impl Kind {
     fn of(chat: &Summary) -> Option<Self> {
+        if chat.visibility == Visibility::Archived {
+            return None;
+        }
         if chat.needs_attention {
             return Some(Self::Question);
         }
@@ -37,6 +176,7 @@ impl Kind {
         }
         match chat.state {
             State::Failed | State::Error | State::CutOff => Some(Self::Failure),
+            State::Saving => Some(Self::Running),
             _ if chat.at_work || chat.commands => Some(Self::Running),
             State::Done | State::Stopped => Some(Self::Reply),
             _ => None,
@@ -49,13 +189,13 @@ impl Kind {
 }
 
 /// Indices live only for one pass over the list. A press names the chat itself.
-struct Row {
+struct AttentionRow {
     space: usize,
     thread: usize,
     kind: Kind,
 }
 
-impl Row {
+impl AttentionRow {
     fn chat<'a>(&self, shell: &'a Shell) -> &'a Entity<Chat> {
         &shell.spaces[self.space].threads[self.thread]
     }
@@ -83,10 +223,23 @@ impl Space {
 
 impl Shell {
     pub(super) fn toggle_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.inbox.open = !self.inbox.open;
+        self.inbox.scope = match self.inbox.scope {
+            Scope::Inbox { filtered: true }
+                if self.spaces[self.active].origin == super::Origin::Project =>
+            {
+                Scope::Project
+            }
+            Scope::Inbox { .. } => Scope::All,
+            scope => Scope::Inbox {
+                filtered: scope == Scope::Project,
+            },
+        };
         self.slide = None;
-        if !self.inbox.open {
+        if !self.in_inbox() {
             self.spaces[self.active].reveal = true;
+        }
+        if matches!(self.spaces[self.active].page, Page::Board(_)) {
+            self.show(Page::Chat, window, cx);
         }
         if self.sidebar_collapsed {
             self.toggle_sidebar(window, cx);
@@ -112,7 +265,7 @@ impl Shell {
         };
         if snooze {
             // A request may have arrived between the press and the release.
-            if !chat.with_summary(|s| Kind::of(&s).is_some_and(Kind::can_snooze)) {
+            if !chat.with_summary(|s| s.open() && Kind::of(&s).is_some_and(Kind::can_snooze)) {
                 return false;
             }
             space.project.snoozed.insert(id.to_owned());
@@ -124,7 +277,7 @@ impl Shell {
     }
 
     /// Questions are oldest first. Ties survive a space switch or a late load.
-    fn inbox_rows(&self, cx: &App) -> (Vec<Row>, usize) {
+    fn attention_rows(&self, cx: &App) -> (Vec<AttentionRow>, usize) {
         let mut rows = Vec::new();
         let mut snoozed = 0;
         for (space, home) in self.spaces.iter().enumerate() {
@@ -132,6 +285,9 @@ impl Shell {
                 let chat = entity.read(cx);
                 let id = chat.id();
                 chat.with_summary(|summary| {
+                    if summary.visibility.snoozed() && !summary.needs_attention {
+                        return;
+                    }
                     let Some(mut kind) = Kind::of(&summary) else {
                         return;
                     };
@@ -149,7 +305,7 @@ impl Shell {
                     let key = (kind, order, &home.project.root, id);
                     rows.push((
                         key,
-                        Row {
+                        AttentionRow {
                             space,
                             thread,
                             kind,
@@ -162,15 +318,15 @@ impl Shell {
         (rows.into_iter().map(|(_, row)| row).collect(), snoozed)
     }
 
-    pub(super) fn inbox_threads(&self, cx: &App) -> Vec<Entity<Chat>> {
-        let (rows, _) = self.inbox_rows(cx);
+    pub(super) fn attention_threads(&self, cx: &App) -> Vec<Entity<Chat>> {
+        let (rows, _) = self.attention_rows(cx);
         rows.iter().map(|row| row.chat(self).clone()).collect()
     }
 
     /// Next Needs You cycles through questions, then unread news, then reviews.
     /// Looking inside the snoozed section doesn't put its replies back in the queue.
     pub(super) fn next_inbox_waiting(&self, cx: &App) -> Option<Entity<Chat>> {
-        let (rows, _) = self.inbox_rows(cx);
+        let (rows, _) = self.attention_rows(cx);
         let mut waiting = Vec::new();
         let mut review = Vec::new();
         for row in rows {
@@ -196,8 +352,8 @@ impl Shell {
         self.after_open(if waiting.is_empty() { review } else { waiting })
     }
 
-    pub(super) fn inbox_list(&mut self, cx: &mut Context<Self>) -> Div {
-        let (rows, snoozed) = self.inbox_rows(cx);
+    pub(super) fn attention_list(&mut self, cx: &mut Context<Self>) -> Div {
+        let (rows, snoozed) = self.attention_rows(cx);
         if snoozed == 0 {
             self.inbox.expanded = false;
         }
@@ -208,7 +364,7 @@ impl Shell {
                 .position(|row| row.space == self.active && row.thread == active.selected)
         {
             self.inbox
-                .scroll
+                .attention_scroll
                 .scroll_to_item(at, ScrollStrategy::Nearest);
         }
         let mut list = div()
@@ -240,7 +396,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.inbox.expanded = !expanded;
                         this.inbox
-                            .scroll
+                            .attention_scroll
                             .scroll_to_item_strict(first, ScrollStrategy::Top);
                         cx.notify();
                     })),
@@ -277,12 +433,12 @@ impl Shell {
                     .collect()
             })
         })
-        .track_scroll(&self.inbox.scroll)
+        .track_scroll(&self.inbox.attention_scroll)
         .size_full();
         list.child(div().flex_1().min_h_0().overflow_hidden().child(items))
     }
 
-    fn inbox_row(&self, row: &Row, name: String, cx: &Context<Self>) -> Div {
+    fn inbox_row(&self, row: &AttentionRow, name: String, cx: &Context<Self>) -> Div {
         work::drew(Part::ThreadRow);
         let (space, index) = (row.space, row.thread);
         let home = &self.spaces[space];

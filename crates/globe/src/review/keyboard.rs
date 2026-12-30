@@ -1,23 +1,18 @@
 //! The whole review from the keyboard. Every key does what a button or a click
 //! does, and the buttons name theirs.
-use super::{Job, Phase, Review};
+use super::{Job, Phase, Picker, Review, Source};
 use globe_core::git::Area;
 use gpui::{prelude::*, *};
 
 impl Review {
-    /// Goes to the filter, which is the search of this page.
-    pub fn find(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter.update(cx, |filter, cx| {
-            filter.select_all(window, cx);
-            filter.focus(window, cx);
-        });
-        cx.notify();
-    }
-
     /// Closes what is smaller than the page, and says whether there was any.
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if matches!(self.phase, Phase::Confirm { .. }) {
+        if matches!(self.phase, Phase::Confirm { .. } | Phase::Choosing(_)) {
             self.set_phase(Phase::Ready, cx);
+            return true;
+        }
+        if self.finder.is_some() {
+            self.close_find(window, cx);
             return true;
         }
         if self.end_comment(window, cx) {
@@ -58,6 +53,55 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         let (key, held) = (&event.keystroke, event.is_held);
+        if self
+            .finder
+            .as_ref()
+            .is_some_and(|finder| finder.read(cx).focused(window, cx))
+        {
+            return;
+        }
+        if let Phase::Choosing(picker) = &mut self.phase {
+            if key.modifiers.modified() {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" if !held => {
+                    self.escape(window, cx);
+                }
+                "t" if !held => self.choose_turn(window, cx),
+                "h" if !held => self.choose_commits(window, cx),
+                "w" if !held => self.look_at(Source::Current, window, cx),
+                key => {
+                    let (cursor, count) = match picker {
+                        Picker::Turns(cursor) => (cursor, self.turns.len()),
+                        Picker::Commits { entries, cursor } if !entries.is_empty() => {
+                            (cursor, entries.len())
+                        }
+                        _ => return,
+                    };
+                    let last = count.saturating_sub(1);
+                    let next = match key {
+                        "up" | "k" => cursor.saturating_sub(1),
+                        "down" | "j" => (*cursor + 1).min(last),
+                        "home" => 0,
+                        "end" => last,
+                        "enter" | "space" if !held => {
+                            let index = *cursor;
+                            if let Some(source) = self.pick(index) {
+                                self.look_at(source, window, cx);
+                            }
+                            return cx.stop_propagation();
+                        }
+                        _ => return,
+                    };
+                    *cursor = next;
+                    self.picker_scroll
+                        .scroll_to_item(next, ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+            }
+            return cx.stop_propagation();
+        }
         if key.key == "enter" && key.modifiers.secondary(cx) && !held {
             match self.comments.writes(window, cx) {
                 true => self.send_comments(cx),
@@ -76,8 +120,18 @@ impl Review {
             "space" => self.turn_page(!shift, cx),
             "pagedown" => self.turn_page(true, cx),
             "pageup" => self.turn_page(false, cx),
+            "o" if !held && !key.modifiers.modified() && self.focus.is_focused(window) => {
+                self.open_working(cx)
+            }
             "s" if !held => self.stage_selected(window, cx),
-            "c" if !held && !self.recent => self.message.focus_handle(cx).focus(window, cx),
+            "c" if !held && matches!(self.source, Source::Current) => {
+                self.message.focus_handle(cx).focus(window, cx)
+            }
+            "t" if !held => self.choose_turn(window, cx),
+            "h" if !held => self.choose_commits(window, cx),
+            "w" if !held && !matches!(self.source, Source::Current) => {
+                self.look_at(Source::Current, window, cx)
+            }
             "/" if !held => {
                 self.filter.focus_handle(cx).focus(window, cx);
                 cx.notify();
@@ -87,6 +141,31 @@ impl Review {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    pub(super) fn choose_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Choosing(Picker::Turns(_))) {
+            self.escape(window, cx);
+            return;
+        }
+        if !matches!(self.phase, Phase::Ready | Phase::Choosing(_)) {
+            return;
+        }
+        self.history();
+        if self.turns.is_empty() {
+            return;
+        }
+        self.keep_comment(cx);
+        self.focus.focus(window, cx);
+        let current = self.source.turn();
+        let cursor = self
+            .turns
+            .iter()
+            .position(|t| Some(t.number) == current)
+            .unwrap_or(0);
+        self.picker_scroll
+            .scroll_to_item(cursor, ScrollStrategy::Nearest);
+        self.set_phase(Phase::Choosing(Picker::Turns(cursor)), cx);
     }
 
     /// Selects the file above or below. The ends of the list are ends.
@@ -105,6 +184,7 @@ impl Review {
             None => files.first(),
         };
         if let Some(&next) = next {
+            self.finder = None;
             self.select(next, cx);
         }
     }
@@ -139,11 +219,14 @@ impl Review {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
+        let Some(changes) = snapshot.changes.current() else {
+            return;
+        };
         let message = self.message.read(cx).value();
-        let staged = snapshot.changes.files.iter();
+        let staged = changes.files.iter();
         let staged = staged.filter(|file| file.area == Area::Staged).count() > 0;
         if self.waiting().is_none() && staged && !message.trim().is_empty() {
-            let job = Job::Commit(message, snapshot.changes.clone());
+            let job = Job::Commit(message, changes.clone());
             self.ask_or_start(job, window, cx);
         }
     }

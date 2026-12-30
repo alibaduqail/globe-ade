@@ -2,7 +2,7 @@
 use super::{add_project, click, setup};
 use crate::{
     chat::Chat,
-    history::{History, Listing, Record, millis},
+    history::{History, Listing, Record, Visibility, millis},
     shell::{Shell, Startup},
     spaces::Settings,
     work::{Part, count},
@@ -155,8 +155,8 @@ fn one_list_names_the_project_and_opens_only_the_chosen_chat(cx: &mut TestAppCon
     w.simulate_keystrokes("secondary-b");
     assert_eq!(current(&shell, w), here[0]);
     for (keys, expected) in [
-        ("secondary-shift-a", &away[1]),
-        ("secondary-shift-a", &here[1]),
+        ("secondary-alt-a", &away[1]),
+        ("secondary-alt-a", &here[1]),
         ("secondary-}", &away[2]),
         ("secondary-}", &away[3]),
         ("secondary-}", &away[0]),
@@ -250,7 +250,7 @@ fn snoozing_does_not_read_a_reply_and_attention_wakes_it_even_outside_the_inbox(
     );
     assert!(w.debug_bounds("inbox-thread-0-0").is_none());
     assert!(w.debug_bounds("inbox-empty").is_some());
-    w.simulate_keystrokes("secondary-} secondary-shift-a");
+    w.simulate_keystrokes("secondary-} secondary-alt-a");
     assert_eq!(current(&shell, w), draft);
     w.simulate_keystrokes("secondary-k");
     w.simulate_input("Next thread that needs you");
@@ -288,6 +288,50 @@ fn snoozing_does_not_read_a_reply_and_attention_wakes_it_even_outside_the_inbox(
             .read_with(w, |chat, cx| chat.draft_text(cx))
             .as_deref(),
         Some("Leave this draft alone!")
+    );
+}
+
+#[gpui::test]
+fn the_inbox_respects_thread_visibility_and_leaves_the_project_filter_alone(
+    cx: &mut TestAppContext,
+) {
+    let (shell, w) = window(cx);
+    w.simulate_input("Keep this draft");
+    let draft = current(&shell, w);
+    let mut away = records(&shell, w, 0, 3);
+    away[1].visibility = Visibility::Snoozed { until_ms: None };
+    away[2].visibility = Visibility::Archived;
+    list(&shell, w, 0, away);
+    assert!(w.debug_bounds("clear-project-filter").is_some());
+    click(w, "all-projects");
+    assert!(w.debug_bounds("clear-project-filter").is_none());
+    assert!(w.debug_bounds("inbox-thread-0-0").is_some());
+    assert!(w.debug_bounds("inbox-thread-0-1").is_none());
+    assert!(w.debug_bounds("inbox-thread-0-2").is_none());
+    click(w, "inbox-snooze-0-0");
+    assert!(w.debug_bounds("inbox-empty").is_some());
+    click(w, "all-projects");
+    assert!(w.debug_bounds("clear-project-filter").is_some());
+    click(w, "clear-project-filter");
+    assert!(w.debug_bounds("thread-title-0-0").is_some());
+    assert!(w.debug_bounds("thread-title-0-1").is_none());
+    click(w, "snoozed");
+    assert!(w.debug_bounds("thread-title-0-1").is_some());
+    assert!(w.debug_bounds("thread-title-0-2").is_none());
+    click(w, "all-projects");
+    assert!(w.debug_bounds("inbox-empty").is_some());
+    click(w, "inbox-snoozed");
+    assert!(w.debug_bounds("inbox-thread-0-0").is_some());
+    assert!(w.debug_bounds("inbox-thread-0-1").is_none());
+    click(w, "all-projects");
+    assert!(w.debug_bounds("thread-title-0-1").is_some());
+    assert_eq!(current(&shell, w), draft);
+    w.simulate_input("!");
+    assert_eq!(
+        draft
+            .read_with(w, |chat, cx| chat.draft_text(cx))
+            .as_deref(),
+        Some("Keep this draft!")
     );
 }
 

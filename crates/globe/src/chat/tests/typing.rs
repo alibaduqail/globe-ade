@@ -285,6 +285,19 @@ fn every_queued_message_can_be_changed_while_the_queue_goes_on(cx: &mut TestAppC
         click(w, "queue");
     }
     w.simulate_input("unsent");
+    let order = |w: &mut VisualTestContext| {
+        chat.read_with(w, |c, _| {
+            c.thread
+                .queue()
+                .previews()
+                .map(|(n, ..)| n)
+                .collect::<Vec<_>>()
+        })
+    };
+    click(w, "queue-up-2");
+    assert_eq!(order(w), [0, 2, 1]);
+    click(w, "queue-down-2");
+    assert_eq!(order(w), [0, 1, 2]);
     click(w, "queue-remove-1");
     click(w, "queue-edit-2");
     w.simulate_input(" and last");
@@ -391,6 +404,37 @@ fn the_files_behind_an_at_sign_come_best_match_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_colon_expands_an_approved_project_skill_into_an_unsent_draft(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let file = ".claude/skills/bake/SKILL.md";
+    let (chat, w) = with_files(cx, tmp.path(), &[file], &worker);
+    fs::write(
+        tmp.path().join(file),
+        "---\nname: bake\n---\nRead the recipe.\n",
+    )
+    .unwrap();
+    w.simulate_input("At 12:30 :ba");
+    w.run_until_parked();
+    assert!(w.debug_bounds("mention-0").is_none());
+    chat.update(w, |chat, cx| chat.set_instructions(Some(true), cx));
+    w.simulate_input("ke");
+    w.run_until_parked();
+    assert!(w.debug_bounds("mention-0").is_some());
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert_eq!(draft(&chat, w), "At 12:30 Read the recipe. ");
+    w.simulate_input(":bak");
+    w.run_until_parked();
+    fs::remove_file(tmp.path().join(file)).unwrap();
+    w.simulate_keystrokes("tab");
+    w.run_until_parked();
+    assert_eq!(draft(&chat, w), "At 12:30 Read the recipe. :bak");
+    assert!(w.debug_bounds("mentions-limit").is_some());
+    chat.read_with(w, |chat, _| assert!(chat.turns().is_empty()));
+}
+
+#[gpui::test]
 fn a_slash_at_the_start_lists_the_commands_of_the_user(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
@@ -482,6 +526,43 @@ fn a_slash_at_the_start_lists_the_commands_of_the_user(cx: &mut TestAppContext) 
     assert_eq!(draft(&chat, w), "/bakery:open ");
     clear(w);
 
+    // Skills may be mentioned mid-message. Picking one replaces just the token.
+    w.simulate_input("Please use $bre");
+    w.run_until_parked();
+    assert_eq!(selected(w).as_deref(), Some("$bread"));
+    w.simulate_keystrokes("tab");
+    assert_eq!(draft(&chat, w), "Please use $bread ");
+    clear(w);
+    // A plugin command without a local file remains a provider invocation.
+    w.simulate_input("Please use :op");
+    w.run_until_parked();
+    assert_eq!(selected(w).as_deref(), Some("$bakery:open"));
+    w.simulate_keystrokes("tab");
+    assert_eq!(draft(&chat, w), "Please use $bakery:open ");
+    clear(w);
+    w.simulate_input("Please use $bakery:op");
+    w.run_until_parked();
+    w.simulate_keystrokes("tab");
+    assert_eq!(draft(&chat, w), "Please use $bakery:open ");
+    clear(w);
+    w.simulate_input(":bread");
+    w.run_until_parked();
+    assert_eq!(selected(w).as_deref(), Some(":bread"));
+    list(w, Own::Nothing, Vec::new());
+    assert_eq!(selected(w), None);
+    clear(w);
+    w.simulate_input("/plan");
+    w.run_until_parked();
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert_eq!(draft(&chat, w), "");
+    chat.read_with(w, |chat, _| {
+        assert!(chat.turns().is_empty());
+        assert_eq!(
+            chat.thread.record().interaction,
+            globe_core::runtime::InteractionMode::Plan
+        );
+    });
     // A menu that is open hears of the switch, and of another list.
     w.simulate_input("/clea");
     w.run_until_parked();
@@ -564,13 +645,23 @@ fn pasted_and_dropped_files_go_in_as_paths_and_pictures_beside_them(cx: &mut Tes
         panic!("one picture");
     };
     fs::write(&outside, picture.bytes()).unwrap();
+    let paste_paths = |w: &mut VisualTestContext| {
+        let add = w.debug_bounds("add-pictures").unwrap().center();
+        w.simulate_click(
+            add,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+    };
     w.simulate_input("Look at");
     let entries = vec![
         ClipboardEntry::ExternalPaths(ExternalPaths([inside.clone()].into_iter().collect())),
         ClipboardEntry::String(gpui::ClipboardString::new("my plan.md".into())),
     ];
     w.write_to_clipboard(ClipboardItem { entries });
-    w.simulate_keystrokes("secondary-v");
+    paste_paths(w);
     let mut expected = String::from(r#"Look at @"src/my plan.md" "#);
     assert_eq!(draft(&chat, w), expected);
 
@@ -592,12 +683,71 @@ fn pasted_and_dropped_files_go_in_as_paths_and_pictures_beside_them(cx: &mut Tes
     let paths = ExternalPaths([logo, outside.with_extension("txt")].into_iter().collect());
     let entries = vec![ClipboardEntry::ExternalPaths(paths)];
     w.write_to_clipboard(ClipboardItem { entries });
-    w.simulate_keystrokes("secondary-v");
+    paste_paths(w);
     w.run_until_parked();
     let text = outside.with_extension("txt");
     expected.push_str(&format!("@logo.png @{} ", text.display()));
     assert_eq!(draft(&chat, w), expected);
     assert_eq!(pictures(w), 2);
+}
+
+#[gpui::test]
+fn pasted_and_dropped_files_are_copied_without_pasting_their_source_paths(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let worker = Worker::start(storage.path().into());
+    let (chat, w) = with_files(cx, tmp.path(), &["src/my plan.md"], &worker);
+    let inside = tmp.path().join("src/my plan.md");
+    fs::write(&inside, "My plan").unwrap();
+    let outside = storage.path().join("shot.png");
+    let picture = super::pictures::copied();
+    let [ClipboardEntry::Image(picture)] = picture.entries() else {
+        panic!("one picture");
+    };
+    fs::write(&outside, picture.bytes()).unwrap();
+    w.simulate_input("Look at");
+    let entries = vec![
+        ClipboardEntry::ExternalPaths(ExternalPaths([inside.clone()].into_iter().collect())),
+        ClipboardEntry::String(gpui::ClipboardString::new("my plan.md".into())),
+    ];
+    w.write_to_clipboard(ClipboardItem { entries });
+    w.simulate_keystrokes("secondary-v");
+    w.run_until_parked();
+    let mut expected = String::from("Look at");
+    assert_eq!(draft(&chat, w), expected);
+    fs::remove_file(&inside).unwrap();
+    chat.read_with(w, |c, _| {
+        let folder = c.thread.read(Thread::pictures_folder).unwrap();
+        assert_eq!(
+            c.pictures.list[0].document_bytes(&folder).unwrap(),
+            b"My plan"
+        );
+    });
+
+    // Anywhere in the chat will do.
+    let position = point(px(300.), px(120.));
+    w.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths([outside.clone()].into_iter().collect()),
+    });
+    w.simulate_event(FileDropEvent::Submit { position });
+    w.run_until_parked();
+    assert_eq!(draft(&chat, w), expected);
+    let pictures = |w: &VisualTestContext| chat.read_with(w, |c, _| c.pictures.list.len());
+    assert_eq!(pictures(w), 2);
+
+    // The agent may have to change this very file, so it gets the path too.
+    let logo = tmp.path().join("logo.png");
+    fs::copy(&outside, &logo).unwrap();
+    fs::write(outside.with_extension("txt"), "Review").unwrap();
+    let paths = ExternalPaths([logo, outside.with_extension("txt")].into_iter().collect());
+    let entries = vec![ClipboardEntry::ExternalPaths(paths)];
+    w.write_to_clipboard(ClipboardItem { entries });
+    w.simulate_keystrokes("secondary-v");
+    w.run_until_parked();
+    expected.push_str(" @logo.png ");
+    assert_eq!(draft(&chat, w), expected);
+    assert_eq!(pictures(w), 4);
 }
 
 /// Whoever clicks into a reply while reading has not put the message aside.
@@ -624,4 +774,57 @@ fn typing_after_a_click_on_a_reply_goes_into_the_message(cx: &mut TestAppContext
     // From then on the keyboard is there, and a shortcut stays one.
     w.simulate_input(" so");
     assert_eq!(draft(&chat, w), "Welland so");
+}
+
+#[gpui::test]
+fn linked_items_keep_the_composer_and_do_not_start_or_reopen_a_watch(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path());
+    super::worktrees::git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/project.git",
+        ],
+    );
+    let worker = Worker::start(tmp.path().join("support"));
+    let mut record = Record::new(root);
+    record
+        .session
+        .import_exchange("Earlier question".into(), "Answer".into());
+    let (chat, w) = open(cx, record, &worker);
+    w.simulate_input("Keep this draft");
+    click(w, "links");
+    w.run_until_parked();
+    w.simulate_input("https://github.com/acme/project/pull/78?tracking=none");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    let handle = chat.read_with(w, |chat, _| chat.thread.clone());
+    assert_eq!(handle.read(|t| t.links().len()), 1);
+    assert_eq!(
+        handle.read(|t| t.links()[0].url.clone()),
+        "https://github.com/acme/project/pull/78"
+    );
+    super::wait_for(w, "origin of the linked pull request", |w| {
+        w.debug_bounds("watch-link-0").is_some()
+    });
+    click(w, "watch-link-0");
+    w.run_until_parked();
+    assert!(!handle.read(Thread::watching));
+    click(w, "watch-merged-0");
+    w.run_until_parked();
+    assert!(handle.read(|t| t.links()[0].until_merged()));
+    click(w, "unwatch-link-0");
+    w.run_until_parked();
+    assert!(!handle.read(Thread::watching));
+    click(w, "unlink-0");
+    w.run_until_parked();
+    assert!(handle.read(|t| t.links().is_empty()));
+    click(w, "tool-back");
+    w.run_until_parked();
+    assert_eq!(draft(&chat, w), "Keep this draft");
 }

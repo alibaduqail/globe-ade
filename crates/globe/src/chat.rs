@@ -1,5 +1,4 @@
 use crate::{
-    accounts::Provider,
     environment::Note,
     graph::Graph,
     history::Record,
@@ -9,7 +8,6 @@ use crate::{
     text_size::TextSize,
     usage::{Plans, Zone},
 };
-use globe_core::session::RequestId;
 use globe_engine::{
     engine::{Engine, Heard, Notice, ThreadHandle},
     thread::{Acted, Action, Done, Message, Refusal, Thread},
@@ -19,11 +17,13 @@ use gpui_component::{
     input::{InputEvent, InputState, TextareaState},
     menu::PopupMenu,
 };
+use request_card::RequestKey;
 use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
 
+pub(crate) mod activity;
 pub(crate) mod again;
 mod allowed;
 mod answer_keys;
@@ -33,15 +33,22 @@ mod bring;
 mod checkout;
 pub(crate) mod compare;
 mod composer;
+mod details;
+mod goals;
 mod going_in;
 pub(crate) mod instructions;
 mod keyboard;
 mod later;
+pub(crate) mod launches;
+mod links;
 mod mentions;
+pub(crate) mod organization;
 pub(crate) mod permissions;
+pub(crate) mod side_chat;
 pub(crate) use going_in::{Starts, secrets_in_commits, starts};
 pub(crate) use permissions::never_asks;
 mod questions;
+pub(crate) use questions::attachments as question_attachments;
 mod queue;
 mod request_card;
 mod requests;
@@ -52,24 +59,26 @@ use checkout::Page;
 mod tools;
 mod top_bar;
 mod turn_map;
+mod turn_summary;
 pub(crate) mod usage;
 mod view;
+pub(crate) mod visuals;
 pub(crate) use globe_engine::thread::{State, Summary};
-pub(crate) use tools::Tool;
 use tools::{Opening, Tools};
+pub(crate) use tools::{PanelAction, Tool};
 
-const PLACEHOLDER: &str = "Ask the agent, or type @ to add a file";
-/// Claude Code has commands as well.
-const WITH_COMMANDS: &str = "Ask the agent. @ for files, / for commands";
+const PLACEHOLDER: &str = "Ask anything, @ files, $ skills, / commands";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
+impl EventEmitter<crate::shell::prompt_links::LocalThread> for Chat {}
+impl EventEmitter<crate::document::Edit> for Chat {}
 
-/// The user settled this chat, so the shell can move on to the next one.
-pub(crate) struct Settled;
-impl EventEmitter<Settled> for Chat {}
+/// The chat left the active list. The shell can move on to the next one.
+pub(crate) struct Shelved;
+impl EventEmitter<Shelved> for Chat {}
 
-/// The user settled the chat, and nothing has moved yet.
+/// The chat is leaving the active list, and nothing has moved yet.
 pub(crate) struct Closing;
 impl EventEmitter<Closing> for Chat {}
 
@@ -80,7 +89,7 @@ impl EventEmitter<Focused> for Chat {}
 /// The color of each state, wherever a thread is listed.
 pub(crate) fn color(state: State) -> u32 {
     match state {
-        State::Preparing(_) => 0xc8bafb,
+        State::Preparing(_) | State::Saving => 0xc8bafb,
         State::Running | State::Background => 0x9ed6ff,
         State::Waiting => 0xffcc81,
         State::Stopping => 0xf4c779,
@@ -103,7 +112,13 @@ enum Picker {
 
 /// What a chat needs once it is on screen. Most saved threads never are, so
 /// views, observers and lookups belong here and not in [`Chat::with_default`].
+pub(crate) struct MoveWindow;
+impl EventEmitter<MoveWindow> for Chat {}
+
 struct Shown {
+    window: AnyWindowHandle,
+    _focused: Subscription,
+    visuals: visuals::Visuals,
     draft: Entity<TextareaState>,
     live: Entity<Live>,
     focus: FocusHandle,
@@ -117,7 +132,10 @@ pub(crate) struct Chat {
     thread: ThreadHandle,
     /// Hears from the engine once the chat is on screen.
     listening: Option<Task<()>>,
+    detached: bool,
     mentions: mentions::Mentions,
+    /// An explicit multi-model choice belongs to this draft alone.
+    run_models: Vec<Model>,
     picker: Option<Picker>,
     page: Page,
     folders: bring::Folders,
@@ -131,12 +149,14 @@ pub(crate) struct Chat {
     graph: Entity<Graph>,
     /// The request on screen, put together for drawing.
     card: Option<request_card::Card>,
+    /// A fresh set of controls for each request, even when its id is reused.
+    request_serial: usize,
     choices: Vec<Vec<String>>,
     at: questions::At,
     /// The request the choices belong to.
-    asked: Option<RequestId>,
+    asked: Option<RequestKey>,
     /// The request on screen when the draft was last blank.
-    reply_to: Option<RequestId>,
+    reply_to: Option<RequestKey>,
     needs_sync: bool,
     /// When the oldest event came that the transcript has not shown.
     unshown: Option<Instant>,
@@ -144,6 +164,8 @@ pub(crate) struct Chat {
     /// What goes with the words in the composer.
     pictures: attach::Pictures,
     draft_save: Option<Task<()>>,
+    /// A follow-up typed during a turn stays in this chat even after the reply ends.
+    drafted_during_turn: bool,
     /// The prompt that has left the composer and that the agent doesn't have yet.
     outgoing: Option<resend::Outgoing>,
     /// How many replies were over when the user stopped one.
@@ -158,6 +180,8 @@ pub(crate) struct Chat {
     shows_allowed: bool,
     /// The pane has no room for a tool beside the conversation.
     narrow: bool,
+    details: details::Details,
+    last_edit: Option<turn_summary::Snapshot>,
     /// What Globe put into the composer by itself, until the user types there.
     filled: Option<Message>,
     rename: Option<Entity<InputState>>,
@@ -167,6 +191,7 @@ pub(crate) struct Chat {
     /// The user has said yes to Bypass permissions in this thread.
     bypass_agreed: bool,
     /// A new thread is being made from this one.
+    hints: goals::Hints,
     branching: bool,
 }
 
@@ -192,7 +217,9 @@ impl Chat {
         Self {
             thread: engine.adopt(record, default_model),
             listening: None,
+            detached: false,
             mentions: Default::default(),
+            run_models: Vec::new(),
             picker: None,
             page: Page::Chat,
             folders: Default::default(),
@@ -202,6 +229,7 @@ impl Chat {
             environment,
             graph,
             card: None,
+            request_serial: 0,
             choices: Vec::new(),
             at: Default::default(),
             asked: None,
@@ -211,6 +239,7 @@ impl Chat {
             shown: None,
             pictures: Default::default(),
             draft_save: None,
+            drafted_during_turn: false,
             outgoing: None,
             stopped: None,
             recalled: None,
@@ -218,17 +247,25 @@ impl Chat {
             comments: crate::review::Commented::default(),
             shows_allowed: false,
             narrow: false,
+            details: Default::default(),
+            last_edit: None,
             filled: None,
             rename: None,
             keys: Default::default(),
             behind: false,
             bypass_agreed: false,
+            hints: Default::default(),
             branching: false,
         }
     }
 
     fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         self.shown(window, cx).draft.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read_aloud_live(&self) -> Option<&Entity<Live>> {
+        self.shown.as_ref().map(|s| &s.live)
     }
 
     fn live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Live> {
@@ -272,6 +309,66 @@ impl Chat {
             && shown.is_some_and(|shown| shown.live.read(cx).has_table(place))
     }
 
+    fn listen_to_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wake = self.thread.wake();
+        self.listening = Some(cx.spawn_in(window, async move |this, cx| {
+            while wake.recv().await.is_ok() {
+                let heard =
+                    cx.update(|window, cx| this.update(cx, |chat, cx| chat.hear(window, cx)));
+                if !matches!(heard, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn move_window(
+        &mut self,
+        detached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detached = detached;
+        self.behind = false;
+        self.close_picker(cx);
+        if let Some(shown) = &mut self.shown
+            && shown.window != window.window_handle()
+        {
+            shown.window = window.window_handle();
+            shown._focused = cx.on_focus_in(&shown.focus, window, |_, _, cx| cx.emit(Focused));
+            self.listen_to_thread(window, cx);
+            self.tools.move_terminal(window, cx);
+            self.needs_sync = true;
+            self.hear(window, cx);
+        }
+        cx.notify();
+    }
+
+    // The sidebar can read a detached chat on every frame. Route child
+    // events to the window that owns the composer, even after that read.
+    fn subscribe_here<T: EventEmitter<E> + 'static, E: 'static>(
+        cx: &mut Context<Self>,
+        source: &Entity<T>,
+        window: &Window,
+        mut handler: impl FnMut(&mut Self, &Entity<T>, &E, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Subscription {
+        let chat = cx.weak_entity();
+        let initial = window.window_handle();
+        App::subscribe(cx, source, move |source, event, cx| {
+            let Some(chat) = chat.upgrade() else {
+                return;
+            };
+            let owner = chat
+                .read(cx)
+                .shown
+                .as_ref()
+                .map_or(initial, |shown| shown.window);
+            let _ = owner.update(cx, |_, window, cx| {
+                chat.update(cx, |state, cx| handler(state, &source, event, window, cx));
+            });
+        })
+    }
+
     fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
         let message = self.thread.read(|t| t.record().draft_message());
         self.filled = Some(message.clone());
@@ -286,14 +383,17 @@ impl Chat {
                 .default_value(text)
         });
         draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
-        cx.subscribe_in(
+        Self::subscribe_here(
+            cx,
             &draft,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter {
                     shift: false,
                     secondary,
-                } if !(*secondary && this.keys.press_taken) => this.submit(window, cx),
+                } if !(*secondary && this.keys.press_taken) && !this.form_pending() => {
+                    this.submit(window, cx)
+                }
                 InputEvent::Change => this.draft_changed(cx),
                 _ => {}
             },
@@ -301,6 +401,7 @@ impl Chat {
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
             crate::models::share(chat.thread.engine(), cx);
+            chat.check_send_settings(cx);
             chat.commands_changed(cx);
             if let Some(shown) = &chat.shown {
                 shown.live.update(cx, |_, cx| cx.notify());
@@ -311,35 +412,48 @@ impl Chat {
         cx.observe_global::<Plans>(|_, cx| cx.notify()).detach();
         cx.observe_global::<Zone>(|_, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
-        cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
-            .detach();
+        let focused = cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused));
         let _ = self.thread.desk(Action::OpenTranscript);
         let _ = self.thread.desk(Action::LookForRepository);
         self.look_at_folders(cx);
-        self.asked = self.thread.request_id();
+        self.asked = self.thread.read(RequestKey::current);
         self.moved_unseen = self.thread.moved_unheard();
-        let wake = self.thread.wake();
-        self.listening = Some(cx.spawn_in(window, async move |this, cx| {
-            while wake.recv().await.is_ok() {
-                let heard =
-                    cx.update(|window, cx| this.update(cx, |chat, cx| chat.hear(window, cx)));
-                if !matches!(heard, Ok(Ok(()))) {
-                    break;
-                }
-            }
-        }));
+        self.listen_to_thread(window, cx);
         let live = cx.new(|cx| Live::new(self.graph.clone(), cx));
         let this = cx.weak_entity();
         live.update(cx, |live, _| {
-            live.prompt_menu = Some(Rc::new(move |turn, menu, cx| {
-                Self::prompt_menu(&this, turn, menu, cx)
+            live.message_menu = Some(Rc::new(move |message, menu, cx| {
+                Self::message_menu(&this, message, menu, cx)
             }));
         });
-        cx.subscribe_in(&live, window, |chat, _, file: &OpenFile, window, cx| {
+        Self::subscribe_here(
+            cx,
+            &live,
+            window,
+            |_, _, link: &crate::shell::prompt_links::LocalThread, _, cx| cx.emit(link.clone()),
+        )
+        .detach();
+        Self::subscribe_here(cx, &live, window, |chat, _, file: &OpenFile, window, cx| {
             chat.open_file(file.path.clone(), file.line, window, cx);
         })
         .detach();
+        Self::subscribe_here(
+            cx,
+            &live,
+            window,
+            |chat, _, cite: &crate::live::Cite, window, cx| {
+                chat.cite(&cite.0, window, cx);
+            },
+        )
+        .detach();
         cx.subscribe(&live, |chat, live, _: &Look, cx| {
+            if live.read(cx).visibility_changed(cx) {
+                chat.needs_sync = true;
+                cx.notify();
+            }
+            if !live.read(cx).finding() {
+                return;
+            }
             let session = chat.thread.read(|thread| thread.record().session.clone());
             live.update(cx, |live, cx| live.look(session, cx));
         })
@@ -356,6 +470,9 @@ impl Chat {
             .read(turn_map::Reply::latest)
             .map(|reply| cx.new(|_| reply));
         Shown {
+            window: window.window_handle(),
+            _focused: focused,
+            visuals: Default::default(),
             draft,
             live,
             focus,
@@ -364,7 +481,7 @@ impl Chat {
     }
 
     /// The composer, if this chat has been on screen.
-    fn draft_field(&self) -> Option<&Entity<TextareaState>> {
+    pub(crate) fn draft_field(&self) -> Option<&Entity<TextareaState>> {
         self.shown.as_ref().map(|shown| &shown.draft)
     }
 
@@ -389,8 +506,8 @@ impl Chat {
 
     fn placeholder(&self) -> &'static str {
         match self.thread.request_id() {
+            Some(_) if self.form_pending() => "Draft a follow-up…",
             Some(_) => "Or say what to do instead…",
-            None if self.thread.choice().provider == Provider::Claude => WITH_COMMANDS,
             None => PLACEHOLDER,
         }
     }
@@ -410,8 +527,8 @@ impl Chat {
         }
     }
 
-    fn vacant(&self) -> bool {
-        self.thread.read(Thread::vacant) && !self.tools.in_use()
+    pub(crate) fn vacant(&self) -> bool {
+        !self.detached && self.thread.read(Thread::vacant) && !self.tools.in_use()
     }
 
     /// An empty new thread that shows its composer, ready for a prompt.
@@ -438,8 +555,12 @@ impl Chat {
     /// [`Chat::summary`] without copying its text, for what looks at every
     /// thread in each frame. `look` must not call back into the thread.
     pub fn with_summary<T>(&self, look: impl FnOnce(Summary<'_>) -> T) -> T {
+        let groups = self.thread.engine().thread_groups_enabled();
         self.thread.read(|thread| {
             let mut summary = thread.summary();
+            if !groups {
+                summary.group = None;
+            }
             summary.vacant &= !self.tools.in_use();
             summary.commands = matches!(self.tools.note, Some(Note::Running(_)));
             look(summary)
@@ -452,6 +573,11 @@ impl Chat {
         let held = self.picker.is_some() || self.bringing() || !matches!(self.page, Page::Chat);
         let _ = self.thread.desk(Action::Hold(held));
         held
+    }
+
+    fn on_board(&self) -> bool {
+        self.thread
+            .read(|thread| thread.record().board_agent().is_some())
     }
 
     pub fn draft_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
@@ -467,8 +593,6 @@ impl Chat {
             }
         } else if let Page::Loading(focus) = &self.page {
             focus.clone()
-        } else if let Page::Review(review) = &self.page {
-            review.read(cx).focus_handle(cx)
         } else if let Page::TurnMap(map) = &self.page {
             map.focus.clone()
         } else if let Page::Setup(form) = &self.page {
@@ -477,6 +601,8 @@ impl Chat {
             name.focus_handle(cx)
         } else if let Some(handle) = self.tool_focus(cx) {
             handle
+        } else if self.on_board() {
+            self.pane_focus(window, cx)
         } else {
             self.draft(window, cx).focus_handle(cx)
         }
@@ -490,7 +616,11 @@ impl Chat {
     /// part in that, and the next words must not go to its shell. Another page covers
     /// the composer, and the keys are for that one.
     pub(crate) fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.beside() && self.picker.is_none() && matches!(self.page, Page::Chat) {
+        if !self.on_board()
+            && self.beside()
+            && self.picker.is_none()
+            && matches!(self.page, Page::Chat)
+        {
             self.draft(window, cx).focus_handle(cx).focus(window, cx);
         } else {
             self.focus(window, cx);
@@ -501,7 +631,7 @@ impl Chat {
         self.keep_rewriting();
         self.keep_comments();
         // The page holds files that go away with it.
-        if matches!(self.page, Page::Review(_) | Page::TurnMap(_)) {
+        if matches!(self.page, Page::TurnMap(_)) {
             self.page = Page::Chat;
         }
         self.tools = Tools::default();
@@ -520,6 +650,9 @@ impl Chat {
         // From here on the record has what is on screen, and what is on its way.
         self.filled = None;
         let mut message = self.draft_message(cx);
+        self.pictures.check_draft(&message);
+        self.drafted_during_turn =
+            !message.is_blank() && (self.drafted_during_turn || self.thread.can_queue());
         if let Some(outgoing) = &self.outgoing {
             message = outgoing.prompt.clone().then(message);
         }
@@ -542,20 +675,24 @@ impl Chat {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Enter in the draft must never confirm a pair of paid runs or send just one.
-        if matches!(self.picker, Some(Picker::Compare(_))) {
+        // Dismissing the completion menu must not turn a local command
+        // into a denial, a queued follow-up or a message to a provider.
+        // The open comparison holds the draft until the user confirms both runs.
+        if self.on_board() || self.hold() || self.local_command(window, cx) {
             return;
         }
-        if !self.hold()
-            && let Some(request) = self.replying_to(cx)
-        {
+        if !self.run_models.is_empty() {
+            self.submit_runs(window, cx);
+            return;
+        }
+        if let Some(request) = self.replying_to(cx) {
             // An answer takes no pictures, but it can name a file that is still written.
             if self.waits_for_text() {
                 return;
             }
             return self.answer(&request, requests::Verdict::Deny, window, cx);
         }
-        if self.waits_for_pictures(Action::Submit) {
+        if self.waits_for_pictures(Action::Submit, cx) {
             return;
         }
         let sent = self.send_draft(window, cx, Action::Submit);
@@ -580,7 +717,14 @@ impl Chat {
             self.expect_same_models(cx);
             let action = send(prompt.clone());
             let comparison = match &action {
-                Action::SubmitComparison { message, .. } if *message != prompt => {
+                Action::SubmitComparison { message, .. }
+                | Action::SubmitWorktree { message, .. }
+                | Action::Submit(message)
+                    if *message != prompt =>
+                {
+                    return Err(Refusal::Outdated);
+                }
+                Action::SubmitIdle(idle) if *idle.message() != prompt => {
                     return Err(Refusal::Outdated);
                 }
                 Action::SubmitComparison { .. } => true,
@@ -640,6 +784,7 @@ impl Chat {
 
     /// For operations that only change and save the thread.
     fn follow_quiet(&mut self, cx: &mut Context<Self>) {
+        self.check_send_settings(cx);
         if self.thread.take_changed() {
             cx.emit(Changed);
             cx.notify();
@@ -694,6 +839,7 @@ impl Chat {
         self.left_while_rewriting(window, cx);
         self.follow_reply(cx);
         if news.changed {
+            self.sync_settlement(false, cx);
             cx.emit(Changed);
             cx.notify();
         }
@@ -715,6 +861,7 @@ impl Chat {
                 }
                 Notice::Sent(prompt) => {
                     if self.outgoing.take_if(|out| out.prompt == prompt).is_some() {
+                        crate::shell::generation::title_for(&self.thread, &prompt.text, cx);
                         self.keep_draft(cx);
                     } else if self.draft_message(cx) == prompt {
                         self.pictures.leave();
@@ -751,7 +898,18 @@ impl Chat {
         if over {
             self.take_back(window, cx);
         }
-        let request = self.thread.request_id();
+        let request = self.thread.read(RequestKey::current);
+        if self
+            .form()
+            .is_some_and(|form| !self.thread.read(|thread| form.current(thread)))
+        {
+            if self.form_focused(window, cx) {
+                self.focus_draft(window, cx);
+            }
+            self.card = None;
+            self.at = Default::default();
+            self.choices.clear();
+        }
         if self.asked != request {
             if self.asked.is_some() {
                 self.keys.request_left = Some(cx.background_executor().now());
@@ -801,7 +959,7 @@ impl Chat {
             .thread
             .read(|thread| thread.record().heading().into_owned());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
+        Self::subscribe_here(cx, &input, window, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.finish_rename(true, w, cx);
             }
@@ -832,15 +990,8 @@ impl Chat {
     }
 
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
-        if self.thread.desk(Action::ToggleSettled).is_err() {
-            return;
-        }
-        if self.thread.settled() {
-            cx.emit(Closing);
-        }
-        self.follow_quiet(cx);
-        if self.thread.settled() {
-            cx.emit(Settled);
+        if self.organize(Action::ToggleSettled, cx) {
+            self.sync_settlement(true, cx);
         }
     }
 }

@@ -2,11 +2,16 @@
 //! reach an engine in another process. [`Thread::perform`] is the one place
 //! that carries an action out.
 
-use super::{Effect, Message, Refusal, Reply, Thread};
-use crate::models::{Catalog, Model};
+use super::{
+    Effect, IdlePrompt, Message, Refusal, Reply, Thread, WorkspaceChoice, queue::PromptSource,
+};
+use crate::{
+    accounts::Provider,
+    models::{Catalog, Model, State},
+};
 use globe_core::{
     git::{Pin, github::PullRequest},
-    runtime::Permissions,
+    runtime::{InteractionMode, Permissions},
     session::{Picture, RequestId},
 };
 use serde::{Deserialize, Serialize};
@@ -20,10 +25,20 @@ pub enum Action {
     NoteOutside(usize),
     /// What GitHub says about its branch.
     NotePull(Option<PullRequest>),
+    Links(Box<crate::links::Edit>),
     /// Something may have come into the project, or gone out of it, so its threads with
     /// a copy are counted again.
     CountOutside,
     TogglePin,
+    SetGroup {
+        expected: Option<globe_core::thread_group::ThreadGroup>,
+        group: Option<globe_core::thread_group::ThreadGroup>,
+    },
+    TopicSnooze {
+        group_id: String,
+        members: Vec<String>,
+        change: super::TopicSnooze,
+    },
     MarkRead,
     Hold(bool),
     SetDefault(Model),
@@ -36,6 +51,13 @@ pub enum Action {
     SaveIfDirty,
     Rename(String),
     ToggleSettled,
+    /// A deadline in milliseconds since 1970, or indefinitely.
+    Snooze {
+        until_ms: Option<u64>,
+    },
+    Wake,
+    Archive,
+    Unarchive,
     SettleIfIdle {
         now_ms: u64,
         in_use: bool,
@@ -48,7 +70,32 @@ pub enum Action {
         effort: Option<String>,
         pin: Pin,
     },
+    /// A send that leaves the thread must never turn into a queued message.
+    SubmitIdle(Box<IdlePrompt>),
+    /// Validate the whole selection on the host before the first run. A sibling
+    /// repeats the same check for its own model, under its own thread lock.
+    SubmitWorktree {
+        message: Message,
+        models: Vec<Model>,
+        base: String,
+        effort: Option<String>,
+        interaction: InteractionMode,
+    },
     Enqueue(Message),
+    /// Steer only the reply the user saw when sending this draft.
+    Steer {
+        turn: usize,
+        #[serde(default)]
+        target: Option<String>,
+        message: Message,
+    },
+    /// Promote this exact head. A paused idle queue has no running turn.
+    SteerQueued {
+        turn: Option<usize>,
+        #[serde(default)]
+        target: Option<String>,
+        number: usize,
+    },
     Stop,
     Answer {
         request: RequestId,
@@ -73,13 +120,24 @@ pub enum Action {
         text: String,
     },
     RemoveQueued(usize),
+    MoveQueued {
+        number: usize,
+        before: Option<usize>,
+    },
     SetModel(Model),
     SetEffort(String),
     StartFresh(usize),
+    SetHistory {
+        index: usize,
+        enabled: bool,
+    },
     /// A client never does this: it changes a thread that has started.
     ChangePermissionsAtTheComputer(Permissions),
+    SetInteraction(InteractionMode),
     /// What new threads of the space start on. See [`Thread::start_on`].
     StartOn(Permissions),
+    /// The user changed the project preference while the composer was empty.
+    StartWorkspace(WorkspaceChoice),
     /// A client never does this: its allow is for one request only. Allows the
     /// request and what it offers, until the agent's process ends.
     AllowForSessionAtTheComputer {
@@ -87,6 +145,7 @@ pub enum Action {
     },
     /// Ends the idle agent, so that nothing allowed for its session is left.
     AskAgain,
+    SetWorkspace(WorkspaceChoice),
     OpenFolder,
     CreateWorktree {
         branch: String,
@@ -114,6 +173,7 @@ impl Action {
                 | Self::Hold(_)
                 | Self::SetDefault(_)
                 | Self::StartOn(_)
+                | Self::StartWorkspace(_)
                 | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
@@ -143,6 +203,7 @@ impl Action {
                 | Self::Hold(_)
                 | Self::SetDefault(_)
                 | Self::StartOn(_)
+                | Self::StartWorkspace(_)
                 | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
@@ -163,12 +224,17 @@ pub enum Done {
     Yes,
     /// There was nothing to do.
     No,
+    /// The archive owner saved this conversation.
+    Copied(String),
 }
 
 pub type Acted = Result<Done, Refusal>;
 
 impl Thread {
     pub(crate) fn perform(&mut self, catalog: &Catalog, action: Action) -> Acted {
+        if self.rewinding && !action.quiet() {
+            return Err(Refusal::Busy);
+        }
         let acted = self.carry(catalog, action);
         self.stay_if_changed(catalog);
         acted
@@ -177,6 +243,26 @@ impl Thread {
     fn carry(&mut self, catalog: &Catalog, action: Action) -> Acted {
         let did = |yes| Ok(if yes { Done::Yes } else { Done::No });
         let done = |()| Done::Yes;
+        if self.record.board_agent().is_some()
+            && matches!(
+                action,
+                Action::SetModel(_)
+                    | Action::SetEffort(_)
+                    | Action::SubmitComparison { .. }
+                    | Action::SubmitWorktree { .. }
+                    | Action::SetWorkspace(_)
+                    | Action::StartWorkspace(_)
+                    | Action::StartFresh(_)
+                    | Action::SetHistory { .. }
+                    | Action::AskAgain
+                    | Action::UseSelection
+                    | Action::CreateWorktree { .. }
+            )
+        {
+            return Err(Refusal::Failed(
+                "Manage this agent from the message board.".into(),
+            ));
+        }
         // The arms that fall through can't refuse.
         match action {
             Action::OpenTranscript => self.open_transcript(),
@@ -191,6 +277,7 @@ impl Thread {
             Action::Report(error) => self.report(error),
             Action::LookForRepository => return did(self.look_for_repository()),
             Action::NoteOutside(count) => return did(self.note_outside(count, None)),
+            Action::Links(edit) => return self.edit_links(*edit).and_then(did),
             Action::NotePull(pull) => return did(self.note_pull(pull)),
             Action::CountOutside => {
                 let project = self.record.project.clone();
@@ -204,8 +291,17 @@ impl Thread {
                 return did(self.settle_if_idle(now_ms, in_use));
             }
             Action::TogglePin => return self.toggle_pin().map(done),
+            Action::SetGroup { expected, group } => {
+                return self.set_group(group, Some(expected.as_ref())).map(done);
+            }
+            // Only the host can lock the other members and check the complete selection.
+            Action::TopicSnooze { .. } => return Err(Refusal::NotOpen),
             Action::Rename(name) => return self.rename(&name).map(done),
             Action::ToggleSettled => return self.toggle_settled().map(done),
+            Action::Snooze { until_ms } => return self.snooze(until_ms).map(done),
+            Action::Wake => return did(self.wake()),
+            Action::Archive => return self.archive_thread().map(done),
+            Action::Unarchive => return did(self.unarchive()),
             Action::Submit(message) => return self.submit(catalog, message).map(done),
             Action::SubmitComparison {
                 message,
@@ -217,10 +313,51 @@ impl Thread {
                     .submit_comparison(catalog, message, model, effort, pin)
                     .map(done);
             }
+            Action::SubmitIdle(prompt) => return self.submit_idle(catalog, *prompt).map(done),
+            Action::SubmitWorktree {
+                message,
+                models,
+                base,
+                effort,
+                interaction,
+            } => {
+                self.check_runs(
+                    catalog,
+                    &models,
+                    &message,
+                    &base,
+                    effort.as_deref(),
+                    interaction,
+                )
+                .map_err(|why| self.fail_folder(why))?;
+                // Explicit even for HEAD. A Git folder can disappear between
+                // selection and checkout. Never fall back to the project.
+                if self.record.worktree().is_none() {
+                    self.record.worktree_base = Some(base);
+                }
+                self.save();
+                return self.submit(catalog, message).map(done);
+            }
             Action::Enqueue(message) => return self.enqueue(catalog, message).map(done),
+            Action::Steer {
+                turn,
+                target,
+                message,
+            } => {
+                return self.steer(catalog, turn, target, message).map(done);
+            }
+            Action::SteerQueued {
+                turn,
+                target,
+                number,
+            } => {
+                return self.steer_queued(catalog, turn, target, number).map(done);
+            }
             Action::Stop => return self.stop().map(done),
             Action::Answer { request, reply } => {
-                return self.answer(catalog, &request, reply).map(done);
+                return self
+                    .answer_from(catalog, &request, reply, PromptSource::Composer)
+                    .map(done);
             }
             Action::ResumeQueue => return self.resume_queue(catalog).map(done),
             Action::GoOnAt { at_ms, again } => {
@@ -232,11 +369,19 @@ impl Thread {
             Action::RewriteQueued { number, text } => {
                 return self.rewrite_queued(catalog, number, &text).map(done);
             }
+            Action::MoveQueued { number, before } => {
+                return self.move_queued(catalog, number, before).map(done);
+            }
             Action::RemoveQueued(number) => {
                 return self.remove_queued(catalog, number).map(done);
             }
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
+            Action::SetHistory { index, enabled } => {
+                return self.set_history(index, enabled).map(done);
+            }
             Action::StartOn(permissions) => self.start_on(permissions),
+            Action::StartWorkspace(choice) => return did(self.start_workspace(choice)),
+            Action::SetInteraction(mode) => return self.set_interaction(catalog, mode).map(done),
             Action::ChangePermissionsAtTheComputer(permissions) => {
                 return self
                     .change_permissions_at_the_computer(permissions)
@@ -246,6 +391,7 @@ impl Thread {
                 return self.allow_for_session_at_the_computer(&request).map(done);
             }
             Action::AskAgain => return self.ask_again().map(done),
+            Action::SetWorkspace(choice) => return did(self.set_workspace(choice)?),
             Action::OpenFolder => return self.open_folder().map(done),
             Action::CreateWorktree { branch, base } => {
                 return self.create_worktree(branch, base).map(done);
@@ -254,5 +400,83 @@ impl Thread {
             Action::FailFolder(why) => return Err(self.fail_folder(why)),
         }
         Ok(Done::Yes)
+    }
+
+    fn check_runs(
+        &self,
+        catalog: &Catalog,
+        models: &[Model],
+        message: &Message,
+        base: &str,
+        effort: Option<&str>,
+        interaction: InteractionMode,
+    ) -> Result<(), String> {
+        let record = self.record();
+        if !self.open()
+            || !record.unsent()
+            || self.comparison_pin().is_some()
+            || record.origin.is_some()
+            || record.parent().is_some()
+            || self.at_work()
+            || self.held()
+            || !self.queue().is_empty()
+            || record.draft_message() != *message
+            || message.is_blank()
+            || models.first() != Some(self.choice())
+            || record.effort.as_deref() != effort
+            || record.interaction != interaction
+            || self.workspace_choice() != WorkspaceChoice::NewWorktree
+            || record
+                .worktree_base
+                .as_deref()
+                .is_some_and(|chosen| chosen != base)
+            || record
+                .worktree()
+                .is_some_and(|tree| tree.base.as_deref().unwrap_or("HEAD") != base)
+        {
+            return Err(
+                "The draft or its settings changed. Review the selection before sending.".into(),
+            );
+        }
+        if record.permissions != Permissions::Manual {
+            return Err("Choose Supervised permissions to run several models.".into());
+        }
+        if !message.pictures.is_empty() {
+            return Err("Remove attachments or choose one model before sending.".into());
+        }
+        let mut selected = std::collections::HashSet::new();
+        for model in models {
+            model.validate()?;
+            let name = catalog.name(model);
+            if model.provider == Provider::Acp {
+                return Err("ACP agents manage their own permissions. Choose one model or remove the ACP agent.".into());
+            }
+            let Some((group, entry)) = catalog.listed(model) else {
+                return Err(format!(
+                    "{name} is no longer listed. Choose a listed model for each run."
+                ));
+            };
+            if group.state != State::Ready || !self.can_launch(model, catalog) {
+                return Err(format!("{name} is unavailable. Check Settings → Accounts."));
+            }
+            if let Some(level) = effort
+                && !entry.efforts.iter().any(|e| e == level)
+            {
+                return Err(format!(
+                    "{name} does not support {level} effort. Pick a shared effort or choose one model."
+                ));
+            }
+            let id = if entry.resolved.is_empty() {
+                &entry.id
+            } else {
+                &entry.resolved
+            };
+            if !selected.insert((group.provider, &group.backend, id)) {
+                return Err(format!(
+                    "{name} was selected twice. Choose distinct models."
+                ));
+            }
+        }
+        Ok(())
     }
 }

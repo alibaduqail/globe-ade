@@ -7,7 +7,7 @@ use crate::{
     ui::{self, Shade, Tip, button},
     usage::{self, NEAR, meter, short},
 };
-use globe_core::usage::{Limit, Tokens};
+use globe_core::usage::{Estimate, Limit, Limits, Tokens};
 use globe_engine::usage::{Backend, Entry, Ledger};
 use gpui::{prelude::*, *};
 use jiff::{SignedDuration, Timestamp, ToSpan, tz::TimeZone};
@@ -18,7 +18,8 @@ use std::{
     time::Duration,
 };
 
-const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+const PLANS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Acp];
 /// How many days a chart can show, beside the limit that lasts five hours.
 const DAYS: [i64; 3] = [7, 30, 90];
 /// How long the page waits before it reads the counts again while agents work.
@@ -27,11 +28,11 @@ const REST: Duration = Duration::from_secs(3);
 const ROWS: usize = 6;
 const CHART: Pixels = px(150.);
 
-/// Orange and blue, which everyone can tell apart, and always the same.
 fn colour(provider: Provider) -> Shade {
     match provider {
         Provider::Claude => Shade::Fixed(0xe76624ff, 0xff8a4dff),
         Provider::Codex => Shade::Fixed(0x338cedff, 0x6db1ffff),
+        Provider::Acp => Shade::Fixed(0x68ccb0ff, 0x9bead6ff),
     }
 }
 
@@ -66,7 +67,7 @@ struct Part {
     /// For the ends of the chart.
     short: String,
     /// Fresh tokens, in the order of [`PROVIDERS`].
-    used: [u64; 2],
+    used: [u64; PROVIDERS.len()],
 }
 
 /// The last days, today last.
@@ -78,7 +79,7 @@ fn days(count: i64, now: Timestamp, zone: &TimeZone) -> Vec<Part> {
             from: date.to_zoned(zone.clone()).ok()?.timestamp(),
             name: date.strftime("%A, %B %-d").to_string(),
             short: date.strftime("%B %-d").to_string(),
-            used: [0; 2],
+            used: [0; PROVIDERS.len()],
         })
     };
     (0..count).filter_map(day).collect()
@@ -99,7 +100,7 @@ fn hours(resets: Timestamp, zone: &TimeZone) -> Vec<Part> {
             from,
             name: format!("{} to {}", clock(from), clock(to)),
             short: clock(from),
-            used: [0; 2],
+            used: [0; PROVIDERS.len()],
         })
     };
     (0..5).filter_map(hour).collect()
@@ -110,15 +111,18 @@ fn hours(resets: Timestamp, zone: &TimeZone) -> Vec<Part> {
 struct Sum {
     weight: u64,
     tokens: Tokens,
+    records: usize,
 }
 
 impl Sum {
     fn add(&mut self, tokens: Tokens) {
+        self.records += 1;
         self.weight = self.weight.saturating_add(weight(&tokens));
         self.tokens += tokens;
     }
 
     fn take(&mut self, other: &Self) {
+        self.records += other.records;
         self.weight = self.weight.saturating_add(other.weight);
         self.tokens += other.tokens;
     }
@@ -163,6 +167,7 @@ impl UsedModel {
 struct Report {
     parts: Vec<Part>,
     total: Sum,
+    estimate: Estimate,
     /// The most used first.
     models: Vec<(UsedModel, Sum)>,
     projects: Vec<(PathBuf, Sum)>,
@@ -280,7 +285,13 @@ fn limits(cx: &App) -> Vec<(Range, u8)> {
         let limit = lasting.find(|limit| limit.model.is_none())?;
         Some((Range::Limit(provider, limit.resets?), limit.used))
     };
-    PROVIDERS.into_iter().filter_map(of).collect()
+    PLANS.into_iter().filter_map(of).collect()
+}
+
+fn current_limits(reports: &[(Range, Report)], cx: &App) -> bool {
+    let now = limits(cx).into_iter().map(|(range, _)| range);
+    let then = reports.iter().map(|(range, _)| *range);
+    now.eq(then.filter(|range| range.provider().is_some()))
 }
 
 #[derive(Default)]
@@ -304,6 +315,7 @@ type Titles = Rc<dyn Fn(&App) -> HashMap<String, String>>;
 
 pub(super) struct UsageView {
     archive: Option<Archive>,
+    cached_limits: std::collections::BTreeMap<Provider, globe_engine::usage::limits::Snapshot>,
     state: State,
     /// What the user chose to see. Before that, it is what presses most.
     range: Option<Range>,
@@ -317,19 +329,24 @@ pub(super) struct UsageView {
 impl UsageView {
     pub fn new(archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
         cx.observe_global::<usage::Plans>(|view, cx| {
+            if let Some(archive) = &view.archive
+                && let Some(provider) = cx.global::<usage::Plans>().full_check
+                && let Some(plan) = usage::plan(provider, cx)
+            {
+                archive.cache_limits(provider, Limits(plan.to_owned()), true);
+            }
             // A limit started again, or is heard of for the first time.
-            if let State::Read { reports, .. } = &view.state {
-                let now = limits(cx).into_iter().map(|(range, _)| range);
-                let then = reports.iter().map(|(range, _)| *range);
-                if !now.eq(then.filter(|range| range.provider().is_some())) {
-                    view.check(cx);
-                }
+            if let State::Read { reports, .. } = &view.state
+                && !current_limits(reports, cx)
+            {
+                view.check(cx);
             }
             cx.notify();
         })
         .detach();
         Self {
             archive,
+            cached_limits: Default::default(),
             state: State::Reading,
             range: None,
             reading: None,
@@ -395,23 +412,38 @@ impl UsageView {
                     .into_iter()
                     .map(|range| {
                         let parts = range.parts(now, &zone);
-                        let report = Report::new(&ledger.entries, parts, range.provider());
+                        let mut report = Report::new(&ledger.entries, parts, range.provider());
+                        for (model, sum) in &report.models {
+                            report.estimate.add(
+                                sum.tokens,
+                                sum.records,
+                                ledger.prices.models.get(&model.id).copied(),
+                            );
+                        }
                         (range, report)
                     })
-                    .collect(),
+                    .collect::<Vec<_>>(),
                 ledger.entries.is_empty(),
                 ledger.unreadable,
+                ledger.cached_limits,
             ))
         });
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read: Result<_, String> = read.await;
             let _ = this.update(cx, |view, cx| {
                 view.state = match read {
-                    Ok((reports, never, unreadable)) => State::Read {
-                        reports,
-                        never,
-                        unreadable,
-                    },
+                    Ok((reports, never, unreadable, cached_limits)) => {
+                        // The first plan can arrive while the first read is outstanding.
+                        if !current_limits(&reports, cx) {
+                            return view.check(cx);
+                        }
+                        view.cached_limits = cached_limits;
+                        State::Read {
+                            reports,
+                            never,
+                            unreadable,
+                        }
+                    }
                     Err(reason) => State::Failed(reason),
                 };
                 cx.notify();
@@ -422,16 +454,15 @@ impl UsageView {
     fn plans(&self, cx: &App) -> Div {
         let now = usage::now();
         let row = |limit: &Limit| {
-            // What was used before it started again says nothing now.
-            let used = if limit.over(now.as_second()) {
-                0
-            } else {
-                limit.used
-            };
+            let used = limit.used_at(now.as_second());
             let resets = usage::resets(limit, now, cx);
             let spoken = match &resets {
-                Some(at) => format!("{}, {used}% used, resets {at}", limit.name),
-                None => format!("{}, {used}% used", limit.name),
+                Some(at) => format!(
+                    "{}, {used}% used, {}% left, resets {at}",
+                    limit.name,
+                    100 - used
+                ),
+                None => format!("{}, {used}% used, {}% left", limit.name, 100 - used),
             };
             div()
                 .id(SharedString::from(format!("limit-row-{}", limit.key)))
@@ -444,10 +475,10 @@ impl UsageView {
                 .child(meter(used, NEAR).flex_1().min_w(px(60.)).h(px(8.)))
                 .child(
                     div()
-                        .w(px(44.))
+                        .w(px(74.))
                         .text_right()
                         .text_color(ui::STRONG)
-                        .child(format!("{used}%")),
+                        .child(format!("{}% left", 100 - used)),
                 )
                 .child(
                     div()
@@ -457,16 +488,29 @@ impl UsageView {
                         .children(resets.map(|at| format!("Resets {at}"))),
                 )
         };
-        column(24.).children(PROVIDERS.map(|provider| {
-            let limits = usage::plan(provider, cx).unwrap_or_default();
-            let card = column(10.).child(named(provider, provider.name()));
-            match limits {
+        column(24.).children(PLANS.into_iter().filter_map(|provider| {
+            globe_core::policy::current().driver(provider.driver()?).ok()?;
+            let live = usage::plan(provider, cx);
+            let cached = self.cached_limits.get(&provider);
+            let limits = live.or_else(|| cached.map(|record|record.limits.0.as_slice())).unwrap_or_default();
+            let checked = cx.try_global::<usage::Plans>()
+                .and_then(|plans|plans.checked.get(&provider))
+                .map(|at| at.as_millisecond())
+                .or_else(|| cached.map(|record|record.checked_at_ms))
+                .and_then(|ms|usage::past(ms.try_into().ok()?,cx));
+            let caption = if live.is_none() {"Saved reading"} else {"Checked"};
+            let title = div().flex().items_center().gap(px(12.))
+                .child(named(provider, provider.name()))
+                .children(checked.map(|time|muted(format!("{caption} · {time}"))));
+            let card = column(10.).child(title);
+            Some(match limits {
+                [] if live.is_none() => card.child(muted("No saved limits yet.")),
                 [] => card.child(div().text_color(ui::MUTED).child(format!(
                     "{} reports no limits. It does once you are signed in with a plan, and an API key has none.",
                     provider.name()
                 ))),
                 limits => card.children(limits.iter().map(row)),
-            }
+            })
         }))
     }
 
@@ -583,6 +627,7 @@ impl UsageView {
             ),
         };
         body.child(div().flex().gap(px(10.)).children(figures))
+            .child(estimate_summary(&report.estimate, &report.total.tokens))
             .child(heading(by))
             .child(chart(&report.parts))
             .child(muted(format!(
@@ -593,6 +638,44 @@ impl UsageView {
             .child(list("By model", models, cx))
             .children(missing)
     }
+}
+
+fn estimate_summary(estimate: &Estimate, tokens: &Tokens) -> Div {
+    let charge = if estimate.records == estimate.unpriced {
+        "No local prices for these models. Add rates to usage-prices.json to estimate costs."
+            .to_owned()
+    } else {
+        let mut text = format!("Estimated API cost ${:.4}", estimate.cost);
+        if estimate.unpriced > 0 {
+            text.push_str(&format!(" · {} unpriced records", estimate.unpriced));
+        }
+        if tokens.cache_read > 0 {
+            text.push_str(&match estimate.savings_status() {
+                "unavailable" => " · Cache savings unavailable".to_string(),
+                "partial" => format!(" · At least ${:.4} saved by caching", estimate.savings),
+                _ => format!(" · ${:.4} saved by caching", estimate.savings),
+            });
+        }
+        text
+    };
+    let input = tokens
+        .input
+        .saturating_add(tokens.cache_write)
+        .saturating_add(tokens.cache_read);
+    let hit = (input > 0).then(|| {
+        format!(
+            " · {:.1}% of input from cache",
+            100. * tokens.cache_read as f64 / input as f64
+        )
+    });
+    column(6.)
+        .debug_selector(|| "usage-estimate".into())
+        .child(div().text_color(ui::STRONG).child(format!(
+            "{} total tokens{}",
+            short(tokens.total()),
+            hit.unwrap_or_default()
+        )))
+        .child(muted(charge))
 }
 
 impl Render for UsageView {
@@ -666,7 +749,7 @@ fn top(highest: u64) -> u64 {
     fits.unwrap_or(highest).max(2)
 }
 
-/// One column for each day or hour, Claude Code below Codex.
+/// One column for each day or hour, stacked by provider.
 fn chart(days: &[Part]) -> Div {
     let sum = |day: &Part| day.used.iter().fold(0_u64, |sum, n| sum.saturating_add(*n));
     let top = top(days.iter().map(sum).max().unwrap_or_default());
@@ -730,9 +813,11 @@ fn chart(days: &[Part]) -> Div {
                     .bg(colour(provider))
             }))
     });
-    let both = [0, 1].map(|at| days.iter().any(|day| day.used[at] > 0));
-    let legend = PROVIDERS.into_iter().zip(both).filter(|(_, any)| *any);
-    let legend = legend.map(|(provider, _)| {
+    let legend = PROVIDERS
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| days.iter().any(|day| day.used[*at] > 0));
+    let legend = legend.map(|(_, provider)| {
         let name = div().text_color(ui::MUTED).child(provider.name());
         let entry = div().flex().items_center().gap(px(6.)).text_size(px(12.));
         entry.child(dot(provider)).child(name)

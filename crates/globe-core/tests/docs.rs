@@ -21,16 +21,9 @@ fn pages(folder: &Path, found: &mut Vec<PathBuf>) {
 #[test]
 fn docs_state_nothing_that_changes_outside_the_repository() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = [
-        "AGENTS.md",
-        "CLAUDE.md",
-        "CONTRIBUTING.md",
-        "README.md",
-        "SYSTEM_DESIGN.md",
-    ]
-    .map(|name| root.join(name))
-    .to_vec();
-    pages(&root.join(".claude/skills"), &mut files);
+    let mut files = vec![];
+    pages(&root.join("docs"), &mut files);
+    files.push(root.join("README.md"));
 
     let mut stale = Vec::new();
     for file in files {

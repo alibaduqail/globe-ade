@@ -55,12 +55,11 @@ export function providerName(provider: string): string {
 }
 
 export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
-export type ThreadFilter = 'All threads' | 'Unread' | 'Pinned';
+export type ThreadFilter = 'All threads' | 'Unread' | 'Pinned' | 'Needs you' | 'Running';
 
 /**
- * The main list in the plan's three groups, then the settled threads, which the
- * screen keeps folded. `space` narrows it to one space, and `find` to titles
- * and branches that contain it.
+ * The main list and a folded Settled group. Older hosts can also send
+ * archived threads, which the phone cannot open.
  */
 export function sections(
   threads: Thread[],
@@ -77,18 +76,15 @@ export function sections(
       `${t.title}\n${t.branch ?? ''}`.toLowerCase().includes(wanted),
   );
   const main = mainThreads(shown);
+  const latest = (a: Thread, b: Thread) => b.active_ms - a.active_ms;
   const groups: Section[] = [
     { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
     { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
     { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
-    {
-      title: 'Settled',
-      data: shown
-        .filter((t) => t.settled && !t.archived)
-        .sort((a, b) => b.active_ms - a.active_ms),
-    },
+    { title: 'Settled', data: shown.filter((t) => t.settled && !t.archived).sort(latest) },
   ];
-  return groups.filter((group) => group.data.length > 0);
+  const groupTitle = filter === 'Needs you' || filter === 'Running' ? filter : null;
+  return groups.filter((group) => group.data.length > 0 && (!groupTitle || group.title === groupTitle));
 }
 
 /** The turn that Stop names: the one the agent works on now. */
@@ -166,7 +162,7 @@ export function promptRows(
     if (message.op === 'start_thread') {
       return item.thread === thread ? firstPrompt(item, view) : [];
     }
-    if (message.thread !== thread) return [];
+    if (message.op !== 'send_prompt' || message.thread !== thread) return [];
     if (view?.turns.some((turn) => turn.prompt_id === item.id)) return [];
     const row = promptRow(item, connected);
     if (item.state !== 'queued' || !view?.live || !view.status) return [row];
@@ -229,7 +225,7 @@ export const TAKEN: Record<Answer['kind'], string> = {
 
 /** What to say while nobody knows yet whether it arrived. */
 export function lostNotice({ message }: Act): string {
-  const what = message.op === 'answer' ? 'your answer arrived' : 'the turn was stopped';
+  const what = message.op === 'stop' ? 'the turn was stopped' : 'your answer arrived';
   return `The connection dropped. Globe will check whether ${what}.`;
 }
 
@@ -364,7 +360,7 @@ export const PERMISSIONS = {
   auto: { label: 'Auto', meaning: 'The provider’s own reviewer answers.' },
   bypass: {
     label: 'Bypass permissions',
-    meaning: 'Nothing is asked, even outside the project folder.',
+    meaning: 'Never asks, and can do anything you can, even merge and push.',
   },
 } as const;
 

@@ -1,5 +1,5 @@
 //! Reading a thread without the pointer, and how large and how lively it is.
-use super::Shell;
+use super::{Shell, answer_keys::ChatWindow};
 use crate::{
     glyph::{self, Glyph},
     live::Way,
@@ -26,37 +26,37 @@ actions!(
     ]
 );
 
-impl Shell {
-    pub(super) fn reading_keys(mut root: Div, cx: &mut Context<Self>) -> Div {
-        fn moves<A: Action>(root: Div, way: Way, cx: &mut Context<Shell>) -> Div {
-            root.on_action(cx.listener(move |this, _: &A, w, cx| {
-                let went = this
-                    .chat_in_front(w, cx)
-                    .is_some_and(|chat| chat.update(cx, |chat, cx| chat.go(way, w, cx)));
-                // A tool that has the keyboard has its own use for the key.
-                if !went {
-                    cx.propagate();
-                }
-            }))
-        }
-        root = moves::<PageBack>(root, Way::Page(false), cx);
-        root = moves::<PageOn>(root, Way::Page(true), cx);
-        root = moves::<ToStart>(root, Way::Start, cx);
-        root = moves::<ToEnd>(root, Way::End, cx);
-        root = moves::<EarlierPrompt>(root, Way::Prompt(false), cx);
-        root = moves::<LaterPrompt>(root, Way::Prompt(true), cx);
-        root = moves::<FindNext>(root, Way::Match(true), cx);
-        root = moves::<FindPrevious>(root, Way::Match(false), cx);
-        root.on_action(cx.listener(|this, _: &Find, w, cx| {
-            let found = this
-                .chat_in_front(w, cx)
-                .is_some_and(|chat| chat.update(cx, |chat, cx| chat.find(w, cx)));
-            if !found {
+pub(super) fn reading_keys<V: ChatWindow>(mut root: Div, cx: &mut Context<V>) -> Div {
+    fn moves<A: Action, V: ChatWindow>(root: Div, way: Way, cx: &mut Context<V>) -> Div {
+        root.on_action(cx.listener(move |this, _: &A, w, cx| {
+            let went = this
+                .key_target(w, cx)
+                .is_some_and(|chat| chat.update(cx, |chat, cx| chat.go(way, w, cx)));
+            // A tool that has the keyboard has its own use for the key.
+            if !went {
                 cx.propagate();
             }
         }))
     }
+    root = moves::<PageBack, _>(root, Way::Page(false), cx);
+    root = moves::<PageOn, _>(root, Way::Page(true), cx);
+    root = moves::<ToStart, _>(root, Way::Start, cx);
+    root = moves::<ToEnd, _>(root, Way::End, cx);
+    root = moves::<EarlierPrompt, _>(root, Way::Prompt(false), cx);
+    root = moves::<LaterPrompt, _>(root, Way::Prompt(true), cx);
+    root = moves::<FindNext, _>(root, Way::Match(true), cx);
+    root = moves::<FindPrevious, _>(root, Way::Match(false), cx);
+    root.on_action(cx.listener(|this, _: &Find, w, cx| {
+        let found = this
+            .key_target(w, cx)
+            .is_some_and(|chat| chat.update(cx, |chat, cx| chat.find(w, cx)));
+        if !found {
+            cx.propagate();
+        }
+    }))
+}
 
+impl Shell {
     /// These work wherever the user is, also in Settings.
     pub(super) fn text_size_keys(root: Div, cx: &mut Context<Self>) -> Div {
         root.on_action(cx.listener(|this, _: &LargerText, _, cx| {

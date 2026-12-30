@@ -1,16 +1,16 @@
 //! Finds words in the thread. The search reads the same rows that the list
 //! draws, away from the thread that draws, so what it counts is what it marks.
-use super::{Body, Key, Live, MAP_WIDTH, Section, paging::Jump, steps::speaks};
+use super::{Body, Key, Live, MAP_WIDTH, Section, activity, paging::Jump, steps::speaks};
 use crate::{
     glyph::{self, Glyph},
     press::Fixed,
-    readable::Found,
+    readable::{Found, PieceStart},
     search,
     ui::{self, button},
 };
 use globe_core::{
     readable::visible,
-    session::{ItemContent, Outcome, Session, Turn, TurnState},
+    session::{AttachedAnswer, ItemContent, Outcome, Session, Turn, TurnState},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -86,12 +86,26 @@ pub(crate) fn said(session: &Session) -> Vec<Passage> {
             .as_deref()
             .filter(|text| !text.trim().is_empty());
         passages.extend(prompt.map(|text| Passage {
-            place: Place(Key::Prompt(i)),
+            place: Place(Key::Prompt((i, None))),
             yours: true,
             markdown: false,
             text: text.to_owned(),
         }));
-        for item in turn.items.iter().filter(|item| speaks(item)) {
+        for (_, followups, item) in turn.entries() {
+            for index in followups {
+                let text = &turn.followups[index].text;
+                if !text.trim().is_empty() {
+                    passages.push(Passage {
+                        place: Place(Key::Prompt((i, Some(index)))),
+                        yours: true,
+                        markdown: false,
+                        text: text.clone(),
+                    });
+                }
+            }
+            let Some(item) = item.filter(|item| speaks(item)) else {
+                continue;
+            };
             let mut section = Section::new(Key::Item(item.block));
             section.update_item(item, session, &[]);
             // A question or a plan is closed until the user opens it.
@@ -165,8 +179,42 @@ pub(super) fn notice(turn: &Turn) -> Option<String> {
     }
 }
 
+/// Some providers have no tool row for a question. Claude's row already
+/// contains the display names, together with the original question.
+pub(super) fn unlisted_answers(turn: &Turn) -> &[AttachedAnswer] {
+    if turn.question_answers.is_empty()
+        || turn.items.iter().any(|item| {
+            matches!(&item.content, ItemContent::ToolCall(call)
+            if call.name == "AskUserQuestion" && !call.answers.is_empty())
+        })
+    {
+        return &[];
+    }
+    &turn.question_answers
+}
+
+pub(super) fn answer_files(answer: &AttachedAnswer) -> String {
+    answer
+        .files
+        .iter()
+        .map(|file| {
+            format!(
+                "Question {} · {}",
+                file.question.saturating_add(1),
+                visible(&file.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Looks through the whole thread. It builds the rows of one section at a time.
-fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Results {
+fn look(
+    session: &Session,
+    folders: &[PathBuf],
+    query: &search::Key,
+    calls: super::ToolCalls,
+) -> Results {
     let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
     let asking: Vec<_> = session.asking().cloned().collect();
     let mut found = Results::default();
@@ -177,9 +225,22 @@ fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Results 
     };
     for (i, turn) in session.turns().iter().enumerate() {
         if let Some(prompt) = &turn.prompt {
-            plain(Key::Prompt(i), prompt.trim_end()).search(query, &mut found);
+            plain(Key::Prompt((i, None)), prompt.trim_end()).search(query, &mut found);
         }
-        for item in &turn.items {
+        let filter = activity::Filter::new(session, turn, calls);
+        for (_, followups, item) in turn.entries() {
+            for index in followups {
+                let message = &turn.followups[index];
+                plain(Key::Prompt((i, Some(index))), message.text.trim_end())
+                    .search(query, &mut found);
+            }
+            let Some(item) = item else { break };
+            if !filter.shows(item) {
+                if let Some(reason) = activity::failure(item) {
+                    plain(Key::ToolError(item.block), &reason).search(query, &mut found);
+                }
+                continue;
+            }
             let mut section = Section::new(Key::Item(item.block));
             section.update_item(item, session, &folders);
             if let Some(details) = &mut section.details {
@@ -191,6 +252,10 @@ fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Results 
                 continue;
             }
             section.search(query, &mut found);
+        }
+        for answer in unlisted_answers(turn) {
+            plain(Key::Answer(i, answer.opened_at), &answer_files(answer))
+                .search(query, &mut found);
         }
         if let Some(text) = notice(turn) {
             plain(Key::Notice(i), &visible(&text)).search(query, &mut found);
@@ -216,7 +281,14 @@ impl Section {
     /// what is under it.
     pub(super) fn text(&self, part: usize) -> Option<SharedString> {
         let Some(details) = &self.details else {
-            let speaks = matches!(self.key, Key::Prompt(_) | Key::Item(_) | Key::Notice(_));
+            let speaks = matches!(
+                self.key,
+                Key::Prompt(_)
+                    | Key::Item(_)
+                    | Key::Notice(_)
+                    | Key::Answer(..)
+                    | Key::ToolError(_)
+            );
             return speaks.then(|| self.body.part(part));
         };
         let part = part.checked_sub(1)?;
@@ -240,20 +312,25 @@ impl Section {
             };
             let repeated = if let Some(details) = &self.details {
                 let offset = part - 1;
-                let input = details.input.get(offset);
-                let starts = match input {
-                    Some(piece) => !piece.goes_on && piece.plan.is_none(),
-                    None => {
-                        offset == details.input.len()
-                            || offset == details.input.len() + self.body.len()
+                let start = match details.input.get(offset) {
+                    Some(piece) => piece.start,
+                    None if offset == details.input.len()
+                        || offset == details.input.len() + self.body.len() =>
+                    {
+                        PieceStart::Field
                     }
+                    None => PieceStart::Continuation,
                 };
-                if starts && !rows.is_empty() {
-                    read(&source, &rows);
-                    source.clear();
-                    rows.clear();
-                } else if !rows.is_empty() && input.is_some_and(|piece| !piece.goes_on) {
-                    source.push('\n');
+                if !rows.is_empty() {
+                    match start {
+                        PieceStart::Field => {
+                            read(&source, &rows);
+                            source.clear();
+                            rows.clear();
+                        }
+                        PieceStart::Line => source.push('\n'),
+                        PieceStart::Continuation => {}
+                    }
                 }
                 0
             } else {
@@ -333,6 +410,9 @@ impl Live {
                 looking: None,
                 stale: false,
             });
+            if self.visibility_changed(cx) {
+                cx.emit(Look);
+            }
         }
         if let Some(find) = &self.find {
             find.field.update(cx, |field, cx| {
@@ -385,12 +465,16 @@ impl Live {
         {
             back.focus(window, cx);
         }
+        if self.visibility_changed(cx) {
+            cx.emit(Look);
+        }
         cx.notify();
     }
 
     /// Searches the thread for what is in the field. The last answer stays on
     /// screen until the new one is there.
     pub(crate) fn look(&mut self, session: Session, cx: &mut Context<Self>) {
+        let calls = self.visibility(cx);
         let Some(find) = &mut self.find else { return };
         let query = search::Key::new(find.field.read(cx).value().trim());
         // Whoever comes from a list of places waits for nothing.
@@ -407,7 +491,7 @@ impl Live {
                 cx.background_executor().timer(REST).await;
             }
             let search = cx.background_spawn(async move {
-                let found = look(&session, &folders, &query);
+                let found = look(&session, &folders, &query, calls);
                 (query, found, session.turns().is_empty())
             });
             let (query, found, empty) = search.await;

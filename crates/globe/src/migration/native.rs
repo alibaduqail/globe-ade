@@ -170,10 +170,9 @@ fn prompt(thread: &mut Thread, id: &str, model: &Model, mut text: String) {
         thread.title = text.chars().take(160).collect();
     }
     thread.turns.push(Exchange {
-        prompt: text,
-        reply: String::new(),
-        outcome: super::Outcome::Completed,
         external_author: None,
+        prompt: text,
+        reply: super::Reply::Text(String::new()),
         model: model.clone(),
         session: Some(id.into()),
     });
@@ -205,10 +204,7 @@ fn reply(thread: &mut Thread, text: &str) {
     if let Some(last) = thread.turns.last_mut()
         && !text.trim().is_empty()
     {
-        if !last.reply.is_empty() {
-            last.reply.push_str("\n\n");
-        }
-        last.reply.push_str(text);
+        last.reply.append(text);
     }
 }
 

@@ -26,7 +26,7 @@ pub(super) struct AnswerKeys {
     pub press_taken: bool,
     /// The request that was on the card when the first of these clicks began. A
     /// double click counts as one press, however slow the system lets it be.
-    clicked: Option<RequestId>,
+    clicked: Option<(RequestId, usize)>,
     /// The next answer comes from the mouse, and not from a key.
     mouse: bool,
 }
@@ -53,13 +53,17 @@ impl Chat {
         let Some((request, complete, read)) = self
             .card
             .as_ref()
-            .map(|card| (card.request.clone(), card.complete(), card.read.clone()))
+            .map(|card| (card.request.id.clone(), card.complete(), card.read.clone()))
         else {
             return card;
         };
         // Kept only while every frame draws this card, so it starts over when
         // the card comes back, says more, or gives its place to another request.
-        let key = format!("request-in-view-{}-{complete}", request.as_str());
+        let key = format!(
+            "request-in-view-{}-{}-{complete}",
+            request.as_str(),
+            self.request_serial
+        );
         let in_view = window.use_keyed_state(SharedString::from(key), cx, |_, _| {
             Rc::<Cell<Option<Instant>>>::default()
         });
@@ -87,7 +91,8 @@ impl Chat {
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
                 if event.click_count <= 1 {
                     let card = this.keys.card.as_ref();
-                    this.keys.clicked = card.map(|card| card.request.clone());
+                    this.keys.clicked =
+                        card.map(|card| (card.request.clone(), this.request_serial));
                 }
                 this.keys.mouse = true;
             }))
@@ -105,12 +110,17 @@ impl Chat {
     /// Whether an answer that is given now can be meant for this request.
     pub(super) fn takes_answer(&mut self, request: &RequestId, cx: &App) -> bool {
         let mouse = std::mem::take(&mut self.keys.mouse);
-        self.settled(request, cx) && (!mouse || self.keys.clicked.as_ref() == Some(request))
+        let same = self
+            .keys
+            .clicked
+            .as_ref()
+            .is_some_and(|(id, serial)| id == request && *serial == self.request_serial);
+        self.settled(request, cx) && (!mouse || same)
     }
 
     /// Shows more of the request, which can be answered once its end was in view.
     pub(super) fn read_on(&mut self, request: &RequestId, cx: &mut Context<Self>) {
-        let shown = self.card.as_ref().is_some_and(|c| c.request == *request);
+        let shown = self.card.as_ref().is_some_and(|c| c.request.id == *request);
         if shown && self.settled(request, cx) {
             self.page_request(true, cx);
         }
@@ -132,17 +142,19 @@ impl Chat {
 
     /// Gives the keyboard back to the composer, unless it is in another field.
     pub(super) fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tools.terminal_focused(window, cx) && !self.in_another_field(window, cx) {
+        if !self.tools.terminal_focused(window, cx)
+            && !self.in_another_field(window, cx)
+            && !self.form_focused(window, cx)
+        {
             self.focus_draft(window, cx);
         }
     }
 
-    /// Whether a text field other than the composer has the keyboard, so that
-    /// the allow key may mean something else there.
+    /// Inputs outside the composer and the question card own their shortcuts.
     fn in_another_field(&self, window: &Window, cx: &App) -> bool {
-        let composer = self.draft_field();
-        let composing = composer.is_some_and(|d| d.focus_handle(cx).is_focused(window));
-        !composing && window.context_stack().iter().any(|c| c.contains("Input"))
+        !self.draft_focused(window, cx)
+            && !self.form_focused(window, cx)
+            && window.context_stack().iter().any(|c| c.contains("Input"))
     }
 
     /// A press of the allow key, `held` if the key never came up. Returns

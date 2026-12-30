@@ -1,6 +1,6 @@
 use crate::git::{
-    Area, Change, Kept, Stop, Target, command::text, create, diff, during_turn, keep,
-    project::tests::run, since,
+    Area, Change, Kept, Stop, Target, command::text, create, diff, discard, during_turn, keep,
+    project::tests::run, since, stage, turn_patch, unstage,
 };
 use std::{ffi::OsStr, fs, path::Path};
 
@@ -33,6 +33,174 @@ fn shown(files: &[Change]) -> Vec<String> {
         format!("{kind} {path} +{} -{}", lines.added, lines.removed)
     });
     shown.collect()
+}
+
+#[test]
+fn turn_diff_keeps_both_ends_after_more_edits_and_commits() {
+    let temp = tempfile::tempdir().unwrap();
+    let thread = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let root = &thread.root;
+    let stop = Stop::default();
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write("page", "before prompt\n");
+    write("unchanged", "mine\n");
+    let before = keep(&thread, &stores, "thread", true, &stop).unwrap();
+    write("page", "during turn\n");
+    run(root, &["commit", "-qam", "During"]);
+    fs::remove_file(root.join("old")).unwrap();
+    write("added", "not staged\n");
+    let after = keep(&thread, &stores, "thread", false, &stop).unwrap();
+
+    write("page", "later commit\n");
+    write("old", "recreated\n");
+    run(root, &["commit", "-qam", "Later"]);
+    write("page", "later index\n");
+    run(root, &["add", "page"]);
+    write("page", "later file\n");
+    write("added", "replaced\n");
+    write("only-later", "not part of the turn\n");
+    let state = || {
+        let read = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            text(root, &args).unwrap()
+        };
+        (
+            read(&["show-ref"]),
+            read(&["status", "--porcelain"]),
+            read(&["show", ":page"]),
+            fs::read(root.join("page")).unwrap(),
+            fs::read(root.join("old")).unwrap(),
+        )
+    };
+    let untouched = state();
+    let patch = turn_patch(&thread, &before, &after, &stores, false, 16384, &stop).unwrap();
+    let patch = String::from_utf8(patch[""].clone()).unwrap();
+    assert!(patch.contains("\n-before prompt\n+during turn\n"));
+    assert!(patch.contains("+not staged"));
+    assert!(patch.contains("-goes"));
+    assert!(!patch.contains("later"));
+    let (files, omitted) = during_turn(&thread, &before, &after, &stores, &stop).unwrap();
+    assert_eq!(omitted, 0);
+    assert_eq!(
+        shown(&files),
+        ["A added +1 -0", "D old +0 -1", "M page +1 -1"]
+    );
+    let page = &files[2];
+    let patch = diff(&thread, page).unwrap().patch.unwrap();
+    assert!(
+        patch.contains("\n-before prompt\n+during turn\n"),
+        "{patch}"
+    );
+    assert!(
+        diff(&thread, &files[0])
+            .unwrap()
+            .patch
+            .unwrap()
+            .contains("+not staged")
+    );
+    assert!(stage(&thread, std::slice::from_ref(page)).is_err());
+    assert!(unstage(&thread, std::slice::from_ref(page)).is_err());
+    assert!(discard(&thread, page).is_err());
+    assert_eq!(state(), untouched);
+    assert_eq!(fs::read_dir(&stores).unwrap().count(), 1);
+    drop(files);
+    assert_eq!(fs::read_dir(&stores).unwrap().count(), 1);
+    assert!(
+        during_turn(&thread, &after, &after, &stores, &stop)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn turn_diff_refuses_a_missing_snapshot_and_a_replaced_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut thread = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let clean = keep(&thread, &stores, "thread", true, &stop).unwrap();
+    fs::write(thread.root.join("page"), "edited\n").unwrap();
+    let edited = keep(&thread, &stores, "thread", false, &stop).unwrap();
+    let (files, omitted) = during_turn(&thread, &clean, &edited, &stores, &stop).unwrap();
+    assert_eq!(omitted, 0);
+    assert_eq!(shown(&files), ["M page +1 -2"]);
+    fs::remove_dir_all(stores.join("thread")).unwrap();
+    assert!(during_turn(&thread, &clean, &edited, &stores, &stop).is_err());
+    assert!(during_turn(&thread, &edited, &clean, &stores, &stop).is_err());
+    assert!(turn_patch(&thread, &clean, &edited, &stores, true, 512, &stop).is_err());
+    assert!(!stores.join("thread").exists());
+    thread.root = thread.project.clone();
+    assert!(during_turn(&thread, &clean, &clean, &stores, &stop).is_err());
+    assert!(turn_patch(&thread, &clean, &clean, &stores, true, 512, &stop).is_err());
+    assert!(diff(&thread, &files[0]).is_err());
+}
+
+#[test]
+fn a_saved_patch_stays_in_the_selected_subfolder_after_it_disappears() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut thread = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let folder = "scope[1]";
+    thread.tree.subdir = folder.into();
+    thread.project.push(folder);
+    fs::create_dir(&thread.project).unwrap();
+    let selected = thread.root.join(folder);
+    let sibling = thread.root.join("scope1");
+    fs::create_dir(&selected).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(selected.join("page"), "before\n").unwrap();
+    let before = keep(&thread, &stores, "parent", true, &stop).unwrap();
+    fs::write(selected.join("page"), "after\n").unwrap();
+    fs::write(sibling.join("secret"), "outside\n").unwrap();
+    fs::write(thread.root.join("page"), "outside root\n").unwrap();
+    let after = keep(&thread, &stores, "child", false, &stop).unwrap();
+    fs::remove_dir_all(&selected).unwrap();
+    let patch = turn_patch(&thread, &before, &after, &stores, false, 8192, &stop).unwrap();
+    let patch = String::from_utf8(patch[""].clone()).unwrap();
+    assert!(patch.starts_with("diff --git a/page b/page\n"), "{patch}");
+    assert!(patch.contains("-before\n+after\n"), "{patch}");
+    assert!(
+        !patch.contains("outside") && !patch.contains("secret"),
+        "{patch}"
+    );
+    assert!(!selected.exists());
+}
+
+#[test]
+fn saved_patches_ignore_replacement_refs_and_never_run_repository_diff_drivers() {
+    let temp = tempfile::tempdir().unwrap();
+    let thread = thread(temp.path());
+    let root = &thread.root;
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let before = keep(&thread, &stores, "thread", true, &stop).unwrap();
+    fs::write(root.join("page"), "changed\n").unwrap();
+    run(root, &["commit", "-qam", "Change"]);
+    let after = keep(&thread, &stores, "thread", false, &stop).unwrap();
+    let original = before.primary.saved_tree().unwrap();
+    let replacement = after.primary.saved_tree().unwrap();
+    run(root, &["replace", &original, &replacement]);
+    let driver = root.join("driver");
+    globe_testing::script(
+        &driver,
+        "#!/bin/sh\ntouch ran-driver\nprintf 'private output'\n",
+    );
+    fs::write(root.join(".gitattributes"), "page diff=private\n").unwrap();
+    for key in [
+        "diff.external",
+        "diff.private.textconv",
+        "diff.private.command",
+    ] {
+        run(root, &["config", key, driver.to_str().unwrap()]);
+    }
+    let patch = turn_patch(&thread, &before, &after, &stores, false, 8192, &stop).unwrap();
+    let patch = String::from_utf8(patch[""].clone()).unwrap();
+    assert!(patch.contains("\n-one\n-two\n+changed\n"), "{patch}");
+    assert!(!root.join("ran-driver").exists());
+    assert!(!patch.contains("private"));
 }
 
 /// Whoever sent work back wants to see the answer, and not all of the work again.
@@ -227,6 +395,43 @@ fn clean_snapshots_from_older_builds_stay_at_their_saved_commits() {
         assert!(during_turn(&target, &before, &bad, &stores, &stop).is_err());
         assert!(during_turn(&target, &bad, &after, &stores, &stop).is_err());
     }
+}
+
+#[test]
+fn a_live_review_can_start_at_a_checkpoint_saved_before_repository_identities() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let older: Kept = serde_json::from_value(serde_json::json!({
+        "head": target.tree.start, "store": "parent"
+    }))
+    .unwrap();
+    fs::write(target.root.join("same"), "edited today\n").unwrap();
+    let files = since(&target, &older, &stores, &Stop::default()).unwrap();
+    assert_eq!(shown(&files), ["M same +1 -1"]);
+    let patch = diff(&target, &files[0]).unwrap().patch.unwrap();
+    assert!(patch.contains("\n-x\n+edited today\n"));
+    assert!(older.verify_clean_checkout(&target).is_err());
+}
+
+#[test]
+fn saved_reviews_hide_links_even_if_the_current_file_is_regular() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let before = keep(&target, &stores, "thread", true, &stop).unwrap();
+    let link = target.root.join("link");
+    std::os::unix::fs::symlink("private", &link).unwrap();
+    fs::write(target.root.join("same"), "shown\n").unwrap();
+    let after = keep(&target, &stores, "thread", false, &stop).unwrap();
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "not a link now\n").unwrap();
+    let (files, omitted) = during_turn(&target, &before, &after, &stores, &stop).unwrap();
+    assert_eq!(omitted, 1);
+    assert_eq!(shown(&files), ["M same +1 -1"]);
+    let patch = diff(&target, &files[0]).unwrap().patch.unwrap();
+    assert!(patch.contains("+shown") && !patch.contains("private"));
 }
 
 #[test]

@@ -153,7 +153,7 @@ impl Chat {
     pub(super) fn look_at_folders(&mut self, cx: &mut Context<Self>) {
         let (project, fresh, target) = self.thread.read(|thread| {
             let record = thread.record();
-            let fresh = record.unsent() && record.worktree().is_none();
+            let fresh = record.unsent() && thread.can_branch();
             (record.project.clone(), fresh, thread.target())
         });
         if self.thread.busy() {
@@ -171,7 +171,7 @@ impl Chat {
         self.folders.looking = Some(cx.spawn(async move |this, cx| {
             let found = cx.background_spawn(async move {
                 let over = added.is_some_and(|added| !added.is_last());
-                let standing = (fresh && repository).then(|| git::standing(&project));
+                let standing = (target.is_none() && repository).then(|| git::standing(&project));
                 let instructions = instructions::files(&project);
                 let github = repository && git::github::hosts(&project);
                 let work = target.filter(|_| !fresh).and_then(|target| {
@@ -288,7 +288,8 @@ impl Chat {
     /// What will happen to the user's files, for a thread without a prompt.
     pub(super) fn folder_notes(&self, scratch: bool) -> Vec<Stateful<Div>> {
         let (copy, awaits_commit, project) = self.thread.read(|thread| {
-            let copy = thread.record().worktree().is_some() || thread.repository();
+            let copy = thread.record().worktree().is_some()
+                || (thread.repository() && thread.can_branch());
             let project = thread.record().project.clone();
             (copy, Thread::awaits_commit(thread), project)
         });
@@ -305,11 +306,11 @@ impl Chat {
                 "The agent works on a copy of this project. Bring its changes back when you like them.".into()
             } else if awaits_commit {
                 format!(
-                    "{directly} Once this project has a first commit in Git, each new thread works on a copy."
+                    "{directly} After the first Git commit you can start a thread in a new worktree."
                 )
             } else if scratch {
                 format!(
-                    "You haven’t opened a project yet, so the agent works in a folder that Globe made. Globe can’t undo what it changes there: {}",
+                    "The agent works in a folder that Globe made for you. Changes here can’t be undone by Globe. {}",
                     ui::path(&project)
                 )
             } else {

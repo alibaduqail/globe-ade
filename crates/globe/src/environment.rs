@@ -1,4 +1,10 @@
 //! The space shares saved settings. Each thread keeps its own draft and process.
+mod lifecycle;
+mod project_actions;
+pub(crate) use lifecycle::Lifecycle;
+pub(crate) mod project_config;
+pub(crate) use project_config::inherited_workspace;
+
 use crate::{
     press::{Fixed, Serial},
     runner::{End, Runner},
@@ -10,7 +16,7 @@ use gpui_component::input::{
     IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,36 +28,15 @@ pub struct Environment {
     /// Whether Setup runs by itself in each new worktree. Off until the user
     /// turns it on, and it runs what they saved here, never a repository's own.
     pub setup_worktrees: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) actions: Vec<project_config::Script>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) automatic: Vec<globe_core::runtime::repositories::actions::Approval>,
 }
 
 impl Environment {
     pub fn variables(&self) -> Result<Vec<(String, String)>, String> {
-        let mut seen = HashSet::new();
-        let mut pairs = Vec::new();
-        for (i, line) in self.variables.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let number = i + 1;
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(format!("Line {number} needs KEY=VALUE."));
-            };
-            if key.is_empty()
-                || !key.bytes().enumerate().all(|(i, b)| {
-                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
-                })
-            {
-                return Err(format!("Invalid variable name on line {number}."));
-            }
-            if value.contains('\0') {
-                return Err(format!("Remove the null character on line {number}."));
-            }
-            if !seen.insert(key) {
-                return Err(format!("Duplicate variable name on line {number}."));
-            }
-            pairs.push((key.to_owned(), value.to_owned()));
-        }
-        Ok(pairs)
+        globe_core::runtime::repositories::actions::variables(&self.variables)
     }
 
     /// The overrides without their values, for a screen that others can see.
@@ -112,6 +97,11 @@ pub(crate) enum Note {
 }
 
 pub(crate) struct RunPanel {
+    actions: project_actions::Actions,
+    action_focus: FocusHandle,
+    lifecycle: Option<Entity<Lifecycle>>,
+    show_lifecycle: bool,
+    script_read: Option<Task<()>>,
     workspace: Workspace,
     settings: Entity<Environment>,
     revision: usize,
@@ -183,6 +173,8 @@ impl RunPanel {
             this.revision += 1;
             // It has no draft, so it can't be in conflict.
             this.base.setup_worktrees = settings.read(cx).setup_worktrees;
+            this.base.actions.clone_from(&settings.read(cx).actions);
+            this.base.automatic.clone_from(&settings.read(cx).automatic);
             if this.base != *settings.read(cx) && this.draft(cx) == this.base {
                 this.reload(window, cx);
             }
@@ -203,6 +195,11 @@ impl RunPanel {
         });
 
         let this = Self {
+            actions: Default::default(),
+            action_focus: cx.focus_handle(),
+            lifecycle: None,
+            show_lifecycle: false,
+            script_read: None,
             workspace,
             settings,
             revision: 0,
@@ -221,19 +218,33 @@ impl RunPanel {
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.commands[0].focus_handle(cx)
+        if self.actions.visible {
+            self.action_focus.clone()
+        } else {
+            self.commands[0].focus_handle(cx)
+        }
     }
 
     /// Whether keys go to a command that runs.
     pub fn output_focused(&self, window: &Window, cx: &App) -> bool {
-        self.runners.iter().any(|runner| {
-            let runner = runner.read(cx);
-            let output = runner.output().filter(|_| runner.busy());
-            output.is_some_and(|output| output.read(cx).focus_handle().is_focused(window))
-        })
+        if self.show_lifecycle && self.lifecycle_active(cx) {
+            return self
+                .lifecycle
+                .as_ref()
+                .is_some_and(|actions| actions.read(cx).output_focused(window, cx));
+        }
+        self.actions.output_focused(window, cx)
+            || self.runners.iter().any(|runner| {
+                let runner = runner.read(cx);
+                let output = runner.output().filter(|_| runner.busy());
+                output.is_some_and(|output| output.read(cx).focus_handle().is_focused(window))
+            })
     }
 
     pub fn note(&self, cx: &App) -> Option<Note> {
+        if let Some(note) = self.actions.note(cx) {
+            return Some(note);
+        }
         if let Some(index) = self.failed {
             return Some(Note::Failed(format!("{} failed", COMMANDS[index].0)));
         }
@@ -251,6 +262,14 @@ impl RunPanel {
 
     /// Whether a command runs, or the user has not saved what they wrote.
     pub fn in_use(&self, cx: &App) -> bool {
+        self.actions.busy(cx) || self.commands_in_use(cx)
+    }
+
+    pub fn keeps_open(&self, cx: &App) -> bool {
+        (self.actions.busy(cx) && !self.actions.stops_on_settle()) || self.commands_in_use(cx)
+    }
+
+    fn commands_in_use(&self, cx: &App) -> bool {
         let runs = self.runners.iter().any(|runner| runner.read(cx).busy());
         runs || self.draft(cx) != *self.settings.read(cx)
     }
@@ -264,7 +283,7 @@ impl RunPanel {
     fn project(&self) -> Option<PathBuf> {
         match &self.workspace {
             Workspace::Worktree(target) => Some(target.project.clone()),
-            Workspace::Project(_) => None,
+            Workspace::Project(_) | Workspace::Repository(_) => None,
         }
     }
 
@@ -302,6 +321,8 @@ impl RunPanel {
             launch: launch.read(cx).value().to_string(),
             variables: self.variables.read(cx).value().to_string(),
             setup_worktrees: self.base.setup_worktrees,
+            actions: self.base.actions.clone(),
+            automatic: self.base.automatic.clone(),
         }
     }
 
@@ -605,7 +626,13 @@ const FIX: &str = "Correct the environment overrides first";
 
 impl Render for RunPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.show_lifecycle && self.lifecycle_active(cx) {
+            return self.lifecycle_view(cx);
+        }
         let draft = self.draft(cx);
+        if self.actions.visible {
+            return self.action_view(cx);
+        }
         let error = draft.variables().err();
         let saved = self.settings.read(cx);
         let dirty = draft != *saved;
@@ -626,6 +653,7 @@ impl Render for RunPanel {
                     .child("Run commands"),
             )
             .child(div().flex_1())
+            .child(self.project_button(cx))
             .when(conflict, |row| {
                 row.child(self.act(button("run-reload", "Reload").small(), cx, Self::reload))
             })
@@ -647,6 +675,7 @@ impl Render for RunPanel {
             .flex_shrink_0()
             .gap(px(8.))
             .child(header)
+            .children(self.lifecycle_button(cx))
             .child(
                 div()
                     .truncate()
@@ -805,26 +834,27 @@ mod tests {
         Entity<Environment>,
         &mut VisualTestContext,
     ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, cx) = open_in(cx, Workspace::Project(dir.path().to_owned()));
+        (dir, settings, cx)
+    }
+
+    fn open_in(
+        cx: &mut TestAppContext,
+        workspace: Workspace,
+    ) -> (Entity<Environment>, &mut VisualTestContext) {
         cx.update(crate::initialize);
         cx.executor().allow_parking();
-        let dir = tempfile::tempdir().unwrap();
         let settings = cx.new(|_| Environment::default());
         let (_root, cx) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| {
-                RunPanel::new(
-                    Workspace::Project(dir.path().to_owned()),
-                    settings.clone(),
-                    window,
-                    cx,
-                )
-            });
+            let pane = cx.new(|cx| RunPanel::new(workspace, settings.clone(), window, cx));
             pane.read(cx).focus_handle(cx).focus(window, cx);
             Root::new(pane, window, cx)
         });
         cx.simulate_resize(size(px(430.), px(520.)));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
-        (dir, settings, cx)
+        (settings, cx)
     }
 
     fn replace_during_click(
@@ -1086,6 +1116,76 @@ mod tests {
         assert_eq!(names("KEY=sk-1\n\nPORT=80\n"), "2 overrides: KEY, PORT");
         assert_eq!(names("KEY=sk-1\nsk-2"), "2 overrides");
         assert_eq!(names("sk-1"), "1 override");
+    }
+
+    #[gpui::test]
+    fn a_worktree_runs_the_project_action_only_inside_its_own_checkout(cx: &mut TestAppContext) {
+        use globe_core::git::{self, Stop, Target};
+        let temp = tempfile::tempdir().unwrap();
+        let project = crate::chat::tests::worktrees::project(temp.path());
+        let root = temp.path().canonicalize().unwrap().join("thread");
+        let tree = git::create(&project, &root, "globe/action", None, &Stop::default()).unwrap();
+        fs::write(project.join("t3.json"),
+            r#"{"scripts":[{"name":"Check","command":"printf %s \"$T3_PROJECT_ROOT\" > result","runOnWorktreeCreate":true}]}"#
+        ).unwrap();
+        fs::write(
+            root.join("t3.json"),
+            r#"{"scripts":[{"name":"Check","command":"echo wrong > result"}]}"#,
+        )
+        .unwrap();
+        let workspace = Workspace::Worktree(Target {
+            project: project.clone(),
+            root: root.clone(),
+            tree,
+        });
+        let (_settings, w) = open_in(cx, workspace);
+        click(w, "t3-scripts");
+        wait_for(w, "worktree actions", |w| {
+            w.debug_bounds("t3-script-0").is_some()
+        });
+        click(w, "t3-script-0");
+        assert!(!root.join("result").exists());
+        click(w, "script-run");
+        let result = root.join("result");
+        wait_for(w, "worktree action", |w| {
+            result.exists() && w.debug_bounds("script-run").is_some()
+        });
+        assert_eq!(
+            fs::read_to_string(result).unwrap(),
+            project.to_string_lossy()
+        );
+        assert!(!project.join("result").exists());
+    }
+
+    #[gpui::test]
+    fn a_project_action_runs_only_the_reviewed_command_in_this_workspace(cx: &mut TestAppContext) {
+        let (dir, settings, w) = open(cx);
+        let file = dir.path().join("t3.json");
+        let result = dir.path().join("result");
+        fs::write(&file, r#"{"scripts":[{"name":"Check","command":"printf %s \"$T3_PROJECT_ROOT\" > result","runOnWorktreeCreate":true}]}"#).unwrap();
+        click(w, "t3-scripts");
+        wait_for(w, "Project actions", |w| {
+            w.debug_bounds("t3-script-0").is_some()
+        });
+        click(w, "t3-script-0");
+        assert!(!result.exists());
+        fs::write(
+            &file,
+            r#"{"scripts":[{"name":"Check","command":"echo wrong > result"}]}"#,
+        )
+        .unwrap();
+        click(w, "script-run");
+        wait_for(w, "command", |w| {
+            result.exists() && w.debug_bounds("script-run").is_some()
+        });
+        assert_eq!(
+            fs::read_to_string(result).unwrap(),
+            dir.path().to_string_lossy()
+        );
+        assert_eq!(
+            settings.read_with(w, |s, _| s.clone()),
+            Environment::default()
+        );
     }
 
     #[gpui::test]

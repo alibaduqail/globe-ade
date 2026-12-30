@@ -1,10 +1,11 @@
 use crate::{
     accounts::Provider,
+    archive::Archive,
     history::{History, Origin, Record, Source, millis},
     models::Model,
     spaces::Profile,
 };
-use globe_core::session::{Event, Outcome, SessionId};
+use globe_core::session::{Event, ImportedItem, Outcome, SessionId};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -38,12 +39,50 @@ struct Thread {
 }
 
 struct Exchange {
-    prompt: String,
-    reply: String,
-    outcome: Outcome,
     external_author: Option<String>,
+    prompt: String,
+    reply: Reply,
     model: Model,
     session: Option<String>,
+}
+
+enum Reply {
+    Text(String),
+    Timeline {
+        items: Vec<ImportedItem>,
+        outcome: Outcome,
+    },
+}
+
+impl Reply {
+    fn append(&mut self, text: &str) {
+        let last = match self {
+            Self::Text(reply) => reply,
+            Self::Timeline { items, .. } => match items.last_mut() {
+                Some(ImportedItem::Text(reply)) => reply,
+                _ => {
+                    items.push(ImportedItem::Text(text.to_owned()));
+                    return;
+                }
+            },
+        };
+        if !last.is_empty() {
+            last.push_str("\n\n");
+        }
+        last.push_str(text);
+    }
+
+    #[cfg(test)]
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Timeline { items, .. } => match items.as_slice() {
+                [ImportedItem::Text(text)] => text,
+                [] => "",
+                _ => panic!("expected a text-only reply"),
+            },
+        }
+    }
 }
 
 fn query(file: &Path, sql: &str) -> Result<Vec<Value>, ()> {
@@ -114,8 +153,18 @@ pub(crate) fn run(
     t3::read(home, roots, &mut data);
     progress("Checking Claude Code and Codex…");
     native::read(home, roots, &mut data);
-    progress("Saving your spaces and chats…");
-    persist(data, &History::new(storage), roots, options)
+    progress("Saving projects and threads…");
+    persist(data, &storage, roots, options)
+}
+
+/// Import only the explicitly provided database. The CLI never scans the
+/// caller's native agent histories or borrows a session from a different source.
+pub(crate) fn from_t3(file: &Path, storage: &Path, roots: &[PathBuf]) -> Report {
+    let mut data = Data::default();
+    if t3::load(file, roots, &mut data).is_err() {
+        data.errors.push("T3 Code");
+    }
+    persist(data, storage, roots, Options::default())
 }
 
 type NativeId = (Provider, Uuid);
@@ -129,6 +178,7 @@ struct Imports {
     t3: HashSet<NativeId>,
     native: HashSet<NativeId>,
     saved: HashSet<String>,
+    deleted: HashSet<String>,
 }
 
 impl Imports {
@@ -169,7 +219,8 @@ impl Imports {
     }
 }
 
-fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Options) -> Report {
+fn persist(mut data: Data, storage: &Path, roots: &[PathBuf], options: Options) -> Report {
+    let history = History::new(storage.to_owned());
     let mut report = Report {
         errors: data.errors,
         ..Report::default()
@@ -180,6 +231,10 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
     if options.history {
         let projects = imports.len();
         imports.retain(|root, project| {
+            let Ok(deleted) = Archive::deleted_ids(storage, root) else {
+                return false;
+            };
+            project.deleted = deleted;
             let Ok(listing) = history.list(root) else {
                 return false;
             };
@@ -210,9 +265,9 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
         let Some(project) = imports.get_mut(&thread.root) else {
             continue;
         };
-        // Older T3 imports used a global id. Only this project's listing can
-        // establish that its local copy already exists, even after a rename.
-        if (thread.is_t3() && project.saved.contains(&thread.legacy_id()))
+        // Early Globe builds keyed imports globally. Match those IDs only in
+        // this project, even if the local copy no longer has a resumable session.
+        if project.saved.contains(&thread.legacy_id())
             || thread
                 .identities()
                 .any(|id| project.contains(id, thread.is_t3()))
@@ -220,7 +275,7 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
             report.known += 1;
             continue;
         }
-        let record = thread.into_record(options);
+        let record = thread.into_record(options, &project.deleted);
         match history.import(&record) {
             Ok(true) => {
                 project.include(record);
@@ -265,24 +320,26 @@ impl Thread {
             .filter_map(|(p, id)| native_id(*p, id))
     }
 
-    fn into_record(self, options: Options) -> Record {
+    fn into_record(self, options: Options, deleted: &HashSet<String>) -> Record {
         let t3 = self.is_t3();
-        // Engine::adopt indexes threads by UUID across all open projects.
-        let id = if t3 {
-            let project = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                self.root.as_os_str().as_encoded_bytes(),
-            );
-            Uuid::new_v5(&project, self.id.as_bytes()).to_string()
-        } else {
-            self.legacy_id()
-        };
         let mut record = Record::new(self.root);
         record.updated_ms = match u64::try_from(self.updated_ms) {
             Ok(known @ 1..) => known,
             _ => millis(SystemTime::now()),
         };
-        record.id = id;
+        // The engine indexes threads by UUID across all projects. A T3 thread
+        // can move to another project without losing its server-side ID.
+        let project = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            record.project.as_os_str().as_encoded_bytes(),
+        );
+        let mut id = Uuid::new_v5(&project, self.id.as_bytes());
+        record.id = id.to_string();
+        // Retry the same import under the first ID that wasn't permanently deleted.
+        while deleted.contains(&record.id) {
+            id = Uuid::new_v5(&id, b"reimport");
+            record.id = id.to_string();
+        }
         record.title = self
             .title
             .split_whitespace()
@@ -332,9 +389,12 @@ impl Thread {
                 .filter(|s| resumable && Uuid::try_parse(s).is_ok())
                 .map(SessionId::new);
             let resolved = model.id.clone().unwrap_or_default();
-            record
-                .session
-                .import_turn(exchange.prompt, exchange.reply, exchange.outcome);
+            match exchange.reply {
+                Reply::Text(text) => record.session.import_exchange(exchange.prompt, text),
+                Reply::Timeline { items, outcome } => {
+                    record.session.import_turn(exchange.prompt, items, outcome)
+                }
+            }
             record.sources.insert(
                 i,
                 Source {
@@ -378,10 +438,9 @@ mod tests {
             cwd: None,
             native_ids: vec![(Provider::Codex, SESSION.into())],
             turns: vec![Exchange {
-                prompt: "What changed?".into(),
-                reply: "Updated the tests.".into(),
-                outcome: super::Outcome::Completed,
                 external_author: None,
+                prompt: "What changed?".into(),
+                reply: super::Reply::Text("Updated the tests.".into()),
                 model: Model {
                     provider: Provider::Codex,
                     id: Some("fixture".into()),
@@ -406,7 +465,7 @@ mod tests {
         data.threads[0].archived = true;
         let projects = std::slice::from_ref(&project);
         assert_eq!(
-            persist(data, &history, projects, Options::default()).imported,
+            persist(data, temp.path(), projects, Options::default()).imported,
             1
         );
         assert!(history.load(&project).unwrap()[0].settled);
@@ -420,7 +479,7 @@ mod tests {
         let run = || {
             persist(
                 fixture(&project),
-                &history,
+                temp.path(),
                 std::slice::from_ref(&project),
                 Options::default(),
             )
@@ -464,7 +523,7 @@ mod tests {
             data.threads.retain(|t| t.id.starts_with(source));
             persist(
                 data,
-                &history,
+                temp.path(),
                 std::slice::from_ref(&project),
                 Options::default(),
             )
@@ -495,7 +554,7 @@ mod tests {
         let project = temp.path().canonicalize().unwrap();
         let roots = std::slice::from_ref(&project);
         let history = History::new(temp.path().into());
-        let import = |data| persist(data, &history, roots, Options::default()).imported;
+        let import = |data| persist(data, temp.path(), roots, Options::default()).imported;
         let mut data = fixture(&project);
         let other = "12345678-1234-4567-89ab-123456789abc";
         data.threads[1]
@@ -532,8 +591,8 @@ mod tests {
             }
             let import = |root: &Path| {
                 let mut data = fixture(root);
-                data.threads[1].turns[0].reply = root.display().to_string();
-                persist(data, &history, &roots, Options::default())
+                data.threads[1].turns[0].reply = super::Reply::Text(root.display().to_string());
+                persist(data, temp.path(), &roots, Options::default())
             };
             let engine = globe_engine::engine::Engine::new(None);
             for root in &roots {
@@ -565,7 +624,7 @@ mod tests {
         let mut saved = fixture(&project)
             .threads
             .remove(1)
-            .into_record(Options::default());
+            .into_record(Options::default(), &Default::default());
         saved.id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"globe/import/t3:1").to_string();
         saved.title = "My earlier edit".into();
         saved.sources.get_mut(&0).unwrap().session = None;
@@ -574,7 +633,7 @@ mod tests {
         data.threads.extend(fixture(&other).threads);
         let roots = [project.clone(), other.clone()];
         assert_eq!(
-            persist(data, &history, &roots, Options::default()).imported,
+            persist(data, temp.path(), &roots, Options::default()).imported,
             1
         );
         let records = history.load(&project).unwrap();
@@ -582,6 +641,36 @@ mod tests {
         assert_eq!(records[0].title, saved.title);
         assert_eq!(records[0].id, saved.id);
         assert_ne!(history.load(&other).unwrap()[0].id, saved.id);
+    }
+
+    #[test]
+    fn a_legacy_native_id_still_matches_after_starting_fresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let history = History::new(temp.path().into());
+        let mut data = fixture(&project);
+        data.threads.truncate(1);
+        let mut saved = fixture(&project)
+            .threads
+            .remove(0)
+            .into_record(Options::default(), &Default::default());
+        saved.id =
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"globe/import/codex:1").to_string();
+        saved.origin = None;
+        saved.sources.get_mut(&0).unwrap().session = None;
+        saved.title = "Local title".into();
+        history.save(&saved).unwrap();
+        let report = persist(
+            data,
+            temp.path(),
+            std::slice::from_ref(&project),
+            Options::default(),
+        );
+        assert_eq!((report.imported, report.known), (0, 1));
+        let kept = history.load(&project).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "Local title");
+        assert!(kept[0].resume(&saved.sources[&0].model).is_none());
     }
 
     #[test]
@@ -600,16 +689,32 @@ mod tests {
         data.threads.extend([codex, claude]);
         let roots = [project.clone(), other.clone()];
         assert_eq!(
-            persist(data, &history, &roots, Options::default()).imported,
+            persist(data, temp.path(), &roots, Options::default()).imported,
             3
         );
         assert_eq!(history.load(&project).unwrap().len(), 2);
         assert_eq!(history.load(&other).unwrap().len(), 1);
 
+        let moved = fixture(&other);
+        let from = fixture(&project);
+        let first = from
+            .threads
+            .into_iter()
+            .nth(1)
+            .unwrap()
+            .into_record(Options::default(), &Default::default());
+        let second = moved
+            .threads
+            .into_iter()
+            .nth(1)
+            .unwrap()
+            .into_record(Options::default(), &Default::default());
+        assert_ne!(first.id, second.id, "project-scoped thread keys");
+
         let mut later = fixture(&project);
         later.threads[1].id = "t3:another".into();
         assert_eq!(
-            persist(later, &history, &roots, Options::default()).imported,
+            persist(later, temp.path(), &roots, Options::default()).imported,
             1
         );
         assert_eq!(history.load(&project).unwrap().len(), 3);
@@ -623,11 +728,16 @@ mod tests {
         let mut saved = fixture(&project)
             .threads
             .remove(0)
-            .into_record(Options::default());
+            .into_record(Options::default(), &Default::default());
         saved.origin = None;
         saved.id = uuid::Uuid::new_v4().to_string();
         history.save(&saved).unwrap();
-        let result = persist(fixture(&project), &history, &[project], Options::default());
+        let result = persist(
+            fixture(&project),
+            temp.path(),
+            &[project],
+            Options::default(),
+        );
         assert_eq!(result.imported, 0);
     }
 
@@ -641,7 +751,7 @@ mod tests {
         let roots = std::slice::from_ref(&project);
         let result = persist(
             data,
-            &history,
+            temp.path(),
             roots,
             Options {
                 organization: false,
@@ -657,7 +767,7 @@ mod tests {
         let mut native = fixture(&project);
         native.threads.truncate(1);
         assert_eq!(
-            persist(native, &history, roots, Options::default()).imported,
+            persist(native, temp.path(), roots, Options::default()).imported,
             0
         );
         let mut data = fixture(&project);
@@ -665,7 +775,7 @@ mod tests {
         assert_eq!(
             persist(
                 data,
-                &history,
+                temp.path(),
                 roots,
                 Options {
                     history: false,

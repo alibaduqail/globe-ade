@@ -1,4 +1,4 @@
-//! What the user writes: words, and the pictures that go with them.
+//! Text and attachments in a user message.
 use globe_core::session::Picture;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,19 @@ impl Message {
     /// Nothing in it that an agent could go by.
     pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty() && self.pictures.is_empty()
+    }
+
+    /// Globe stores long pastes in the original thread. A sibling can't read them.
+    pub fn comparison_text(&self) -> bool {
+        let pasted = self.text.split("/pasted/pasted-").skip(1).any(|tail| {
+            tail.split_once(".txt").is_some_and(|(number, _)| {
+                !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())
+            })
+        });
+        !self.is_blank()
+            && !self.text.trim_start().starts_with(['/', '／'])
+            && self.pictures.is_empty()
+            && !pasted
     }
 
     /// What the draft is while this prompt is on its way: the prompt, then what
@@ -52,6 +65,21 @@ impl Message {
     }
 }
 
+pub fn attachment_count<'a>(files: impl IntoIterator<Item = &'a Picture>) -> String {
+    let mut count = 0;
+    let mut documents = 0;
+    for file in files {
+        count += 1;
+        documents += usize::from(file.document.is_some());
+    }
+    match (count, documents) {
+        (_, 0) => counted(count),
+        (1, _) => "1 file".into(),
+        (n, d) if n == d => format!("{n} files"),
+        _ => format!("{count} attachments"),
+    }
+}
+
 /// "1 picture" or "3 pictures", for where they can't be shown.
 pub fn counted(pictures: usize) -> String {
     match pictures {
@@ -73,6 +101,7 @@ mod tests {
 
     fn message(text: &str, pictures: &[&str]) -> Message {
         let picture = |file: &&str| Picture {
+            document: None,
             file: (*file).into(),
             width: 1,
             height: 1,
@@ -81,6 +110,20 @@ mod tests {
             text: text.into(),
             pictures: pictures.iter().map(picture).collect(),
         }
+    }
+
+    #[test]
+    fn only_ordinary_text_can_be_sent_to_both_comparison_copies() {
+        assert!(message("Read src/main.rs", &[]).comparison_text());
+        for text in [
+            " ",
+            " /goal finish",
+            "／compact",
+            "Read @\"/a b/pasted/pasted-13.txt\"",
+        ] {
+            assert!(!message(text, &[]).comparison_text());
+        }
+        assert!(!message("Look", &["photo.png"]).comparison_text());
     }
 
     #[test]

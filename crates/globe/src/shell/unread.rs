@@ -60,7 +60,7 @@ fn spaces_message(damage: &Damage) -> String {
     let folders: Vec<_> = damage.folders.iter().map(|path| ui::path(path)).collect();
     let named = |count: usize| count == folders.len() && count <= 3;
     let what = match damage.left_out {
-        None => "your saved spaces".to_owned(),
+        None => "your saved projects".to_owned(),
         Some(0) => "some settings".to_owned(),
         Some(1) if named(1) => format!("the project {}", folders[0]),
         Some(1) => "1 project".to_owned(),
@@ -242,7 +242,7 @@ impl Shell {
                         shell.load_threads(index, window, cx);
                     }
                 }));
-            let message = format!("Couldn’t load the threads of this space. {why}");
+            let message = format!("Couldn’t load the threads of this project. {why}");
             notes.push(note("unlisted-threads", message, Some(close), [again]));
         }
         notes

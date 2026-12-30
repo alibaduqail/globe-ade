@@ -9,6 +9,7 @@ mod walk;
 use crate::search::{self, Key};
 pub(crate) use folder::{Edited, Folder, Follow, Need};
 use globe_core::git;
+pub(crate) use globe_core::workspace_files::edit;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,

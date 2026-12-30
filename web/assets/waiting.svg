@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- A speech bubble with a question mark cut out of it. -->
+  <defs>
+    <mask id="question" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+      <rect width="16" height="16" fill="white"/>
+      <path d="M6.25 5.35a1.8 1.8 0 1 1 2.75 1.6c-.65.4-1 .75-1 1.35" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round"/>
+      <circle cx="8" cy="10.1" r="0.85" fill="black"/>
+    </mask>
+  </defs>
+  <path mask="url(#question)" d="M4 1.25h8a2.75 2.75 0 0 1 2.75 2.75v5A2.75 2.75 0 0 1 12 11.75H8.6L5.3 14.5a.6.6 0 0 1-1-.45v-2.3H4A2.75 2.75 0 0 1 1.25 9V4A2.75 2.75 0 0 1 4 1.25Z"/>
+</svg>

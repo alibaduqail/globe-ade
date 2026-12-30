@@ -14,6 +14,7 @@ import {
   type TextInputInstance,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { computerOf } from '../client.ts';
 import {
   editStart,
   finishStart,
@@ -23,11 +24,18 @@ import {
 } from '../drafts.ts';
 import {
   PERMISSIONS,
-  newThreadRows,
   visible,
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
+import {
+  computerFor,
+  computerNames,
+  connectionLine,
+  firstSpace,
+  isConnected,
+  startingRows,
+} from '../present-connect.ts';
 import type { Permissions } from '../protocol.ts';
 import { ChipFace, ConnectionStrip, Notice, SpaceBadge } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
@@ -43,16 +51,29 @@ export function NewThreadScreen({
   route,
 }: NativeStackScreenProps<Routes, 'NewThread'>) {
   const state = useClient();
-  const connected = state.connection.phase === 'connected';
-  const replacing = route.params?.replacing;
-  const [text, setText] = useState(() => newThreadDraft(client, replacing));
+  const { replacing, space: requested, sharedText } = route.params ?? {};
+  const [permissions, setPermissions] = useState<Permissions>('manual');
+  // Keep the destination fixed when another computer connects or disappears.
+  const shown = useRef<string | undefined>(undefined);
+  // A share from another app needs a deliberate destination.
+  shown.current = requested ?? shown.current ?? (sharedText === undefined ? firstSpace(state)?.id : undefined);
+  const { space, settings } = newThreadTarget(
+    state.spaces,
+    { ...route.params, space: shown.current },
+    permissions,
+  );
+  const missing = !space && shown.current !== undefined;
+  const computer = space ? computerFor(state, space.id) : undefined;
+  const connected = isConnected(computer);
+  const names = computerNames(state.computers);
+  const where = names.get(computer?.key ?? '');
+  const [text, setText] = useState(() => sharedText ?? newThreadDraft(client, replacing));
   /** The field's text now. A press handler can be older than what the field shows. */
   const typed = useRef(text);
-  const [permissions, setPermissions] = useState<Permissions>('manual');
   const [problem, setProblem] = useState<string | null>(null);
   /** The prompt that was just sent, watched until its thread exists. */
   const [sent, setSent] = useState<string | null>(null);
-  const { groups, refresh } = useModels();
+  const { groups, refresh } = useModels(computer?.key);
   const header = useHeaderHeight();
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight() > 0;
@@ -66,8 +87,6 @@ export function NewThreadScreen({
   // For the list behind, which is where a thread started elsewhere shows up.
   useEffect(() => client.openList(), []);
 
-  const { space, settings } = newThreadTarget(state.spaces, route.params, permissions);
-  const missing = !space && route.params?.space !== undefined;
   const item = state.outbox.find((other) => other.id === sent);
   const waiting = item?.state === 'sending';
   const bypass = permissions === 'bypass';
@@ -79,7 +98,7 @@ export function NewThreadScreen({
   function write(next: string) {
     typed.current = next;
     setText(next);
-    client.setDraft(startDraftKey(replacing), next);
+    if (sharedText === undefined) client.setDraft(startDraftKey(replacing), next);
   }
 
   function start() {
@@ -101,7 +120,7 @@ export function NewThreadScreen({
     if (settings.permissions !== 'bypass') return send();
     Alert.alert(
       'Start with Bypass permissions?',
-      `${PERMISSIONS.bypass.meaning} The agent can change or delete anything you can.`,
+      'The agent can then run any command as you, change or delete any file you can, and merge and push. It won’t ask, and Globe can’t undo it.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Start anyway', style: 'destructive', onPress: send },
@@ -116,7 +135,7 @@ export function NewThreadScreen({
   }
 
   // Shown here while this screen waits; the list shows any that are left.
-  const rows = newThreadRows(state.outbox, connected).filter((row) => row.id === sent);
+  const rows = startingRows(state).filter((row) => row.id === sent);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
@@ -126,7 +145,14 @@ export function NewThreadScreen({
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
       >
-        <ConnectionStrip state={state} live={connected} retry={client.retry} />
+        <ConnectionStrip
+          line={connected || !computer ? null : connectionLine(computer, state.connect, Date.now())}
+          retry={() => client.retry(computer?.key)}
+          account={() => navigation.navigate('Account')}
+        />
+        {sharedText !== undefined && !sent ? (
+          <Notice text="Shared from Android. Choose a space and review the text before sending." />
+        ) : null}
         {rows.map((row) => (
           <PromptCard key={row.id} row={row} act={act} />
         ))}
@@ -142,12 +168,13 @@ export function NewThreadScreen({
                 ? `What should happen in\n${visible(space.name)}?`
                 : missing
                   ? 'Space no longer available'
-                  : 'No spaces yet'}
+                  : state.spaces.length ? 'Choose a space' : 'No spaces yet'}
             </Text>
+            {where && space ? <Text style={type.small}>On {where}</Text> : null}
             {space ? null : (
               <Text style={[type.small, styles.center]}>
                 {state.spaces.length
-                  ? 'Choose another space below.'
+                  ? missing ? 'Choose another space below.' : 'Select the destination below.'
                   : 'Add a project in Globe on your computer.'}
               </Text>
             )}
@@ -159,10 +186,11 @@ export function NewThreadScreen({
         {state.spaces.length ? (
           <View style={styles.chips}>
             <Menu
-              label={space ? `Space, ${visible(space.name)}` : 'Choose a space'}
+              label={space ? ['Space', visible(space.name), where].filter(Boolean).join(', ') : 'Choose a space'}
               style={styles.chip}
               items={state.spaces.map((s) => ({
                 label: visible(s.name),
+                detail: names.get(computerOf(s.id)),
                 on: s.id === space?.id,
                 mark: <SpaceBadge space={s} />,
                 // Another space starts with its own model.
@@ -208,9 +236,9 @@ export function NewThreadScreen({
           groups={groups}
           settings={settings}
           changeModel={() => {
-            if (!settings) return;
+            if (!settings || !computer) return;
             refresh();
-            navigation.navigate('Model', { from: route.key, settings });
+            navigation.navigate('Model', { from: route.key, settings, computer: computer.key });
           }}
           send={{
             label: waiting

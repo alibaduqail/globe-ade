@@ -717,7 +717,7 @@ fn in_order(line: &str) -> String {
     .collect()
 }
 
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
         // Soft hyphen, fillers and joiners that take no room.

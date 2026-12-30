@@ -1,7 +1,11 @@
 //! The menu that opens over the composer. After an `@` it has the project's files,
 //! and choosing one inserts its path, never what is in it. After a `/` at the start
-//! of a message it has what Claude Code can run by name.
-use super::{Chat, scratch::OpenAccounts};
+//! of a message it has app and provider commands. A $ selects a skill and a
+//! colon inserts its instructions for editing.
+mod expand;
+mod skills;
+
+use super::{Chat, Tool, scratch::OpenAccounts};
 use crate::{
     accounts::Provider,
     files::{self, Folder, Follow, Listing},
@@ -24,6 +28,50 @@ use std::{
 /// More rows than anyone scrolls through. Another letter finds the rest.
 const MOST: usize = 50;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Local {
+    Model,
+    Permissions,
+    Plan,
+    Workspace,
+    Clear,
+    Fork,
+    SideChat,
+    Files,
+    Terminal,
+    Changes,
+    Scripts,
+    Details,
+}
+
+const LOCAL: &[(&str, &str, Local)] = &[
+    ("model", "Choose model and effort", Local::Model),
+    ("permissions", "Choose permissions", Local::Permissions),
+    ("plan", "Toggle plan mode", Local::Plan),
+    (
+        "workspace",
+        "Switch between local and new worktree",
+        Local::Workspace,
+    ),
+    (
+        "clear",
+        "Start a fresh agent session and keep the transcript",
+        Local::Clear,
+    ),
+    (
+        "fork",
+        "Continue from the last completed reply in a new thread",
+        Local::Fork,
+    ),
+    ("files", "Browse files in this thread", Local::Files),
+    ("side", "Ask a question in a side chat", Local::SideChat),
+    ("btw", "Ask a question in a side chat", Local::SideChat),
+    ("terminal", "Open the terminal", Local::Terminal),
+    ("diff", "Review changes", Local::Changes),
+    ("scripts", "Open project scripts", Local::Scripts),
+    ("details", "Toggle thread details", Local::Details),
+];
+
 #[derive(Default)]
 pub(super) struct Mentions {
     /// The list of the project's files, for as long as the menu is open.
@@ -33,6 +81,7 @@ pub(super) struct Mentions {
     listed: bool,
     /// The files and folders of the project, the ones near the top first.
     places: Vec<Place>,
+    side_chats: Vec<super::side_chat::Entry>,
     /// Says that some files are missing.
     limit: Option<String>,
     query: Key,
@@ -40,13 +89,16 @@ pub(super) struct Mentions {
     pub(super) found: Vec<Found>,
     /// It lists commands and not files.
     commands: bool,
+    expanding: bool,
+    reading: bool,
+    project_skills: Option<expand::Project>,
     /// More commands can be turned on.
     more: bool,
     /// Enter takes the selected row. Without it, the message goes out as it is.
     pub(super) takes: bool,
     pub(super) selected: usize,
     scroll: ScrollHandle,
-    visible: bool,
+    pub(super) visible: bool,
     /// Where the `@` is that Escape closed the list for.
     closed: Option<usize>,
 }
@@ -55,15 +107,30 @@ pub(super) struct Mentions {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Found {
     Place(PathBuf),
+    SideChat { id: String, title: String },
     Command(ListedCommand),
+    Skill(ListedCommand),
+    Expand(ListedCommand, bool),
+    Local(&'static str, &'static str, Local),
 }
 
 impl Found {
+    fn key(&self) -> String {
+        match self {
+            Self::SideChat { id, .. } => format!("side-chat:{id}"),
+            _ => self.name(),
+        }
+    }
+
     /// What tells it from the others, and is said of it.
     pub(super) fn name(&self) -> String {
         match self {
             Self::Place(path) => path.display().to_string(),
+            Self::SideChat { title, .. } => format!("@{title}"),
             Self::Command(command) => format!("/{}", command.name),
+            Self::Skill(skill) => format!("${}", skill.name),
+            Self::Expand(skill, _) => format!(":{}", skill.name),
+            Self::Local(name, _, _) => format!("/{name}"),
         }
     }
 }
@@ -74,12 +141,17 @@ enum Token {
     Place(Range<usize>, String),
     /// All of the message so far, after its `/`.
     Command(Range<usize>, String),
+    Skill(Range<usize>, String),
+    Expand(Range<usize>, String),
 }
 
 impl Token {
     fn range(self) -> Range<usize> {
         match self {
-            Self::Place(range, _) | Self::Command(range, _) => range,
+            Self::Place(range, _)
+            | Self::Command(range, _)
+            | Self::Skill(range, _)
+            | Self::Expand(range, _) => range,
         }
     }
 }
@@ -113,25 +185,49 @@ fn places(files: &[PathBuf]) -> Vec<Place> {
 }
 
 impl Mentions {
+    fn loading_skills(&self) -> bool {
+        self.project_skills
+            .as_ref()
+            .is_some_and(expand::Project::loading)
+    }
+
     fn find(&mut self) {
         let ranked = self.places.iter().enumerate().filter_map(|(i, place)| {
             let rank = search::rank(&self.query, &place.name, &place.whole)?;
-            Some((rank, i))
+            Some((rank, true, i))
         });
-        let mut ranked: Vec<_> = ranked.collect();
+        let chats = self.side_chats.iter().enumerate().filter_map(|(i, entry)| {
+            let name = Key::new(&entry.name);
+            Some((search::rank(&self.query, &name, &name)?, false, i))
+        });
+        let mut ranked: Vec<_> = ranked.chain(chats).collect();
         ranked.sort_unstable();
         self.takes = true;
         let best = ranked.into_iter().take(MOST);
-        let path = |i: usize| Found::Place(self.places[i].path.clone());
-        self.found = best.map(|(_, i)| path(i)).collect();
+        self.found = best
+            .map(|(_, file, i)| {
+                if file {
+                    Found::Place(self.places[i].path.clone())
+                } else {
+                    let entry = &self.side_chats[i];
+                    Found::SideChat {
+                        id: entry.id.clone(),
+                        title: entry.name.clone(),
+                    }
+                }
+            })
+            .collect();
         self.selected = 0;
         self.scroll.scroll_to_item(0);
     }
 
     /// Finds commands by their own name, then by the plugin they are in and by what
     /// they do.
-    fn find_commands(&mut self, commands: &[ListedCommand]) {
+    fn find_commands(&mut self, commands: &[ListedCommand], hidden: impl Fn(&str) -> bool) {
         let ranked = commands.iter().enumerate().filter_map(|(i, command)| {
+            if !command.builtin && hidden(&command.name) {
+                return None;
+            }
             let own = command.name.rsplit(':').next().unwrap_or_default();
             let around = Key::new(&format!("{} {}", command.name, command.description));
             Some((search::rank(&self.query, &Key::new(own), &around)?, i))
@@ -174,11 +270,16 @@ impl Chat {
         if let Some(query) = before.strip_prefix(['/', '／']) {
             // What follows the command is a message like any other.
             if !query.contains(char::is_whitespace) {
-                let claude = self.thread.choice().provider == Provider::Claude;
-                return claude.then(|| Token::Command(0..end, query.to_owned()));
+                return Some(Token::Command(0..end, query.to_owned()));
             }
         }
-        let (start, sign) = before.rmatch_indices(['@', '＠']).next()?;
+        let (start, sign) = before
+            .rmatch_indices(['@', '＠', '$', '＄', ':', '：'])
+            .find(|(at, sign)| {
+                !matches!(*sign, ":" | "：")
+                    || *at == 0
+                    || before[..*at].ends_with(char::is_whitespace)
+            })?;
         if before[..start]
             .chars()
             .next_back()
@@ -190,6 +291,19 @@ impl Chat {
         if query.contains(char::is_whitespace) || query.starts_with('"') {
             return None;
         }
+        if matches!(sign, "$" | "＄" | ":" | "：") {
+            if query
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !"-_.:".contains(c))
+            {
+                return None;
+            }
+            return Some(if matches!(sign, ":" | "：") {
+                Token::Expand(start..end, query.to_owned())
+            } else {
+                Token::Skill(start..end, query.to_owned())
+            });
+        }
         Some(Token::Place(start..end, query.to_owned()))
     }
 
@@ -198,9 +312,20 @@ impl Chat {
         self.track_reply(cx);
         self.keep_draft(cx);
         cx.notify();
+        if self.mentions.reading {
+            self.mentions = Mentions::default();
+        } else if self.mentions.expanding {
+            self.mentions.limit = None;
+        }
         let (range, query) = match self.mention_token(cx) {
             Some(Token::Place(range, query)) => (range, query),
-            Some(Token::Command(_, query)) => return self.list_commands(&query, cx),
+            Some(Token::Command(_, query)) => return self.list_commands(&query, None, false, cx),
+            Some(Token::Skill(range, query)) => {
+                return self.list_commands(&query, Some(range.start), false, cx);
+            }
+            Some(Token::Expand(range, query)) => {
+                return self.list_commands(&query, Some(range.start), true, cx);
+            }
             None => {
                 self.mentions = Mentions::default();
                 return;
@@ -214,6 +339,13 @@ impl Chat {
         }
         self.mentions.closed = None;
         self.mentions.query = Key::new(&query);
+        if !self.mentions.visible {
+            self.mentions.side_chats = self
+                .side_entries()
+                .into_iter()
+                .filter(|entry| entry.has_turns)
+                .collect();
+        }
         self.mentions.find();
         if std::mem::replace(&mut self.mentions.visible, true) {
             return;
@@ -234,29 +366,161 @@ impl Chat {
     /// The commands or the model are others now, also under an open menu.
     pub(super) fn commands_changed(&mut self, cx: &mut Context<Self>) {
         match self.mention_token(cx) {
-            Some(Token::Command(_, query)) => self.list_commands(&query, cx),
+            Some(Token::Command(_, query)) => self.list_commands(&query, None, false, cx),
+            Some(Token::Skill(range, query)) => {
+                self.list_commands(&query, Some(range.start), false, cx)
+            }
+            Some(Token::Expand(range, query)) => {
+                self.list_commands(&query, Some(range.start), true, cx)
+            }
             _ if self.mentions.commands => self.mentions = Mentions::default(),
             _ => {}
         }
     }
 
-    fn list_commands(&mut self, query: &str, cx: &mut Context<Self>) {
-        if self.mentions.closed == Some(0) {
+    fn list_commands(
+        &mut self,
+        query: &str,
+        skill: Option<usize>,
+        expand: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mentions.closed == Some(skill.unwrap_or(0)) {
             return;
         }
-        if !self.mentions.commands {
+        let model = self.model(cx);
+        let expand = expand && model.provider != Provider::Acp;
+        if !self.mentions.commands || self.mentions.expanding != expand {
             self.mentions = Mentions::default();
         }
-        let model = self.model(cx);
+        self.mentions.expanding = expand;
+        if expand {
+            self.list_project_skills(model.provider, cx);
+        }
         let catalog = cx.global::<Catalog>();
+        let can_side_chat = self.can_start_side_chat();
+        let offers_plan = self.thread.read(|t| t.offers_plan(catalog));
+        let goals = self.thread.read(|t| t.goal_support(catalog));
+        let (can_clear, commands) = self.thread.read(|t| {
+            (
+                !t.busy() && !t.record().sources.is_empty(),
+                t.acp_commands(&model),
+            )
+        });
         let menu = &mut self.mentions;
         menu.query = Key::new(query);
-        menu.find_commands(catalog.commands(&model));
-        menu.more = catalog.own() == Own::Nothing;
+        menu.more = model.provider == Provider::Claude && catalog.own() == Own::Nothing;
+        let listed: &[ListedCommand] = match &commands {
+            _ if expand && menu.more => &[],
+            Some(commands) if skill.is_some() => &commands.skills[..],
+            Some(commands) => &commands.slash[..],
+            None => catalog.commands(&model),
+        };
+        let rules = cx
+            .try_global::<crate::shell::HiddenSkills>()
+            .filter(|_| model.provider != Provider::Acp)
+            .map(|rules| {
+                (
+                    rules,
+                    self.thread
+                        .read(|t| globe_engine::engine::space_id(&t.record().project)),
+                )
+            });
+        let extra;
+        let candidates = if let Some(project) = &menu.project_skills {
+            extra = project.with_personal(listed);
+            extra.as_slice()
+        } else {
+            listed
+        };
+        menu.find_commands(candidates, |name| {
+            rules
+                .as_ref()
+                .is_some_and(|(rules, id)| rules.hidden(id, name))
+        });
+        if skill.is_some() || model.provider == Provider::Codex {
+            menu.found = menu
+                .found
+                .drain(..)
+                .filter_map(|found| match found {
+                    Found::Command(cmd) if expand && !cmd.builtin && skills::valid(&cmd.name) => {
+                        let project = !listed
+                            .iter()
+                            .any(|item| item.name.eq_ignore_ascii_case(&cmd.name));
+                        Some(Found::Expand(cmd, project))
+                    }
+                    Found::Command(cmd) if !cmd.builtin => Some(Found::Skill(cmd)),
+                    _ => None,
+                })
+                .collect();
+            if expand
+                && matches!(menu.found.first(),Some(Found::Expand(cmd,_)) if cmd.name.eq_ignore_ascii_case(query))
+            {
+                menu.takes = true;
+            }
+        }
+        if skill.is_none() {
+            let query = query.to_lowercase();
+            if "goal".starts_with(&query) {
+                menu.found.retain(|found| !matches!(found, Found::Command(cmd) if cmd.name.eq_ignore_ascii_case("goal")));
+                if let Some(support) = goals {
+                    let hint = match support {
+                        globe_core::goals::Support::Claude => "[criteria | clear]",
+                        _ => "[criteria | pause | resume | clear]",
+                    };
+                    let goal = Found::Command(ListedCommand {
+                        name: "goal".into(),
+                        description: "Set or show this agent’s goal".into(),
+                        hint: hint.into(),
+                        builtin: true,
+                    });
+                    if query == "goal" {
+                        menu.found.insert(0, goal);
+                        menu.takes = false;
+                    } else {
+                        if menu.found.is_empty() {
+                            menu.takes = true;
+                        }
+                        menu.found.push(goal);
+                    }
+                }
+            }
+            for &(name, label, action) in LOCAL {
+                if action == Local::SideChat && !can_side_chat {
+                    continue;
+                }
+                if action == Local::Clear && !can_clear {
+                    continue;
+                }
+                if (model.provider == Provider::Acp && action == Local::Permissions)
+                    || (!offers_plan && action == Local::Plan)
+                {
+                    continue;
+                }
+                if name.starts_with(&query) {
+                    if commands.is_some() {
+                        // An advertised command cannot shadow a built-in action.
+                        menu.found.retain(|found| !matches!(found, Found::Command(cmd) if cmd.name.eq_ignore_ascii_case(name)));
+                    }
+                    if menu.found.is_empty() {
+                        menu.takes = true;
+                    }
+                    if name == query {
+                        menu.found.insert(0, Found::Local(name, label, action));
+                        menu.takes = true;
+                    } else if !menu.found.iter().any(|f| f.name() == format!("/{name}")) {
+                        menu.found.push(Found::Local(name, label, action));
+                    }
+                }
+            }
+        }
         (menu.listed, menu.commands) = (true, true);
         // A message can also start with a path.
         let command = !query.contains('/');
-        menu.visible = !menu.found.is_empty() || (menu.more && command);
+        menu.visible = !menu.found.is_empty()
+            || (menu.more && command)
+            || menu.reading
+            || menu.loading_skills();
     }
 
     /// Takes a new list of files, and keeps the place in the menu.
@@ -279,14 +543,35 @@ impl Chat {
 
     fn choose_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut found = self.mentions.found.iter();
-        let Some(chosen) = found.find(|found| found.name() == name).cloned() else {
+        let Some(chosen) = found.find(|found| found.key() == name).cloned() else {
             return;
         };
         let Some(token) = self.mention_token(cx) else {
             return;
         };
         let range = token.range();
+        if let Found::SideChat { id, title } = chosen {
+            self.mention_side_chat(id, title, range, window, cx);
+            return;
+        }
+        if let Found::Expand(skill, project) = &chosen {
+            self.expand_skill(skill.name.clone(), *project, range, window, cx);
+            return;
+        }
         self.mentions = Mentions::default();
+        if let Found::Local(name, _, Local::SideChat) = chosen {
+            self.draft(window, cx).update(cx, |input, cx| {
+                input.set_selected_range(range, cx);
+                input.replace(format!("/{name} "), window, cx);
+            });
+            self.focus_draft(window, cx);
+            return;
+        }
+        if let Found::Local(_, _, command) = chosen {
+            self.run_local(command, range, window, cx);
+            return;
+        }
+        let claude = self.thread.choice().provider == Provider::Claude;
         self.draft(window, cx).update(cx, |input, cx| {
             let text = match &chosen {
                 Found::Place(path) => {
@@ -296,12 +581,164 @@ impl Chat {
                     let gap = if joined { " " } else { "" };
                     format!("{gap}{} ", files::mention(path))
                 }
-                Found::Command(_) => format!("{} ", chosen.name()),
+                Found::Skill(skill) if claude && range.start == 0 => format!("/{} ", skill.name),
+                Found::Command(_) | Found::Skill(_) => format!("{} ", chosen.name()),
+                Found::Local(..) | Found::Expand(..) | Found::SideChat { .. } => return,
             };
             input.set_selected_range(range, cx);
             input.replace(text, window, cx);
         });
         self.focus_draft(window, cx);
+        cx.notify();
+    }
+
+    fn mention_side_chat(
+        &mut self,
+        id: String,
+        title: String,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.draft_value(cx);
+        let Some(thread) = self.thread.engine().thread(&id) else {
+            return;
+        };
+        let owner = self.id().to_owned();
+        self.mentions = Mentions {
+            visible: true,
+            reading: true,
+            limit: Some("Reading side chat…".into()),
+            ..Default::default()
+        };
+        self.mentions.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move {
+                super::side_chat::mention_quote(&thread, &owner, &title)
+            }).await;
+            let _ = this.update_in(cx, |chat, window, cx| {
+                chat.mentions = Mentions::default();
+                cx.notify();
+                if chat.draft_value(cx) != before
+                    || !matches!(chat.mention_token(cx), Some(Token::Place(token, _)) if token == range)
+                {
+                    return;
+                }
+                match result {
+                    Ok(text) if before.len() + text.len() <= 64 << 10
+                        && before.lines().count() + text.lines().count() <= 1_000 =>
+                    {
+                        chat.draft(window, cx).update(cx, |field, cx| {
+                            field.set_selected_range(range, cx);
+                            field.replace(text, window, cx);
+                        });
+                    }
+                    result => {
+                        let why = result.err().unwrap_or_else(|| {
+                            "This reply is too long. Open the side chat to select a shorter passage.".into()
+                        });
+                        let _ = chat.thread.desk(Action::Report(why));
+                    }
+                }
+                chat.focus_draft(window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Keyboard and round-button submission must not send a local control
+    /// to the agent just because its completion menu was dismissed.
+    pub(super) fn local_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let text = self.draft_value(cx);
+        if let Some(question) = globe_engine::side_chat::question(&text) {
+            self.mentions = Mentions::default();
+            self.side_command(question, cx);
+            return true;
+        }
+        let Some(word) = text.trim_end().strip_prefix(['/', '／']) else {
+            return false;
+        };
+        let Some(&(_, _, action)) = LOCAL.iter().find(|(name, _, _)| *name == word) else {
+            return false;
+        };
+        self.mentions = Mentions::default();
+        self.run_local(action, 0..text.len(), window, cx);
+        true
+    }
+
+    fn run_local(
+        &mut self,
+        action: Local,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let refusal = match action {
+            Local::Plan if !self.can_toggle_plan(cx) => {
+                Some("Plan mode is unavailable for this agent right now.")
+            }
+            Local::Permissions if self.thread.choice().provider == Provider::Acp => {
+                Some("This ACP agent controls its own modes.")
+            }
+            Local::Workspace if !self.can_toggle_workspace(cx) => {
+                Some("Choose a workspace before the first message or before opening tools.")
+            }
+            Local::Clear if self.thread.busy() => {
+                Some("Stop the agent before starting a fresh session.")
+            }
+            Local::Changes if !self.reviewable() || self.thread.busy() => {
+                Some("Changes are available in a Git checkout when the thread is idle.")
+            }
+            _ if !self.can_open_tool(cx) => Some("Wait for the workspace to be ready."),
+            _ => None,
+        };
+        if let Some(why) = refusal {
+            let _ = self.thread.desk(Action::Report(why.into()));
+            cx.notify();
+            return;
+        }
+        let fork = if action == Local::Fork {
+            match self.latest_fork() {
+                Ok(reply) => Some(reply),
+                Err(why) => {
+                    let _ = self.thread.desk(Action::Report(why.into()));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.draft(window, cx).update(cx, |input, cx| {
+            input.set_selected_range(range, cx);
+            input.replace(String::new(), window, cx);
+        });
+        self.focus_draft(window, cx);
+        match action {
+            Local::Model => self.choose_model(window, cx),
+            Local::Permissions => self.choose_permissions(window, cx),
+            Local::Plan => self.toggle_plan(cx),
+            Local::Workspace => self.toggle_workspace(window, cx),
+            Local::Files => self.open_tool(Tool::Files, window, cx),
+            Local::Terminal => self.open_tool(Tool::Terminal, window, cx),
+            Local::Scripts => self.open_tool(Tool::Run, window, cx),
+            Local::Changes => self.open_review(window, cx),
+            Local::Details => self.toggle_details(cx),
+            Local::SideChat => self.new_side_chat(cx),
+            Local::Fork => {
+                if let Some(reply) = fork {
+                    self.fork_reply(reply, cx);
+                }
+            }
+            Local::Clear => {
+                if let Some(index) = self
+                    .thread
+                    .read(|t| t.record().sources.last_key_value().map(|(n, _)| *n))
+                {
+                    let _ = self.thread.desk(Action::StartFresh(index));
+                    self.follow_quiet(cx);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -324,7 +761,7 @@ impl Chat {
         cx.stop_propagation();
         let menu = &self.mentions;
         if let Some(chosen) = menu.found.get(menu.selected) {
-            let name = chosen.name();
+            let name = chosen.key();
             self.choose_mention(&name, window, cx);
         }
     }
@@ -347,7 +784,11 @@ impl Chat {
             };
             cx.notify();
         }));
-        if menu.listed() {
+        if menu.reading || (menu.loading_skills() && menu.found.is_empty()) {
+            root = root
+                .capture_action(cx.listener(|_, _: &Enter, _, cx| cx.stop_propagation()))
+                .capture_action(cx.listener(|_, _: &IndentInline, _, cx| cx.stop_propagation()));
+        } else if menu.listed() {
             root = root
                 .when(menu.takes, |root| {
                     root.capture_action(
@@ -371,6 +812,8 @@ impl Chat {
             .role(Role::ListBox)
             .aria_label(if commands {
                 "Commands"
+            } else if !menu.side_chats.is_empty() {
+                "Files, folders and side chats"
             } else {
                 "Files and folders"
             })
@@ -382,13 +825,24 @@ impl Chat {
             .text_size(ui::pt(12.))
             .text_color(ui::TEXT)
             .children(rows)
-            .when(menu.found.is_empty() && !commands, |list| {
-                list.child(if menu.listed {
-                    "No matching files"
-                } else {
-                    "Finding files…"
-                })
+            .when(menu.loading_skills(), |list| {
+                list.child(
+                    div()
+                        .px(px(8.))
+                        .text_color(ui::MUTED)
+                        .child("Finding project skills…"),
+                )
             })
+            .when(
+                menu.found.is_empty() && !commands && !menu.reading,
+                |list| {
+                    list.child(if menu.listed {
+                        "No matching files"
+                    } else {
+                        "Finding files…"
+                    })
+                },
+            )
             .children(menu.limit.clone().map(|limit| {
                 div()
                     .debug_selector(|| "mentions-limit".into())
@@ -428,9 +882,30 @@ impl Chat {
                 let inside = path.parent().map(|parent| parent.display().to_string());
                 (format!("{name}{slash}"), inside, None, true)
             }
-            Found::Command(command) => {
+            Found::Local(_, label, _) => (found.name(), Some((*label).to_string()), None, false),
+            Found::SideChat { .. } => (
+                found.name(),
+                Some("Side chat".into()),
+                Some("Quote reply".into()),
+                false,
+            ),
+            Found::Command(command) | Found::Skill(command) => {
                 let hint = Some(command.hint.clone()).filter(|hint| !hint.is_empty());
                 (found.name(), Some(command.description.clone()), hint, false)
+            }
+            Found::Expand(skill, project) => {
+                let origin = if *project { "Project" } else { "Personal" };
+                let detail = if skill.description.is_empty() {
+                    origin.to_owned()
+                } else {
+                    format!("{origin} · {}", skill.description)
+                };
+                (
+                    found.name(),
+                    Some(detail),
+                    Some("Insert text".to_owned()),
+                    false,
+                )
             }
         };
         let name = found.name();
@@ -469,7 +944,7 @@ impl Chat {
                     .text_color(ui::FAINT)
                     .child(hint)
             }))
-            .acts_on(name)
+            .acts_on(found.key())
             .on_click(cx.listener(|this, name: &String, w, cx| this.choose_mention(name, w, cx)))
     }
 }

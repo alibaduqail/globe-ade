@@ -1,5 +1,5 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
-use super::{Effect, Refusal, Thread, submission::Submission};
+use super::{Effect, Refusal, Thread, WorkspaceChoice, submission::Submission};
 use crate::{archive::Archive, history::named_after, models::Catalog};
 use globe_core::{
     git::{
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// What a folder is being readied for.
 pub(super) enum Purpose {
-    Prompt(Submission),
+    Prompt(Box<Submission>),
     /// Something the owner opens, such as a terminal.
     Folder,
 }
@@ -23,7 +23,7 @@ pub(super) enum Purpose {
 /// the user only asked for a worktree.
 pub(super) enum Preparation {
     /// Reading the transcript that a prompt goes on from.
-    Opening(Option<Submission>),
+    Opening(Option<Box<Submission>>),
     /// Reading the transcript, because the last prompt in it goes out again at this
     /// time. See [`Thread::go_on_at`].
     OpeningFor(u64),
@@ -32,6 +32,11 @@ pub(super) enum Preparation {
     Creating(Option<Purpose>, Stop),
     /// Writing down that the thread has a worktree, before anything runs there.
     Saving(Option<Purpose>),
+    /// The caller is being detached. Only setup can be cancelled after that.
+    Handoff(Option<Stop>),
+    AddingRepository(Stop),
+    /// A new prompt waits for the previous reply's snapshot.
+    WaitingForSnapshot(Option<Purpose>),
     /// First writes down how the copy is, which can be stopped.
     Checking(Option<Purpose>, Stop),
     /// This thread is a copy, and the engine takes the step.
@@ -61,11 +66,19 @@ impl Preparation {
         let words = match self {
             Self::Opening(_) | Self::OpeningFor(_) => Words::Opening,
             Self::Recording(_) => Words::Sending,
-            Self::Creating(_, stop) if stop.stopped() => Words::Stopping,
-            Self::Creating(..) | Self::Saving(_) => Words::Copying,
+            Self::Creating(_, stop) | Self::AddingRepository(stop) if stop.stopped() => {
+                Words::Stopping
+            }
+            Self::Creating(..)
+            | Self::Saving(_)
+            | Self::Handoff(None)
+            | Self::AddingRepository(_) => Words::Copying,
+            Self::Handoff(Some(stop)) if stop.stopped() => Words::Stopping,
+            Self::Handoff(Some(_)) => Words::Finishing,
             Self::Checking(_, stop) if stop.stopped() => Words::Stopping,
             Self::Checking(None, _) => Words::Finishing,
-            Self::Checking(..) => Words::Checking,
+            Self::WaitingForSnapshot(None) => Words::Stopping,
+            Self::WaitingForSnapshot(Some(_)) | Self::Checking(..) => Words::Checking,
             Self::Elsewhere(step) => return *step,
         };
         Step {
@@ -92,8 +105,9 @@ impl Preparation {
             Self::Recording(purpose)
             | Self::Creating(purpose, _)
             | Self::Saving(purpose)
+            | Self::WaitingForSnapshot(purpose)
             | Self::Checking(purpose, _) => matches!(purpose, Some(Purpose::Prompt(_))),
-            Self::OpeningFor(_) => false,
+            Self::OpeningFor(_) | Self::Handoff(_) | Self::AddingRepository(_) => false,
             Self::Elsewhere(step) => step.has_prompt,
         }
     }
@@ -101,16 +115,19 @@ impl Preparation {
     /// Returns the prompt if nothing was written down about it yet.
     pub fn cancel(&mut self) -> Option<Submission> {
         match self {
-            Self::Opening(submission) => return submission.take(),
+            Self::Opening(submission) => return submission.take().map(|s| *s),
             Self::Creating(purpose, stop) | Self::Checking(purpose, stop) => {
                 stop.now();
                 *purpose = None;
             }
-            Self::Recording(purpose) | Self::Saving(purpose) => {
+            Self::Recording(purpose)
+            | Self::Saving(purpose)
+            | Self::WaitingForSnapshot(purpose) => {
                 *purpose = None;
             }
             Self::OpeningFor(_) => *self = Self::Opening(None),
-            Self::Elsewhere(_) => {}
+            Self::Handoff(Some(stop)) | Self::AddingRepository(stop) => stop.now(),
+            Self::Handoff(None) | Self::Elsewhere(_) => {}
         }
         None
     }
@@ -181,11 +198,35 @@ pub struct LookBack {
     pub said: Option<String>,
 }
 
+/// A turn keeps its transcript number even when the newest turn moves to the
+/// top of the picker. The two snapshots must belong to this very same turn.
+#[derive(Clone, Debug)]
+pub struct TurnChanges {
+    pub number: usize,
+    pub said: String,
+    pub stores: PathBuf,
+    pub snapshots: Result<(Kept, Kept), String>,
+}
+
 impl Thread {
     /// Whether the project was found in a Git repository that has a commit.
     /// Reads no disk.
     pub fn repository(&self) -> bool {
         self.repository
+    }
+
+    pub fn direct_checkout(&self) -> bool {
+        self.direct_checkout
+    }
+
+    pub fn action_store(&self) -> Option<PathBuf> {
+        let archive = self.archive.as_ref()?;
+        let root = archive.root();
+        (self.record.worktree().is_some()
+            && self.record.board_agent().is_none()
+            && self.record.delegation().is_none()
+            && archive.worktree_root(&self.record) == root.join("worktrees").join(&self.record.id))
+        .then(|| root.to_owned())
     }
 
     /// Whether the project was found in a Git repository without a commit.
@@ -278,6 +319,7 @@ impl Thread {
     /// The result of an [`Effect::Look`].
     pub fn looked(&mut self, place: &Checked) {
         if self.comparison_pin().is_none()
+            && self.record.handoff_root.is_none()
             && let Some(branch) = place.branch()
             && self.record.follow_branch(branch)
         {
@@ -306,20 +348,77 @@ impl Thread {
     pub fn needs_worktree(&self) -> bool {
         self.can_branch()
             && (self.comparison_pin().is_some()
+                || self.record.worktree_base.is_some()
                 || self.repository
                 || find_repository(&self.record.project) == Found::Repository)
     }
 
+    /// The choice for this draft, kept with its messages even after checkout.
+    pub fn workspace_choice(&self) -> WorkspaceChoice {
+        self.record.workspace_choice
+    }
+
+    pub(super) fn start_workspace(&mut self, choice: WorkspaceChoice) -> bool {
+        if !self.vacant()
+            || self.comparison_pin().is_some()
+            || self.record.saved
+            || self.record.worktree_base.is_some()
+            || self.record.model.is_some()
+            || self.record.effort.is_some()
+            || self.workspace_choice() == choice
+        {
+            return false;
+        }
+        self.record.starting_workspace = choice;
+        self.record.workspace_choice = choice;
+        self.changed();
+        true
+    }
+
+    pub(super) fn set_workspace(&mut self, choice: WorkspaceChoice) -> Result<bool, Refusal> {
+        if self.record.side_chat().is_some() || self.comparison_pin().is_some() {
+            return Err(Refusal::NoWorktree);
+        }
+        if self.at_work() {
+            return Err(Refusal::Busy);
+        }
+        if !self.record.unsent() {
+            return Err(Refusal::Sent);
+        }
+        if self.record.worktree().is_some() {
+            return Err(Refusal::NoWorktree);
+        }
+        if self.workspace_choice() == choice {
+            return Ok(false);
+        }
+        if !self.repository {
+            self.look_for_repository();
+            if !self.repository {
+                return Err(Refusal::NoWorktree);
+            }
+        }
+        if !self.record.queue.is_empty() {
+            self.record.queue.paused = true;
+        }
+        self.record.workspace_choice = choice;
+        self.record.worktree_base = None;
+        self.clear_error();
+        self.save();
+        self.changed();
+        Ok(true)
+    }
+
     /// Whether the thread may still move to its own worktree, if it is in Git.
     pub fn can_branch(&self) -> bool {
-        (self.record.unsent()
-            || self.record.origin.as_ref().is_some_and(|origin| {
-                self.record
-                    .sources
-                    .last_key_value()
-                    .is_some_and(|(i, _)| *i < origin.turns)
-                    && self.record.resume(self.choice()).is_none()
-            }))
+        self.workspace_choice() == WorkspaceChoice::NewWorktree
+            && (self.record.unsent()
+                || self.record.origin.as_ref().is_some_and(|origin| {
+                    self.record
+                        .sources
+                        .last_key_value()
+                        .is_some_and(|(i, _)| *i < origin.turns)
+                        && self.record.resume(self.choice()).is_none()
+                }))
             && self.record.worktree().is_none()
     }
 
@@ -334,6 +433,9 @@ impl Thread {
     /// Nothing when the thread has a worktree that Globe cannot locate. It must
     /// not fall back to the project folder.
     pub fn workspace(&self) -> Option<Workspace> {
+        if let Some(fork) = self.record.repository_fork() {
+            return Some(fork.destination.pinned_workspace());
+        }
         match self.target() {
             Some(target) => Some(Workspace::Worktree(target)),
             None if self.record.worktree().is_some() || self.comparison_pin().is_some() => None,
@@ -345,8 +447,12 @@ impl Thread {
     pub fn reviewable(&self) -> bool {
         match self.record.worktree() {
             Some(_) => self.archive.is_some(),
-            // Before the first prompt, only the user can have changed something.
-            None => self.repository && !self.record.unsent(),
+            // A local draft shares the project's edits, including its index.
+            None => {
+                self.repository
+                    && (!self.record.unsent()
+                        || self.workspace_choice() == WorkspaceChoice::Project)
+            }
         }
     }
 
@@ -381,6 +487,113 @@ impl Thread {
         self.effects.push(Effect::Moved);
     }
 
+    pub(crate) fn can_handoff(&self) -> bool {
+        !self.held()
+            && self.comparison_pin().is_none()
+            && self.on_finish.is_none()
+            && self.pending_answer.is_none()
+            && self.record.parent.is_none()
+            && self.record.side_chat().is_none()
+            && self.record.worktree().is_none()
+            && self.record.worktree_base.is_none()
+            && self.record.workspace_choice == WorkspaceChoice::Project
+            && self.record.queue.is_empty()
+            && self.goes_on_ms().is_none()
+            && !self.record.has_draft()
+            && !self.left_running()
+            && !self.delegating
+            && !self.watching()
+            && !self.goal().is_some_and(globe_core::goals::Goal::active)
+            && self.keeping.is_none()
+    }
+
+    pub(crate) fn stop_for_handoff(
+        &mut self,
+        turn: usize,
+        setup: Option<Stop>,
+    ) -> Result<(u64, globe_core::runtime::Runtime), Refusal> {
+        self.interrupt_turn(turn)?;
+        let stopped = self.force_stop_agent()?.ok_or(Refusal::Idle)?;
+        self.preparing = Some(Preparation::Handoff(setup));
+        Ok(stopped)
+    }
+
+    pub(crate) fn bind_handoff(
+        &mut self,
+        tree: Worktree,
+        root: PathBuf,
+    ) -> Option<crate::archive::Saving> {
+        if !matches!(self.preparing, Some(Preparation::Handoff(_)))
+            || self.agent.is_some()
+            || self.replying()
+            || self.left_running()
+            || self.delegating
+            || self.stopping
+            || self.record.worktree().is_some()
+        {
+            return None;
+        }
+        for source in self.record.sources.values_mut() {
+            source.session = None;
+            source.reached = None;
+        }
+        self.record.fork = None;
+        self.record.handoff_root = Some(root);
+        self.suggestion = None;
+        self.lost = false;
+        self.clear_error();
+        self.move_to(tree);
+        self.changed();
+        self.begin_save()
+    }
+
+    pub(crate) fn reserve_repository(&mut self, parent: &Target, stop: &Stop) -> bool {
+        if !self.open()
+            || self.held()
+            || self.comparison_pin().is_some()
+            || self.has_unsettled_work()
+            || self.agent.is_some()
+            || self.keeping.is_some()
+            || !self.record.unsent()
+            || self.record.origin.is_some()
+            || self.record.delegation().is_some()
+            || self.record.side_chat().is_some()
+            || self.archive().and_then(Archive::writable_root).is_none()
+            || self.target().as_ref() != Some(parent)
+        {
+            return false;
+        }
+        self.preparing = Some(Preparation::AddingRepository(stop.clone()));
+        self.changed();
+        true
+    }
+
+    pub(crate) fn attach_repository(&mut self, tree: Worktree) -> Option<crate::archive::Saving> {
+        if !matches!(self.preparing, Some(Preparation::AddingRepository(_)))
+            || !self.record.unsent()
+        {
+            return None;
+        }
+        self.record = self.record.clone().in_worktree(tree);
+        self.record.touch();
+        self.effects.push(Effect::Moved);
+        self.changed();
+        self.begin_save()
+    }
+
+    pub(crate) fn finish_checkout_change(&mut self, result: &Result<(), String>) {
+        if matches!(
+            self.preparing,
+            Some(Preparation::Handoff(_) | Preparation::AddingRepository(_))
+        ) {
+            self.preparing = None;
+            if let Err(why) = result {
+                self.fail_folder(why.clone());
+            }
+            self.changed();
+        }
+    }
+
     /// Readies the folder for something other than a prompt. [`Effect::Ready`]
     /// hands it over, at once or after a worktree step.
     pub fn open_folder(&mut self) -> Result<(), Refusal> {
@@ -412,6 +625,8 @@ impl Thread {
                 Some(purpose),
             )?;
         } else if self.record.worktree().is_some()
+            || self.record.repository_fork().is_some()
+            || matches!(purpose, Purpose::Prompt(_)) && self.delivery_checkout().is_some()
             || login_shell::asking() && !self.needs_worktree()
         {
             self.check_workspace(purpose)?;
@@ -420,7 +635,12 @@ impl Thread {
                 Purpose::Prompt(submission) => self.branch_for(&submission.entry().1.text),
                 Purpose::Folder => self.default_branch(),
             };
-            self.create_checkout(branch, None, Some(purpose))?;
+            let base = self
+                .record
+                .worktree_base
+                .clone()
+                .filter(|base| base != "HEAD");
+            self.create_checkout(branch, base, Some(purpose))?;
         } else {
             // A project folder has no branch to check, so nothing waits for it.
             return match Workspace::Project(self.record.project.clone()).check() {
@@ -463,15 +683,37 @@ impl Thread {
             archive.worktree_root(&self.record),
         );
         let pin = self.record.comparison.clone();
+        let direct = match &purpose {
+            Some(Purpose::Prompt(submission)) => submission.direct,
+            Some(Purpose::Folder) | None => true,
+        } && self.flight.is_none()
+            // A setup command could change the exact files the user reviewed.
+            && pin.is_none()
+            && self.record.board_agent().is_none()
+            && self.record.delegation().is_none()
+            && !self.record.queue.sending;
+        let store = archive
+            .writable_root()
+            .filter(|_| direct)
+            .map(Path::to_owned);
         self.make(purpose, move |stop| {
             let start = match &pin {
                 Some(pin) => git::Start::Pinned(pin),
                 None => git::Start::Branch(base.as_deref()),
             };
             let tree = git::create(&project, &root, &branch, start, stop)?;
-            Ok(Again {
+            let target = Target {
+                project,
+                root,
                 tree,
+            };
+            let setup = store.map(|store| {
+                globe_core::runtime::repositories::actions::setup(&store, &target, stop)
+            });
+            Ok(Again {
+                tree: target.tree,
                 without: None,
+                setup,
             })
         });
         Ok(())
@@ -486,41 +728,104 @@ impl Thread {
     /// Writes down how the copy is after a reply, in case somebody deletes it. The next
     /// prompt does that too, but nobody knows when that comes.
     pub(super) fn keep_after(&mut self) {
-        // Whoever checks the folder now goes on with this.
-        self.keep_later = self.preparing.is_some();
-        if self.keep_later {
-            return;
-        }
         let turn = self.record.session.turns().len().checked_sub(1);
         let stores = self.archive.as_ref().map(Archive::kept_folder);
         if let Some(((target, stores), turn)) = self.target().zip(stores).zip(turn)
             && !self.keeps_slowly()
         {
-            let stop = Stop::default();
-            self.keeping = Some(stop.clone());
-            self.effects.push(Effect::Keep(target, stores, turn, stop));
+            self.keeping = Some(turn);
+            self.effects
+                .push(Effect::Keep(target, stores, turn, Stop::default()));
         }
+    }
+
+    pub fn saving_reply(&self) -> Option<usize> {
+        self.keeping
+            .filter(|&turn| turn + 1 == self.record.turn_count())
     }
 
     /// The result of an [`Effect::Keep`]. It counts only until something else has begun
     /// there.
     pub(crate) fn kept_after(&mut self, turn: usize, kept: Result<Kept, String>) {
+        if self.keeping != Some(turn) {
+            return;
+        }
         self.keeping = None;
         let last = turn + 1 == self.record.session.turns().len() && !self.replying();
-        if let Ok(kept) = kept
-            && last
-            && let Some(source) = self.record.sources.get_mut(&turn)
-        {
-            source.after = Some(kept);
+        if last && let Some(source) = self.record.sources.get_mut(&turn) {
+            match kept {
+                Ok(kept) => source.after = Some(kept),
+                Err(why) => {
+                    source.after = None;
+                    source.not_kept.get_or_insert(why);
+                }
+            }
             self.save();
-            self.changed();
         }
+        if let Some(Preparation::WaitingForSnapshot(purpose)) = &mut self.preparing {
+            let next = purpose.take();
+            self.preparing = None;
+            if let Some(next) = next
+                && !self.retiring
+            {
+                let _ = self.check_workspace(next);
+            }
+        }
+        self.changed();
     }
 
     /// What took too long once would hold up every prompt.
     fn keeps_slowly(&self) -> bool {
         let last = self.record.sources.values().next_back();
         last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW))
+    }
+
+    /// The snapshots available for review, newest first. Imports can have a
+    /// transcript without any local snapshots. Never substitute the next prompt
+    /// for a missing end, since the user can edit the files between prompts.
+    pub fn turn_changes(&self) -> Vec<TurnChanges> {
+        self.record
+            .sources
+            .keys()
+            .rev()
+            .filter_map(|index| self.review_for(*index))
+            .collect()
+    }
+
+    /// Return one pair without walking the entire conversation on the chat page.
+    pub fn review_for(&self, index: usize) -> Option<TurnChanges> {
+        let archive = self.archive.as_ref()?;
+        if !self.record.opened() || self.record.worktree().is_none() {
+            return None;
+        }
+        let source = self.record.sources.get(&index)?;
+        let turn = self.record.session.turns().get(index)?;
+        if source.kept.is_none() && source.after.is_none() && source.not_kept.is_none() {
+            return None;
+        }
+        let said = match turn.prompt.as_deref() {
+            Some(text) => named_after(&text[..text.floor_char_boundary(1024)]),
+            None => "Background reply".into(),
+        };
+        let snapshots = match (&source.kept, &source.after) {
+            (Some(before), Some(after)) => self
+                .check_turn_pair(index, before, after)
+                .map(|()| (before.clone(), after.clone())),
+            (None, _) => Err(source
+                .not_kept
+                .clone()
+                .unwrap_or_else(|| "There is no snapshot from before this turn.".into())),
+            (_, None) => Err(source
+                .not_kept
+                .clone()
+                .unwrap_or_else(|| "No final snapshot. Refresh if the reply just ended.".into())),
+        };
+        Some(TurnChanges {
+            number: index + 1,
+            said,
+            stores: archive.kept_folder(),
+            snapshots,
+        })
     }
 
     /// Where somebody who read everything up to their last message goes on. Nothing if that
@@ -589,6 +894,11 @@ impl Thread {
     /// Makes a deleted worktree again on its branch, with the files of [`Self::last_kept`],
     /// and sends nothing.
     pub fn recreate_folder(&mut self) -> Result<(), Refusal> {
+        if self.record.side_chat().is_some() {
+            return Err(Refusal::Failed(
+                "Restore the worktree from the parent thread.".into(),
+            ));
+        }
         if self.busy() {
             return Err(Refusal::Busy);
         }
@@ -630,8 +940,16 @@ impl Thread {
             return;
         };
         match (result, &self.archive) {
-            (Ok(Again { tree, without }), Some(archive)) => {
+            (
+                Ok(Again {
+                    tree,
+                    without,
+                    setup,
+                }),
+                Some(archive),
+            ) => {
                 let archive = archive.clone();
+                self.direct_checkout = matches!(setup, Some(Ok(()))) && !stop.stopped();
                 self.move_to(tree);
                 self.error = without.map(|why| {
                     format!(
@@ -639,6 +957,17 @@ impl Thread {
                          committed didn’t come back. {why}"
                     )
                 });
+                let purpose = if stop.stopped() {
+                    None
+                } else if let Some(Err(why)) = setup {
+                    self.unread_if_sent(&purpose);
+                    self.fail_folder(format!(
+                        "{why} The worktree was kept. Review it before continuing."
+                    ));
+                    None
+                } else {
+                    purpose
+                };
                 let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
                 self.last_save = std::time::Instant::now();
                 self.dirty = false;
@@ -669,6 +998,11 @@ impl Thread {
     }
 
     fn check_workspace(&mut self, purpose: Purpose) -> Result<(), Refusal> {
+        if matches!(purpose, Purpose::Prompt(_)) && self.keeping.is_some() {
+            self.preparing = Some(Preparation::WaitingForSnapshot(Some(purpose)));
+            self.changed();
+            return Ok(());
+        }
         let Some(workspace) = self.workspace() else {
             return Err(
                 self.fail_folder("Globe can’t find this thread’s copy of the project.".into())
@@ -684,14 +1018,11 @@ impl Thread {
         let stores = self.archive.as_ref().map(Archive::kept_folder);
         let slow = self.keeps_slowly();
         let keep = stores.filter(|_| prompt && !slow);
-        // Two at once would write to the same store, and this one is newer.
-        if keep.is_some()
-            && let Some(older) = self.keeping.take()
-        {
-            older.now();
-        }
         let keep = keep.map(|stores| (stores, stop.clone()));
-        self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));
+        // A terminal can open while the provider is acknowledging this prompt.
+        if prompt {
+            self.kept = slow.then(|| Err(git::TOO_SLOW.into()));
+        }
         self.preparing = Some(Preparation::Checking(Some(purpose), stop));
         self.changed();
         self.effects.push(Effect::Check(
@@ -712,6 +1043,23 @@ impl Thread {
         let Some(Preparation::Checking(purpose, _)) = self.preparing.take() else {
             return;
         };
+        let result = result.and_then(|place| {
+            if let Some(fork) = self.record.repository_fork()
+                && (place.path() != fork.destination.path()
+                    || !fork.authorized(self)
+                    || matches!(purpose, Some(Purpose::Prompt(_))) && !self.supervised()
+                    || self.record.only_inherited() && (place.branch() != fork.branch.as_deref()
+                        || place.head() != fork.head.as_deref()))
+            {
+                return Err(Unusable::Other("The reviewed repository or its access changed. Check Repositories before continuing.".into()));
+            }
+            if let Some(root) = &self.record.handoff_root
+                && !self.record.worktree().is_some_and(|tree| place.matches_handoff(root, tree))
+            {
+                return Err(Unusable::Other("The handed-off checkout changed. Restore its original branch and commit before continuing.".into()));
+            }
+            Ok(place)
+        });
         if let Ok(place) = &result {
             self.looked(place);
         }
@@ -720,7 +1068,7 @@ impl Thread {
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
                 self.kept = kept.or(self.kept.take());
                 // A failure shows in `error`.
-                let _ = self.submit_in(catalog, cwd, submission);
+                let _ = self.submit_in(catalog, cwd, *submission);
             }
             (Err(error), purpose) => {
                 self.unread_if_sent(&purpose);
@@ -736,9 +1084,6 @@ impl Thread {
         }
         // A reply can have ended well while a tool waited for this check.
         let _ = self.go_on(catalog);
-        if self.keep_later && !self.busy() {
-            self.keep_after();
-        }
         self.changed();
     }
 }

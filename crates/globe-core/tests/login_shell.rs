@@ -30,6 +30,9 @@ fn from_the_dock(name: &str, home: &Path, start_file: &str) {
     let child = Command::new(env::current_exe().expect("this test"))
         .args([name, "--exact", "--nocapture"])
         .env(CHILD, "1")
+        .env("GLOBE_SESSION", "parent-session")
+        .env("GLOBE_MCP_ROUTE", "parent-route")
+        .env("ORBIT_SESSION", "other-parent-session")
         .env("HOME", home)
         .env("SHELL", &shell)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -64,7 +67,13 @@ fn an_agent_and_a_git_hook_find_the_tools_of_the_users_shell() {
         for folder in ["tools", "source/bin"] {
             fs::create_dir_all(home.join(folder)).expect("a folder");
         }
-        script(&home.join("tools/my-claude"), "#!/bin/sh\nmy-tool agent\n");
+        script(
+            &home.join("tools/my-claude"),
+            r#"#!/bin/sh
+[ -z "${GLOBE_SESSION-}${GLOBE_MCP_ROUTE-}${ORBIT_SESSION-}" ] || exit 8
+my-tool agent
+"#,
+        );
         script(&home.join("source/bin/my-claude"), "#!/bin/sh\nexit 9\n");
         script(
             &home.join("tools/my-tool"),

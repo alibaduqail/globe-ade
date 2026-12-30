@@ -1,9 +1,10 @@
-use super::host;
+use super::{Origin, host};
 use crate::{
     archive::{Archive, Worker},
+    chat::scratch::Scratch,
     history::Listing,
     placement::Placement,
-    spaces::{Damage, Opened, Project, Settings},
+    spaces::{Damage, InheritedWorkspace, Opened, Project, Settings},
     theme::Theme,
 };
 use async_channel::Receiver;
@@ -17,7 +18,11 @@ use std::path::{Path, PathBuf};
 /// What the shell needs from disk. None of it needs a window, so the app
 /// starts reading while macOS is still creating the first one.
 pub(crate) struct Startup {
+    pub(super) launch: crate::cli::Launch,
+    pub(super) folders: Vec<OpenedFolder>,
     pub(super) preferences: Option<PathBuf>,
+    pub(super) scratch: Option<Scratch>,
+    pub(super) unavailable_scratch: Vec<Project>,
     pub(super) first_run: bool,
     pub(super) damage: Option<Damage>,
     pub(super) settings: Settings,
@@ -30,6 +35,37 @@ pub(crate) struct Startup {
     /// Where the agents run, when it isn't this process.
     pub(crate) host: Option<host::At>,
     pub(crate) claim: Option<host::Claim>,
+}
+
+/// Resolve the directory and read its t3.json before the first composer is
+/// created. An open project never receives a late workspace choice.
+pub(super) struct OpenedFolder {
+    pub root: PathBuf,
+    pub workspace: InheritedWorkspace,
+    pub initial_workspace: Option<crate::spaces::ThreadEnvMode>,
+}
+
+impl OpenedFolder {
+    pub(super) fn workspace(root: &Path, scratch: Option<&Scratch>) -> InheritedWorkspace {
+        if scratch.is_some_and(|s| s.origin(root) != Origin::Project) {
+            return InheritedWorkspace::BuiltIn;
+        }
+        crate::environment::inherited_workspace(root)
+    }
+
+    pub(super) fn read(paths: Vec<PathBuf>, scratch: Option<&Scratch>) -> Vec<Self> {
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let root = path.canonicalize().ok()?;
+                root.is_dir().then(|| Self {
+                    workspace: Self::workspace(&root, scratch),
+                    initial_workspace: None,
+                    root,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Something of Globe's ended without quitting.
@@ -65,6 +101,20 @@ impl Crash {
 pub(super) type Threads = Receiver<Result<Listing, String>>;
 
 impl Startup {
+    /// Called before GPUI starts, including for paths supplied on the command line.
+    pub(crate) fn set_launch(&mut self, mut launch: crate::cli::Launch) {
+        let paths = std::mem::take(&mut launch.folders);
+        if !paths.is_empty() {
+            let scratch = self.scratch.as_ref();
+            let folders = &mut self.folders;
+            std::thread::scope(|scope| {
+                scope.spawn(|| *folders = OpenedFolder::read(paths, scratch));
+            });
+            launch.missing |= self.folders.is_empty();
+        }
+        self.launch = launch;
+    }
+
     /// Where the window was.
     pub fn placement(&self) -> Option<&Placement> {
         self.settings.window.as_ref()
@@ -105,11 +155,15 @@ impl Startup {
             .as_deref()
             .map(Settings::open)
             .unwrap_or_default();
-        if let Some(file) = &preferences
-            && !settings.projects.is_empty()
-        {
-            check_scratch(file, &mut settings);
-            first_run = settings.projects.is_empty();
+        let scratch = preferences.as_deref().map(scratch_folders);
+        let unavailable_scratch = scratch
+            .as_ref()
+            .map(|scratch| super::scratch::unavailable(scratch, &mut settings))
+            .unwrap_or_default();
+        if let Some(scratch) = &scratch {
+            let had_projects = !settings.projects.is_empty() || !unavailable_scratch.is_empty();
+            check_scratch(scratch, &mut settings);
+            first_run |= had_projects && settings.projects.is_empty();
         }
         if settings.projects.is_empty() {
             let root = match &preferences {
@@ -155,12 +209,27 @@ impl Startup {
             .filter(|_| !first_run)
             .map(|worker| load(&worker.archive, &settings))
             .unwrap_or_default();
+        // Archive listing can run while the project files are being read.
+        if preferences.is_some() && !first_run {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for project in &mut settings.projects {
+                        project.profile.inherited_workspace =
+                            OpenedFolder::workspace(&project.root, scratch.as_ref());
+                    }
+                });
+            });
+        }
         let phone = preferences
             .as_ref()
             .and_then(|p| p.parent())
             .map(std::path::Path::to_owned);
         Self {
+            launch: Default::default(),
+            folders: Vec::new(),
             preferences,
+            scratch,
+            unavailable_scratch,
             first_run,
             damage,
             settings,
@@ -187,14 +256,17 @@ pub(super) fn projects_folder(preferences: &Path) -> PathBuf {
 
 /// The folders for someone who has not chosen a project. Earlier versions
 /// kept theirs beside the settings.
-pub(super) fn scratch_folders(preferences: &Path) -> [PathBuf; 2] {
+fn scratch_folders(preferences: &Path) -> Scratch {
     let data = preferences.parent().unwrap_or(Path::new("."));
-    [
-        projects_folder(preferences).join("Untitled"),
-        data.canonicalize()
-            .unwrap_or_else(|_| data.to_owned())
-            .join("Workspace"),
-    ]
+    Scratch {
+        root: preferences.with_file_name("scratch"),
+        welcome: [
+            projects_folder(preferences).join("Untitled"),
+            data.canonicalize()
+                .unwrap_or_else(|_| data.to_owned())
+                .join("Workspace"),
+        ],
+    }
 }
 
 fn scratch_available(folder: &Path) -> bool {
@@ -205,6 +277,9 @@ fn scratch_available(folder: &Path) -> bool {
 /// Create the leaf exclusively, relative to the directory we opened. A link
 /// swapped in for GlobeProjects cannot redirect the creation.
 pub(super) fn make_scratch(folder: &Path) -> rustix::io::Result<()> {
+    if !folder.ends_with("GlobeProjects/Untitled") {
+        return Err(Errno::INVAL);
+    }
     let projects = folder.parent().ok_or(Errno::INVAL)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let home = fs::open(projects.parent().ok_or(Errno::INVAL)?, flags, Mode::empty())?;
@@ -215,7 +290,11 @@ pub(super) fn make_scratch(folder: &Path) -> rustix::io::Result<()> {
     }
     let dir = fs::openat(&home, name, flags, Mode::empty())?;
     fs::mkdirat(&dir, folder.file_name().ok_or(Errno::INVAL)?, Mode::RWXU)?;
-    if !scratch_available(folder) {
+    let created = fs::statat(&dir, "Untitled", fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    let visible = fs::statat(fs::CWD, folder, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if !scratch_available(folder)
+        || (created.st_dev, created.st_ino) != (visible.st_dev, visible.st_ino)
+    {
         return Err(Errno::NOTDIR);
     }
     Ok(())
@@ -223,14 +302,13 @@ pub(super) fn make_scratch(folder: &Path) -> rustix::io::Result<()> {
 
 /// Keep a missing or redirected scratch project recoverable by reopening its
 /// original folder. Never load its chats against the replacement.
-fn check_scratch(preferences: &Path, settings: &mut Settings) {
-    let scratch = scratch_folders(preferences);
+fn check_scratch(scratch: &Scratch, settings: &mut Settings) {
     let active = settings.active;
     for (index, project) in std::mem::take(&mut settings.projects)
         .into_iter()
         .enumerate()
     {
-        if scratch.contains(&project.root) && !scratch_available(&project.root) {
+        if scratch.origin(&project.root) == Origin::Welcome && !scratch_available(&project.root) {
             if index < active {
                 settings.active -= 1;
             }
@@ -354,6 +432,7 @@ mod tests {
         symlink(home.join("Other"), home.join("Workspace")).unwrap();
         settings.projects[0].root = home.join("GlobeProjects/Untitled");
         settings.projects[1].root = home.join("Workspace");
+        fs::create_dir(&settings.projects[2].root).unwrap();
         settings.save(&file).unwrap();
 
         let startup = store.begin(cx);
@@ -362,6 +441,176 @@ mod tests {
         assert_eq!(startup.threads.len(), 1);
         // Opening the original folders again can recover their profiles.
         assert_eq!(startup.settings.removed, settings.projects[..2]);
+    }
+
+    #[gpui::test]
+    fn a_missing_welcome_folder_is_not_recreated_over_old_chats(cx: &mut TestAppContext) {
+        let store = Store::new();
+        let home = store.dir.path().canonicalize().unwrap();
+        let file = home.join("spaces.json");
+        let mut settings = Settings::load(&file).unwrap();
+        settings.projects.truncate(1);
+        let root = home.join("GlobeProjects/Untitled");
+        settings.projects[0].root = root.clone();
+        settings.projects[0].snoozed.insert("waiting".into());
+        settings.save(&file).unwrap();
+        let startup = store.begin(cx);
+        assert!(startup.first_run);
+        assert!(startup.threads.is_empty());
+        assert_eq!(startup.settings.removed, settings.projects);
+        assert!(!root.exists());
+    }
+
+    #[gpui::test]
+    fn existing_globe_projects_keep_worktrees_until_the_user_changes_the_choice(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::spaces::{InheritedWorkspace, ThreadEnvMode};
+        use globe_engine::thread::WorkspaceChoice::{NewWorktree, Project};
+        use std::fs;
+
+        let store = Store::new();
+        let file = store.dir.path().join("spaces.json");
+        let theme = Theme::for_space(0);
+        for root in &store.projects {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("t3.json"), r#"{"defaultThreadEnvMode":"local"}"#).unwrap();
+        }
+        let legacy = serde_json::json!({
+            "projects": [
+                {"root": store.projects[0], "theme": theme, "profile": {"name": "Existing"}},
+                {"root": store.projects[1], "theme": theme,
+                    "profile": {"defaultThreadEnvMode": "local"}}
+            ],
+            "removed": [{"root": store.projects[2], "theme": theme}]
+        });
+        fs::write(&file, legacy.to_string()).unwrap();
+        let first = store.begin(cx);
+        assert!(first.damage.is_none());
+        let projects = &first.settings.projects;
+        assert_eq!(
+            projects[0].profile.workspace_source(),
+            InheritedWorkspace::File(ThreadEnvMode::Local)
+        );
+        assert_eq!(projects[0].profile.starting_workspace(), NewWorktree);
+        assert_eq!(projects[1].profile.starting_workspace(), Project);
+        first.settings.save(&file).unwrap();
+        drop(first);
+
+        let mut next = store.begin(cx);
+        assert_eq!(
+            next.settings.projects[0].profile.starting_workspace(),
+            NewWorktree
+        );
+        assert_eq!(
+            next.settings.removed[0].profile.workspace,
+            Some(ThreadEnvMode::Worktree)
+        );
+        // Choosing Inherit in the editor opts into this project's local setting.
+        next.settings.projects[0].profile.workspace = None;
+        next.settings.save(&file).unwrap();
+        drop(next);
+        let reopened = store.begin(cx);
+        assert_eq!(
+            reopened.settings.projects[0].profile.starting_workspace(),
+            Project
+        );
+        assert_eq!(
+            reopened.settings.projects[1].profile.workspace,
+            Some(ThreadEnvMode::Local)
+        );
+    }
+
+    #[gpui::test]
+    fn project_workspace_launcher_reads_only_projects_before_the_first_composer(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{chat::scratch::Scratch, cli::Launch};
+        use globe_engine::thread::WorkspaceChoice;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let scratch = Scratch {
+            root: base.join("scratch"),
+            welcome: [base.join("Welcome"), base.join("Workspace")],
+        };
+        let project = base.join("project");
+        let folders = vec![
+            scratch.root.join("note"),
+            scratch.welcome[0].clone(),
+            project.clone(),
+        ];
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join("t3.json"),
+                r#"{"defaultThreadEnvMode":"local"}"#,
+            )
+            .unwrap();
+        }
+        let mut startup = Startup::begin(None);
+        startup.scratch = Some(scratch);
+        startup.set_launch(Launch {
+            folders,
+            ..Launch::default()
+        });
+        std::fs::write(
+            project.join("t3.json"),
+            r#"{"defaultThreadEnvMode":"worktree"}"#,
+        )
+        .unwrap();
+        let (shell, w) = show(cx, startup);
+        shell.read_with(w, |s, cx| {
+            let choices: Vec<_> = s
+                .spaces
+                .iter()
+                .skip(1)
+                .map(|space| {
+                    let id = space.threads[space.selected].read(cx).id();
+                    s.engine.thread(id).unwrap().read(|t| t.workspace_choice())
+                })
+                .collect();
+            assert_eq!(
+                choices,
+                [
+                    WorkspaceChoice::default(),
+                    WorkspaceChoice::default(),
+                    WorkspaceChoice::Project
+                ]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn project_workspace_applies_to_new_threads_without_replacing_a_saved_draft(
+        cx: &mut TestAppContext,
+    ) {
+        use globe_engine::thread::WorkspaceChoice::{NewWorktree, Project};
+
+        let store = Store::new();
+        let root = &store.projects[2];
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join("t3.json"), r#"{"defaultThreadEnvMode":"local"}"#).unwrap();
+        let mut saved = Record::new(root.clone());
+        saved.draft = "Written before the project changed".into();
+        History::new(store.dir.path().into()).save(&saved).unwrap();
+        let startup = store.begin(cx);
+        let (shell, w) = show(cx, startup);
+        w.run_until_parked();
+        let selected = |w: &VisualTestContext| {
+            shell.read_with(w, |s, cx| {
+                let space = &s.spaces[s.active];
+                let id = space.threads[space.selected].read(cx).id();
+                s.engine
+                    .thread(id)
+                    .unwrap()
+                    .read(|t| (t.record().id.clone(), t.workspace_choice()))
+            })
+        };
+        assert_eq!(selected(w), (saved.id, NewWorktree));
+        w.update(|window, cx| shell.update(cx, |s, cx| s.new_in_project(window, cx)));
+        w.run_until_parked();
+        assert_eq!(selected(w).1, Project);
     }
 
     #[gpui::test]
@@ -415,6 +664,12 @@ mod tests {
         let store = Store::new();
         let startup = store.begin(cx);
         let (shell, cx) = show(cx, startup);
+        // In the all-projects inbox the other projects are on screen too.
+        shell.update(cx, |s, cx| {
+            s.inbox.scope = crate::shell::inbox::Scope::Project;
+            cx.notify();
+        });
+        cx.run_until_parked();
         let redraws = Rc::new(Cell::new(0));
         let count = redraws.clone();
         cx.update(|_, cx| {

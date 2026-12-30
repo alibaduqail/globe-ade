@@ -57,6 +57,176 @@ fn sent(dir: &Path) -> Vec<(String, usize)> {
 }
 
 #[gpui::test]
+fn multiple_models_leave_pending_and_attached_pictures_in_the_draft(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let root = super::worktrees::project(tmp.path());
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    chat.update(w, |c, _| {
+        c.thread.use_program(super::worktrees::agent(tmp.path()))
+    });
+    w.simulate_input("Look at this");
+    click(w, "choose-model");
+    w.simulate_input("Opus");
+    w.simulate_keystrokes("shift-enter escape");
+    assert!(w.debug_bounds("model-runs-2").is_some());
+    w.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.paste(&copied(), window, cx));
+            chat.submit(window, cx);
+        })
+    });
+    wait_for(w, "picture", |w| held(&chat, w).len() == 1);
+    click(w, "send");
+    assert!(w.debug_bounds("thread-error").is_some());
+    assert_eq!(held(&chat, w), kept(&chat, w));
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.draft_value(cx), "Look at this");
+        assert_eq!(chat.thread.record().draft_pictures.len(), 1);
+        assert!(!chat.thread.busy() && chat.thread.record().worktree().is_none());
+    });
+}
+
+#[gpui::test]
+fn a_document_is_removable_and_survives_a_restart_and_retry(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let source = tmp.path().join("costs.csv");
+    fs::write(&source, b"item,price\npen,2").unwrap();
+    let add = |w: &mut VisualTestContext| {
+        w.update(|window, cx| {
+            chat.update(cx, |c, cx| {
+                c.attach(std::slice::from_ref(&source), window, cx)
+            })
+        });
+        wait_for(w, "document", |w| held(&chat, w).len() == 1);
+    };
+    add(w);
+    // An oversized drop must not silently attach a subset to the next send.
+    let too_many = vec![source.clone(); globe_core::session::attachments::MAX_FILES];
+    w.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.attach(&too_many, window, cx);
+            assert!(!chat.pictures.adding());
+            assert_eq!(chat.pictures.note(), Some(crate::pictures::LIMIT));
+        })
+    });
+    let folder = chat.read_with(w, |c, _| c.thread.read(Thread::pictures_folder).unwrap());
+    let removed = held(&chat, w)[0].path(&folder).unwrap();
+    assert!(w.debug_bounds("attachment-document").is_some());
+    click(w, "picture-remove-0");
+    settle(&worker, &chat, w);
+    assert!(held(&chat, w).is_empty() && !removed.exists());
+    add(w);
+    fs::remove_file(&source).unwrap();
+    let kept = kept(&chat, w);
+    assert_eq!(kept.len(), 1);
+    chat.update(w, |c, _| c.shutdown());
+    super::finish(&mut worker, &chat, w);
+    let worker = Worker::start(tmp.path().join("support"));
+    let listing = worker.archive.load(tmp.path().into(), None);
+    let record = listing.recv_blocking().unwrap().unwrap().records.remove(0);
+    let (chat, w) = open(cx, record, &worker);
+    assert_eq!(held(&chat, w), kept);
+    assert_eq!(
+        chat.read_with(w, |c, _| c.thread.record().heading().into_owned()),
+        "Attached file"
+    );
+    let script = tmp.path().join("fails");
+    globe_testing::script(
+        &script,
+        "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> prompts\nexit 5\n",
+    );
+    chat.update(w, |c, _| c.thread.use_program(script));
+    click(w, "send");
+    wait(&chat, w, |c| c.turns().len() == 1 && !c.thread.busy());
+    click(w, "try-again");
+    wait(&chat, w, |c| c.turns().len() == 2 && !c.thread.busy());
+    let prompts = sent(tmp.path());
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0], prompts[1]);
+    assert_eq!(prompts[0].1, 0);
+    assert!(prompts[0].0.contains(&kept[0].file));
+    assert_eq!(
+        kept[0].document_bytes(&folder).unwrap(),
+        b"item,price\npen,2"
+    );
+    assert!(w.debug_bounds("attachment-document").is_some());
+    chat.read_with(w, |c, _| {
+        assert_eq!(c.thread.record().title, "Attached file");
+        assert!(
+            c.turns()
+                .iter()
+                .all(|t| t.prompt.as_deref() == Some("") && t.pictures == kept)
+        );
+    });
+}
+
+#[gpui::test]
+fn editing_a_prompt_while_pictures_prepare_requires_another_send(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
+    fs::write(tmp.path().join("release"), "").unwrap();
+    w.simulate_input("Review");
+    let submit = |w: &mut VisualTestContext| {
+        w.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                assert!(chat.paste(&copied(), window, cx));
+                chat.submit(window, cx);
+            });
+        });
+    };
+    let unsent = |w: &mut VisualTestContext, count| {
+        w.run_until_parked();
+        wait(&chat, w, |c| !c.pictures.adding() && !c.thread.busy());
+        assert_eq!(held(&chat, w).len(), count);
+        assert_eq!(held(&chat, w), kept(&chat, w));
+        assert_eq!(chat.read_with(w, |c, cx| c.draft_value(cx)), "Review this");
+        assert!(sent(tmp.path()).is_empty());
+    };
+
+    submit(w);
+    w.simulate_input(" this");
+    unsent(w, 1);
+
+    submit(w);
+    chat.update(w, |c, cx| c.toggle_plan(cx));
+    unsent(w, 2);
+
+    let remove = w.debug_bounds("picture-remove-0").unwrap().center();
+    w.simulate_mouse_down(remove, gpui::MouseButton::Left, Default::default());
+    submit(w);
+    w.simulate_mouse_up(remove, gpui::MouseButton::Left, Default::default());
+    unsent(w, 2);
+
+    submit(w);
+    w.update(|window, cx| chat.update(cx, |c, cx| assert!(c.paste(&copied(), window, cx))));
+    unsent(w, 4);
+
+    // Both pastes belong to this send, even when the second waits for the first.
+    w.update(|window, cx| {
+        chat.update(cx, |c, cx| {
+            assert!(c.paste(&copied(), window, cx));
+            assert!(c.paste(&copied(), window, cx));
+            c.submit(window, cx);
+        })
+    });
+    w.run_until_parked();
+    wait(&chat, w, |c| !c.pictures.adding() && !c.thread.busy());
+    assert_eq!(sent(tmp.path()), [("Review this".to_owned(), 6)]);
+    assert!(held(&chat, w).is_empty());
+}
+
+#[gpui::test]
 fn a_picture_goes_out_with_its_prompt_and_shows_after_a_restart(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
@@ -164,7 +334,7 @@ fn a_failed_prompt_takes_its_picture_along(cx: &mut TestAppContext) {
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
     let script = tmp.path().join("fails");
-    let source = "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> prompts\nexit 5\n";
+    let source = "#!/bin/sh\nIFS= read -r line && printf '%s\\n' \"$line\" >> prompts\nexit 5\n";
     globe_testing::script(&script, source);
     chat.update(w, |c, _| c.thread.use_program(script));
     paste(w);

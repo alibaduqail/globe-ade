@@ -8,22 +8,37 @@
 //! of remote changes. The model catalog is read under a thread's lock and written
 //! under none. A thread's lock is never taken under the lists.
 
+pub mod cli;
+mod delegation;
 mod link;
 mod remote;
+mod repositories;
+mod reviews;
+mod rewind;
 mod serve;
+mod side_chat;
+mod spaces;
+mod topics;
+mod uploads;
 mod watch;
+mod widgets;
 mod window;
 
 pub use link::LinkError;
-pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
-pub use serve::{Left, end};
-pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
-pub use window::{Greeted, greet};
+pub use remote::{
+    Accepted, Answer, BoardCall, ImageReceipt, Organize, Pending, Rejection, Settings,
+    LaunchGrants, SupervisedAction, SupervisedId, SupervisedImage, SupervisedLaunch, Verdict, changes,
+};
+pub use serve::{Left, end, request_service};
+pub use spaces::SpacesSave;
+pub use uploads::upload_dimensions;
+pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch, Waiting};
+pub use window::{Greeted, greet, greet_with};
 
 use crate::{
     accounts::Provider,
     archive::{Archive, Worker},
-    history::{Record, millis},
+    history::{Record, Visibility, millis},
     models::{Catalog, Model},
     saved_file,
     store::Unopened,
@@ -45,7 +60,11 @@ use std::{
     io::{ErrorKind, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -92,7 +111,7 @@ impl Space {
     }
 }
 
-fn space_id(root: &Path) -> String {
+pub fn space_id(root: &Path) -> String {
     let bytes = root.as_os_str().as_encoded_bytes();
     Uuid::new_v5(&Uuid::NAMESPACE_URL, bytes).to_string()
 }
@@ -103,6 +122,10 @@ pub struct Listed {
     pub id: String,
     pub space: String,
     pub summary: Summary<'static>,
+    /// Board conversations and approved repository forks stay on this host.
+    pub local_only: bool,
+    /// Mirrors the paired view, including the transition when a first prompt is sent.
+    pub visible_to_peers: bool,
     /// Last activity, in milliseconds since 1970. Zero when unknown.
     pub active_ms: u64,
 }
@@ -115,6 +138,14 @@ pub enum Feed {
     Created(ThreadHandle),
     /// The link to the engine is gone. See [`Engine::connect`].
     Lost,
+    Visuals {
+        thread: String,
+    },
+    DesktopTool {
+        id: String,
+        thread: String,
+        action: crate::engine::cli::DesktopAction,
+    },
     /// Something from the process that holds the engine.
     Host(serde_json::Value),
     /// An agent said how much of the user's plan with this provider is used. It
@@ -193,20 +224,32 @@ enum By {
 }
 
 enum Reply {
-    Save(Receiver<Result<(), String>>),
+    Save(crate::archive::Saving, Option<Sender<Result<(), String>>>),
+    Queued(String, Receiver<Result<(), String>>),
     Record(Receiver<Result<(), String>>),
 }
 
 #[derive(Default)]
 struct Lists {
     spaces: Vec<Space>,
+    /// An empty list from a window still overrides the saved profile.
+    initialized: bool,
+    /// Healthy threads in these spaces are usable locally, but a missing
+    /// record may hold the receipt for a remote command.
+    damaged: HashSet<PathBuf>,
     /// The projects whose saved threads are all here.
     loaded: HashSet<PathBuf>,
     threads: HashMap<String, Arc<Slot>>,
+    side_chats: HashMap<String, HashSet<String>>,
+    reserved: HashSet<String>,
+    /// Undo can reopen a project while cancelled Git jobs still hold its private indexes.
+    closing: HashMap<String, Weak<Mutex<()>>>,
     /// What every thread last showed in a list. An empty new one is absent.
     listed: HashMap<String, Listed>,
     desk: Option<Sender<Feed>>,
     watchers: Vec<Sender<ListChange>>,
+    /// Each accepted CLI command holds a sender through its last socket write.
+    commands: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     /// Shutting down: no client starts a thread now.
     closed: bool,
 }
@@ -225,11 +268,24 @@ struct Shared {
     /// New for each engine, so that an old cursor cannot name new events.
     run: String,
     outcomes: Mutex<remote::Outcomes>,
+    jobs: changes::Jobs,
+    // Remote submissions can proceed together until the server removes a project.
+    remote_prompts: RwLock<()>,
+    models_read: AtomicBool,
+    tools: cli::Tools,
+    board: std::sync::OnceLock<remote::BoardHandler>,
     #[cfg(feature = "test-support")]
     program: Mutex<Option<PathBuf>>,
     archive: Option<Archive>,
     worker: Mutex<Option<Worker>>,
     catalog: RwLock<Catalog>,
+    catalog_update: Mutex<()>,
+    catalog_probe: Mutex<()>,
+    thread_groups: AtomicBool,
+    group_listeners: watch::Listeners,
+    agent_listeners: watch::Listeners,
+    widgets: widgets::Store,
+    profile_saves: spaces::Saves,
     lists: Mutex<Lists>,
     /// Waits, in order, for what the archive answers.
     replies: Sender<(ThreadHandle, Reply)>,
@@ -237,6 +293,10 @@ struct Shared {
     gate: Mutex<Option<Receiver<()>>>,
     /// What carries out a window's asks of this process.
     asks: Mutex<Option<Arc<Asks>>>,
+    schedules: std::sync::OnceLock<cli::schedules::Store>,
+    workflows: std::sync::OnceLock<cli::workflows::Store>,
+    reviews: Mutex<reviews::Reviews>,
+    service: Mutex<Option<Arc<serve::Service>>>,
     /// The last run of this engine ended without quitting, and no window has
     /// heard of it yet.
     crashed: AtomicBool,
@@ -254,11 +314,16 @@ pub struct Engine(Arc<Shared>);
 
 struct Inner {
     thread: Thread,
+    tasks: delegation::Tasks,
+    deleted: bool,
+    reviewing: bool,
     news: News,
     wake: Sender<()>,
     woken: Receiver<()>,
     /// Reads the running agent.
     pump: Option<JoinHandle<()>>,
+    /// A completed reply can still be writing its worktree snapshot on exit.
+    capture: Option<(Stop, JoinHandle<()>)>,
     /// Shut down: it takes nothing more.
     closed: bool,
     /// What another client sent, until the agent has it. The desktop is not
@@ -284,8 +349,9 @@ struct Slot {
     /// The space it is in, which never changes.
     space: String,
     inner: Mutex<Inner>,
+    starting_child: Mutex<()>,
     /// Held while something writes to the thread's store of kept files.
-    keeping: Mutex<()>,
+    keeping: Arc<Mutex<()>>,
 }
 
 /// One thread. Cheap to clone and to send between threads.
@@ -322,6 +388,13 @@ impl Engine {
         Self::start(None, archive, None)
     }
 
+    /// Only the host side of a linked test window can serve remote edits.
+    #[cfg(feature = "test-support")]
+    pub fn test_owner(&self) -> Self {
+        self.sync();
+        self.peer().unwrap_or_else(|| self.clone())
+    }
+
     fn start(
         worker: Option<Worker>,
         archive: Option<Archive>,
@@ -337,17 +410,33 @@ impl Engine {
         Self(Arc::new(Shared {
             run: Uuid::new_v4().to_string(),
             outcomes: Mutex::default(),
+            jobs: changes::Jobs::default(),
+            remote_prompts: RwLock::default(),
+            models_read: AtomicBool::new(false),
+            tools: cli::Tools::default(),
             #[cfg(feature = "test-support")]
             program: Mutex::default(),
             archive,
             crashed: AtomicBool::new(worker.as_ref().is_some_and(|worker| worker.crashed)),
             worker: Mutex::new(worker),
             catalog: RwLock::new(Catalog::loading()),
+            catalog_update: Mutex::new(()),
+            catalog_probe: Mutex::new(()),
+            thread_groups: AtomicBool::new(false),
+            group_listeners: watch::Listeners::default(),
+            agent_listeners: watch::Listeners::default(),
+            widgets: widgets::Store::default(),
+            profile_saves: spaces::Saves::default(),
             lists: Mutex::default(),
             replies,
             #[cfg(feature = "test-support")]
             gate: Mutex::default(),
             asks: Mutex::default(),
+            board: std::sync::OnceLock::new(),
+            schedules: std::sync::OnceLock::new(),
+            workflows: std::sync::OnceLock::new(),
+            reviews: Mutex::default(),
+            service: Mutex::default(),
             served: Mutex::default(),
             linked,
             #[cfg(feature = "test-support")]
@@ -364,15 +453,54 @@ impl Engine {
         catalog.unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn thread_groups_enabled(&self) -> bool {
+        self.0
+            .thread_groups
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Watch for changes, subscribing before reading the initial value.
+    pub fn watch_thread_groups(&self) -> Receiver<()> {
+        self.0.group_listeners.subscribe()
+    }
+
+    pub fn watch_shared_agents(&self) -> Receiver<()> {
+        self.0.agent_listeners.subscribe()
+    }
+
+    pub fn set_thread_groups_enabled(&self, enabled: bool) {
+        if self
+            .0
+            .thread_groups
+            .swap(enabled, std::sync::atomic::Ordering::Relaxed)
+            == enabled
+        {
+            return;
+        }
+        self.tell_engine(|| link::Up::ThreadGroups(enabled));
+        self.0.group_listeners.notify();
+    }
+
     /// The model lists the desktop read.
     pub fn set_models(&self, catalog: Catalog) {
+        // A regrant must wait until every affected queue has observed revocation.
+        // The catalog write lock itself cannot be held while locking threads.
+        let _update = lock(&self.0.catalog_update);
+        self.publish_models(catalog);
+    }
+
+    fn publish_models(&self, catalog: Catalog) {
         self.tell_engine(|| link::Up::Models(catalog.clone()));
         let own = catalog.own();
-        {
-            let held = self.0.catalog.write();
-            *held.unwrap_or_else(PoisonError::into_inner) = catalog;
-        }
-        let now = self.models();
+        let next = catalog.clone();
+        let previous = {
+            let mut held = self
+                .0
+                .catalog
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *held, next)
+        };
         // The settings of a watched thread can read differently now, and lists come
         // after an install.
         for slot in self.slots() {
@@ -380,9 +508,9 @@ impl Engine {
             let mut inner = handle.lock();
             // What waits was written for the user's setup too, and each row has to say
             // whether it still goes out.
-            let waits = inner.thread.may_go_on();
+            let waits = inner.thread.may_go_on() || inner.thread.has_paired_acp_queue();
             if waits {
-                inner.thread.stay_if_changed(&now);
+                inner.thread.stay_if_changed(&catalog);
             }
             // Also what an idle agent was given and may no longer have.
             if inner.thread.retire_setup(own) | inner.thread.look_for_provider() | waits {
@@ -391,21 +519,141 @@ impl Engine {
                 handle.publish(&mut inner);
             }
         }
+        if previous.shared_agents().ne(catalog.shared_agents()) {
+            self.0.agent_listeners.notify();
+        }
     }
 
     pub fn models(&self) -> Catalog {
+        self.0.models_read.store(true, Ordering::Relaxed);
         self.catalog().clone()
+    }
+
+    /// Whether a client was told the models since the last call. A host with no
+    /// window reads them again when they are old.
+    pub fn models_read(&self) -> bool {
+        self.0.models_read.swap(false, Ordering::Relaxed)
+    }
+
+    /// Re-probe the built-in lists for an operator. Keep desktop defaults,
+    /// commands, custom backends and agent sharing intact.
+    pub fn refresh_builtin_models(&self, space: &Space, stop: &Stop) -> Result<(), Rejection> {
+        let _probe = self
+            .0
+            .catalog_probe
+            .try_lock()
+            .map_err(|_| Rejection::Busy)?;
+        let current = || {
+            !stop.stopped()
+                && self.0.linked.is_none()
+                && self
+                    .spaces()
+                    .iter()
+                    .filter(|s| s.root == space.root)
+                    .eq([space])
+        };
+        if !current() {
+            return Err(Rejection::NotFound);
+        }
+        let before = self.models();
+        let probe = |provider: Provider| {
+            if !before
+                .groups()
+                .iter()
+                .any(|g| g.provider == provider && g.backend.is_none())
+            {
+                return Ok(None);
+            }
+            #[cfg(feature = "test-support")]
+            let program = lock(&self.0.program).clone();
+            #[cfg(not(feature = "test-support"))]
+            let program = provider.program();
+            let Some(program) = program else {
+                return Ok(None);
+            };
+            if stop.stopped() || !login_shell::outside_projects(&program, &space.root) {
+                return Err(Rejection::ProviderMissing);
+            }
+            crate::models::builtin_entries(provider, program)
+                .map(|entries| Some((provider, entries)))
+                .map_err(|_| Rejection::ProviderMissing)
+        };
+        let (claude, codex) = thread::scope(|scope| {
+            let claude = scope.spawn(|| probe(Provider::Claude));
+            let codex = probe(Provider::Codex);
+            (
+                claude.join().unwrap_or(Err(Rejection::ProviderMissing)),
+                codex,
+            )
+        });
+        let lists = [claude?, codex?];
+        if lists.iter().all(Option::is_none) {
+            return Err(Rejection::ProviderMissing);
+        }
+        // Never hold the update lock over CLI I/O or undo a concurrent desktop change.
+        let _update = lock(&self.0.catalog_update);
+        if !current() {
+            return Err(Rejection::NotFound);
+        }
+        if *self.catalog() != before {
+            return Err(Rejection::SettingsChanged);
+        }
+        let mut catalog = before;
+        for (provider, entries) in lists.into_iter().flatten() {
+            catalog.refresh_entries(provider, entries);
+        }
+        if *self.catalog() != catalog {
+            self.publish_models(catalog);
+        }
+        Ok(())
     }
 
     fn slots(&self) -> Vec<Arc<Slot>> {
         lock(&self.0.lists).threads.values().cloned().collect()
     }
 
-    /// The desktop's spaces, in its order.
+    /// Keeps new remote submissions out while the server checks and removes a project.
+    pub fn with_project_threads<T>(
+        &self,
+        root: &Path,
+        change: impl FnOnce(Vec<ThreadHandle>) -> T,
+    ) -> T {
+        let _prompts = self
+            .0
+            .remote_prompts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let project = space_id(root);
+        let threads = self
+            .slots()
+            .into_iter()
+            .filter(|slot| slot.space == project)
+            .map(|slot| self.handle(slot))
+            .collect();
+        change(threads)
+    }
+
+    // A device may hold an access grant while submitting. Never wait for the
+    // server to finish saving a profile or closing agents under that grant.
+    fn remote_submission(&self) -> Result<RwLockReadGuard<'_, ()>, Rejection> {
+        match self.0.remote_prompts.try_read() {
+            Ok(read) => Ok(read),
+            Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(Rejection::Busy),
+        }
+    }
+
+    /// Initial spaces and memory-only profiles. Use [`Self::prepare_spaces_save`]
+    /// for changes to a saved profile.
     pub fn set_spaces(&self, spaces: Vec<Space>) {
-        login_shell::set_projects(spaces.iter().map(|space| space.root.clone()).collect());
         self.tell_engine(|| link::Up::Spaces(spaces.clone()));
+        self.publish_spaces(spaces);
+    }
+
+    fn publish_spaces(&self, spaces: Vec<Space>) {
+        login_shell::set_projects(spaces.iter().map(|space| space.root.clone()).collect());
         let mut lists = lock(&self.0.lists);
+        lists.initialized = true;
         // One that comes back has its threads to load again.
         lists
             .loaded
@@ -428,6 +676,15 @@ impl Engine {
         lock(&self.0.lists).spaces.clone()
     }
 
+    /// Only announce the change. The serving host reads grants from its own profile.
+    pub fn repositories_changed(&self, project: &Path) {
+        self.tell_engine(|| link::Up::RepositoriesChanged(project.to_owned()));
+        let mut lists = lock(&self.0.lists);
+        if let Some(space) = lists.spaces.iter().find(|s| s.root == project).cloned() {
+            lists.push(ListChange::Space(space));
+        }
+    }
+
     /// Every saved thread of this project has been adopted.
     pub fn loaded(&self, project: &Path) {
         lock(&self.0.lists).loaded.insert(project.to_owned());
@@ -443,6 +700,11 @@ impl Engine {
         // The window lists them too, and says which files it couldn't read.
         let listing = archive.load(project.to_owned(), None).recv_blocking();
         let listing = listing.map_err(|_| "Globe storage stopped.".to_owned())??;
+        if listing.unreadable > 0 {
+            lock(&self.0.lists).damaged.insert(project.to_owned());
+        } else {
+            lock(&self.0.lists).damaged.remove(project);
+        }
         for record in listing.records {
             self.adopt(record, default_model.clone());
         }
@@ -453,41 +715,77 @@ impl Engine {
     /// Takes a thread in. One that is here already stays as it is, so that a
     /// record never has two writers.
     pub fn adopt(&self, record: Record, default_model: Model) -> ThreadHandle {
+        self.adopt_joined(record, default_model, self.0.profile_saves.joining())
+    }
+
+    fn adopt_joined(
+        &self,
+        record: Record,
+        default_model: Model,
+        joining: impl Drop,
+    ) -> ThreadHandle {
         let mut lists = lock(&self.0.lists);
         if let Some(slot) = lists.threads.get(&record.id) {
             return self.handle(slot.clone());
         }
         let slot = self.insert(&mut lists, record, default_model);
         drop(lists);
+        drop(joining);
         let handle = self.handle(slot);
+        if handle.lock().deleted {
+            return handle;
+        }
         handle.act(By::Desk, |_| ());
         handle.hold_copy();
         handle
     }
 
     fn insert(&self, lists: &mut Lists, record: Record, default_model: Model) -> Arc<Slot> {
-        lock(&self.0.outcomes).remember(&record);
+        let deleted = self
+            .0
+            .archive
+            .as_ref()
+            .is_some_and(|archive| archive.deleted(&record.project, &record.id));
+        if !deleted {
+            lock(&self.0.outcomes).remember(&record);
+        }
         let id = record.id.clone();
         let space = space_id(&record.project);
+        if !deleted && let Some(parent) = record.side_chat_parent() {
+            lists
+                .side_chats
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(id.clone());
+        }
         let (wake, woken) = async_channel::bounded(1);
         // The engine that owns a thread is the only writer of its file.
         let archive = self.0.archive.as_ref().map(|archive| match self.0.linked {
             Some(_) => archive.read_only(),
             None => archive.clone(),
         });
-        let thread = Thread::new(record, archive, default_model);
+        let mut thread = Thread::new(record, archive, default_model);
+        if deleted {
+            thread.retire();
+            thread.replace_archive(None);
+        }
         #[cfg(feature = "test-support")]
         let thread = self.with_program(thread);
         let slot = Arc::new(Slot {
+            starting_child: Mutex::new(()),
             id: id.clone(),
             space,
             inner: Mutex::new(Inner {
                 thread,
+                tasks: Default::default(),
+                deleted,
+                reviewing: false,
                 news: News::default(),
                 wake,
                 woken,
                 pump: None,
-                closed: false,
+                capture: None,
+                closed: deleted,
                 theirs: None,
                 watched: None,
                 link: None,
@@ -498,9 +796,15 @@ impl Engine {
                 #[cfg(feature = "test-support")]
                 trip: false,
             }),
-            keeping: Mutex::default(),
+            keeping: lists
+                .closing
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .unwrap_or_default(),
         });
-        lists.threads.insert(id, slot.clone());
+        if !deleted {
+            lists.threads.insert(id, slot.clone());
+        }
         slot
     }
 
@@ -643,7 +947,7 @@ impl Engine {
         let change = match listed {
             Some(listed) if lists.listed.get(id) != Some(&listed) => {
                 lists.listed.insert(id.into(), listed.clone());
-                ListChange::Thread(listed)
+                ListChange::Thread(Box::new(listed))
             }
             None if lists.listed.remove(id).is_some() => ListChange::ThreadRemoved(id.into()),
             _ => return,
@@ -711,7 +1015,13 @@ impl Engine {
     /// Takes no new prompt and starts no queued one, so that the running turns
     /// are the last. The engine is to be shut down after them.
     pub fn drain(&self) {
-        lock(&self.0.lists).closed = true;
+        if std::mem::replace(&mut lock(&self.0.lists).closed, true) {
+            return;
+        }
+        self.seal_schedules();
+        self.seal_workflows();
+        self.seal_reviews();
+        self.0.tools.disconnect();
         for slot in self.slots() {
             self.handle(slot)
                 .act(By::Engine, |inner| inner.thread.retire());
@@ -721,14 +1031,19 @@ impl Engine {
     /// Stops every agent, keeps all they said and waits for the last save. A
     /// window's engine only ends its link: the agents go on.
     pub fn shutdown(&self) {
-        lock(&self.0.lists).closed = true;
         if self.0.linked.is_some() {
+            lock(&self.0.lists).closed = true;
             self.unlink();
             #[cfg(feature = "test-support")]
             self.stop_peer();
             self.hush();
             return;
         }
+        // A slow snapshot in one thread must not let another start its next prompt.
+        self.drain();
+        // A host can give up its profile lock as soon as shutdown returns.
+        self.0.profile_saves.finish();
+        self.0.widgets.finish();
         for slot in self.slots() {
             self.handle(slot).shutdown();
         }
@@ -741,6 +1056,12 @@ impl Engine {
         lock(&self.0.lists).watchers.clear();
         self.finish_saving();
         self.hush();
+        // Wait for the last CLI write, unless a client stopped reading.
+        let commands = lock(&self.0.lists).commands.take();
+        if let Some((writing, done)) = commands {
+            drop(writing);
+            let _ = done.recv_timeout(Duration::from_secs(3));
+        }
     }
 
     /// Says nothing more to the window. A thread of the engine can still be at work, such
@@ -852,13 +1173,48 @@ impl ThreadHandle {
     /// What the person at the computer does. Screen work comes back through
     /// [`ThreadHandle::take_news`], and the engine carries out the rest.
     pub fn desk(&self, action: Action) -> Acted {
+        self.perform_desk(action, false).unwrap_or(Ok(Done::No))
+    }
+
+    /// Confirms that the exact draft reached disk before a stash entry is removed.
+    /// Queue the current record under the lock, then wait off the UI thread.
+    pub fn save_draft(&self, expected: Message) -> Result<(), String> {
         if self.engine.0.linked.is_some() {
-            // With no notices to wait for, an answer always comes.
-            return self.ask_engine(action, false).unwrap_or(Ok(Done::No));
+            return self.request_save(link::Save::Draft(expected));
         }
-        self.act(By::Desk, |inner| {
-            inner.thread.perform(&self.engine.catalog(), action)
-        })
+        let saved = {
+            let inner = self.lock();
+            let record = inner.thread.record();
+            if inner.closed || inner.thread.rewinding || record.draft_message() != expected {
+                return Err("The draft changed before it could be saved.".into());
+            }
+            let archive = inner
+                .thread
+                .archive()
+                .ok_or("Globe has no local archive.")?;
+            archive.save(record, Vec::new())
+        };
+        saved
+            .recv_blocking()
+            .map_err(|_| "The archive closed before the draft was saved.")?
+    }
+
+    /// The local window can stage a private file beside this thread, just as
+    /// for question answers. Only its receipt goes over the host connection.
+    pub fn save_document(&self, picture: &Picture, bytes: &[u8]) -> Result<(), String> {
+        let (root, folder) = self
+            .read(|thread| {
+                let archive = thread.archive()?;
+                thread.record().valid_id().then(|| {
+                    (
+                        archive.root().to_owned(),
+                        archive.pictures_folder(thread.record()),
+                    )
+                })
+            })
+            .ok_or("Globe can’t save files here.")?;
+        saved_file::save_document(&root, &folder, picture, bytes)
+            .map_err(|_| "Couldn’t save the attachment privately.".to_owned())
     }
 
     /// Saves the file of a picture for this thread's prompts. A window's engine
@@ -866,11 +1222,15 @@ impl ThreadHandle {
     /// UI thread. An error is for the user.
     pub fn save_picture(&self, file: &str, data: Vec<u8>) -> Result<(), String> {
         if self.engine.0.linked.is_some() {
-            return self.send_picture(file, data);
+            return self.request_save(link::Save::Picture {
+                file: file.into(),
+                data,
+            });
         }
         let folder = self.read(Thread::pictures_folder);
         let folder = folder.ok_or("Globe can’t save files here.")?;
         let picture = Picture {
+            document: None,
             file: file.to_owned(),
             width: 0,
             height: 0,
@@ -911,16 +1271,42 @@ impl ThreadHandle {
     /// [`ThreadHandle::desk`], unless the desktop has notices left to hear. Use
     /// it to send what is in the composer: the agent may have it already.
     pub fn desk_if_heard(&self, action: Action) -> Option<Acted> {
+        self.perform_desk(action, true)
+    }
+
+    fn perform_local(&self, thread: &mut Thread, action: Action) -> Acted {
+        if let Action::TopicSnooze {
+            group_id,
+            members,
+            change,
+        } = action
+        {
+            return self.snooze_topic(thread, &group_id, &members, change);
+        }
+        if matches!(action, Action::SetGroup { .. }) && !self.engine.thread_groups_enabled() {
+            return Err(crate::thread::Refusal::Failed(
+                "Thread groups are off.".into(),
+            ));
+        }
+        thread.perform(&self.engine.catalog(), action)
+    }
+
+    fn perform_desk(&self, action: Action, if_heard: bool) -> Option<Acted> {
         if self.engine.0.linked.is_some() {
-            return self.ask_engine(action, true);
+            return self.ask_engine(action, if_heard);
         }
-        let mut inner = self.lock();
-        if !inner.news.notices.is_empty() {
-            return None;
-        }
-        let result = inner.thread.perform(&self.engine.catalog(), action);
-        self.carry_out(&mut inner, By::Desk);
-        Some(result)
+        self.with_side_chats(action, |action| {
+            let mut inner = self.lock();
+            if inner.closed && inner.thread.record().side_chat_parent().is_some() {
+                return Some(Err(crate::thread::Refusal::NotOpen));
+            }
+            if if_heard && !inner.news.notices.is_empty() {
+                return None;
+            }
+            let result = self.perform_local(&mut inner.thread, action);
+            self.carry_out(&mut inner, By::Desk);
+            Some(result)
+        })
     }
 
     /// Changes the thread by hand, as [`ThreadHandle::desk`] does with an
@@ -965,11 +1351,18 @@ impl ThreadHandle {
     /// Does what the thread asks for, then tells whoever follows it. Nothing
     /// here waits.
     fn carry_out(&self, inner: &mut Inner, by: By) {
+        if inner.deleted {
+            return;
+        }
         if let Some((change, result)) = inner.thread.settle_delivery() {
-            let verdict = remote::verdict(&self.slot.id, result);
+            let verdict = remote::verdict(&self.slot.id, &change, result);
             self.engine.resolve(&change, verdict);
         }
         let copy = self.engine.0.linked.is_some();
+        if !copy {
+            self.complete_tasks(inner);
+            self.update_reviews(inner);
+        }
         for effect in inner.thread.take_effects() {
             if copy && !matches!(effect, Effect::Changed) {
                 continue;
@@ -1012,17 +1405,29 @@ impl ThreadHandle {
                 }
                 Effect::Keep(target, stores, turn, stop) => {
                     let handle = self.clone();
-                    thread::spawn(move || {
+                    let cancel = stop.clone();
+                    let job = thread::spawn(move || {
                         let kept = handle.keep(&target, &stores, false, &stop);
-                        handle.act(By::Engine, |inner| inner.thread.kept_after(turn, kept));
+                        let mut inner = handle.lock();
+                        if stop.stopped() {
+                            return;
+                        }
+                        inner
+                            .capture
+                            .take_if(|(_, job)| job.thread().id() == thread::current().id());
+                        inner.thread.kept_after(turn, kept);
+                        handle.carry_out(&mut inner, By::Engine);
                     });
+                    inner.capture = Some((cancel, job));
                     continue;
                 }
                 Effect::Create(make) => {
                     let handle = self.clone();
                     thread::spawn(move || {
-                        let made = make();
+                        // Test fixtures can reserve or remove a checkout before
+                        // Git begins. A barrier after make races the filesystem.
                         handle.engine.wait_while_held();
+                        let made = make();
                         handle.act(By::Engine, |inner| inner.thread.created(made));
                     });
                     continue;
@@ -1051,7 +1456,7 @@ impl ThreadHandle {
                     continue;
                 }
                 Effect::Save(reply) => {
-                    self.wait_for(Reply::Save(reply));
+                    self.wait_for(Reply::Save(reply, None));
                     continue;
                 }
                 Effect::Record(reply) => {
@@ -1086,16 +1491,22 @@ impl ThreadHandle {
             return;
         }
         let thread = &inner.thread;
-        let listed = (!thread.vacant()).then(|| Listed {
+        let listed = (!thread.vacant()
+            && thread.record().visibility != Visibility::Archived
+            && thread.record().side_chat_parent().is_none())
+        .then(|| Listed {
             id: self.slot.id.clone(),
             space: self.slot.space.clone(),
             summary: thread.summary().into_owned(),
+            local_only: thread.record().local_only(),
+            visible_to_peers: thread.visible_to_peers(),
             active_ms: thread.record().updated_ms,
         });
         self.engine.list(&self.slot.id, listed, by != By::Desk);
     }
 
-    /// Has the thread go on at this time, unless it was told another one since.
+    /// A snooze wakes the sidebar only. A queue with its own deadline can
+    /// additionally open the transcript and send a message.
     fn wait_until(&self, at_ms: u64) {
         loop {
             let left = at_ms.saturating_sub(millis(SystemTime::now()));
@@ -1106,9 +1517,24 @@ impl ThreadHandle {
             thread::sleep(WAIT_LOOK.min(Duration::from_millis(left)));
             let inner = self.lock();
             // Taken back, or another wait has its own time.
-            if inner.closed || inner.thread.goes_on_ms() != Some(at_ms) {
+            if inner.closed
+                || (inner.thread.goes_on_ms() != Some(at_ms)
+                    && inner.thread.record().visibility.wake_time() != Some(at_ms))
+            {
                 return;
             }
+        }
+        let resume = self.act(By::Engine, |inner| {
+            if inner.closed {
+                return false;
+            }
+            if inner.thread.record().visibility.wake_time() == Some(at_ms) {
+                inner.thread.wake();
+            }
+            inner.thread.goes_on_ms() == Some(at_ms)
+        });
+        if !resume {
+            return;
         }
         let _ = self.opened().recv_blocking();
         self.act(By::Engine, |inner| {
@@ -1141,9 +1567,24 @@ impl ThreadHandle {
             Err("Globe storage stopped.".into())
         }
         match reply {
-            Reply::Save(reply) => {
+            Reply::Save(reply, receipt) => {
                 let saved = reply.recv_blocking().unwrap_or_else(stopped);
-                self.act(By::Engine, |inner| inner.thread.saved(saved));
+                self.act(By::Engine, |inner| inner.thread.saved(saved.clone()));
+                if let Some(receipt) = receipt {
+                    let _ = receipt.try_send(saved);
+                }
+            }
+            Reply::Queued(id, reply) => {
+                self.engine.wait_while_held();
+                let saved = reply.recv_blocking().unwrap_or_else(stopped);
+                let verdict = match &saved {
+                    Ok(()) => Ok(Accepted::Queued),
+                    Err(_) => Err(Rejection::CouldNotSave),
+                };
+                self.act(By::Engine, |inner| {
+                    inner.thread.queue_saved(&self.engine.catalog(), &id, saved);
+                    self.engine.resolve(&id, verdict);
+                });
             }
             Reply::Record(reply) => {
                 self.engine.wait_while_held();
@@ -1221,8 +1662,10 @@ impl ThreadHandle {
         before: bool,
         stop: &Stop,
     ) -> Result<git::Kept, String> {
-        let alone = self.slot.keeping.lock();
-        let _alone = alone.unwrap_or_else(PoisonError::into_inner);
+        let _alone = lock(&self.slot.keeping);
+        if stop.stopped() {
+            return Err("Stopped.".into());
+        }
         git::keep(target, stores, &self.slot.id, before, stop)
     }
 
@@ -1240,7 +1683,11 @@ impl ThreadHandle {
         let result = match pin {
             Some(pin) => pin.check(&workspace),
             None => workspace.check(),
-        };
+        }
+        .and_then(|cwd| {
+            self.check_transfer(&cwd)?;
+            Ok(cwd)
+        });
         self.act(By::Engine, |inner| {
             inner.thread.checked(&self.engine.catalog(), result, kept)
         });
@@ -1353,9 +1800,16 @@ impl ThreadHandle {
         if self.engine.0.linked.is_some() {
             return;
         }
+        self.stop(false);
+    }
+
+    fn stop(&self, removing: bool) {
         let (runtime, pump) = {
             let mut inner = self.lock();
             inner.closed = true;
+            if removing {
+                inner.link = None;
+            }
             // Nothing new may start while the last words arrive, whatever a window
             // asks for.
             inner.thread.retire();
@@ -1367,7 +1821,19 @@ impl ThreadHandle {
         if let Some(pump) = pump {
             let _ = pump.join();
         }
-        self.act(By::Engine, |inner| inner.thread.shutdown());
+        if !removing {
+            let capture = self.lock().capture.take();
+            if let Some((_, capture)) = capture {
+                let _ = capture.join();
+            }
+        }
+        self.act(By::Engine, |inner| {
+            // Close runs on the window request loop. Git may still be waiting on a filter.
+            if removing && let Some((stop, _)) = inner.capture.take() {
+                stop.now();
+            }
+            inner.thread.shutdown();
+        });
         let mut inner = self.lock();
         inner.watched = None;
         inner.openers.clear();
@@ -1378,8 +1844,17 @@ impl ThreadHandle {
         if self.engine.0.linked.is_some() {
             return self.close_copy();
         }
-        self.shutdown();
-        lock(&self.engine.0.lists).threads.remove(&self.slot.id);
+        self.stop(true);
+        let parent = self.read(|t| t.record().side_chat_parent().map(str::to_owned));
+        let mut lists = lock(&self.engine.0.lists);
+        if self.slot.keeping.try_lock().is_err() {
+            lists.closing.retain(|_, guard| guard.strong_count() > 0);
+            lists
+                .closing
+                .insert(self.slot.id.clone(), Arc::downgrade(&self.slot.keeping));
+        }
+        lists.remove_thread(self.id(), parent.as_deref());
+        drop(lists);
         self.engine.list(&self.slot.id, None, false);
     }
 

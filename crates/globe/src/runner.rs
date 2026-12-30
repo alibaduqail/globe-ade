@@ -13,6 +13,7 @@ use async_channel::bounded;
 use globe_core::{
     git::{Checked, Workspace},
     login_shell,
+    runtime::repositories::actions::{Approval, Prepared},
 };
 use gpui::{prelude::*, *};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
@@ -20,7 +21,7 @@ use std::{
     io,
     os::unix::process::ExitStatusExt,
     process::ExitStatus,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +30,39 @@ use std::{
 const LINES: usize = 20_000;
 /// How long a command may clean up after Stop.
 const GRACE: Duration = Duration::from_secs(5);
+
+/// Held by the worker through process-group cleanup, even if the view goes away.
+pub(crate) struct Slot {
+    release: async_channel::Sender<()>,
+    settle: bool,
+}
+
+impl Slot {
+    pub(crate) async fn acquire(settle: bool) -> Self {
+        type Pool = (async_channel::Sender<()>, async_channel::Receiver<()>);
+        fn pool(n: usize) -> Pool {
+            let pair = bounded(n);
+            for _ in 0..n {
+                let _ = pair.0.try_send(());
+            }
+            pair
+        }
+        static SETTLE: LazyLock<Pool> = LazyLock::new(|| pool(1));
+        static CREATE: LazyLock<Pool> = LazyLock::new(|| pool(4));
+        let pool = if settle { &SETTLE } else { &CREATE };
+        let _ = pool.1.recv().await;
+        Self {
+            release: pool.0.clone(),
+            settle,
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _ = self.release.try_send(());
+    }
+}
 
 /// How a command ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +80,7 @@ type Outcome = io::Result<(End, String)>;
 struct Control {
     /// When the group is killed, once Stop was pressed.
     kill_at: Option<Instant>,
+    limit: Option<Duration>,
     pid: Option<Pid>,
 }
 
@@ -126,11 +161,16 @@ fn execute(
     let started = Instant::now();
     let (mut pty, pid) = feed.start(program)?;
     control.pid = Some(pid);
+    let limit = control.limit;
     drop(control);
 
+    let mut timed_out = false;
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     let outcome = loop {
-        if stop.overdue() {
+        if limit.is_some_and(|max| started.elapsed() >= max) && !stop.asked() {
+            timed_out = true;
+            stop.kill();
+        } else if stop.overdue() {
             stop.kill();
         }
         match waitid(WaitId::Pid(pid), options) {
@@ -161,7 +201,9 @@ fn execute(
     let status = pty.child.waitpid().map_err(io::Error::other)?;
     let status = ExitStatus::from_raw(status.unwrap_or_default());
     let took = took(started.elapsed());
-    Ok(if stopped {
+    Ok(if timed_out {
+        (End::Failed, format!("Timed out after {took}"))
+    } else if stopped {
         (End::Stopped, format!("Stopped after {took}"))
     } else if status.success() {
         (End::Succeeded, format!("Succeeded in {took}"))
@@ -228,6 +270,20 @@ impl Runner {
         self.stop.is_some()
     }
 
+    pub fn cancelled() -> Self {
+        Self {
+            status: "Background setup stopped before launch.".into(),
+            end: Some(End::Stopped),
+            stop: None,
+            output: None,
+            facts: Facts::default(),
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.end == Some(End::Stopped)
+    }
+
     /// Whether Stop was pressed and the command has not ended yet.
     pub fn stopping(&self) -> bool {
         self.stop.as_ref().is_some_and(Stop::asked)
@@ -261,11 +317,47 @@ impl Runner {
         variables: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
+        self.start(
+            command,
+            None,
+            move || {
+                Ok(Prepared {
+                    folder: workspace.check()?,
+                    variables,
+                })
+            },
+            cx,
+        );
+    }
+
+    pub fn automatic(
+        &mut self,
+        approval: Approval,
+        slot: Slot,
+        prepare: impl FnOnce(&Approval) -> Result<Prepared, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.start(
+            approval.script().command.clone(),
+            Some(slot),
+            move || prepare(&approval),
+            cx,
+        );
+    }
+
+    fn start(
+        &mut self,
+        command: String,
+        slot: Option<Slot>,
+        prepare: impl FnOnce() -> Result<Prepared, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy() || command.trim().is_empty() {
             return;
         }
         let style = terminal::style(ui::SUNKEN, cx);
-        let (mut feed, source) = Feed::new(style.theme, LINES);
+        let lines = if slot.is_some() { 2_000 } else { LINES };
+        let (mut feed, source) = Feed::new(style.theme, lines);
         let address = source.address.clone();
         let output = Terminal::watch(source, style, cx);
         cx.observe(&output, move |runner, output, cx| {
@@ -276,7 +368,7 @@ impl Runner {
             let output = output.read(cx);
             let facts = Facts {
                 scrolled_up: output.scrolled_up(),
-                dropped: output.dropped_lines(LINES),
+                dropped: output.dropped_lines(lines),
                 address: address.get().cloned(),
             };
             if runner.facts != facts {
@@ -290,15 +382,19 @@ impl Runner {
         self.end = None;
         self.status = "Running…".into();
         let stop = Stop::default();
+        if let Some(slot) = &slot {
+            stop.control().limit =
+                Some(Duration::from_secs(if slot.settle { 600 } else { 43_200 }));
+        }
         self.stop = Some(stop.clone());
         let (news, heard) = bounded(1);
         thread::spawn(move || {
             login_shell::wait();
-            let ended = workspace
-                .check()
+            let ended = prepare()
                 .map_err(io::Error::other)
-                .and_then(|cwd| execute(cwd, command, variables, &mut feed, &stop))
+                .and_then(|p| execute(p.folder, command, p.variables, &mut feed, &stop))
                 .unwrap_or_else(|e| (End::Failed, format!("Couldn’t run the command. {e}")));
+            drop(slot);
             let _ = news.send_blocking(ended);
         });
         cx.spawn(async move |this, cx| {
@@ -357,6 +453,19 @@ impl Render for Runner {
             // A server that has ended can't be opened.
             .when_some(address.filter(|_| self.busy()), |bar, address| {
                 let place = address.split_once("://").map_or("", |(_, place)| place);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let bar = bar.child(
+                    button("run-preview", "Preview")
+                        .small()
+                        .tip("Open in Globe’s browser")
+                        .acts_on(address.clone())
+                        .on_click(|address, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::shell::PreviewAddress(address.clone())),
+                                cx,
+                            );
+                        }),
+                );
                 bar.child(
                     button("run-open", format!("Open {}", place.trim_end_matches('/')))
                         .small()
@@ -389,7 +498,7 @@ impl Render for Runner {
                     div()
                         .debug_selector(|| "run-dropped".into())
                         .text_color(ui::MUTED)
-                        .child("Earlier output was dropped. Run keeps the last 20,000 lines."),
+                        .child("Earlier output was dropped. Run keeps the most recent lines."),
                 )
             })
             .child(
@@ -559,6 +668,23 @@ mod tests {
             let end = execute(cwd, command.into(), vec![], &mut feed, &stop).unwrap();
             (end.0, feed.text())
         })
+    }
+
+    #[test]
+    fn an_automatic_command_timeout_is_a_failure_not_a_manual_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stop = Stop::default();
+        stop.control().limit = Some(Duration::ZERO);
+        let (end, message) = execute(
+            checked(tmp.path()),
+            "sleep 5".into(),
+            vec![],
+            &mut feed().0,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(end, End::Failed);
+        assert!(message.contains("Timed out"));
     }
 
     #[test]

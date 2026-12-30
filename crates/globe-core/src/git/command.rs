@@ -1,6 +1,7 @@
+use super::guard;
 use crate::{
     login_shell,
-    process::{Leftovers, Limit, capture},
+    process::{Leftovers, Limit, capture_watched},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024 * 1024;
 
 /// For the steps nobody watches.
 const QUICK: Duration = Duration::from_secs(90);
@@ -68,14 +69,31 @@ pub(super) struct Store {
     index: Option<PathBuf>,
 }
 
+/// Publish a fresh index beside the destination, even if a previous index
+/// was replaced with a link. Keep its timestamp for Git's racy-file check.
+fn copy_index(original: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut source = guard::open(original, rustix::fs::OFlags::NOFOLLOW)
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let written = source.metadata()?.modified()?;
+    std::io::copy(&mut source, temporary.as_file_mut())?;
+    temporary.as_file().set_modified(written)?;
+    temporary.persist(destination)?;
+    Ok(())
+}
+
 impl Store {
     /// The store in `folder`, for the repository around `dir`.
     pub fn new(dir: &Path, folder: &Path) -> Result<Self, String> {
-        fs::create_dir_all(folder.join("objects")).map_err(|e| e.to_string())?;
+        let objects = folder.join("objects");
+        fs::create_dir_all(&objects).map_err(|e| e.to_string())?;
         Self::open(dir, folder)
     }
 
-    /// Read an existing store without creating anything if the files have gone away.
+    /// Reading a saved snapshot must never re-create a missing store.
     pub fn open(dir: &Path, folder: &Path) -> Result<Self, String> {
         let objects = folder.join("objects");
         let lent = ["rev-parse", "--git-path", "objects"].map(OsStr::new);
@@ -90,7 +108,9 @@ impl Store {
 
     /// Reads from that store too.
     pub fn borrow_from(&mut self, other: &Self) {
-        self.borrowed = Some(other.objects.clone());
+        if self.objects != other.objects {
+            self.borrowed = Some(other.objects.clone());
+        }
     }
 
     /// The same store with an index of this name, which isn't there yet.
@@ -113,10 +133,7 @@ impl Store {
         let Some(index) = &self.index else {
             return Ok(());
         };
-        let near = place.with_file_name("index.globe");
-        fs::copy(index, &near)
-            .and_then(|_| fs::rename(&near, place))
-            .map_err(|e| e.to_string())?;
+        copy_index(index, place).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(index);
         Ok(())
     }
@@ -125,14 +142,7 @@ impl Store {
     /// what is staged stays as it is.
     pub fn with_index(mut self, original: &Path) -> Result<Self, String> {
         let copy = self.objects.with_file_name("index");
-        let copied = || {
-            fs::copy(original, &copy)?;
-            // A file that changed in the same moment as the index was written is read
-            // again. Git tells that by the time of the index.
-            let written = original.metadata()?.modified()?;
-            fs::File::open(&copy)?.set_modified(written)
-        };
-        copied().map_err(|e: std::io::Error| e.to_string())?;
+        copy_index(original, &copy).map_err(|e| e.to_string())?;
         // Git leaves this one if it is ended in the middle.
         let _ = fs::remove_file(copy.with_extension("lock"));
         self.index = Some(copy);
@@ -160,13 +170,30 @@ impl Store {
     }
 }
 
-enum Mode<'a> {
-    Hooks(&'a Path),
-    Saved(&'a str),
+pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
+    let mut tries = TRIES;
+    loop {
+        let output = run_to(dir, args, Limit::Complete(LIMIT))?;
+        let worktrees = args.first() == Some(&OsStr::new("worktree")) && !output.status.success();
+        if !worktrees || !met_half_made(&String::from_utf8_lossy(&output.stderr), &mut tries) {
+            return Ok(output);
+        }
+    }
 }
 
-pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, &Stop::default(), QUICK, None, None)
+/// How often to look again at a worktree that another Git is making.
+pub(super) const TRIES: u32 = 20;
+
+/// Whether `git worktree` gave up because another one was being made at that moment,
+/// as when two agents start together: Git creates the file `commondir` and fills it
+/// after that, and every other `git worktree` fails in between. Waits a moment then.
+pub(super) fn met_half_made(why: &str, tries: &mut u32) -> bool {
+    let met = *tries > 0 && why.contains("failed to read ") && why.contains("/commondir");
+    if met {
+        *tries -= 1;
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    met
 }
 
 /// [`git`] over a store of Globe's own, for no longer than this.
@@ -177,28 +204,15 @@ pub(super) fn git_with(
     stop: &Stop,
     within: Duration,
 ) -> Result<Vec<u8>, String> {
-    succeeded(run_until(dir, args, stop, within, store, None)?, args)
-}
-
-/// Read saved objects without following a replacement, fetching missing objects
-/// or using today's .gitattributes to decide which files are binary.
-pub(super) fn git_saved(
-    dir: &Path,
-    args: &[&OsStr],
-    store: Option<&Store>,
-    stop: &Stop,
-    within: Duration,
-    tree: &str,
-) -> Result<Vec<u8>, String> {
     succeeded(
-        run_until(dir, args, stop, within, store, Some(Mode::Saved(tree)))?,
+        run_until(dir, args, stop, within, store, None, Limit::Complete(LIMIT))?,
         args,
     )
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, stop, LONG, None, None)
+    run_hooked(dir, args, stop, None)
 }
 
 /// [`run_long`] with the hooks in this folder, or with those that Git finds by itself.
@@ -208,7 +222,12 @@ pub(super) fn run_hooked(
     stop: &Stop,
     hooks: Option<&Path>,
 ) -> Result<Output, String> {
-    run_until(dir, args, stop, LONG, None, hooks.map(Mode::Hooks))
+    run_until(dir, args, stop, LONG, None, hooks, Limit::Complete(LIMIT))
+}
+
+/// [`run`] for output that is of use without its end.
+pub(super) fn run_to(dir: &Path, args: &[&OsStr], limit: Limit) -> Result<Output, String> {
+    run_until(dir, args, &Stop::default(), QUICK, None, None, limit)
 }
 
 fn run_until(
@@ -217,8 +236,31 @@ fn run_until(
     stop: &Stop,
     within: Duration,
     store: Option<&Store>,
-    mode: Option<Mode<'_>>,
+    hooks: Option<&Path>,
+    limit: Limit,
 ) -> Result<Output, String> {
+    let mut cmd = configured(dir, args, store, hooks);
+    if guard::left().is_some() {
+        guard::secure(&mut cmd, dir, args)?;
+        cmd.args(guard::arguments(args));
+    } else {
+        cmd.args(args);
+    }
+    capture_to(&mut cmd, "Git", within, stop, limit)
+}
+
+pub(super) fn prepared(
+    dir: &Path,
+    args: &[&OsStr],
+    store: Option<&Store>,
+    hooks: Option<&Path>,
+) -> Command {
+    let mut cmd = configured(dir, args, store, hooks);
+    cmd.args(args);
+    cmd
+}
+
+fn configured(dir: &Path, args: &[&OsStr], store: Option<&Store>, hooks: Option<&Path>) -> Command {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore" | "read-tree")) {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
@@ -253,8 +295,11 @@ fn run_until(
             // Names in any script as they are, and not as numbers.
             "-c",
             "core.quotepath=false",
+            // A signature check would start a repository-selected program.
+            "-c",
+            "log.showSignature=false",
         ]);
-    if let Some(Mode::Hooks(hooks)) = mode {
+    if let Some(hooks) = hooks {
         let mut set = OsString::from("core.hooksPath=");
         set.push(hooks);
         cmd.arg("-c").arg(set);
@@ -270,15 +315,29 @@ fn run_until(
         cmd.args(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
         store.lend(&mut cmd);
     }
-    if let Some(Mode::Saved(tree)) = mode {
-        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_ALLOW_PROTOCOL", "")
-            .env("GIT_ATTR_SOURCE", tree)
-            .args(["-c", "diff.submodule=short", "-c", "diff.relative=false"]);
-    }
-    cmd.args(args);
-    stoppable(&mut cmd, "Git", within, stop)
+    cmd
+}
+
+/// Saved trees must be available locally under their original object IDs.
+pub(super) fn saved(dir: &Path, args: &[&OsStr], store: Option<&Store>) -> Command {
+    let mut cmd = prepared(dir, args, store, None);
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
+/// Use the saved attributes for both the file list and the patch. A later
+/// edit to .gitattributes cannot turn a saved text diff into a binary one.
+pub(super) fn saved_diff(
+    dir: &Path,
+    args: &[&OsStr],
+    store: Option<&Store>,
+    tree: &str,
+) -> Command {
+    let mut cmd = saved(dir, args, store);
+    cmd.env("GIT_ATTR_SOURCE", tree);
+    cmd
 }
 
 /// The setting of a project that Globe made for someone whose name Git didn't
@@ -333,22 +392,36 @@ pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Resul
     stoppable(cmd, name, timeout, &Stop::default())
 }
 
-fn stoppable(
+pub(super) fn stoppable(
     cmd: &mut Command,
     name: &str,
     timeout: Duration,
     stop: &Stop,
 ) -> Result<Output, String> {
+    capture_to(cmd, name, timeout, stop, Limit::Complete(LIMIT))
+}
+
+pub(super) fn capture_to(
+    cmd: &mut Command,
+    name: &str,
+    timeout: Duration,
+    stop: &Stop,
+    limit: Limit,
+) -> Result<Output, String> {
+    if stop.stopped() {
+        return Err("Stopped.".into());
+    }
+    let timeout = guard::left().map_or(timeout, |left| timeout.min(left));
+    if timeout.is_zero() {
+        return Err(format!("{name} timed out."));
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    capture(
-        cmd,
-        timeout,
-        Limit::Complete(LIMIT),
-        Leftovers::Keep,
-        |_| stop.stopped(),
-    )
+    let mut greedy = guard::greedy();
+    capture_watched(cmd, timeout, limit, Leftovers::Keep, |pid, _| {
+        stop.stopped() || greedy(pid)
+    })
     .map_err(|e| match stop.stopped() {
         true => "Stopped.".into(),
         false => format!("{name} failed. {e}"),

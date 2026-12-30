@@ -140,7 +140,13 @@ fn quit_unless(
                     Err(view) => view,
                 };
                 let shell = view.downcast::<Shell>().ok();
-                shell.is_some_and(|shell| shell.update(cx, |s, cx| asks(s, window, cx)))
+                shell.is_some_and(|shell| {
+                    shell.update(cx, |s, cx| {
+                        s.any_editor_stays_open(window, cx)
+                            || s.profile_stays_open(window, cx)
+                            || asks(s, window, cx)
+                    })
+                })
             });
             if asks.unwrap_or(false) {
                 return;
@@ -154,7 +160,9 @@ fn quit_unless(
 pub(super) fn close(window: &mut Window) {
     window.on_next_frame(|window, cx| {
         let root = window.root::<gpui_component::Root>().flatten();
-        let shell = root.and_then(|root| root.read(cx).view().clone().downcast::<Shell>().ok());
+        let shell = root
+            .and_then(|root| root.read(cx).view().clone().downcast::<Shell>().ok())
+            .or_else(|| window.root::<Shell>().flatten());
         let stays = |shell: Entity<Shell>| shell.update(cx, |s, cx| s.stays_open(window, cx));
         if !shell.is_some_and(stays) {
             cx.quit();
@@ -164,10 +172,34 @@ pub(super) fn close(window: &mut Window) {
 }
 
 impl Shell {
-    /// Whether closing the window has to wait for the user. The agents of a host
-    /// go on without it, so only text that no host has yet is a reason to ask.
+    fn any_editor_stays_open(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.editor_stays_open(window, cx)
+            || self.popout_editor_stays_open(cx)
+            || self
+                .server_view()
+                .is_some_and(|server| server.update(cx, |s, cx| s.ask_file_close(window, cx)))
+    }
+
+    fn profile_stays_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Flush the last keystroke before the decision, while Cancel is still possible.
+        if self.board_save.is_some() {
+            self.save();
+        }
+        self.saver.finish();
+        if !self.saver.unconfirmed() {
+            return false;
+        }
+        self.ask(Leave::Quit, window, cx);
+        window.activate_window();
+        true
+    }
+
+    /// Agents on a separate host keep running when just the window closes.
     pub(super) fn stays_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if (!self.host.apart() || self.engine.holds_unsaved()) && self.asks_to_quit(window, cx) {
+        if self.any_editor_stays_open(window, cx)
+            || self.profile_stays_open(window, cx)
+            || (!self.host.apart() || self.engine.holds_unsaved()) && self.asks_to_quit(window, cx)
+        {
             return true;
         }
         self.host.keep = true;
@@ -180,6 +212,7 @@ impl Shell {
             || self.host.apart()
                 && (self.engine.working() > 0
                     || self.phone.read(cx).is_on()
+                    || self.connect.read(cx).is_on().unwrap_or_else(|| self.engine.caught_up())
                     || self.engine.holds_unsaved()
                     // It isn't linked while it still finishes its turns, so they
                     // aren't counted.
@@ -250,42 +283,49 @@ impl Shell {
         cx.notify();
     }
 
-    fn go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn go(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let Some(question) = self.question.take_if(|q| now - q.asked >= SETTLE) else {
             return;
         };
         match question.leave {
             Leave::Quit => {
-                self.host.keep = false;
-                cx.quit();
+                // A disk change can arrive while the question about agents is open.
+                if !self.any_editor_stays_open(window, cx) {
+                    self.host.keep = keep;
+                    cx.quit();
+                }
             }
             Leave::Remove(space) => self.remove(space, window, cx),
         }
         cx.notify();
     }
 
-    /// Closes the window. The host goes on.
-    fn keep_working(&mut self, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        if self.question.take_if(|q| now - q.asked >= SETTLE).is_some() {
-            self.host.keep = true;
-            cx.quit();
-        }
-    }
-
     pub(super) fn question_view(&self, cx: &mut Context<Self>) -> Option<Deferred> {
         let question = self.question.as_ref()?;
         let goes_on = question.leave == Leave::Quit && self.host.apart();
         let (title, does, spaces, consequence, answer) = match question.leave {
-            Leave::Quit if goes_on => (
-                "Quit Globe?".to_owned(),
-                "Quitting stops",
-                &self.spaces[..],
-                "Or close only the window. Then the work goes on while this computer is awake, \
-                 and the next window shows it.",
-                "Stop everything and quit",
-            ),
+            Leave::Quit if goes_on => {
+                let working = self.engine.working() > 0
+                    || self.host.says == Says::Updating
+                    || self.may_be_working();
+                let (title, detail) = super::host::question(
+                    working,
+                    self.phone.read(cx).is_on(),
+                    self.connect.read(cx).is_on(),
+                )
+                .unwrap_or((
+                    "Quit Globe?",
+                    "You can close only the window to keep the host running.",
+                ));
+                (
+                    title.to_owned(),
+                    "Quitting stops",
+                    &self.spaces[..],
+                    detail,
+                    "Stop everything and quit",
+                )
+            }
             Leave::Quit => (
                 "Quit Globe?".to_owned(),
                 "Quitting stops",
@@ -297,7 +337,7 @@ impl Shell {
                 let index = self.find(space)?;
                 (
                     format!("Remove {}?", self.spaces[index].project.name()),
-                    "Removing the space stops",
+                    "Removing the project stops",
                     &self.spaces[index..=index],
                     "Your files and threads stay. Add the folder again to get the threads back.",
                     "Remove",
@@ -332,6 +372,14 @@ impl Shell {
                 "{happens}{and}The text you just typed isn’t saved yet, and is lost if Globe \
                  closes now."
             );
+        }
+        if question.leave == Leave::Quit && self.saver.unconfirmed() {
+            happens = format!(
+                "{happens} Closing now may lose unsaved project settings or board drafts. \
+                 Cancel to retry saving or reconnect to the host."
+            )
+            .trim_start()
+            .into();
         }
         let more = work.names.len().saturating_sub(NAMED);
         let names = work.names.into_iter().take(NAMED);
@@ -393,16 +441,17 @@ impl Shell {
                         )
                         .when(goes_on, |row| {
                             let keep = button("question-keep", "Close window, keep working");
-                            row.child(
-                                keep.acts_on(crate::press::Fixed)
-                                    .on_click(cx.listener(|this, _, _, cx| this.keep_working(cx))),
-                            )
+                            row.child(keep.acts_on(crate::press::Fixed).on_click(
+                                cx.listener(|this, _, window, cx| this.go(true, window, cx)),
+                            ))
                         })
                         .child(
                             button("question-go", answer)
                                 .danger()
                                 .acts_on(answer)
-                                .on_click(cx.listener(|this, _, window, cx| this.go(window, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.go(false, window, cx)),
+                                ),
                         ),
                 )
                 .focus_trap("question-keys", &question.focus);

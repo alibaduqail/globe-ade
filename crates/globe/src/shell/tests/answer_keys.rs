@@ -218,6 +218,35 @@ fn told(agent: &Agent, cx: &mut VisualTestContext, expected: &[&str]) {
 }
 
 #[gpui::test]
+fn background_send_neither_answers_a_request_nor_queues_a_running_followup(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    pass(cx, SETTLED);
+    cx.simulate_input("Leave this here");
+    cx.simulate_keystrokes("secondary-alt-enter");
+    up(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    assert_eq!(agent.draft(cx), "Leave this here");
+    assert!(agent.told().is_empty());
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+    wait(cx, "back to the running turn", |cx| {
+        agent.state(cx) == State::Running
+    });
+    cx.simulate_keystrokes("secondary-alt-enter");
+    up(cx);
+    assert_eq!(selected(&shell, cx), agent.chat);
+    assert_eq!(agent.draft(cx), "Leave this here");
+    assert!(
+        agent
+            .chat
+            .read_with(cx, |chat, _| chat.first_queued().is_none())
+    );
+}
+
+#[gpui::test]
 fn the_allow_key_allows_the_request_and_leaves_the_draft(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let agent = send(&shell, cx, &[bash("ls")]);
@@ -661,7 +690,7 @@ fn what_is_in_front_of_the_chat_keeps_both_keys(cx: &mut TestAppContext) {
 fn both_keys_act_on_the_focused_pane(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let first = send(&shell, cx, &[bash("ls")]);
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-n enter");
     let second = send(&shell, cx, &[bash("pwd")]);
     let id = first.chat.entity_id();
     cx.update(|window, cx| {
@@ -713,7 +742,7 @@ fn both_keys_act_on_the_focused_pane(cx: &mut TestAppContext) {
 fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let first = send(&shell, cx, &[bash("ls")]);
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-n enter");
     let id = first.chat.entity_id();
     // Three panes are wider than this window, so they scroll.
     cx.simulate_resize(size(px(1200.), px(700.)));
@@ -722,7 +751,7 @@ fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
         let space = &s.spaces[s.active];
         space.threads[space.selected].entity_id()
     });
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-n enter");
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             s.split_with_current(second, window, cx);

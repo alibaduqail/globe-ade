@@ -1,11 +1,13 @@
 //! The chat retains this pane while hidden. Dropping Rio's entity ends its PTY.
 use crate::{
-    press::Fixed,
+    glyph,
+    press::Serial,
     text_size::{self, TextSize},
     ui::{self, button},
 };
 use globe_core::{git::Checked, login_shell};
 use gpui::{prelude::*, *};
+use gpui_component::menu::ContextMenuExt;
 use gpui_rio::{TerminalColor, TerminalStyle, TerminalTheme};
 use std::path::PathBuf;
 
@@ -19,9 +21,11 @@ pub(crate) mod rio {
             include!("terminal/screen.rs");
         }
     );
+    pub(super) use __gpui_rio_adapter::screen::Search;
     #[cfg(test)]
     pub(crate) use __gpui_rio_adapter::screen::Source;
     pub(crate) use __gpui_rio_adapter::screen::{Feed, Program, Pumped, Shell};
+    pub(super) use gpui_rio::__private::rio_vt::{crosswords::grid::Scroll, event::Msg};
 }
 use rio::{Program, Shell, Terminal};
 
@@ -32,14 +36,14 @@ fn text_size(cx: &App) -> f32 {
     USUAL_SIZE * text_size::scale(cx)
 }
 
-/// Keeps the text of what `terminal` finds at the size the user chose.
-pub(crate) fn follow_size<T: 'static>(
+/// Keeps the text of what `terminals` finds at the size the user chose.
+pub(crate) fn follow_size<T: 'static, I: IntoIterator<Item = Entity<Terminal>>>(
     cx: &mut Context<T>,
-    terminal: impl Fn(&T) -> Option<Entity<Terminal>> + 'static,
+    terminals: impl Fn(&T) -> I + 'static,
 ) {
     cx.observe_global::<TextSize>(move |this, cx| {
-        if let Some(terminal) = terminal(this) {
-            let font_size = text_size(cx);
+        let font_size = text_size(cx);
+        for terminal in terminals(this) {
             terminal.update(cx, |terminal, cx| {
                 terminal.set_text_size(font_size);
                 cx.notify();
@@ -49,68 +53,202 @@ pub(crate) fn follow_size<T: 'static>(
     .detach();
 }
 
-/// Draws a terminal, with the keys and clicks that gpui-rio has no use for.
-pub(crate) fn screen(terminal: &Entity<Terminal>) -> Div {
-    let hears = terminal.clone();
-    // These come before the terminal's own, which would scroll or select.
-    let first = canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-        move |_, hitbox, window, _| {
-            let (terminal, over) = (hears.clone(), hitbox.clone());
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase.capture()
-                    && over.should_handle_scroll(window)
-                    && terminal.update(cx, |terminal, _| terminal.wheel(event))
-                {
-                    cx.stop_propagation();
-                }
-            });
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase.capture()
-                    && event.button == MouseButton::Left
-                    && event.modifiers.secondary(cx)
-                    && hitbox.is_hovered(window)
-                    && let Some(link) = hears.read(cx).link_at(event.position)
-                {
-                    cx.stop_propagation();
-                    cx.open_url(&link);
-                }
-            });
-        },
-    );
-    let drawn = terminal.clone();
-    let last = canvas(
-        |_, _, _| {},
-        move |_, (), window, cx| {
-            drawn.update(cx, |terminal, cx| terminal.paint_readable(window, cx));
-        },
-    );
-    div()
-        .key_context("Terminal")
-        .relative()
-        .size_full()
-        .child(first.absolute().inset_0())
-        .child(terminal.clone())
-        .child(last.absolute().inset_0())
+pub(crate) fn screen(terminal: &Entity<Terminal>) -> impl IntoElement + use<> {
+    Screen {
+        terminal: terminal.clone(),
+        origin: Origin::Script,
+    }
 }
+
+#[derive(Clone)]
+enum Origin {
+    Tab(WeakEntity<TerminalPane>),
+    Script,
+    Remote(WeakEntity<remote::Remote>),
+}
+
+#[derive(Clone, IntoElement)]
+struct Screen {
+    terminal: Entity<Terminal>,
+    origin: Origin,
+}
+
+impl RenderOnce for Screen {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let terminal = self.terminal.clone();
+        let hears = self.clone();
+        let origin = self.origin.clone();
+        let local = !matches!(origin, Origin::Remote(_));
+        // These come before the terminal's own, which would scroll or select.
+        let first = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                let (terminal, over) = (hears.terminal.clone(), hitbox.clone());
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if local
+                        && phase.capture()
+                        && over.should_handle_scroll(window)
+                        && terminal.update(cx, |terminal, _| terminal.wheel(event))
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if !phase.capture() || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    if event.button == MouseButton::Right {
+                        hears.terminal.read(cx).focus_handle().focus(window, cx);
+                        return;
+                    }
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
+                    if event.modifiers.secondary(cx)
+                        && let Some(link) = hears.link_at(event.position, cx)
+                    {
+                        cx.stop_propagation();
+                        link.open(window, cx);
+                    } else if event.click_count >= 2 {
+                        hears
+                            .terminal
+                            .update(cx, |term, cx| term.select_at(event, window, cx));
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        );
+        let drawn = terminal.clone();
+        let last = canvas(
+            |_, _, _| {},
+            move |_, (), window, cx| {
+                drawn.update(cx, |terminal, cx| terminal.paint_readable(window, cx));
+                // Rio sends resize from paint without a notification. Drain once
+                // after that paint, without a timer or another frame.
+                if let Origin::Remote(view) = origin {
+                    window.defer(cx, move |_, cx| {
+                        let _ = view.update(cx, |view, cx| view.drain(cx));
+                    });
+                }
+            },
+        );
+        use rio::Scroll;
+        let grid = div()
+            .key_context("Terminal")
+            .capture_key_down(window.listener_for(&terminal, Terminal::prompt_key))
+            .on_action(
+                window.listener_for(&terminal, |term, _: &ClearTerminal, _, cx| {
+                    term.clear_prompt(cx)
+                }),
+            )
+            .on_action(
+                window.listener_for(&terminal, |term, _: &TerminalPageUp, _, cx| {
+                    term.scroll_output(Scroll::PageUp, cx)
+                }),
+            )
+            .on_action(
+                window.listener_for(&terminal, |term, _: &TerminalPageDown, _, cx| {
+                    term.scroll_output(Scroll::PageDown, cx)
+                }),
+            )
+            .on_action(
+                window.listener_for(&terminal, |term, _: &TerminalStart, _, cx| {
+                    term.scroll_output(Scroll::Top, cx)
+                }),
+            )
+            .on_action(
+                window.listener_for(&terminal, |term, _: &TerminalEnd, _, cx| term.go_to_end(cx)),
+            )
+            .on_action(
+                window.listener_for(&terminal, |term, _: &SelectTerminalOutput, _, cx| {
+                    term.select_all_output(cx)
+                }),
+            )
+            .relative()
+            .size_full()
+            .child(first.absolute().inset_0())
+            .child(terminal.clone())
+            .child(last.absolute().inset_0());
+        let is_tab = matches!(self.origin, Origin::Tab(_));
+        let grid = grid.context_menu(move |menu, window, cx| self.menu(menu, window, cx));
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .when(is_tab, |outer| outer.key_context("TerminalTabs"))
+            .child(grid);
+        find::with_find(terminal, body, window, cx)
+    }
+}
+
+actions!(
+    globe,
+    [
+        NewTerminal,
+        CloseTerminal,
+        NextTerminal,
+        PreviousTerminal,
+        SplitTerminal,
+        StackTerminal,
+        ClearTerminal,
+        TerminalPageUp,
+        TerminalPageDown,
+        TerminalStart,
+        TerminalEnd,
+        SelectTerminalOutput
+    ]
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TerminalAction {
+    New,
+    Split(Axis),
     Restart,
     End,
 }
-impl EventEmitter<TerminalAction> for TerminalPane {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalRequest {
+    pub action: TerminalAction,
+    pub pane: EntityId,
+    tab: Serial,
+}
+
+impl EventEmitter<TerminalRequest> for TerminalPane {}
+
+pub(crate) struct AddToChat(pub String);
+impl EventEmitter<AddToChat> for TerminalPane {}
+impl EventEmitter<crate::live::OpenFile> for TerminalPane {}
+
+const MAX_SPLIT: usize = 4;
+
+struct Group {
+    axis: Axis,
+    tabs: Vec<Session>,
+}
+
+struct Session {
+    number: Serial,
+    cwd: PathBuf,
+    terminal: Result<(Entity<Terminal>, Option<Shell>), String>,
+    focus: FocusHandle,
+    _focused: Subscription,
+}
 
 pub(crate) struct TerminalPane {
-    cwd: PathBuf,
-    /// The project, for a copy of it. The folder of a copy has only a number for a name.
     copy_of: Option<SharedString>,
-    shell: String,
-    terminal: Result<(Entity<Terminal>, Shell), String>,
-    focus: FocusHandle,
-    /// What was pressed while a command was running.
+    groups: Vec<Group>,
+    selected: (usize, usize),
+    next: usize,
+    strip: ScrollHandle,
     asking: Option<TerminalAction>,
 }
+
+mod find;
+mod links;
+mod menu;
+pub(crate) mod remote;
+mod tabs;
+mod view;
 
 pub(crate) fn style(ground: ui::Shade, cx: &App) -> TerminalStyle {
     let color = |hex: u32| {
@@ -130,195 +268,9 @@ pub(crate) fn style(ground: ui::Shade, cx: &App) -> TerminalStyle {
     }
 }
 
-impl TerminalPane {
-    pub fn new(
-        cwd: Checked,
-        copy_of: Option<SharedString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let cwd = cwd.into_path();
-        let shell = if cfg!(test) {
-            "/bin/sh".into()
-        } else {
-            login_shell::program().display().to_string()
-        };
-        let program = Program {
-            path: shell.clone(),
-            args: vec!["-l".into()],
-            folder: cwd.clone(),
-            variables: Vec::new(),
-        };
-        let terminal = Terminal::shell(program, style(ui::CARD, cx), cx);
-        let terminal = terminal.map_err(|error| error.to_string());
-        follow_size(cx, |pane: &Self| {
-            let terminal = pane.terminal.as_ref().ok();
-            terminal.map(|(terminal, _)| terminal.clone())
-        });
-        let focus = match &terminal {
-            Ok((term, _)) => {
-                cx.observe(term, |_, term, cx| {
-                    if !term.read(cx).is_alive() {
-                        cx.notify();
-                    }
-                })
-                .detach();
-                term.update(cx, |term, cx| term.focus(window, cx));
-                term.read(cx).focus_handle()
-            }
-            Err(_) => {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                focus
-            }
-        };
-        Self {
-            cwd,
-            copy_of,
-            shell,
-            terminal,
-            focus,
-            asking: None,
-        }
-    }
-
-    /// Ends the shell now, or first asks if that would end a command too.
-    fn end(&mut self, action: TerminalAction, cx: &mut Context<Self>) {
-        if matches!(&self.terminal, Ok((term, shell)) if term.read(cx).is_alive() && shell.busy()) {
-            self.asking = Some(action);
-            cx.notify();
-        } else {
-            cx.emit(action);
-        }
-    }
-
-    pub fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl Render for TerminalPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let exited = self
-            .terminal
-            .as_ref()
-            .is_ok_and(|(term, _)| !term.read(cx).is_alive());
-        let path = SharedString::from(ui::path(&self.cwd));
-        let place = match &self.copy_of {
-            Some(project) => format!("{project} · this thread’s copy").into(),
-            None => path.clone(),
-        };
-        let header = div()
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .h(px(38.))
-            .px(px(12.))
-            .gap(px(8.))
-            .bg(rgba(0xffffff08))
-            .border_b_1()
-            .border_color(ui::BORDER)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Terminal"))
-            .child(
-                div()
-                    .id("terminal-place")
-                    .debug_selector(|| "terminal-place".into())
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_ellipsis_middle()
-                    .text_color(ui::MUTED)
-                    .when(self.copy_of.is_some(), |s| s.tooltip(ui::Tip::view(path)))
-                    .child(place),
-            )
-            .when(exited, |s| {
-                s.child(
-                    div()
-                        .debug_selector(|| "terminal-exited".into())
-                        .text_color(ui::WARNING)
-                        .child("Exited"),
-                )
-            })
-            .map(|header| match self.asking.filter(|_| !exited) {
-                Some(action) => {
-                    let (id, title) = match action {
-                        TerminalAction::Restart => ("terminal-restart-anyway", "Restart anyway"),
-                        TerminalAction::End => ("terminal-end-anyway", "End anyway"),
-                    };
-                    header
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(ui::WARNING)
-                                .child("A command is still running."),
-                        )
-                        .child(
-                            button("terminal-keep", "Keep it")
-                                .small()
-                                .acts_on(Fixed)
-                                .on_click(cx.listener(|pane, _, _, cx| {
-                                    pane.asking = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            button(id, title)
-                                .small()
-                                .danger()
-                                .acts_on(Fixed)
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(action))),
-                        )
-                }
-                None => header
-                    .child(
-                        button("terminal-restart", "Restart")
-                            .small()
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.end(TerminalAction::Restart, cx);
-                            })),
-                    )
-                    .child(
-                        button("terminal-end", "End")
-                            .small()
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.end(TerminalAction::End, cx);
-                            })),
-                    ),
-            });
-
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .px(px(12.))
-            .py(px(8.));
-        div()
-            .debug_selector(|| "terminal-pane".into())
-            // Some shortcuts belong to the shell in here.
-            .key_context("Terminal")
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .text_size(px(12.))
-            .text_color(ui::TEXT)
-            .child(header)
-            .child(match &self.terminal {
-                Ok((term, _)) => body.child(screen(term)),
-                Err(error) => body
-                    .track_focus(&self.focus)
-                    .debug_selector(|| "terminal-error".into())
-                    .text_color(ui::DANGER)
-                    .child(format!("Could not start {}. {error}", self.shell)),
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{TerminalAction, TerminalPane, TextSize, USUAL_SIZE};
+    use super::{TerminalAction, TerminalPane, TerminalRequest, TextSize, USUAL_SIZE};
     use globe_core::git::Workspace;
     use gpui::{
         AppContext, Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext,
@@ -345,8 +297,8 @@ mod tests {
         let actions = Actions::default();
         let seen = actions.clone();
         cx.update(|_, cx| {
-            cx.subscribe(&pane, move |_, action: &TerminalAction, _| {
-                seen.set(Some(*action));
+            cx.subscribe(&pane, move |_, request: &TerminalRequest, _| {
+                seen.set(Some(request.action));
             })
             .detach();
         });
@@ -362,7 +314,7 @@ mod tests {
     /// What the terminal shows, and what has scrolled away.
     fn text(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) -> String {
         pane.read_with(cx, |pane, cx| {
-            let Ok((terminal, _)) = &pane.terminal else {
+            let Ok((terminal, _)) = &pane.active().terminal else {
                 panic!("no shell")
             };
             terminal.read(cx).text()
@@ -434,9 +386,46 @@ mod tests {
         let (pane, _, cx) = open(cx);
         cx.update(|_, cx| cx.set_global(TextSize::from(150)));
         pane.read_with(cx, |pane, cx| {
-            let terminal = pane.terminal.as_ref().ok().unwrap().0.read(cx);
+            let terminal = pane.active().terminal.as_ref().ok().unwrap().0.read(cx);
             assert_eq!(terminal.text_size(), USUAL_SIZE * 1.5);
         });
+    }
+
+    #[gpui::test]
+    fn terminal_scroll_and_selection_include_retained_output(cx: &mut TestAppContext) {
+        let (pane, _, cx) = open(cx);
+        enter(
+            cx,
+            "i=0; while [ $i -lt 120 ]; do echo line-$i; i=$((i+1)); done",
+        );
+        wait_for_line(&pane, cx, "line-119");
+        let reading_history = |cx: &mut VisualTestContext| {
+            pane.read_with(cx, |pane, cx| {
+                pane.active().screen().unwrap().read(cx).scrolled_up()
+            })
+        };
+        cx.simulate_keystrokes("shift-pageup");
+        assert!(reading_history(cx));
+        cx.simulate_keystrokes("shift-pagedown");
+        assert!(!reading_history(cx));
+        cx.simulate_keystrokes("secondary-shift-home");
+        assert!(reading_history(cx));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "secondary-a secondary-c"
+        } else {
+            "ctrl-shift-a ctrl-shift-c"
+        });
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert!(copied.lines().any(|s| s == "line-0"));
+        assert!(copied.lines().any(|s| s == "line-119"));
+        cx.simulate_keystrokes("secondary-shift-end");
+        assert!(!reading_history(cx));
+        click(cx, "terminal-find-open");
+        cx.simulate_input("line-0");
+        assert!(reading_history(cx));
+        click(cx, "terminal-find-close");
+        cx.simulate_keystrokes("secondary-shift-end");
+        assert!(!reading_history(cx));
     }
 
     #[gpui::test]
@@ -460,18 +449,114 @@ mod tests {
     }
 
     #[gpui::test]
+    fn terminal_menu_uses_the_selected_word_or_line(cx: &mut TestAppContext) {
+        let (pane, _, cx) = open(cx);
+        let added = Rc::new(Cell::new(None));
+        let record = added.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&pane, move |_, event: &super::AddToChat, _| {
+                record.set(Some(event.0.clone()));
+            })
+            .detach();
+        });
+        enter(cx, "clear; printf 'compil''ation failed\\n'");
+        wait_for_line(&pane, cx, "compilation failed");
+        let position = pane.read_with(cx, |pane, cx| {
+            pane.active()
+                .screen()
+                .unwrap()
+                .read(cx)
+                .place_of("compilation")
+        });
+        let select = |click_count, cx: &mut VisualTestContext| {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position,
+                click_count,
+                button: MouseButton::Left,
+                ..Default::default()
+            });
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+        };
+        select(2, cx);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "secondary-c"
+        } else {
+            "ctrl-shift-c"
+        });
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("compilation")
+        );
+        select(3, cx);
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        let context = added.take().expect("Add to chat");
+        assert!(context.starts_with("Terminal 1 line "));
+        assert!(context.contains("\ncompilation failed\n"));
+        assert!(!context.contains("printf"));
+    }
+
+    #[gpui::test]
     fn a_link_opens_only_with_the_key_held(cx: &mut TestAppContext) {
         let (pane, _, cx) = open(cx);
-        enter(cx, r"clear; printf 'https://glo''be.example/a.\n'");
-        wait_for_line(&pane, cx, "https://globe.example/a.");
-        let at = pane.read_with(cx, |pane, cx| {
-            let terminal = pane.terminal.as_ref().ok().unwrap().0.read(cx);
-            terminal.place_of("https://globe.example")
+        let files = Rc::new(Cell::new(None));
+        let seen = files.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&pane, move |_, file: &crate::live::OpenFile, _| {
+                seen.set(Some(file.clone()));
+            })
+            .detach();
         });
+        enter(
+            cx,
+            r"clear; printf 'https://glo''be.example/a.\nsrc/test.rs:27:4\n../elsewhere.rs:12\n'",
+        );
+        wait_for_line(&pane, cx, "https://globe.example/a.");
+        let place = |text, cx: &mut VisualTestContext| {
+            pane.read_with(cx, |pane, cx| {
+                let terminal = pane.active().terminal.as_ref().ok().unwrap().0.read(cx);
+                terminal.place_of(text)
+            })
+        };
+        let at = place("https://globe.example", cx);
         cx.simulate_click(at, Modifiers::default());
         assert!(cx.opened_url().is_none());
         let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
         cx.simulate_mouse_down(at, MouseButton::Left, held);
         assert_eq!(cx.opened_url().unwrap(), "https://globe.example/a");
+        cx.simulate_mouse_up(at, MouseButton::Left, held);
+        let file = place("src/test.rs", cx);
+        cx.simulate_click(file, Modifiers::default());
+        assert!(files.take().is_none());
+        cx.simulate_click(file, held);
+        assert_eq!(
+            files.take(),
+            Some(crate::live::OpenFile {
+                path: "src/test.rs".into(),
+                line: Some(27)
+            })
+        );
+        let outside = place("../elsewhere.rs", cx);
+        cx.simulate_click(outside, held);
+        assert!(files.take().is_none());
+        enter(
+            cx,
+            r"clear; printf '\033]8;;https://other.example/\007see details\033]8;;\007\n'",
+        );
+        wait_for_line(&pane, cx, "see details");
+        let hidden = place("see details", cx);
+        cx.simulate_click(hidden, held);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().unwrap(), "https://globe.example/a");
+        cx.simulate_click(hidden, held);
+        cx.simulate_prompt_answer("Open link");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().unwrap(), "https://other.example/");
     }
 }

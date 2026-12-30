@@ -41,6 +41,7 @@ pub(crate) fn model(model: &Model) -> Option<protocol::ModelRef> {
     let provider = match model.provider {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
+        Provider::Acp => "acp",
     };
     Some(protocol::ModelRef {
         provider: word(provider)?,
@@ -53,6 +54,7 @@ fn engine_model(model: &protocol::ModelRef) -> Option<Model> {
     let provider = match model.provider.as_str() {
         "claude" => Provider::Claude,
         "codex" => Provider::Codex,
+        "acp" => Provider::Acp,
         _ => return None,
     };
     Some(Model {
@@ -89,6 +91,9 @@ pub(crate) fn space(space: &engine::Space, catalog: &Catalog) -> Option<protocol
 fn state(state: thread::State) -> protocol::State {
     match state {
         thread::State::Preparing(step) => protocol::State::Preparing { step: step.into() },
+        thread::State::Saving => protocol::State::Preparing {
+            step: state.label().into(),
+        },
         thread::State::Running | thread::State::Background => protocol::State::Running,
         thread::State::Waiting => protocol::State::Waiting,
         thread::State::Stopping => protocol::State::Stopping,
@@ -103,6 +108,9 @@ fn state(state: thread::State) -> protocol::State {
 }
 
 pub(crate) fn listed(listed: &Listed) -> Option<protocol::Thread> {
+    if listed.local_only {
+        return None;
+    }
     let summary = &listed.summary;
     Some(protocol::Thread {
         id: word(&listed.id)?,
@@ -112,6 +120,7 @@ pub(crate) fn listed(listed: &Listed) -> Option<protocol::Thread> {
         state: state(summary.state),
         pinned: summary.pinned,
         settled: summary.settled,
+        // Archived records are removed from the engine's active list.
         archived: false,
         unread: summary.unread,
         needs_attention: summary.needs_attention,
@@ -136,6 +145,10 @@ fn turn_state(state: &TurnState) -> protocol::TurnState {
         TurnState::Finished(Outcome::Interrupted) => protocol::TurnState::Interrupted,
         TurnState::Finished(Outcome::Abandoned) => protocol::TurnState::Abandoned,
     }
+}
+
+fn image_count(files: &[session::Picture]) -> usize {
+    files.iter().filter(|p| p.document.is_none()).count()
 }
 
 fn header(
@@ -254,7 +267,7 @@ pub(crate) fn turn(
             position,
             turn.prompt.as_deref(),
             prompt_id,
-            turn.pictures.len(),
+            image_count(&turn.pictures),
             &turn.state,
         )?,
         items: turn.items.iter().filter_map(|i| item(i, over)).collect(),
@@ -354,6 +367,7 @@ pub(crate) fn changes(changes: &[Change]) -> Vec<protocol::Change> {
 fn request(
     request: &session::Request,
     deny_text: protocol::DenyText,
+    provider: Provider,
 ) -> Option<protocol::OpenRequest> {
     let ask = match &request.ask {
         Ask::Permission {
@@ -383,7 +397,9 @@ fn request(
                         })
                         .collect(),
                     multi_select: question.multi_select,
-                    allow_custom_answer: question.allow_custom_answer,
+                    // Claude's v1 form accepts only the options it showed.
+                    allow_custom_answer: provider != Provider::Claude
+                        && question.allow_custom_answer,
                 })
                 .collect(),
         },
@@ -427,17 +443,18 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             prompts: status
                 .queue
                 .iter()
-                .map(|(id, message)| protocol::Queued {
-                    id: id.as_deref().and_then(word),
-                    text: message.text.clone(),
-                    pictures: message.pictures.len(),
+                .map(|next| protocol::Queued {
+                    id: next.change.as_deref().and_then(word),
+                    entry: word(&next.name),
+                    text: next.message.text.clone(),
+                    pictures: image_count(&next.message.pictures),
                 })
                 .collect(),
         },
         requests: status
             .request
             .iter()
-            .filter_map(|open| request(open, deny_text))
+            .filter_map(|open| request(open, deny_text, status.active_provider))
             .collect(),
         settings: protocol::Settings {
             model: model(&status.model)?,
@@ -449,6 +466,7 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
         running_desktop_mode: status.running_permissions.and_then(desktop_mode),
         allowed_for_session: status.allowed_for_session,
         unread: status.unread,
+        lost_session: status.lost.and_then(turn_id),
     })
 }
 
@@ -527,14 +545,21 @@ mod tests {
     #[test]
     fn a_phone_hears_how_many_pictures_a_prompt_has_and_nothing_else_of_them() {
         let picture = |file: &str| session::Picture {
+            document: None,
             file: file.into(),
             width: 1,
             height: 1,
         };
+        let document = session::Picture::document(
+            "75e317b4-4855-413a-b5ed-edc5700361bb",
+            "private.csv".into(),
+            42,
+        )
+        .unwrap();
         let mut session = session::Session::new();
         for event in [
             session::Event::Attached {
-                pictures: vec![picture("a.png"), picture("b.png")],
+                pictures: vec![picture("a.png"), document, picture("b.png")],
             },
             session::Event::Sent(session::Command::Prompt("Compare".into())),
             session::Event::Sent(session::Command::Prompt("Go on".into())),
@@ -547,5 +572,6 @@ mod tests {
         assert_eq!(sent.matches(r#""pictures":2"#).count(), 1);
         assert_eq!(sent.matches("pictures").count(), 1);
         assert!(!sent.contains(".png"));
+        assert!(!sent.contains(".csv"));
     }
 }

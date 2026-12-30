@@ -1,7 +1,7 @@
-//! The row of spaces under the sidebar. It holds the ones in use, in their
-//! saved order, so a long list of projects doesn't crowd out the current work.
-use super::{Shell, shortcuts};
+//! Quick access to settings, project tools and recently used projects.
+use super::{Panel, Project, Shell, inbox::Scope, shortcuts, sidebar::control};
 use crate::{
+    glyph,
     press::{Fixed, Press},
     ui::{self, Tip},
 };
@@ -11,10 +11,55 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const INSET: f32 = 10.;
-const CELL: f32 = 31.;
-/// The button that opens the list of every space.
-const MORE: f32 = 36.;
+const INSET: f32 = 7.;
+const CELL: f32 = 24.;
+const MORE: f32 = 26.;
+const USAGE_WIDTH: Pixels = px(258.);
+
+impl Project {
+    pub(crate) fn mark(&self) -> String {
+        let mut symbol = self.symbol();
+        if self.profile.symbol.is_empty() && symbol.chars().count() == 1 {
+            let name = self.name();
+            let letters: String = name
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_uppercase)
+                .take(2)
+                .collect();
+            if !letters.is_empty() {
+                symbol = letters;
+            }
+        }
+        symbol
+    }
+
+    pub(super) fn monogram(&self, edge: f32) -> Div {
+        project_badge(self.mark(), rgb(self.theme.top.colors().1), edge)
+    }
+}
+
+pub(crate) fn project_badge(symbol: String, tint: Rgba, edge: f32) -> Div {
+    let size = if symbol.chars().count() == 1 {
+        0.58
+    } else {
+        0.46
+    };
+    div()
+        .size(px(edge))
+        .flex_shrink_0()
+        .rounded(px(edge * 0.24))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .text_color(tint)
+        .bg(tint.opacity(0.13))
+        .text_size(ui::pt(size * edge))
+        .line_height(ui::pt(edge))
+        .font_weight(FontWeight::BOLD)
+        .child(symbol)
+}
 
 impl Shell {
     pub(super) fn touch_space(&mut self, index: usize) {
@@ -22,18 +67,18 @@ impl Shell {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_millis() as u64);
         let latest = self.spaces.iter().map(|s| s.project.used_ms).max();
-        self.spaces[index].project.used_ms = now.max(latest.unwrap_or(0) + 1);
+        self.spaces[index].project.used_ms = now.max(latest.unwrap_or(0).saturating_add(1));
     }
 
     /// The spaces the switcher shows at this width.
     pub(super) fn shown_spaces(&self, width: Pixels, cx: &App) -> Vec<usize> {
-        let count = self.spaces.len();
-        let room = f32::from(width) - 2. * INSET;
-        if count as f32 * CELL <= room {
-            return (0..count).collect();
+        let mut order: Vec<_> = self.project_indices().collect();
+        let tools = if width >= USAGE_WIDTH { 3. } else { 2. };
+        let room = f32::from(width) - 2. * INSET - 27. * tools - 4.;
+        if order.len() as f32 * CELL <= room {
+            return order;
         }
         let capacity = (((room - MORE) / CELL) as usize).max(1);
-        let mut order: Vec<_> = (0..count).collect();
         order.sort_by_cached_key(|&i| {
             let space = &self.spaces[i];
             let mark = space.tally(cx).first();
@@ -62,6 +107,8 @@ impl Shell {
         if let Some(at) = shown.iter().position(|&i| i == self.active) {
             let step = if forward { 1 } else { shown.len() - 1 };
             self.switch(shown[(at + step) % shown.len()], window, cx);
+        } else if let Some(&i) = if forward { shown.first() } else { shown.last() } {
+            self.switch(i, window, cx);
         }
     }
 
@@ -71,8 +118,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shown = self.shown_spaces(self.sidebar_size(window).width, cx);
-        let hidden = self.spaces.len() - shown.len();
+        let width = self.sidebar_size(window).width;
+        let shown = self.shown_spaces(width, cx);
+        let hidden = self.project_indices().count() - shown.len();
         let buttons = shown
             .iter()
             .map(|&i| self.space_button(i, cx))
@@ -82,22 +130,33 @@ impl Shell {
             .px(px(INSET))
             .flex()
             .items_center()
-            .when(hidden == 0, |s| s.justify_center())
+            .child(self.settings_button(cx))
+            .child(self.graph_button(cx))
+            .when(width >= USAGE_WIDTH, |bar| {
+                bar.child(
+                    control("sidebar-usage", "Usage", glyph::USAGE)
+                        .acts_on(Fixed)
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.open_panel(Panel::Usage, w, cx)),
+                        ),
+                )
+            })
+            .child(div().flex_1())
             .children(buttons)
             .when(hidden > 0, |s| {
-                s.child(div().flex_1()).child(
+                s.child(
                     div()
                         .id("more-spaces")
                         .debug_selector(|| "more-spaces".into())
                         .role(Role::Button)
-                        .aria_label(format!("All spaces, {hidden} not shown"))
-                        .tooltip(Tip::view("All spaces"))
+                        .aria_label(format!("All projects, {hidden} not shown"))
+                        .tooltip(Tip::view("All projects"))
                         .w(px(MORE))
                         .h(px(30.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(9.))
+                        .rounded(px(6.))
                         .cursor_pointer()
                         .text_size(px(12.))
                         .text_color(ui::SIDE_MUTED)
@@ -118,10 +177,13 @@ impl Shell {
         if tally.first().is_some() {
             tip.push_str(&format!(" · {}", tally.words()));
         }
+        if space.glance.needs > 0 {
+            tip.push_str(&format!(" · {} on the message board", space.glance.needs));
+        }
         if selected {
-            tip.push_str(" · Edit space");
-        } else if i < 9 {
-            tip.push_str(&format!("  {}", shortcuts::space_label(i, cx)));
+            tip.push_str(" · Edit project");
+        } else if let Some(slot) = self.project_indices().take(9).position(|index| index == i) {
+            tip.push_str(&format!("  {}", shortcuts::space_label(slot, cx)));
         }
         let tip = SharedString::from(tip);
         let button = div()
@@ -132,13 +194,13 @@ impl Shell {
             .aria_label(tip.clone())
             .tooltip(Tip::view(tip))
             .w(px(CELL))
-            .h(px(32.))
+            .h(px(26.))
             .flex_shrink_0()
             .relative()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(9.))
+            .rounded(px(6.))
             .cursor_pointer()
             .map(|s| match selected {
                 true => s.bg(ui::SIDE_SELECTED),
@@ -147,9 +209,17 @@ impl Shell {
             .child(
                 space
                     .project
-                    .emblem(22.)
-                    .when(!selected, |tile| tile.opacity(0.62)),
+                    .monogram(17.)
+                    .when(!selected, |tile| tile.opacity(0.78)),
             )
+            .when(space.glance.needs > 0, |button| {
+                button.child(
+                    super::board::badge("board-needs", space.glance.needs)
+                        .absolute()
+                        .top(px(-3.))
+                        .left(px(-3.)),
+                )
+            })
             .children(tally.badge(cx).map(|badge| {
                 div()
                     .debug_selector(move || format!("space-status-{i}"))
@@ -166,6 +236,7 @@ impl Shell {
         } else {
             button.acts_on(id).on_click(cx.listener(|this, id, w, cx| {
                 if let Some(i) = this.find(*id) {
+                    this.inbox.scope = Scope::Project;
                     this.switch(i, w, cx);
                 }
             }))

@@ -56,9 +56,9 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
 
     let shown: Vec<_> = report.parts.iter().map(|p| (&*p.short, p.used)).collect();
     assert_eq!(shown.len(), 7);
-    assert_eq!(shown[0], ("December 19", [10, 0]));
-    assert_eq!(shown[1], ("December 20", [0, 0]));
-    assert_eq!(shown[6], ("December 25", [30, 100]));
+    assert_eq!(shown[0], ("December 19", [10, 0, 0]));
+    assert_eq!(shown[1], ("December 20", [0, 0, 0]));
+    assert_eq!(shown[6], ("December 25", [30, 100, 0]));
     assert_eq!(report.parts[6].name, "Friday, December 25");
     // What came from the cache is in the figure for that, and not in the chart.
     let total = report.total.tokens;
@@ -74,6 +74,11 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
     assert_eq!(projects, [("/notes", 114), ("/bakery", 14)]);
     let more = Report::new(&entries, days(30, now, &west), None);
     assert_eq!(more.projects[0].1.tokens.output, 914);
+
+    let local = entry("2026-12-25T16:00:00Z", Provider::Acp, "local", "/notes", 27);
+    let combined = Report::new(&[entries[3].clone(), local], days(7, now, &west), None);
+    assert_eq!(combined.parts[6].used, [0, 100, 30]);
+    assert_eq!(combined.total.tokens.output, 124);
 }
 
 /// The limit began at 3:30 PM, and everything before that was for the last one.
@@ -92,7 +97,10 @@ fn a_limit_of_five_hours_has_what_was_used_since_it_began() {
     let parts = hours(resets, &TimeZone::UTC);
     let report = Report::new(&entries, parts, Some(Claude));
     let used: Vec<_> = report.parts.iter().map(|part| part.used).collect();
-    assert_eq!(used, [[10, 0], [20, 0], [0, 0], [0, 0], [0, 0]]);
+    assert_eq!(
+        used,
+        [[10, 0, 0], [20, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    );
     assert_eq!(report.parts[1].name, "4:30 PM to 5:30 PM");
     let used = report.threads.iter();
     let used = used.map(|(thread, sum)| (&*thread.id, sum.tokens.output));
@@ -114,7 +122,7 @@ fn codex_counts_custom_and_unknown_backends_by_day_but_not_against_the_plan() {
     ];
     let daily = Report::new(&entries, days(7, now, &TimeZone::UTC), None);
     assert_eq!(daily.total.tokens.output, 60);
-    assert_eq!(daily.parts[6].used, [0, 69]);
+    assert_eq!(daily.parts[6].used, [0, 69, 0]);
     let catalog = globe_engine::models::Catalog::loading();
     let names = daily.models.iter().map(|(model, _)| model.name(&catalog));
     assert_eq!(
@@ -123,7 +131,7 @@ fn codex_counts_custom_and_unknown_backends_by_day_but_not_against_the_plan() {
     );
     let plan = Report::new(&entries, hours(now, &TimeZone::UTC), Some(Provider::Codex));
     assert_eq!(plan.total.tokens.output, 20);
-    assert_eq!(plan.parts[2].used, [0, 23]);
+    assert_eq!(plan.parts[2].used, [0, 23, 0]);
     assert_eq!(plan.models.len(), 1);
     assert_eq!(plan.threads[0].1.tokens.output, 20);
     assert_eq!(plan.projects[0].1.tokens.output, 20);
@@ -312,6 +320,24 @@ fn the_page_reads_the_counts_and_shows_any_of_its_ranges(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(cx.debug_bounds("composer").is_some());
     assert!(shell.read_with(cx, |shell, _| shell.panel.is_none()));
+}
+
+#[gpui::test]
+fn the_first_usage_read_includes_a_limit_reported_while_it_was_pending(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let resets = Timestamp::now().as_second() + 3600;
+    cx.update(|_, cx| {
+        let page = shell.read(cx).usage.clone();
+        page.update(cx, |view, cx| view.open(cx));
+        hear_five_hours(resets, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| {
+        let State::Read { reports, .. } = &shell.usage.read(cx).state else {
+            panic!("usage did not load");
+        };
+        assert_eq!(reports[0].0, Range::Limit(Provider::Claude, resets));
+    });
 }
 
 /// The five hours of a limit are known only once somebody says when they end.

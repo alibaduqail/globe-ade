@@ -1,3 +1,5 @@
+pub mod checkpoint;
+
 pub use crate::store::{History, Listing};
 use crate::{
     accounts::Provider,
@@ -6,7 +8,7 @@ use crate::{
 };
 use globe_core::{
     git::{Kept, Pin, Worktree, github::PullRequest},
-    runtime::{Permissions, Resume},
+    runtime::{InteractionMode, Permissions, Resume},
     session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
@@ -148,10 +150,19 @@ pub(crate) fn named_after(prompt: &str) -> String {
     }
 }
 
+pub(crate) fn message_title(text: &str, pictures: &[Picture]) -> String {
+    if text.trim().is_empty() && pictures.iter().any(|p| p.document.is_some()) {
+        "Attached file".into()
+    } else {
+        named_after(text)
+    }
+}
+
 /// What answered a turn, and what it takes to go back to it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
-    /// Display only. An imported provider Globe cannot run has no local session.
+    /// Display label of a T3 turn that has no matching local provider. It must
+    /// never supply a session or model for a subsequent local submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_author: Option<String>,
     pub model: Model,
@@ -166,12 +177,19 @@ pub struct Source {
     /// How the thread's copy was before the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Kept>,
-    /// Why there is no `kept`, if Globe tried.
+    /// Why a snapshot could not be saved, if Globe tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<String>,
     /// How the copy was once the reply had ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Kept>,
+}
+
+impl Source {
+    pub fn checkpoints(&self) -> Option<(&Kept, &Kept)> {
+        let pair = (self.kept.as_ref()?, self.after.as_ref()?);
+        pair.0.same_scope(pair.1).then_some(pair)
+    }
 }
 
 /// The session of another thread that a new one goes on from. The first turn of its
@@ -192,6 +210,10 @@ fn is_manual(permissions: &Permissions) -> bool {
     *permissions == Permissions::Manual
 }
 
+fn default_history_off() -> bool {
+    true
+}
+
 /// The thread that a new one was begun from, and where.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parent {
@@ -200,6 +222,21 @@ pub struct Parent {
     pub turn: usize,
     /// The first thread that all of these come from.
     pub first: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat: Option<crate::side_chat::SideChat>,
+    /// A normal fork keeps the source of a side question without sharing its lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_context: Option<crate::side_chat::SideContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    pub run_id: String,
+    /// A shared checkout belongs to the originating thread even after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_root: Option<PathBuf>,
 }
 
 /// A change that a remote client asked for, kept so that asking again does not
@@ -210,6 +247,12 @@ pub struct Delivery {
     /// The turn the prompt started. Without one, nobody knows whether it went.
     #[serde(default)]
     pub turn: Option<usize>,
+    /// A steer belongs to the existing turn, after its original prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<usize>,
+    /// Only an explicit queue removal proves the prompt never ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     pub asked: Delivered,
 }
 
@@ -221,6 +264,110 @@ pub enum Delivered {
     Queued,
     /// A new thread with its first prompt.
     Thread,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GroupReceipt {
+    pub group: Option<globe_core::thread_group::ThreadGroup>,
+    pub sequence: u64,
+}
+
+impl GroupReceipt {
+    pub(crate) fn reply(&self, thread: &str, command: &str) -> serde_json::Value {
+        serde_json::json!({
+            "threadId": thread,
+            "group": self.group,
+            "commandId": command,
+            "sequence": self.sequence
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ContextTransfer {
+    pub source: String,
+    pub source_run: String,
+    pub turn: usize,
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Box<TransferCheckout>>,
+    pub state: TransferState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TransferCheckout {
+    pub thread: String,
+    pub run: String,
+    pub tree: Worktree,
+    pub checkpoint: Kept,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum TransferState {
+    RepositoryFork(Box<RepositoryFork>),
+    Fork {
+        native: bool,
+    },
+    Pending {
+        text: String,
+        next: usize,
+        model: Model,
+    },
+    Consumed,
+    Superseded,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RepositoryFork {
+    pub destination: globe_core::runtime::repositories::Approval,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+}
+
+impl ContextTransfer {
+    pub(crate) fn reply(&self, target: &str) -> serde_json::Value {
+        let mut reply = serde_json::json!({"sequence":self.sequence,"targetThreadId":target});
+        if let TransferState::RepositoryFork(fork) = &self.state {
+            reply["targetRepositoryPath"] = serde_json::json!(fork.destination.path());
+        }
+        reply
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ScheduleReceipt {
+    pub fingerprint: [u8; 32],
+    // The host saves the claim before changing the schedule. A crash between
+    // the two saves leaves an unknown result, never permission to run again.
+    pub result: Option<Result<serde_json::Value, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LaunchOutput {
+    pub(crate) schema: serde_json::Value,
+    pub(crate) submitted: Option<SubmittedOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outside_grant: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SubmittedOutput {
+    pub by_turn: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_revision: Option<u64>,
+    // JSON text keeps a submitted null distinct from a missing result and
+    // avoids adding the result's nesting depth to each saved record.
+    pub json: String,
+    #[serde(skip)]
+    pub saving: bool,
+}
+
+impl LaunchOutput {
+    pub fn json(&self) -> Option<&str> {
+        let output = self.submitted.as_ref()?;
+        (!output.saving).then_some(&output.json)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -240,6 +387,8 @@ pub struct Origin {
 pub(crate) struct Outline {
     turns: usize,
     last: Option<TurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_revision: Option<u64>,
     /// Why the last turn was cut off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -251,6 +400,10 @@ impl Outline {
         Self {
             turns: turns.len(),
             last: turns.last().map(|turn| turn.state.clone()),
+            last_revision: turns
+                .len()
+                .checked_sub(1)
+                .and_then(|turn| session.turn_revision(turn)),
             reason: turns.last().and_then(|turn| turn.reason.clone()),
         }
     }
@@ -271,24 +424,92 @@ impl Outline {
     }
 }
 
+/// Where the user wants a new Git thread to run. Older drafts always made a worktree.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum WorkspaceChoice {
+    Project,
+    #[default]
+    NewWorktree,
+}
+
+impl WorkspaceChoice {
+    fn is_builtin(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Archiving preserves settlement and pinning. The older `archived` field
+/// still means settled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    /// Milliseconds since 1970, or no deadline.
+    Snoozed {
+        until_ms: Option<u64>,
+    },
+    Archived,
+}
+
+impl Visibility {
+    pub fn snoozed(self) -> bool {
+        matches!(self, Self::Snoozed { .. })
+    }
+
+    pub(crate) fn wake_time(self) -> Option<u64> {
+        match self {
+            Self::Snoozed { until_ms } => until_ms,
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) board_agent: Option<crate::board::Agent>,
+    // Early Connect profiles used display names for seats. They cannot
+    // authorize an agent. Retain the original values and keep the record local.
+    #[serde(default, rename = "seat", skip_serializing_if = "Option::is_none")]
+    legacy_seat: Option<String>,
+    #[serde(default, rename = "memory", skip_serializing_if = "Option::is_none")]
+    legacy_memory: Option<String>,
     pub id: String,
     pub project: PathBuf,
+    #[serde(default)]
+    pub(crate) workspace_choice: WorkspaceChoice,
+    /// A Local placeholder is as empty as one starting in a new worktree.
+    /// Older records had only the built-in starting choice.
+    #[serde(default, skip_serializing_if = "WorkspaceChoice::is_builtin")]
+    pub(crate) starting_workspace: WorkspaceChoice,
+    /// An explicit worktree request must survive a failed checkout and a retry.
+    /// HEAD means the current commit. Other names are local branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worktree_base: Option<String>,
+    /// The desktop can change a draft's workspace before its owner's first send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supervised_draft_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
     /// Until the agent accepts the first comparison prompt, a retry needs this same copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) comparison: Option<Pin>,
+    /// Until a fresh provider starts, stay on the exact checkout the handoff verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff_root: Option<PathBuf>,
     pub title: String,
     /// Only earlier versions set this. See [`Record::settle_archived`]. They
     /// can't read a thread without it, so it is still written.
     #[serde(default)]
     pub(crate) archived: bool,
     #[serde(default)]
+    pub visibility: Visibility,
+    #[serde(default)]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<globe_core::thread_group::ThreadGroup>,
     /// Done for now. The next prompt reopens the thread.
     #[serde(default)]
     pub settled: bool,
@@ -306,6 +527,10 @@ pub struct Record {
     /// What became of the thread's branch on GitHub, when somebody last asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pull: Option<PullRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) links: Vec<crate::links::Item>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) issue_writes: BTreeMap<String, crate::thread::issues::Receipt>,
     /// The thread's copy has work that the pull request doesn't.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) beyond: bool,
@@ -338,6 +563,12 @@ pub struct Record {
     /// Chosen in the composer. It applies to the prompts sent after the choice.
     #[serde(default)]
     pub permissions: Permissions,
+    #[serde(default)]
+    pub interaction: InteractionMode,
+    /// Only explicit consent lets a new provider session receive earlier messages.
+    /// Keep both values on disk and on the link. Older records omit this choice.
+    #[serde(default = "default_history_off")]
+    pub(crate) history_off: bool,
     /// What the space started the thread on. Anything else is the user's own choice.
     #[serde(default, skip_serializing_if = "is_manual")]
     pub started_on: Permissions,
@@ -352,6 +583,14 @@ pub struct Record {
     pub(crate) began_with: Option<Kept>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch_output: Option<Box<LaunchOutput>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) schedule_receipts: BTreeMap<String, ScheduleReceipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) group_receipts: BTreeMap<String, GroupReceipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) transfers: BTreeMap<String, ContextTransfer>,
     /// When the file of an earlier build was written that this is a copy of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) copied_ms: Option<u64>,
@@ -381,21 +620,54 @@ impl Record {
         }
     }
 
+    pub fn board_agent(&self) -> Option<crate::board::Agent> {
+        self.board_agent
+    }
+
     pub fn new(project: PathBuf) -> Self {
+        Self::new_in_workspace(project, WorkspaceChoice::default())
+    }
+
+    /// A new sibling thread keeps its explicit base across checkout retries.
+    pub fn new_worktree(project: PathBuf, base: String) -> Self {
+        Self {
+            worktree_base: Some(base),
+            ..Self::new_in_workspace(project, WorkspaceChoice::NewWorktree)
+        }
+    }
+
+    pub fn worktree_base(&self) -> Option<&str> {
+        self.worktree_base.as_deref()
+    }
+
+    /// Apply the project's preference once, before the thread has an owner.
+    pub fn new_in_workspace(project: PathBuf, workspace_choice: WorkspaceChoice) -> Self {
         Self {
             origin: None,
+            board_agent: None,
+            legacy_seat: None,
+            legacy_memory: None,
             id: Uuid::new_v4().to_string(),
             project,
+            workspace_choice,
+            starting_workspace: workspace_choice,
+            worktree_base: None,
+            supervised_draft_base: None,
             worktree: None,
             comparison: None,
+            handoff_root: None,
             title: UNTITLED.into(),
             archived: false,
+            visibility: Visibility::Visible,
             pinned: false,
+            group: None,
             settled: false,
             unread: false,
             updated_ms: 0,
             outside: None,
             pull: None,
+            links: Vec::new(),
+            issue_writes: BTreeMap::new(),
             beyond: false,
             draft: String::new(),
             draft_pictures: Vec::new(),
@@ -406,12 +678,18 @@ impl Record {
             model: None,
             effort: None,
             permissions: Permissions::default(),
+            interaction: InteractionMode::default(),
+            history_off: default_history_off(),
             started_on: Permissions::default(),
             sources: BTreeMap::new(),
             fork: None,
             parent: None,
             began_with: None,
             deliveries: Vec::new(),
+            launch_output: None,
+            schedule_receipts: BTreeMap::new(),
+            group_receipts: BTreeMap::new(),
+            transfers: BTreeMap::new(),
             copied_ms: None,
             saved: false,
         }
@@ -446,6 +724,17 @@ impl Record {
         fork.is_some_and(|fork| fork.known < fork.turns)
     }
 
+    pub fn local_only(&self) -> bool {
+        self.legacy_seat.is_some() || self.board_agent().is_some() || self.repository_fork().is_some()
+    }
+
+    pub(crate) fn repository_fork(&self) -> Option<&RepositoryFork> {
+        self.transfers.values().find_map(|t| match &t.state {
+            TransferState::RepositoryFork(fork) => Some(fork.as_ref()),
+            _ => None,
+        })
+    }
+
     pub fn worktree(&self) -> Option<&Worktree> {
         self.worktree.as_ref()
     }
@@ -453,6 +742,8 @@ impl Record {
     /// For a record that no chat shows yet. An open chat goes through `Chat::move_to`,
     /// which also closes what still runs in the old folder.
     pub fn in_worktree(mut self, tree: Worktree) -> Self {
+        self.workspace_choice = WorkspaceChoice::NewWorktree;
+        self.worktree_base = None;
         self.worktree = Some(tree);
         self
     }
@@ -473,8 +764,25 @@ impl Record {
 
     /// The change id of the remote message that started this turn.
     pub fn prompt_id(&self, turn: usize) -> Option<&str> {
-        let found = self.deliveries.iter().find(|d| d.turn == Some(turn))?;
+        let found = self
+            .deliveries
+            .iter()
+            .find(|d| d.turn == Some(turn) && d.followup.is_none())?;
         Some(&found.id)
+    }
+
+    pub fn outside_output(&self, turn: usize, grant: Uuid) -> Option<&LaunchOutput> {
+        self.output_for(turn)
+            .filter(|o| o.outside_grant == Some(grant))
+    }
+
+    pub(crate) fn output_for(&self, turn: usize) -> Option<&LaunchOutput> {
+        // Rewind detaches the launch delivery, even if a later prompt reuses its index.
+        self.launch_output.as_deref().filter(|_| {
+            self.deliveries
+                .first()
+                .is_some_and(|d| d.turn == Some(turn) && !d.cancelled)
+        })
     }
 
     /// Whether the transcript has been read from disk. A new thread has nothing
@@ -488,11 +796,30 @@ impl Record {
         self.outline = None;
     }
 
+    /// Returns the stored count without opening a transcript for a list row.
+    pub fn turn_count(&self) -> usize {
+        self.outline
+            .as_ref()
+            .map_or_else(|| self.session.turns().len(), |outline| outline.turns)
+    }
+
+    /// With an unopened transcript only the latest run is available.
+    pub fn run_id(&self, turn: usize) -> String {
+        let revision = match &self.outline {
+            Some(outline) if outline.turns.checked_sub(1) == Some(turn) => outline.last_revision,
+            _ => self.session.turn_revision(turn),
+        };
+        crate::thread::questions::run_at(&self.id, turn, revision)
+    }
+
+    pub fn turn_for_run(&self, run: &str) -> Option<usize> {
+        let turn = run.rsplit_once(':')?.1.split('.').next()?.parse().ok()?;
+        self.session.turns().get(turn)?;
+        (self.run_id(turn) == run).then_some(turn)
+    }
+
     pub fn unsent(&self) -> bool {
-        match &self.outline {
-            Some(outline) => outline.turns == 0,
-            None => self.session.turns().is_empty(),
-        }
+        self.turn_count() == 0
     }
 
     /// The outline, also of a transcript that is here.
@@ -554,17 +881,25 @@ impl Record {
         self.draft_pictures = pictures;
     }
 
-    /// A new thread the user has not written in, named or pinned, and that is on the
-    /// permissions it started with. Choosing a model does not count.
+    /// An untouched thread still using its starting workspace, interaction mode and
+    /// permissions. Choosing a model does not count.
     pub fn bare(&self) -> bool {
         self.unsent()
             && !self.has_draft()
+            && self.deliveries.is_empty()
             && self.queue.is_empty()
+            && self.links.is_empty()
             && self.untitled()
             && self.origin.is_none()
             && self.comparison.is_none()
+            && self.side_chat().is_none()
             && !self.pinned
+            && self.group.is_none()
+            && self.group_receipts.is_empty()
+            && self.transfers.is_empty()
+            && self.workspace_choice == self.starting_workspace
             && self.permissions == self.started_on
+            && self.interaction == InteractionMode::Default
     }
 
     /// A bare thread that also has no folder of its own, so nothing is lost
@@ -573,9 +908,22 @@ impl Record {
         self.bare() && self.worktree.is_none()
     }
 
+    pub fn links(&self) -> &[crate::links::Item] {
+        &self.links
+    }
+
     /// The thread that this one was begun from.
     pub fn parent(&self) -> Option<&Parent> {
         self.parent.as_ref()
+    }
+
+    pub fn delegation(&self) -> Option<&Delegation> {
+        self.parent()?.delegation.as_ref()
+    }
+
+    pub fn delegated_by(&self) -> Option<&str> {
+        self.delegation()?;
+        Some(&self.parent()?.thread)
     }
 
     /// The first of the threads that were begun from one another, so that tries at the
@@ -588,10 +936,7 @@ impl Record {
 
     /// Whether it has a conversation, and all of that happened in another thread.
     pub fn only_inherited(&self) -> bool {
-        let turns = match &self.outline {
-            Some(outline) => outline.turns,
-            None => self.session.turns().len(),
-        };
+        let turns = self.turn_count();
         let all = |parent: &Parent| (1..=parent.turn).contains(&turns);
         self.parent.as_ref().is_some_and(all)
     }
@@ -599,14 +944,14 @@ impl Record {
     /// The title. A draft without one goes by its first words.
     pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            named_after(&self.draft).into()
+            message_title(&self.draft, &self.draft_pictures).into()
         } else {
             self.title.as_str().into()
         }
     }
 
     pub fn name_after(&mut self, prompt: &str) {
-        self.title = named_after(prompt);
+        self.title = message_title(prompt, self.session.attached());
     }
 
     /// Earlier versions could archive a thread as well as settle it. They kept its
@@ -616,6 +961,20 @@ impl Record {
             self.settled = true;
             self.unread = false;
         }
+    }
+
+    /// A wake is activity. Otherwise auto-settlement could immediately hide it again.
+    pub(crate) fn wake(&mut self) -> bool {
+        let Visibility::Snoozed { until_ms } = self.visibility else {
+            return false;
+        };
+        self.visibility = Visibility::Visible;
+        self.settled = false;
+        // Loading an expired snooze changes nothing on disk. Use its deadline
+        // so each restart doesn't make the same old thread look new again.
+        let now = millis(SystemTime::now());
+        self.updated_ms = self.updated_ms.max(until_ms.unwrap_or(now).min(now));
+        true
     }
 
     /// Records activity, which also reopens a settled thread.
@@ -644,18 +1003,30 @@ impl Record {
         // Every field is named, so that a new one can't be missed.
         let Self {
             origin,
+            board_agent,
+            legacy_seat,
+            legacy_memory,
             id,
             project,
+            workspace_choice,
+            starting_workspace,
+            worktree_base,
+            supervised_draft_base,
             worktree,
             comparison,
+            handoff_root,
             title,
             archived,
+            visibility,
             pinned,
+            group,
             settled,
             updated_ms,
             unread,
             outside,
             pull,
+            links,
+            issue_writes,
             beyond,
             draft,
             draft_pictures,
@@ -666,23 +1037,39 @@ impl Record {
             model,
             effort,
             permissions,
+            interaction,
+            history_off,
             started_on,
             sources,
             fork,
             parent,
             began_with,
             deliveries,
+            launch_output,
+            schedule_receipts,
+            group_receipts,
+            transfers,
             copied_ms,
             saved: _,
         } = self;
         *origin == other.origin
+            && *board_agent == other.board_agent
+            && *legacy_seat == other.legacy_seat
+            && *legacy_memory == other.legacy_memory
             && *id == other.id
             && *project == other.project
+            && *workspace_choice == other.workspace_choice
+            && *starting_workspace == other.starting_workspace
+            && *worktree_base == other.worktree_base
+            && *supervised_draft_base == other.supervised_draft_base
             && *worktree == other.worktree
             && *comparison == other.comparison
+            && *handoff_root == other.handoff_root
             && *title == other.title
             && *archived == other.archived
+            && *visibility == other.visibility
             && *pinned == other.pinned
+            && *group == other.group
             && *settled == other.settled
             && *updated_ms == other.updated_ms
             && *unread == other.unread
@@ -692,16 +1079,24 @@ impl Record {
             && *model == other.model
             && *effort == other.effort
             && *permissions == other.permissions
+            && *interaction == other.interaction
+            && *history_off == other.history_off
             && *started_on == other.started_on
             && *sources == other.sources
             && *fork == other.fork
             && *parent == other.parent
             && *began_with == other.began_with
             && *deliveries == other.deliveries
+            && *launch_output == other.launch_output
+            && *schedule_receipts == other.schedule_receipts
+            && *group_receipts == other.group_receipts
+            && *transfers == other.transfers
             && *copied_ms == other.copied_ms
             && *goes_on_ms == other.goes_on_ms
             && *outside == other.outside
             && *pull == other.pull
+            && *links == other.links
+            && *issue_writes == other.issue_writes
             && *beyond == other.beyond
     }
 
@@ -712,7 +1107,45 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::{Record, summary};
+    use super::{Record, WorkspaceChoice, summary};
+
+    #[test]
+    fn a_saved_connect_seat_does_not_become_an_ordinary_remote_chat() {
+        let record = Record::new("/project".into());
+        let mut bytes = serde_json::to_value(&record).unwrap();
+        bytes["seat"] = "main".into();
+        bytes["memory"] = "last version".into();
+        let old: Record = serde_json::from_value(bytes).unwrap();
+        assert!(old.local_only());
+        assert!(!old.available_to_phone());
+        assert!(old.board_agent().is_none());
+        assert!(!old.same_head(&record));
+        let roundtrip = serde_json::to_value(&old).unwrap();
+        assert_eq!(roundtrip["seat"], "main");
+        assert_eq!(roundtrip["memory"], "last version");
+    }
+
+    #[test]
+    fn project_workspace_preserves_vacancy_and_explicit_choices_across_serialization() {
+        let old = Record::new("/project".into());
+        let mut encoded = serde_json::to_value(old).unwrap();
+        assert!(encoded.get("starting_workspace").is_none());
+        encoded["workspace_choice"] = "Project".into();
+        let explicit: Record = serde_json::from_value(encoded).unwrap();
+        assert!(!explicit.vacant(), "an existing local choice must be kept");
+
+        let mut local = Record::new_in_workspace("/project".into(), WorkspaceChoice::Project);
+        assert!(local.vacant());
+        let roundtrip: Record =
+            serde_json::from_slice(&serde_json::to_vec(&local).unwrap()).unwrap();
+        assert!(roundtrip.vacant());
+        assert_eq!(roundtrip.workspace_choice, WorkspaceChoice::Project);
+        local.workspace_choice = WorkspaceChoice::NewWorktree;
+        assert!(!local.vacant(), "an explicit worktree choice must be kept");
+        let worktree = Record::new_worktree("/project".into(), "main".into());
+        assert_eq!(worktree.workspace_choice, WorkspaceChoice::NewWorktree);
+        assert_eq!(worktree.worktree_base(), Some("main"));
+    }
 
     #[test]
     fn a_sign_that_opens_a_menu_is_no_name() {

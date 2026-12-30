@@ -54,6 +54,14 @@ pub(crate) const CLOSED: Glyph = line!("M6.3 4.5L9.8 8l-3.5 3.5");
 pub(crate) const SEARCH: Glyph =
     line!("M7 2.3a4.7 4.7 0 1 1 0 9.4a4.7 4.7 0 0 1 0-9.4zM10.4 10.4l3.3 3.3");
 
+pub(crate) const FILTER: Glyph = line!("M1.8 3.5h12.4M4 8h8M6.5 12.5h3");
+pub(crate) const FOLDER_PLUS: Glyph = line!(
+    "M2.8 2.6h3.1l1.9 2h5.4a1.3 1.3 0 0 1 1.3 1.3v6.2a1.3 1.3 0 0 1-1.3 1.3H2.8a1.3 1.3 0 0 1-1.3-1.3V3.9a1.3 1.3 0 0 1 1.3-1.3zM6 9h4M8 7v4"
+);
+pub(crate) const COMPOSE: Glyph = line!(
+    "M7 2.4H3.7A1.7 1.7 0 0 0 2 4.1v8.2A1.7 1.7 0 0 0 3.7 14h8.2a1.7 1.7 0 0 0 1.7-1.7V9M6 10l.6-2.7 5.2-5.2a1.5 1.5 0 0 1 2.1 2.1l-5.2 5.2z"
+);
+
 // Choices. The first two take one of several, the others any number.
 pub(crate) const ONE: Glyph = line!("M8 2.5a5.5 5.5 0 1 1 0 11a5.5 5.5 0 0 1 0-11z");
 pub(crate) const ONE_CHOSEN: Glyph = line!(
@@ -84,6 +92,15 @@ pub(crate) const SPLIT: Glyph = line!(
 );
 
 // The pages of Settings.
+pub(crate) const CLOCK: Glyph =
+    line!("M8 1.9a6.1 6.1 0 1 1 0 12.2a6.1 6.1 0 0 1 0-12.2zM8 4.4V8l2.7 1.6");
+#[cfg(target_os = "macos")]
+pub(crate) const MICROPHONE: Glyph = line!(
+    "M5.8 3.8a2.2 2.2 0 1 1 4.4 0v3.4a2.2 2.2 0 1 1-4.4 0zM3.5 7.2a4.5 4.5 0 0 0 9 0M8 11.7v2.7M5.9 14.4h4.2"
+);
+#[cfg(target_os = "macos")]
+pub(crate) const SPEAKER: Glyph =
+    line!("M1.5 6h2.7l3.6-3v10l-3.6-3H1.5zM10.4 5.5a3.4 3.4 0 0 1 0 5M12.4 3.5a6 6 0 0 1 0 9");
 pub(crate) const APPEARANCE: Glyph = line!(
     "M8 1.9a6.1 6.1 0 1 1 0 12.2a6.1 6.1 0 0 1 0-12.2z",
     "M8 1.9a6.1 6.1 0 0 1 0 12.2z"
@@ -110,6 +127,9 @@ pub(crate) const KEYBOARD: Glyph = line!(
 // Tools, and what an agent does with them.
 pub(crate) const FILES: Glyph = line!(
     "M1.9 4.4c0-.8.6-1.4 1.4-1.4h2.6l1.6 1.8h5.2c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H3.3c-.8 0-1.4-.6-1.4-1.4z"
+);
+pub(crate) const SERVER: Glyph = line!(
+    "M3.5 2.1h9A1.5 1.5 0 0 1 14 3.6v1.7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 5.3V3.6a1.5 1.5 0 0 1 1.5-1.5zM3.5 9.2h9a1.5 1.5 0 0 1 1.5 1.5v1.7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.4v-1.7a1.5 1.5 0 0 1 1.5-1.5zM4.7 4.45h.6M4.7 11.55h.6"
 );
 pub(crate) const TERMINAL: Glyph = line!(
     "M4 2.6h8c1.2 0 2.2 1 2.2 2.2v6.4c0 1.2-1 2.2-2.2 2.2H4c-1.2 0-2.2-1-2.2-2.2V4.8c0-1.2 1-2.2 2.2-2.2zM4.8 6l2 2-2 2M8.6 10.2h2.8"
@@ -142,3 +162,20 @@ pub(crate) const REVIEWS: Glyph =
 pub(crate) const NEVER_ASKS: Glyph = line!(
     "M5 2.9l3-1.1 5 1.9v3.8c0 1-.2 1.9-.6 2.7M10.9 12.3c-.8.8-1.8 1.5-2.9 1.9-2.9-1.1-5-3.5-5-6.7V4M2 2l12 12"
 );
+
+pub(crate) const BACK: Glyph = line!("M9.8 4.5L6.3 8l3.5 3.5");
+pub(crate) const PIN: Glyph =
+    line!("M9.5 2.5l4 4-2.5 1-2.5 2.5-.5 2.5L4 8.5 6.5 8 9 5.5zM5.8 10.2L3 13");
+pub(crate) const REPLY: Glyph = line!("M6.5 4L3 7.5 6.5 11M3 7.5h6.5a3.5 3.5 0 0 1 3.5 3.5v1");
+pub(crate) const LINK: Glyph = line!(
+    "M6.4 5.1l1.8-1.8a3.2 3.2 0 0 1 4.5 4.5l-1.8 1.8M9.6 10.9l-1.8 1.8a3.2 3.2 0 1 1-4.5-4.5l1.8-1.8M5.8 10.2l4.4-4.4"
+);
+pub(crate) const COPY: Glyph = line!(
+    "M7 5.5h4.5A1.5 1.5 0 0 1 13 7v4.5a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 7 5.5zM10.5 3.5h-6A1.5 1.5 0 0 0 3 5v5.5"
+);
+pub(crate) const REACT: Glyph = line!(
+    "M8 2.4a5.6 5.6 0 1 1 0 11.2 5.6 5.6 0 1 1 0-11.2zM5.6 9.4c1.2 1.6 3.6 1.6 4.8 0M6 6.4v.1M10 6.4v.1"
+);
+
+pub(crate) const BOARD: Glyph =
+    line!("M3 2.5h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7l-4.5 2.3V3.5a1 1 0 0 1 .5-1zM5 5.5h6M5 8.5h4");

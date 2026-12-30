@@ -74,10 +74,10 @@ fn imports_only_selected_interactive_codex_exchanges_in_order() {
     assert_eq!(t.updated_ms, 123);
     assert_eq!(t.turns.len(), 2);
     assert_eq!(t.turns[0].prompt, "first");
-    assert_eq!(t.turns[0].reply, "working\n\ndone");
+    assert_eq!(t.turns[0].reply.text(), "working\n\ndone");
     let last = &t.turns[1];
     assert_eq!(last.prompt, "second");
-    assert!(last.reply.is_empty());
+    assert!(last.reply.text().is_empty());
     assert_eq!(last.model.provider, Provider::Codex);
     assert_eq!(last.model.id.as_deref(), Some("gpt-test"));
     assert_eq!(last.model.backend, None);
@@ -137,7 +137,7 @@ fn legacy_codex_uses_display_events_and_ignores_raw_instructions() {
     assert_eq!(t.updated_ms, 9000);
     assert_eq!(t.title, "hello");
     assert_eq!(t.turns.len(), 1);
-    assert_eq!(t.turns[0].reply, "hi");
+    assert_eq!(t.turns[0].reply.text(), "hi");
     assert_eq!(t.turns[0].model.id.as_deref(), Some("gpt-example"));
 }
 
@@ -181,7 +181,7 @@ fn claude_checks_cwd_and_skips_tools_thinking_and_sidechains() {
     assert_eq!(t.title, "My thread");
     assert_eq!(t.turns.len(), 1);
     assert_eq!(t.turns[0].prompt, "start");
-    assert_eq!(t.turns[0].reply, "answer");
+    assert_eq!(t.turns[0].reply.text(), "answer");
     assert_eq!(t.turns[0].session.as_deref(), Some(SESSION));
     assert_eq!(t.turns[0].model.id.as_deref(), Some("claude-test"));
     assert_eq!(t.turns[0].model.provider, Provider::Claude);
@@ -228,7 +228,7 @@ fn a_claude_chat_keeps_what_was_said_after_the_agent_changed_folder() {
     let turns: Vec<_> = data.threads[0]
         .turns
         .iter()
-        .map(|turn| (turn.prompt.as_str(), turn.reply.as_str()))
+        .map(|turn| (turn.prompt.as_str(), turn.reply.text()))
         .collect();
     assert_eq!(
         turns,

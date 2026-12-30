@@ -1,12 +1,17 @@
 //! Provider sign-ins belong to the computer, not to a project or its settings file.
 use super::{Shell, settings::Panel, welcome::Step};
 use crate::{
-    accounts::{self, Provider, Status},
+    accounts::{
+        self, Provider, Status,
+        maintenance::{Event, Manager},
+    },
     glyph, logo,
     models::{self, Catalog},
     press::Fixed,
     ui::{self, button},
 };
+use globe_core::login_shell::managed::Cli;
+use globe_core::policy;
 use globe_core::runtime::Own;
 use gpui::{prelude::*, *};
 use std::{
@@ -23,6 +28,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Subscriptions {
+    maintenance: Option<(Provider, Entity<Manager>)>,
     claude: State,
     codex: State,
     /// Providers with a check running.
@@ -43,17 +49,24 @@ pub(super) struct Subscriptions {
 enum State {
     #[default]
     Idle,
+    Disabled(String),
     Checking,
     Ready(Status),
     SigningIn(Login),
     Incomplete,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Readiness {
     Checking,
     Unavailable,
     Ready(Provider),
+}
+
+fn may_install(provider: Provider) -> bool {
+    provider
+        .driver()
+        .is_some_and(|driver| policy::current().may_install(driver).is_ok())
 }
 
 struct Login {
@@ -66,6 +79,7 @@ fn guide(provider: Provider, install: bool) -> &'static str {
         // Says how to open a terminal and paste the command.
         (Provider::Claude, true) => "https://code.claude.com/docs/en/terminal-guide",
         (Provider::Claude, false) => "https://code.claude.com/docs/en/authentication",
+        (Provider::Acp, _) => "https://agentclientprotocol.com/",
         (Provider::Codex, true) => "https://learn.chatgpt.com/docs/codex/cli",
         (Provider::Codex, false) => "https://developers.openai.com/codex/auth/",
     }
@@ -75,7 +89,10 @@ fn guide(provider: Provider, install: bool) -> &'static str {
 fn installer(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
-        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        Provider::Acp => "Use the agent’s own installer",
+        Provider::Codex => {
+            "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"
+        }
     }
 }
 
@@ -84,10 +101,28 @@ fn account(provider: Provider, plan: Option<&str>) -> String {
         (Provider::Claude, Some(plan)) => format!("Claude {plan}"),
         (Provider::Claude, None) => "Claude account".to_owned(),
         (Provider::Codex, _) => "ChatGPT account".to_owned(),
+        (Provider::Acp, _) => "Agent-managed account".into(),
     }
 }
 
 impl Subscriptions {
+    fn manage_cli(&mut self, provider: Provider, cli: Cli, cx: &mut Context<Self>) {
+        if self.maintenance.is_some() {
+            return;
+        }
+        let manager = cx.new(|cx| Manager::begin(cli, cx));
+        cx.subscribe(&manager, |this, _, event, cx| {
+            match event {
+                Event::Closed => this.maintenance = None,
+                Event::Changed => this.refresh(cx),
+            }
+            cx.notify();
+        })
+        .detach();
+        self.maintenance = Some((provider, manager));
+        cx.notify();
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(|this, _| {
             this.cancel();
@@ -108,13 +143,23 @@ impl Subscriptions {
             }
         })
         .detach();
-        Self::default()
+        let mut view = Self::default();
+        for provider in [Provider::Claude, Provider::Codex] {
+            if let Some(driver) = provider.driver()
+                && let Err(reason) = policy::current().driver(driver)
+                && let Some(state) = view.state(provider)
+            {
+                *state = State::Disabled(reason);
+            }
+        }
+        view
     }
 
-    fn state(&mut self, provider: Provider) -> &mut State {
+    fn state(&mut self, provider: Provider) -> Option<&mut State> {
         match provider {
-            Provider::Claude => &mut self.claude,
-            Provider::Codex => &mut self.codex,
+            Provider::Claude => Some(&mut self.claude),
+            Provider::Codex => Some(&mut self.codex),
+            Provider::Acp => None,
         }
     }
 
@@ -150,7 +195,7 @@ impl Subscriptions {
         let providers = [Provider::Claude, Provider::Codex];
         let missing: Vec<_> = providers
             .into_iter()
-            .filter(|provider| matches!(self.state(*provider), State::Ready(Status::Missing)))
+            .filter(|provider| matches!(self.state(*provider), Some(State::Ready(Status::Missing))))
             .collect();
         if missing.is_empty() || self.waiting.is_some() {
             return;
@@ -184,9 +229,11 @@ impl Subscriptions {
 
     fn check(&mut self, quietly: bool, cx: &mut Context<Self>) {
         for provider in [Provider::Claude, Provider::Codex] {
-            let state = self.state(provider);
+            let Some(state) = self.state(provider) else {
+                continue;
+            };
             let wanted = match state {
-                State::Checking | State::SigningIn(_) => false,
+                State::Disabled(_) | State::Checking | State::SigningIn(_) => false,
                 State::Ready(Status::Missing | Status::SignedOut) | State::Incomplete => true,
                 State::Idle | State::Ready(_) => !quietly,
             };
@@ -222,13 +269,15 @@ impl Subscriptions {
     /// The answer to a check. A sign-in started since then outranks it.
     pub(super) fn checked(&mut self, provider: Provider, status: Status, cx: &mut Context<Self>) {
         self.looking.remove(&provider);
-        let state = self.state(provider);
+        let Some(state) = self.state(provider) else {
+            return;
+        };
         let news = match state {
             State::Idle | State::Checking => true,
             State::Ready(before) => *before != status,
             // Still signed out, so keep the command for Terminal on screen.
             State::Incomplete => status != Status::SignedOut,
-            State::SigningIn(_) => false,
+            State::Disabled(_) | State::SigningIn(_) => false,
         };
         if news {
             *state = State::Ready(status);
@@ -246,15 +295,15 @@ impl Subscriptions {
     }
 
     fn sign_in(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        if !matches!(
-            self.state(provider),
-            State::Ready(Status::SignedOut) | State::Incomplete
-        ) {
+        let Some(state) = self.state(provider) else {
+            return;
+        };
+        if !matches!(state, State::Ready(Status::SignedOut) | State::Incomplete) {
             return;
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let (done, finished) = async_channel::bounded(1);
-        *self.state(provider) = State::SigningIn(Login {
+        *state = State::SigningIn(Login {
             cancel: cancelled.clone(),
             finished,
         });
@@ -272,13 +321,15 @@ impl Subscriptions {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                *view.state(provider) =
-                    if result == Status::SignedOut && !cancelled.load(Ordering::Relaxed) {
-                        State::Incomplete
-                    } else {
-                        Self::list_models(result, cx);
-                        State::Ready(result)
-                    };
+                let Some(state) = view.state(provider) else {
+                    return;
+                };
+                *state = if result == Status::SignedOut && !cancelled.load(Ordering::Relaxed) {
+                    State::Incomplete
+                } else {
+                    Self::list_models(result, cx);
+                    State::Ready(result)
+                };
                 cx.notify();
             });
         })
@@ -286,12 +337,17 @@ impl Subscriptions {
     }
 
     /// What to paste into Terminal to get this agent.
-    fn install_command(provider: Provider, copied: bool, cx: &mut Context<Self>) -> Div {
+    fn install_command(
+        provider: Provider,
+        copied: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let name = provider.name();
         let command = installer(provider);
         div()
             .debug_selector(move || format!("install-{name}"))
-            .mb(px(16.))
+            .mb(px(if compact { 8. } else { 16. }))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -336,32 +392,36 @@ impl Subscriptions {
     }
 
     fn provider_row(
+        &self,
         provider: Provider,
         state: &State,
         divided: bool,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let name = provider.name();
         let mut row = div()
+            .debug_selector(move || format!("provider-{name}"))
             .w_full()
             .flex()
             .items_center()
             .gap(px(13.))
-            .py(px(20.))
+            .py(px(if compact { 8. } else { 20. }))
             .when(divided, |row| row.border_b_1().border_color(ui::BORDER))
             .child(logo::tile(provider));
+        let installable = may_install(provider);
         let detail = match state {
+            State::Disabled(reason) => reason.clone(),
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
             State::Ready(Status::SignedIn(plan)) => account(provider, *plan),
             State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
+            State::Ready(Status::Missing) if !installable => {
+                "The managed CLI is unavailable. Contact your administrator.".into()
+            }
             State::Ready(Status::Missing) => match provider {
-                Provider::Claude => {
-                    "Not installed. Made by Anthropic, needs a paid Claude plan or an API account."
-                        .to_owned()
-                }
-                Provider::Codex => {
-                    "Not installed. Made by OpenAI, needs a ChatGPT or an API account.".to_owned()
-                }
+                Provider::Acp => "Check your local command.".into(),
+                Provider::Claude => "Not installed. Requires a Claude plan or API account.".into(),
+                Provider::Codex => "Not installed. Requires a ChatGPT or API account.".into(),
             },
             State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
             State::Ready(Status::SignedOut) => "Signed out".to_owned(),
@@ -384,8 +444,39 @@ impl Subscriptions {
                 )
                 .child(div().text_size(px(13.)).text_color(ui::MUTED).child(detail)),
         );
+        let missing = matches!(state, State::Ready(Status::Missing));
+        let cli = match provider {
+            Provider::Claude => Some(Cli::Claude),
+            Provider::Codex => Some(Cli::Codex),
+            Provider::Acp => None,
+        };
+        if let Some(cli) = cli
+            && Cli::supported()
+            && installable
+            && (missing || self.in_settings)
+            && matches!(state, State::Ready(_) | State::Incomplete)
+        {
+            let title = if missing {
+                "Install…"
+            } else {
+                "Manage CLI…"
+            };
+            row = row.child(
+                button(format!("manage-cli-{}", cli.command()), title)
+                    .small()
+                    .name(format!("{title} {name}"))
+                    .when(self.maintenance.is_some(), |b| {
+                        b.off("Finish the current setup first.")
+                    })
+                    .acts_on((cli.command(), title))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.manage_cli(provider, cli, cx)),
+                    ),
+            );
+        }
         match state {
-            State::Idle | State::Checking => row,
+            State::Disabled(_) | State::Idle | State::Checking => row,
+            State::Ready(Status::Missing) if !installable => row,
             State::Ready(Status::SignedIn(_)) => row.child(
                 div()
                     .debug_selector(move || format!("signed-in-{name}"))
@@ -514,15 +605,27 @@ impl Subscriptions {
 }
 
 impl Render for Subscriptions {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let none = [&self.claude, &self.codex]
-            .iter()
-            .all(|state| matches!(state, State::Ready(Status::Missing)));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = !self.in_settings && window.viewport_size().height < px(640.);
         self.wait_for_install(cx);
-        let description = if none {
-            "Globe needs one of these agents to do the work. Each is a separate program, and needs an account with its maker. Open the Terminal app, paste the command of the one you want and press Return. Globe notices when it is there, and then you can sign in here."
+        let sources = [
+            (Provider::Claude, &self.claude),
+            (Provider::Codex, &self.codex),
+        ];
+        let none = sources.into_iter().all(|(provider, state)| {
+            matches!(state, State::Ready(Status::Missing)) && may_install(provider)
+        });
+        let description = if sources
+            .iter()
+            .any(|(_, state)| matches!(state, State::Disabled(_)))
+        {
+            "Your organization limits which coding agents you can use. See Settings → Managed policy."
+        } else if none && Cli::supported() {
+            "Install a private copy in Globe or use Terminal. Then sign in here."
+        } else if none {
+            "To install an agent, run its command in Terminal. Then sign in here."
         } else {
-            "Sign in once, for all your projects. If you use Claude Code or Codex on this computer already, Globe uses the same sign-in."
+            "Globe uses your existing Claude Code and Codex sign-ins across projects."
         };
         let note = |title, text| {
             div()
@@ -537,25 +640,27 @@ impl Render for Subscriptions {
                 )
                 .child(text)
         };
-        let own_rules = (self.in_settings && !matches!(self.claude, State::Ready(Status::Missing)))
-            .then(|| Self::own_setup(cx));
+        let own_rules = (self.in_settings
+            && !matches!(
+                self.claude,
+                State::Disabled(_) | State::Ready(Status::Missing)
+            ))
+        .then(|| Self::own_setup(cx));
         let privacy = note(
             "What leaves this computer",
-            "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe has no server and collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone you connect gets a copy of your chats.",
+            "Globe stores local chats unencrypted. Agents can send prompts and project files to their providers. Connected chats run on your chosen T3 server. A paired phone receives copies of local chats.",
         )
         .debug_selector(|| "what-leaves".into());
-        let sources = [
-            (Provider::Claude, &self.claude),
-            (Provider::Codex, &self.codex),
-        ];
         let code = ui::code(cx);
         let fallback = sources.into_iter().filter_map(|(provider, state)| {
-            if !matches!(state, State::SigningIn(_) | State::Incomplete) {
+            if !matches!(state, State::SigningIn(_) | State::Incomplete)
+                || provider.driver().is_some_and(|driver| policy::current().pinned_binary(driver).is_some()) {
                 return None;
             }
             let command = match provider {
                 Provider::Claude => "claude auth login --claudeai",
                 Provider::Codex => "codex login",
+                Provider::Acp => return None,
             };
             let message = "If the browser didn’t open, cancel any pending sign-in, run this in Terminal, then refresh.";
             Some(
@@ -580,11 +685,11 @@ impl Render for Subscriptions {
             .flex()
             .flex_col()
             .text_size(px(14.))
-            .line_height(px(21.))
+            .line_height(px(if compact { 18. } else { 21. }))
             .child(
                 div()
                     .debug_selector(move || if none { "needs-cli" } else { "sign-ins" }.into())
-                    .mb(px(12.))
+                    .mb(px(if compact { 4. } else { 12. }))
                     .text_color(ui::MUTED)
                     .child(description),
             )
@@ -592,17 +697,21 @@ impl Render for Subscriptions {
                 let copied = self.copied.as_ref();
                 let copied = copied.is_some_and(|(command, _)| *command == installer(provider));
                 div()
-                    .child(Self::provider_row(provider, state, !none, cx))
+                    .child(self.provider_row(provider, state, !none, compact, cx))
+                    .when_some(
+                        self.maintenance.as_ref().filter(|(p, _)| *p == provider),
+                        |d, (_, manager)| d.child(div().mb(px(8.)).child(manager.clone())),
+                    )
                     .when(none, |s| {
                         s.border_b_1()
                             .border_color(ui::BORDER)
-                            .child(Self::install_command(provider, copied, cx))
+                            .child(Self::install_command(provider, copied, compact, cx))
                     })
             }))
             .children(fallback)
             .child(
                 div()
-                    .mt(px(23.))
+                    .mt(px(if compact { 12. } else { 23. }))
                     .flex()
                     .flex_col()
                     .gap(px(16.))
@@ -633,9 +742,69 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Status, Subscriptions};
+    use super::{Provider, State, Status, Subscriptions};
     use gpui::{Modifiers, MouseButton, TestAppContext};
     use std::sync::atomic::Ordering;
+
+    #[gpui::test]
+    fn managed_providers_skip_checks_and_setup_actions(cx: &mut TestAppContext) {
+        let (accounts, w) = cx.add_window_view(|_, cx| {
+            crate::initialize(cx);
+            let mut view = Subscriptions::new(cx);
+            view.in_settings = true;
+            view.claude = State::Disabled("Example Corp has disabled Claude Code.".into());
+            view.refresh(cx);
+            view.checked(Provider::Codex, Status::SignedOut, cx);
+            view
+        });
+        w.run_until_parked();
+        accounts.read_with(w, |view, _| {
+            assert_eq!(view.asked, [Provider::Codex]);
+            assert_eq!(view.readiness(), super::Readiness::Unavailable);
+        });
+        assert!(w.debug_bounds("provider-Claude Code").is_some());
+        assert!(w.debug_bounds("sign-in-Codex").is_some());
+        for name in [
+            "sign-in-Claude Code",
+            "manage-cli-claude",
+            "install-Claude Code",
+            "claude-own-setup",
+            "help-Claude Code",
+        ] {
+            assert!(w.debug_bounds(name).is_none(), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_private_install_is_a_separate_choice_and_can_be_dismissed(cx: &mut TestAppContext) {
+        let (_, w) = cx.add_window_view(|_, cx| {
+            crate::initialize(cx);
+            let mut subscriptions = Subscriptions::new(cx);
+            subscriptions.claude = State::Ready(Status::Missing);
+            subscriptions.codex = State::Ready(Status::Missing);
+            subscriptions
+        });
+        w.run_until_parked();
+        let click = |w: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = w
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            w.simulate_click(bounds.center(), Modifiers::default());
+            w.run_until_parked();
+        };
+        assert!(w.debug_bounds("confirm-cli").is_none());
+        click(w, "manage-cli-claude");
+        assert!(w.debug_bounds("confirm-cli").is_some());
+        assert!(w.debug_bounds("cancel-cli-download").is_none());
+        click(w, "dismiss-cli");
+        assert!(w.debug_bounds("confirm-cli").is_none());
+        click(w, "manage-cli-codex");
+        click(w, "confirm-cli");
+        assert!(w.debug_bounds("cancel-cli-download").is_some());
+        click(w, "cancel-cli-download");
+        assert!(w.debug_bounds("confirm-cli").is_none());
+    }
 
     #[gpui::test]
     fn sign_in_is_explicit_and_cancel_does_not_affect_the_other_provider(cx: &mut TestAppContext) {

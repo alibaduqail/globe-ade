@@ -132,7 +132,7 @@ fn the_undo_key_stays_with_text_that_is_being_written(cx: &mut TestAppContext) {
     let draft = selected(&shell, w).read_with(w, |chat, cx| chat.draft_text(cx));
     assert_eq!(draft.as_deref(), Some(""));
     // Settled threads show the bar with the sidebar hidden as well.
-    w.simulate_keystrokes("secondary-s");
+    w.simulate_keystrokes("secondary-alt-s");
     click(w, "undo");
     assert!(closed(&shell, w).is_empty());
 }
@@ -300,7 +300,27 @@ fn the_list_of_shortcuts_opens_from_a_key_and_the_command_bar(cx: &mut TestAppCo
     w.update(|_, cx| {
         let rows = crate::shell::shortcuts::list(cx);
         let rows: Vec<_> = rows.into_iter().flat_map(|(_, rows)| rows).collect();
-        assert_eq!(rows.len(), 39);
+        for expected in [
+            "New thread without a project",
+            "Stash or restore prompt",
+            "Show or hide the sidebar",
+            "Switch between local projects and a T3 Code server",
+            "Split side by side",
+            "Split above and below",
+        ] {
+            assert!(rows.iter().any(|(name, _)| *name == expected), "{expected}");
+        }
+        let stash = crate::shell::shortcuts::label(&crate::shell::stash::StashPrompt, cx);
+        let sidebar = crate::shell::shortcuts::label(&crate::shell::ToggleSidebar, cx);
+        assert_ne!(stash, sidebar);
+        assert!(
+            rows.iter()
+                .any(|(name, keys)| *name == "Stash or restore prompt" && keys.contains(&stash))
+        );
+        assert!(
+            rows.iter()
+                .any(|(name, keys)| *name == "Show or hide the sidebar" && keys.contains(&sidebar))
+        );
         for (what, keys) in rows {
             assert!(
                 !keys.is_empty() && keys.iter().all(|k| !k.is_empty()),
@@ -358,9 +378,11 @@ fn on_linux_the_terminal_keeps_its_keys(cx: &mut TestAppContext) {
     );
     w.simulate_keystrokes("ctrl-shift-k");
     assert!(w.debug_bounds("palette").is_some());
-    // In the terminal this stands for the thread's own search, which it covers here.
     w.simulate_keystrokes("escape ctrl-shift-f");
+    assert!(w.debug_bounds("terminal-find-input").is_some());
     assert!(w.debug_bounds("recall").is_none());
+    w.simulate_keystrokes("escape");
+    assert!(w.debug_bounds("terminal-find-input").is_none());
     w.simulate_keystrokes("ctrl-shift-j");
     assert!(w.debug_bounds("terminal-pane").is_none());
     w.simulate_keystrokes("ctrl-shift-f");

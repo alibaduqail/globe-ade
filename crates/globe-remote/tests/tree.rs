@@ -29,10 +29,15 @@ fn nothing_the_listener_builds_on_is_gpui_or_tokio() {
         String::from_utf8_lossy(&output.stderr)
     );
     let tree = String::from_utf8_lossy(&output.stdout);
-    assert!(tree.contains("globe-engine"), "{tree}");
-    let unwanted: Vec<_> = tree
+    let packages = tree
         .lines()
-        .filter(|line| line.contains("gpui") || line.contains("tokio"))
+        .filter_map(|line| line.split_ascii_whitespace().next());
+    assert!(
+        packages.clone().any(|name| name == "globe-engine"),
+        "{tree}"
+    );
+    let unwanted: Vec<_> = packages
+        .filter(|name| name.contains("gpui") || name.contains("tokio"))
         .collect();
     assert!(unwanted.is_empty(), "{unwanted:?}");
 }

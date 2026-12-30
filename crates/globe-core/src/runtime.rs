@@ -28,15 +28,26 @@ use crate::claude::{self, Decoder, Image};
 use crate::git::Checked;
 use crate::instructions;
 use crate::login_shell;
+use crate::policy::{self, Driver};
 use crate::session::{Command, Event, Picture, RequestExpiry, Session, SessionId, Task, TaskId};
 use crate::usage::{Limits, Spent};
 
+pub mod acp;
+pub mod acp_form;
 pub mod codex;
+pub mod opencode;
+mod pi;
+pub use pi::PI_RPC_ARGS;
+pub mod repositories;
+pub mod servers;
+pub mod suggestions;
+mod workflows;
+pub use workflows::WorkflowReceipt;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// A CLI that writes this line makes its worker panic, in either protocol.
+/// A CLI that writes this line makes its worker panic, in any protocol.
 #[cfg(feature = "test-support")]
 pub const PANIC: &str = "panic";
 
@@ -50,6 +61,16 @@ pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub enum Update {
     Event(Event),
     Error(String),
+    /// This exact provider turn now accepts in-flight input.
+    SteerReady(String),
+    /// No receipt for an offered follow-up. Never retry it automatically.
+    SteerRejected {
+        turn: String,
+        reason: String,
+        uncertain: bool,
+    },
+    /// The latest prediction for the current prompt. Never part of the transcript.
+    Suggestion(Option<String>),
     /// What one model used in the turn that ends now.
     Spent(Spent),
     /// How much of the user's plan is used. It is about the account, not about
@@ -100,7 +121,6 @@ pub enum Permissions {
     #[default]
     Manual,
     /// As on `Manual`, but the agent changes files in its folder without a question.
-    /// Only Claude Code has this. Codex does it on `Manual`.
     Edits,
     /// The provider's own reviewer answers in place of the user.
     Auto,
@@ -111,7 +131,7 @@ pub enum Permissions {
 impl Permissions {
     /// Codex has no such choice, and a thread must not look as if it did.
     pub fn only_claude(self) -> bool {
-        matches!(self, Self::Plan | Self::Edits)
+        matches!(self, Self::Plan)
     }
 }
 
@@ -129,6 +149,16 @@ pub enum Own {
     All,
 }
 
+/// T3 interaction mode is independent of the authority granted to an agent.
+/// Codex receives it on every turn, even on resume. Claude uses its native plan mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InteractionMode {
+    #[default]
+    Default,
+    Plan,
+}
+
 /// What the user picked for an agent, passed on every launch. Without a model
 /// or an effort, the CLI's own setting applies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +166,8 @@ pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permissions: Permissions,
+    #[serde(default)]
+    pub interaction: InteractionMode,
     /// The user lets this project's `CLAUDE.md` or `AGENTS.md` instruct its agents.
     /// Codex takes them only as a thread starts.
     pub instructions: bool,
@@ -145,10 +177,51 @@ pub struct Settings {
     /// reads it without a question, and Codex reads everything anyway.
     #[serde(default)]
     pub pasted: Option<PathBuf>,
+    /// Only the host can supply an agent's short-lived access to its own tasks.
+    #[serde(skip)]
+    pub bridge: Option<Bridge>,
+    /// Native profile settings, supplied only by the host when a session starts.
+    #[serde(skip)]
+    pub tools: Option<Arc<servers::Effective>>,
+    #[serde(skip)]
+    pub credentials: Option<Arc<crate::credentials::Access>>,
+    #[serde(skip)]
+    pub repositories: repositories::Roots,
+    /// Negotiated once per CLI process, never accepted from a remote client.
+    #[serde(skip)]
+    pub prompt_suggestions: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Bridge {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl Bridge {
+    fn board(&self) -> bool {
+        self.env.iter().any(|(name, _)| name == "GLOBE_BOARD")
+    }
+
+    fn server(&self) -> io::Result<serde_json::Value> {
+        let program = self.command.to_str().ok_or_else(|| {
+            Error::other("Globe requires a UTF-8 executable path for agent tools.")
+        })?;
+        let env: std::collections::BTreeMap<_, _> = self.env.iter().map(|(k, v)| (k, v)).collect();
+        Ok(serde_json::json!({"command":program, "args":self.args, "env":env}))
+    }
+}
+
+impl std::fmt::Debug for Bridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bridge").finish_non_exhaustive()
+    }
 }
 
 struct CodexLaunch {
     resume: Option<SessionId>,
+    goal: Option<crate::goals::Goal>,
     backend: Option<String>,
     settings: Settings,
     cwd: PathBuf,
@@ -159,20 +232,53 @@ struct CodexLaunch {
 
 enum Protocol {
     Claude {
-        decoder: Decoder,
+        decoder: Box<Decoder>,
+        workflows: Receiver<workflows::Request>,
         settings: Settings,
         resume: Option<Resume>,
     },
     Codex(CodexLaunch),
+    OpenCode(opencode::Launch),
+    Acp(acp::Launch),
+    Pi {
+        launch: acp::Launch,
+        probe: bool,
+    },
 }
 
 /// Registers the agent on its worker thread before any provider traffic.
 /// On failure the worker reaps the process without sending the prompt.
 pub type Started = Box<dyn FnOnce(u32) -> io::Result<()> + Send>;
 
+pub enum HistoricalMessage {
+    User(String),
+    Assistant(String),
+}
+
+pub enum Preamble {
+    Brief(String),
+    History(Vec<HistoricalMessage>),
+}
+
+impl std::fmt::Display for Preamble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Brief(brief) => f.write_str(brief),
+            Self::History(messages) => messages.iter().try_for_each(|message| match message {
+                HistoricalMessage::User(text) | HistoricalMessage::Assistant(text) => {
+                    f.write_str(text)
+                }
+            }),
+        }
+    }
+}
+
 /// A command on its way to an agent.
 pub struct Order {
     pub command: Command,
+    pub suggestions: Option<suggestions::Access>,
+    /// Private role and project context for this prompt, separate from the visible message.
+    pub preamble: Option<Preamble>,
     /// What a prompt shows. The files are in `folder`.
     pub pictures: Vec<Picture>,
     pub folder: PathBuf,
@@ -182,6 +288,8 @@ impl From<Command> for Order {
     fn from(command: Command) -> Self {
         Self {
             command,
+            suggestions: None,
+            preamble: None,
             pictures: Vec::new(),
             folder: PathBuf::new(),
         }
@@ -189,14 +297,106 @@ impl From<Command> for Order {
 }
 
 impl Order {
+    fn for_provider(&self) -> io::Result<std::borrow::Cow<'_, Command>> {
+        self.with_context(self.preamble.as_ref())
+    }
+
+    fn with_context(
+        &self,
+        context: Option<&Preamble>,
+    ) -> io::Result<std::borrow::Cow<'_, Command>> {
+        use std::borrow::Cow;
+        let text = match &self.command {
+            Command::Prompt(text) | Command::Steer { text, .. } => text,
+            _ => return Ok(Cow::Borrowed(&self.command)),
+        };
+        if self.pictures.iter().any(|p| p.document.is_some())
+            && crate::session::attachments::Budget::stored(&self.pictures, &self.folder).is_none()
+        {
+            return Err(Error::other(
+                "Check the attachments. Send up to 100 files, including 10 pictures, totaling at most 30 MiB.",
+            ));
+        }
+        let mut prompt = match context {
+            Some(context) => Cow::Owned(format!("{context}\n\n{text}")),
+            None => Cow::Borrowed(text),
+        };
+        for file in self.pictures.iter().filter(|p| p.document.is_some()) {
+            let reference = file.document_reference(&self.folder).ok_or_else(|| {
+                Error::other(
+                    "An attached file is missing or changed. Remove it and attach it again.",
+                )
+            })?;
+            let text = prompt.to_mut();
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&reference);
+        }
+        Ok(match prompt {
+            Cow::Borrowed(_) => Cow::Borrowed(&self.command),
+            Cow::Owned(text) => Cow::Owned(match &self.command {
+                Command::Steer { turn, .. } => Command::Steer {
+                    turn: turn.clone(),
+                    text,
+                },
+                _ => Command::Prompt(text),
+            }),
+        })
+    }
+
+    fn has_images(&self) -> bool {
+        self.pictures.iter().any(|p| p.document.is_none())
+    }
+
+    async fn reject_steer(
+        &self,
+        output: &Sender<Update>,
+        reason: impl Into<String>,
+    ) -> io::Result<()> {
+        self.steer_failed(output, reason.into(), false).await
+    }
+
+    async fn unconfirmed_steer(
+        &self,
+        output: &Sender<Update>,
+        reason: impl Into<String>,
+    ) -> io::Result<()> {
+        self.steer_failed(output, reason.into(), true).await
+    }
+
+    async fn steer_failed(
+        &self,
+        output: &Sender<Update>,
+        reason: String,
+        uncertain: bool,
+    ) -> io::Result<()> {
+        if let Command::Steer { turn, .. } = &self.command {
+            tell(
+                output,
+                Update::SteerRejected {
+                    turn: turn.clone(),
+                    reason,
+                    uncertain,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Where the pictures are, if all of them are there. One that is gone would
     /// leave the agent to guess what the words are about.
-    fn files(&self) -> io::Result<Vec<PathBuf>> {
-        let paths = self.pictures.iter().map(|picture| {
-            let path = picture.path(&self.folder);
-            path.filter(|path| path.is_file())
-                .ok_or_else(|| Error::new(ErrorKind::NotFound, PICTURE_GONE))
-        });
+    fn image_paths(&self) -> io::Result<Vec<PathBuf>> {
+        let paths = self
+            .pictures
+            .iter()
+            .filter(|p| p.document.is_none())
+            .map(|picture| {
+                let path = picture.path(&self.folder);
+                path.filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+                    .ok_or_else(|| Error::new(ErrorKind::NotFound, PICTURE_GONE))
+            });
         paths.collect()
     }
 
@@ -214,12 +414,22 @@ const PICTURE_GONE: &str = "The file of a picture in this message is gone, so th
     sent. Remove the picture, then send the message again.";
 
 pub struct Runtime {
-    commands: Sender<Order>,
+    workflows: Option<Sender<workflows::Request>>,
+    acp: Option<Arc<acp::Session>>,
+    commands: Sender<Box<Order>>,
     stop: Arc<Mutex<Option<Instant>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Runtime {
+    pub fn acp_commands(&self) -> Option<Arc<acp::Commands>> {
+        self.acp.as_ref().map(|session| session.commands())
+    }
+
+    pub fn acp_images(&self) -> Option<bool> {
+        self.acp.as_ref()?.images.get().copied()
+    }
+
     /// Queues a command without waiting for the CLI. Event::Sent confirms
     /// the entire line reached the pipe.
     pub fn send(&self, order: impl Into<Order>) -> Result<(), String> {
@@ -227,10 +437,12 @@ impl Runtime {
         // Arm Stop when queued, even if the worker is waiting on a full update channel.
         let deadline =
             (order.command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
-        self.commands.try_send(order).map_err(|err| match err {
-            TrySendError::Closed(_) => "The agent has stopped. Try sending again.",
-            TrySendError::Full(_) => "The agent is busy. Try again in a moment.",
-        })?;
+        self.commands
+            .try_send(Box::new(order))
+            .map_err(|err| match err {
+                TrySendError::Closed(_) => "The agent has stopped. Try sending again.",
+                TrySendError::Full(_) => "The agent is busy. Try again in a moment.",
+            })?;
         if let Some(mut deadline) = deadline {
             deadline.get_or_insert_with(|| Instant::now() + STOP_TIMEOUT);
         }
@@ -257,16 +469,20 @@ pub fn start_claude(
     settings: Settings,
     started: Started,
 ) -> (Runtime, Receiver<Update>) {
-    spawn(
+    let (send, workflows) = bounded(8);
+    let (mut runtime, updates) = spawn(
         executable,
         cwd.into_path(),
         Protocol::Claude {
-            decoder: Decoder::continuing(session),
+            decoder: Box::new(Decoder::continuing(session)),
+            workflows,
             settings,
             resume,
         },
         started,
-    )
+    );
+    runtime.workflows = Some(send);
+    (runtime, updates)
 }
 
 pub fn start_codex(
@@ -280,6 +496,10 @@ pub fn start_codex(
 ) -> (Runtime, Receiver<Update>) {
     let cwd = cwd.into_path();
     let launch = CodexLaunch {
+        goal: resume
+            .as_ref()
+            .filter(|id| session.info().is_some_and(|info| info.id == **id))
+            .and_then(|_| session.goal().cloned()),
         resume,
         backend,
         settings,
@@ -288,6 +508,40 @@ pub fn start_codex(
         told: None,
     };
     spawn(executable, cwd, Protocol::Codex(launch), started)
+}
+
+/// Start a configured local agent. The Pi preset uses Pi RPC. Other commands use ACP v1.
+pub fn start_acp(
+    executable: PathBuf,
+    args: Vec<String>,
+    cwd: Checked,
+    session: &Session,
+    resume: Option<SessionId>,
+    settings: Settings,
+    started: Started,
+) -> (Runtime, Receiver<Update>) {
+    let cwd = cwd.into_path();
+    let launch = acp::Launch {
+        session: Default::default(),
+        policy: acp::SessionPolicy::for_command(&executable, &args),
+        args,
+        cwd: cwd.clone(),
+        resume,
+        settings,
+        next_block: session.next_block_number(),
+        next_request: session.event_count(),
+    };
+    let protocol = if pi::selected(&launch.args) {
+        Protocol::Pi {
+            launch,
+            probe: false,
+        }
+    } else if opencode::selected(&executable, &launch.args) {
+        Protocol::OpenCode(opencode::Launch::new(launch))
+    } else {
+        Protocol::Acp(launch)
+    };
+    spawn(executable, cwd, protocol, started)
 }
 
 fn spawn(
@@ -299,8 +553,15 @@ fn spawn(
     let name = match &protocol {
         Protocol::Claude { .. } => "Claude Code",
         Protocol::Codex(_) => "Codex",
+        Protocol::Acp(_) => "ACP agent",
+        Protocol::OpenCode(_) => "OpenCode 2",
+        Protocol::Pi { .. } => "Pi",
     };
     let (commands, input) = bounded(8);
+    let acp = match &protocol {
+        Protocol::Acp(launch) => Some(launch.session.clone()),
+        _ => None,
+    };
     let (output, updates) = bounded(1024);
     let shutdown = commands.clone();
     let stop = Arc::new(Mutex::new(None));
@@ -342,6 +603,8 @@ fn spawn(
     };
     (
         Runtime {
+            workflows: None,
+            acp,
             commands,
             worker,
             stop,
@@ -357,7 +620,7 @@ async fn run(
     name: &str,
     protocol: Protocol,
     started: Started,
-    input: &Receiver<Order>,
+    input: &Receiver<Box<Order>>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) {
@@ -379,13 +642,19 @@ async fn run(
         }
         _ => None,
     };
-    let result = match launch(executable, cwd, &protocol) {
-        Ok(child) => {
-            let agent = Agent(child);
-            match started(agent.0.id()) {
-                Ok(()) => drive(agent, protocol, told, input, output, stop).await,
-                Err(error) => Err(error),
-            }
+    let cancelled =
+        || input.is_closed() || output.is_closed() || stop.lock().expect("stop deadline").is_some();
+    let result = match launch(executable, cwd, &protocol, cancelled) {
+        Ok((agent, _config)) => match started(agent.0.id()) {
+            Ok(()) => drive(agent, protocol, told, input, output, stop).await,
+            Err(error) => Err(error),
+        },
+        Err(error)
+            if error.kind() == ErrorKind::InvalidData
+                && matches!(&protocol, Protocol::Pi { launch, .. } if launch.resume.is_some()) =>
+        {
+            let _ = emit(output, Event::ResumeFailed).await;
+            Err(error)
         }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
@@ -417,8 +686,49 @@ async fn run(
     let _ = emit(output, Event::ProcessExited { code }).await;
 }
 
-fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Child> {
+fn launch(
+    executable: &Path,
+    cwd: &Path,
+    protocol: &Protocol,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<(Agent, Option<tempfile::NamedTempFile>)> {
+    use crate::credentials::Agent as Provider;
     let mut process = Process::new(executable);
+    let policy = policy::current();
+    let (driver, permissions) = match protocol {
+        Protocol::Claude { settings, .. } => (Some(Driver::ClaudeAgent), settings.permissions),
+        Protocol::Codex(launch) => (Some(Driver::Codex), launch.settings.permissions),
+        Protocol::OpenCode(server) => {
+            policy
+                .acp(executable, &server.agent.args)
+                .map_err(Error::other)?;
+            server.configure(&mut process)?;
+            (None, server.agent.settings.permissions)
+        }
+        Protocol::Acp(launch) | Protocol::Pi { launch, .. } => {
+            policy.acp(executable, &launch.args).map_err(Error::other)?;
+            launch.configure(&mut process)?;
+            (None, launch.settings.permissions)
+        }
+    };
+    policy.check_mode(permissions).map_err(Error::other)?;
+    if let Some(driver) = driver {
+        policy.prepare(driver, &mut process).map_err(Error::other)?;
+    }
+    // A nested launch gets only its own bridge through the provider's MCP
+    // configuration. Never inherit another host's session or gateway route.
+    for name in [
+        "GLOBE_SESSION",
+        "GLOBE_BOARD",
+        servers::StdioRoute::PORT,
+        servers::StdioRoute::ROUTE,
+        "ORBIT_SESSION",
+        "ORBIT_BOARD",
+        "ORBIT_MCP_PORT",
+        "ORBIT_MCP_ROUTE",
+    ] {
+        process.env_remove(name);
+    }
     process
         .current_dir(cwd)
         .env("PWD", cwd)
@@ -428,15 +738,41 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         .stdout(Stdio::piped())
         // CLI diagnostics can contain credentials. Use structured turn errors and exit status.
         .stderr(Stdio::null());
-    let Protocol::Claude {
-        settings, resume, ..
-    } = protocol
-    else {
-        return process
-            .args(["app-server", "--listen", "stdio://"])
-            .env_remove("CODEX_THREAD_ID")
-            .env_remove("CODEX_SESSION_ID")
-            .spawn();
+    let (settings, resume) = match protocol {
+        Protocol::Acp(_) | Protocol::OpenCode(_) => {
+            return process.spawn().map(|child| (Agent(child, None), None));
+        }
+        Protocol::Pi { launch, probe } => {
+            let hook = pi::configure(&mut process, launch, *probe)?;
+            return process
+                .spawn()
+                .map(|child| (Agent(child, None), Some(hook)));
+        }
+        Protocol::Codex(launch) => {
+            let filter = if let Some(access) = &launch.settings.credentials {
+                if launch.backend.is_some() {
+                    return Err(Error::other(
+                        "Custom Codex backends cannot use this credential.",
+                    ));
+                }
+                Some(
+                    access
+                        .prepare(&mut process, Provider::Codex, cwd, cancelled)
+                        .map_err(Error::other)?,
+                )
+            } else {
+                None
+            };
+            return process
+                .args(["app-server", "--listen", "stdio://"])
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("CODEX_SESSION_ID")
+                .spawn()
+                .map(|child| (Agent(child, filter), None));
+        }
+        Protocol::Claude {
+            settings, resume, ..
+        } => (settings, resume),
     };
     if let Some(id) = &settings.model {
         if id.is_empty()
@@ -457,7 +793,11 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         process.args(["--effort", level]);
     }
     // Always passed, because the user's own settings can name another mode.
-    let mode = match settings.permissions {
+    let permission = match settings.interaction {
+        InteractionMode::Default => settings.permissions,
+        InteractionMode::Plan => Permissions::Plan,
+    };
+    let mode = match permission {
         Permissions::Plan => "plan",
         Permissions::Manual => "manual",
         Permissions::Edits => "acceptEdits",
@@ -465,8 +805,19 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
+    settings.claude_repositories(cwd, &mut process)?;
     let pasted = settings.pasted.as_deref();
-    process.args(claude::args(settings.own, settings.permissions, pasted));
+    let board = settings.bridge.as_ref().is_some_and(Bridge::board);
+    if board {
+        process.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    }
+    process.args(claude::args_with_skills(
+        settings.own,
+        permission,
+        pasted,
+        settings.tools.as_ref().map(|tools| &tools.disabled_skills),
+        board,
+    ));
     process.args([
         "--include-partial-messages",
         "--permission-prompt-tool",
@@ -475,6 +826,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     // Do not inherit the identity or messaging channel of a parent CLI.
     for name in [
         "CLAUDECODE",
+        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
         "CLAUDE_AGENT_SDK_VERSION",
         "CLAUDE_CODE_CHILD_NOTES_DIR",
         "CLAUDE_CODE_CHILD_SESSION",
@@ -509,12 +861,40 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
             process.args(["--fork-session", "--resume-session-at", from]);
         }
     }
-    process.spawn()
+    let mut servers = settings.mcp_servers(servers::Client::Claude, cwd);
+    if let Some(bridge) = &settings.bridge {
+        servers.insert("globe".into(), bridge.server()?);
+    }
+    let config = if !servers.is_empty() {
+        // The path can appear in process listings. Its contents cannot.
+        let mut config = tempfile::Builder::new()
+            .prefix("globe-mcp-")
+            .suffix(".json")
+            .tempfile()?;
+        serde_json::to_writer(&mut config, &serde_json::json!({"mcpServers":servers}))?;
+        process.arg("--mcp-config").arg(config.path());
+        Some(config)
+    } else {
+        None
+    };
+    let filter = settings
+        .credentials
+        .as_ref()
+        .map(|access| access.prepare(&mut process, Provider::Claude, cwd, cancelled))
+        .transpose()
+        .map_err(Error::other)?;
+    Ok((Agent(process.spawn()?, filter), config))
 }
 
-struct Agent(Child);
+struct Agent(Child, Option<crate::credentials::Filter>);
 
 impl Agent {
+    fn channels(&mut self) -> io::Result<(Async<ChildStdin>, Async<ChildStdout>)> {
+        let stdin = Async::new(self.0.stdin.take().expect("piped stdin"))?;
+        let stdout = Async::new(self.0.stdout.take().expect("piped stdout"))?;
+        Ok((stdin, stdout))
+    }
+
     fn status(&self) -> io::Result<Option<WaitIdStatus>> {
         // Keep the PID reserved until Drop can stop any remaining tools.
         let id = WaitId::Pid(Pid::from_child(&self.0));
@@ -569,24 +949,61 @@ async fn drive(
     mut child: Agent,
     protocol: Protocol,
     told: Option<String>,
-    input: &Receiver<Order>,
+    input: &Receiver<Box<Order>>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) -> io::Result<WaitIdStatus> {
-    let mut stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
-    let stdout = Async::new(child.0.stdout.take().expect("piped stdout"))?;
+    let (mut stdin, stdout) = child.channels()?;
+    let pid = child.0.id();
+    let filter = child.1.take();
     let exited = Cell::new(false);
     let mut traffic = std::pin::pin!(async {
         match protocol {
-            Protocol::Claude { decoder, .. } => {
-                if let Some(told) = told {
-                    write_line(&mut stdin, claude::instruct(told)).await?;
+            Protocol::Claude {
+                decoder,
+                settings,
+                workflows,
+                ..
+            } => {
+                if told.is_some() || settings.prompt_suggestions {
+                    write_line(
+                        &mut stdin,
+                        claude::instruct(told, settings.prompt_suggestions),
+                    )
+                    .await?;
                 }
-                exchange(stdin, stdout, decoder, input, output, stop, &exited).await
+                exchange(
+                    (stdin, Reader::new(stdout).protect(filter)),
+                    *decoder,
+                    &settings,
+                    (input, &workflows),
+                    output,
+                    stop,
+                    &exited,
+                )
+                .await
             }
             Protocol::Codex(mut launch) => {
                 launch.told = told;
-                codex::exchange(stdin, stdout, launch, input, output, stop, &exited).await
+                codex::exchange(
+                    stdin,
+                    Reader::new(stdout).protect(filter),
+                    launch,
+                    input,
+                    output,
+                    stop,
+                    &exited,
+                )
+                .await
+            }
+            Protocol::Acp(launch) => {
+                acp::exchange(stdin, stdout, launch, input, output, stop, &exited).await
+            }
+            Protocol::OpenCode(launch) => {
+                opencode::exchange(stdout, launch, pid, input, output, stop, &exited).await
+            }
+            Protocol::Pi { launch, .. } => {
+                pi::exchange(stdin, stdout, launch, input, output, stop, &exited).await
             }
         }
     });
@@ -627,38 +1044,47 @@ async fn drive(
 }
 
 enum Ready {
-    Command(Order),
+    Command(Box<Order>),
     Line(usize),
     Exit,
 }
 
 enum Incoming {
-    Command(Order),
+    Command(Box<Order>),
     Line(String),
 }
 
 struct Reader {
+    credential: Option<crate::credentials::Filter>,
     stdout: BufReader<Async<ChildStdout>>,
     line: Vec<u8>,
     pending: Option<Ready>,
     backlog: u64,
+    drain_before_prompt: bool,
     eof: bool,
 }
 
 impl Reader {
     fn new(stdout: Async<ChildStdout>) -> Self {
         Self {
+            credential: None,
             stdout: BufReader::new(stdout),
             line: Vec::new(),
             pending: None,
             backlog: 0,
+            drain_before_prompt: false,
             eof: false,
         }
     }
 
+    fn protect(mut self, filter: Option<crate::credentials::Filter>) -> Self {
+        self.credential = filter;
+        self
+    }
+
     async fn next(
         &mut self,
-        input: Option<&Receiver<Order>>,
+        input: Option<&Receiver<Box<Order>>>,
         exited: &Cell<bool>,
     ) -> io::Result<Option<Incoming>> {
         let stdout = &mut self.stdout;
@@ -698,12 +1124,15 @@ impl Reader {
                 let mut reader = (&mut *stdout).take(available);
                 let read = async { reader.read_until(b'\n', line).await.map(Ready::Line) };
                 let ready = exit.or(command).or(read).await?;
-                let answers = |order: &Order| matches!(order.command, Command::Answer { .. });
-                if matches!(&ready, Ready::Command(order) if answers(order))
+                let drain = |order: &Order| {
+                    matches!(order.command, Command::Answer { .. })
+                        || (self.drain_before_prompt && matches!(order.command, Command::Prompt(_)))
+                };
+                if matches!(&ready, Ready::Command(order) if drain(order))
                     || matches!(ready, Ready::Exit)
                 {
-                    // A withdrawal or final result may already be in the reader or
-                    // kernel pipe. Don't wait for future writes or inherited handles.
+                    // A withdrawal, mode change or final result can already be in
+                    // the pipe. Don't wait for future writes or inherited handles.
                     self.backlog = stdout.buffer().len() as u64 + ioctl_fionread(stdout.get_ref())?;
                     self.pending = Some(ready);
                     continue;
@@ -730,9 +1159,18 @@ impl Reader {
             let text = text.trim();
             #[cfg(feature = "test-support")]
             assert!(text != PANIC, "a test asked for this");
-            // Every message of either protocol is an object. Other text comes from
+            // Every protocol message is an object. Other text comes from
             // something that the CLI loaded, such as a warning.
             if text.starts_with('{') {
+                if self
+                    .credential
+                    .as_ref()
+                    .is_some_and(|key| key.exposed(text))
+                {
+                    return Err(Error::other(
+                        "The agent returned a credential. Globe stopped this session.",
+                    ));
+                }
                 let content = text.to_owned();
                 line.clear();
                 return Ok(Some(Incoming::Line(content)));
@@ -787,17 +1225,18 @@ struct Stop {
 }
 
 async fn exchange(
-    mut stdin: Async<ChildStdin>,
-    stdout: Async<ChildStdout>,
+    (mut stdin, mut reader): (Async<ChildStdin>, Reader),
     mut decoder: Decoder,
-    input: &Receiver<Order>,
+    settings: &Settings,
+    (input, workflows): (&Receiver<Box<Order>>, &Receiver<workflows::Request>),
     output: &Sender<Update>,
     deadline: &Mutex<Option<Instant>>,
     exited: &Cell<bool>,
 ) -> io::Result<()> {
-    let mut reader = Reader::new(stdout);
     let mut requests = HashSet::new();
     let mut under_way = UnderWay::default();
+    let mut predictions = None;
+    let mut session = None;
     let mut stopping: Option<Stop> = None;
     let mut asked = 0_u64;
     let mut next_id = || {
@@ -806,19 +1245,64 @@ async fn exchange(
     };
     emit(output, Event::ProcessStarted).await?;
 
-    while let Some(incoming) = reader.next(Some(input), exited).await? {
+    let mut pending = workflows::Pending::default();
+    loop {
+        let read = async { Ok(reader.next(Some(input), exited).await) };
+        let cancel = async { Err(workflows.recv().await) };
+        let incoming = match read.or(cancel).await {
+            Ok(Ok(None)) | Err(Err(_)) => break,
+            Ok(Ok(Some(incoming))) => incoming,
+            Ok(Err(error)) => return Err(error),
+            Err(Ok(request)) => {
+                if !exited.get()
+                    && stopping.is_none()
+                    && let Some(line) = pending.prepare(request, &under_way.tasks, &mut next_id)
+                {
+                    write_line(&mut stdin, line).await?;
+                }
+                continue;
+            }
+        };
         let text = match incoming {
             Incoming::Command(order) => {
                 let mut id = String::new();
-                let files = order.files()?;
+                let files = order.image_paths()?;
                 let pictures = files.iter().map(|file| Image::read(file));
                 let pictures = pictures.collect::<io::Result<_>>()?;
                 match &order.command {
-                    Command::Prompt(_) => under_way.prompts += 1,
+                    Command::Steer { .. } => {
+                        order
+                            .reject_steer(output, "Claude requires a new turn for this message.")
+                            .await?;
+                        continue;
+                    }
+                    Command::Prompt(text) => {
+                        if let Some(command) =
+                            crate::goals::Command::parse(text, !order.pictures.is_empty())
+                        {
+                            crate::goals::Support::Claude
+                                .command(command)
+                                .map_err(Error::other)?;
+                            if settings.bridge.as_ref().is_some_and(Bridge::board) {
+                                return Err(Error::other(
+                                    "Goals are unavailable for board agents.",
+                                ));
+                            }
+                        }
+                        under_way.prompts += 1;
+                        predictions = order.suggestions.clone().filter(|access| {
+                            settings.prompt_suggestions
+                                && !text.trim_start().starts_with('/')
+                                && !settings.bridge.as_ref().is_some_and(Bridge::board)
+                                && access.generate()
+                        });
+                    }
                     Command::Interrupt => {
                         if stopping.is_some() {
                             continue;
                         }
+                        decoder.interrupt();
+                        predictions = None;
                         id = next_id();
                         stopping = Some(Stop {
                             id: id.clone(),
@@ -833,7 +1317,16 @@ async fn exchange(
                         }
                     }
                 }
-                let line = claude::encode(&order.command, pictures, &id);
+                let command = match &order.command {
+                    Command::Prompt(text)
+                        if crate::goals::Command::parse(text, !order.pictures.is_empty())
+                            .is_some() =>
+                    {
+                        std::borrow::Cow::Owned(Command::Prompt(text.trim().to_owned()))
+                    }
+                    _ => order.for_provider()?,
+                };
+                let line = claude::encode(&command, pictures, &id);
                 write_line(&mut stdin, line).await?;
                 order.sent(output).await?;
                 continue;
@@ -842,6 +1335,19 @@ async fn exchange(
         };
         // A broken message could have been a request, and nobody would answer it.
         let line = claude::parse(&text).map_err(Error::other)?;
+        if let Some((id, text)) = line.suggestion() {
+            if !under_way.turn
+                && under_way.prompts == 0
+                && session.as_deref() == Some(id)
+                && predictions
+                    .as_ref()
+                    .is_some_and(suggestions::Access::generate)
+                && let Some(text) = suggestions::offer(text, "", false)
+            {
+                tell(output, Update::Suggestion(Some(text.to_owned()))).await?;
+            }
+            continue;
+        }
         if line.declines_instructions() {
             return Err(Error::other(
                 "It did not take this project’s instructions. Update Claude Code, or turn them off in Edit space.",
@@ -850,6 +1356,7 @@ async fn exchange(
         if let Some(refusal) = line.refusal().filter(|_| !exited.get()) {
             write_line(&mut stdin, refusal).await?;
         }
+        pending.answered(&line);
         if let Some(stop) = &mut stopping {
             stop.answered |= line.answers() == Some(&stop.id);
         }
@@ -862,7 +1369,15 @@ async fn exchange(
         for spent in line.spent() {
             tell(output, Update::Spent(spent)).await?;
         }
-        for event in decoder.decode(line) {
+        for mut event in decoder.decode(line) {
+            if let Event::TurnFinished {
+                outcome: crate::session::Outcome::Failed { errors },
+            } = &mut event
+            {
+                for error in errors {
+                    settings.redact(error);
+                }
+            }
             match event.request_expiry() {
                 RequestExpiry::One(id) => {
                     requests.remove(id);
@@ -872,6 +1387,18 @@ async fn exchange(
             }
             if let Event::RequestOpened { request, .. } = &event {
                 requests.insert(request.clone());
+            }
+            match &event {
+                Event::TurnStarted {
+                    session: started, ..
+                } => session = Some(started.as_str().to_owned()),
+                Event::TurnUnprompted => predictions = None,
+                Event::TurnFinished { outcome }
+                    if *outcome != crate::session::Outcome::Completed =>
+                {
+                    predictions = None
+                }
+                _ => {}
             }
             under_way.note(&event);
             if matches!(event, Event::TurnFinished { .. }) && stopping.take().is_some() {

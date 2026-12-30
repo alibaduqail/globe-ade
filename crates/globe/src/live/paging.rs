@@ -23,15 +23,30 @@ pub(crate) enum Way {
 /// A jump that the next frame carries out.
 #[derive(Clone, Copy)]
 pub(super) enum Jump {
+    Turn(usize),
     /// Up by this many pixels.
     Up(f32),
     /// To this part of a row, from 0 at its top to 1, which comes this far
     /// below the top of the page. Both the row and the page count as 1.
-    Row { row: usize, part: f32, below: f32 },
+    Row {
+        row: usize,
+        part: f32,
+        below: f32,
+    },
 }
 
 impl Live {
+    pub(crate) fn show_turn(&mut self, number: usize, cx: &mut Context<Self>) {
+        self.jump = number.checked_sub(1).map(Jump::Turn);
+        cx.notify();
+    }
+
     pub(crate) fn go(&mut self, way: Way, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let owner = cx.entity_id();
+            cx.defer(move |cx| super::read_aloud::scroll_away(owner, cx));
+        }
         let (offset, limit, height) = {
             let drift = self.drift.borrow();
             let offset = drift.offset_of(self.list.logical_scroll_top());
@@ -97,6 +112,23 @@ impl Live {
             f32::from(row.layout_as_root(room, window, cx).height)
         };
         let (mut row, mut inside) = match jump {
+            Jump::Turn(index) => {
+                // A saved transcript may still be loading. Resolve the row after sync.
+                if self.sections.is_empty() {
+                    self.jump = Some(jump);
+                    return false;
+                }
+                let Some(section) = self.sections.iter().find(|s| {
+                    matches!(s.key, Key::Prompt((turn, _)) | Key::Pictures((turn, _))
+                        | Key::Author(turn) | Key::Notice(turn) if turn == index)
+                }) else {
+                    return false;
+                };
+                (
+                    section.start,
+                    -f32::from(bounds.size.height) * 0.15 - OVERSCAN,
+                )
+            }
             Jump::Up(by) => {
                 let top = self.list.logical_scroll_top();
                 (top.item_ix, f32::from(top.offset_in_item) - by)

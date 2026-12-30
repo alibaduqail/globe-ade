@@ -15,7 +15,7 @@ use std::{ops::Range, path::PathBuf};
 impl Chat {
     pub(in crate::chat) fn turn_map_button(&self, cx: &Context<Self>) -> Option<Div> {
         let reply = self.shown.as_ref()?.map_reply.as_ref()?;
-        if self.bringing() || self.rename.is_some() {
+        if self.bringing() || !self.can_open_tool(cx) {
             return None;
         }
         let turn = reply.read(cx).turn + 1;

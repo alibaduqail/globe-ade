@@ -147,6 +147,7 @@ fn a_tool_call_names_its_files_once_its_input_is_complete() {
         );
         let calls = calls(&replay.session);
         let files: Vec<_> = calls.iter().flat_map(ToolCall::files).collect();
+        // Paths in the recorded provider messages belong to the recording.
         assert_eq!(files, [format!("/private/tmp/globe-fixture/{name}/{file}")]);
     }
 }
@@ -182,6 +183,7 @@ fn encoding_reproduces_every_recorded_stdin_line() {
                 .unwrap_or_else(|| panic!("{name}: not a command: {}", record.msg));
             match &sent.command {
                 Command::Prompt(_) => prompts += 1,
+                Command::Steer { .. } => panic!("Claude recordings have no native steer command"),
                 Command::Answer {
                     decision: Decision::Allow { .. },
                     ..
@@ -222,6 +224,33 @@ fn a_line_that_is_not_json_is_an_error_and_later_lines_still_decode() {
     assert_eq!(dirty.parse_errors, 1);
     assert_eq!(dirty.session.diagnostics(), Diagnostics::default());
     assert_eq!(transcript(&dirty.session), transcript(&clean.session));
+}
+
+#[test]
+fn claude_questions_can_disable_written_answers_individually() {
+    let mut line = records("ask-question")
+        .into_iter()
+        .find(|r| r.msg["type"] == "control_request")
+        .expect("recorded question")
+        .msg;
+    let questions = &mut line["request"]["input"]["questions"];
+    let mut fixed = questions[0].clone();
+    fixed["question"] = json!("Pick a format");
+    fixed["allowCustomAnswer"] = json!(false);
+    questions.as_array_mut().unwrap().push(fixed);
+
+    let events = Decoder::new().decode(claude::parse(&line.to_string()).unwrap());
+    let [
+        Event::RequestOpened {
+            ask: Ask::Question { questions, .. },
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("expected a single form");
+    };
+    assert!(questions[0].allow_custom_answer);
+    assert!(!questions[1].allow_custom_answer);
 }
 
 #[test]

@@ -4,6 +4,7 @@
 //! event. Everything else is a read.
 
 use crate::{claude, runtime::codex, usage::Context};
+pub mod attachments;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -69,6 +70,11 @@ impl BlockId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Prompt(String),
+    /// Provider-native input for an already running turn. Sent only on receipt.
+    Steer {
+        turn: String,
+        text: String,
+    },
     Answer {
         request: RequestId,
         decision: Decision,
@@ -76,8 +82,8 @@ pub enum Command {
     Interrupt,
 }
 
-/// A picture that goes with a prompt. Globe makes the file, and an event only
-/// names it.
+/// Prompt attachments keep the original image wire format. Documents have
+/// separate metadata and live below a private directory beside the images.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
     /// The file's name in the thread's folder of pictures.
@@ -86,12 +92,42 @@ pub struct Picture {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<attachments::Document>,
 }
 
 impl Picture {
+    pub fn document(id: &str, name: String, size_bytes: usize) -> Option<Self> {
+        let file = format!("{id}.{}", attachments::extension(&name));
+        let picture = Self {
+            file,
+            width: 0,
+            height: 0,
+            document: Some(attachments::Document { name, size_bytes }),
+        };
+        picture.document_id()?;
+        Some(picture)
+    }
+
+    pub fn document_id(&self) -> Option<&str> {
+        let doc = self.document.as_ref()?;
+        let (id, ext) = self.file.split_once('.')?;
+        (self.width == 0
+            && self.height == 0
+            && attachments::valid_id(id)
+            && attachments::AnswerAttachment::valid_name(&doc.name)
+            && (1..=attachments::MAX_BYTES).contains(&doc.size_bytes)
+            && ext == attachments::extension(&doc.name))
+        .then_some(id)
+    }
+
     /// Where its file is. A name that a saved thread gives must not lead out of
     /// the folder, or an agent would be sent some other file.
     pub fn path(&self, folder: &Path) -> Option<PathBuf> {
+        if self.document.is_some() {
+            self.document_id()?;
+            return Some(folder.join("files").join(&self.file));
+        }
         let mut parts = Path::new(&self.file).components();
         let plain = matches!(
             (parts.next(), parts.next()),
@@ -125,6 +161,10 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Sent(Command),
+    GoalChanged(Option<crate::goals::Goal>),
+    /// Only the names and the user's own words enter history. The provider
+    /// receives the host paths separately as part of its ordinary answer.
+    QuestionAnswered(AttachedAnswer),
     /// The prompt that comes next shows these. It has an event of its own, so
     /// that a build which doesn't know it still reads the prompt.
     Attached {
@@ -220,9 +260,9 @@ pub(crate) enum RequestExpiry<'a> {
 impl Event {
     pub(crate) fn request_expiry(&self) -> RequestExpiry<'_> {
         match self {
-            Self::Sent(Command::Answer { request, .. }) | Self::RequestWithdrawn { request } => {
-                RequestExpiry::One(request)
-            }
+            Self::Sent(Command::Answer { request, .. })
+            | Self::RequestWithdrawn { request }
+            | Self::QuestionAnswered(AttachedAnswer { request, .. }) => RequestExpiry::One(request),
             // Not with a turn: a subagent's request outlives the turn that started it.
             Self::ProcessExited { .. } => RequestExpiry::All,
             _ => RequestExpiry::None,
@@ -240,10 +280,29 @@ pub struct Retry {
     pub attempt: Option<(u32, u32)>,
 }
 
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskWait {
+    #[default]
+    Unavailable,
+    Detached,
+    Working,
+    NeedsUser,
+}
+
+impl TaskWait {
+    fn unavailable(&self) -> bool {
+        *self == Self::Unavailable
+    }
+}
+
 /// A command or a subagent that runs in the background.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: TaskId,
+    #[serde(default, skip_serializing_if = "TaskWait::unavailable")]
+    pub wait: TaskWait,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow: bool,
     /// What it is for, in the agent's words.
     pub description: String,
     /// The call that started it, once the agent has said which.
@@ -358,6 +417,29 @@ pub struct Question {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedAnswer {
+    pub request: RequestId,
+    pub opened_at: u64,
+    pub answers: Vec<String>,
+    pub files: Vec<attachments::AnswerAttachment>,
+}
+
+impl AttachedAnswer {
+    fn labels(&self) -> Vec<String> {
+        let mut labels = self.answers.clone();
+        for file in &self.files {
+            if let Some(label) = labels.get_mut(file.question) {
+                if !label.is_empty() {
+                    label.push('\n');
+                }
+                label.push_str(&file.name);
+            }
+        }
+        labels
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
     pub description: Option<String>,
@@ -391,6 +473,15 @@ pub enum Process {
     },
 }
 
+/// A user message accepted while the provider was still answering this turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUp {
+    pub after_items: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     /// What the user sent. `None` for a turn the agent started unprompted.
@@ -398,6 +489,10 @@ pub struct Turn {
     /// What the user showed with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_answers: Vec<AttachedAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followups: Vec<FollowUp>,
     pub state: TurnState,
     /// Why it was cut off, if anything said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,6 +500,24 @@ pub struct Turn {
     /// Shared, so a delta that follows a snapshot copies only the block it extends.
     #[serde(with = "shared")]
     pub items: Vec<Arc<Item>>,
+}
+
+impl Turn {
+    /// The accepted user follow-ups before each agent item, including those
+    /// after the last item. Unaccepted queue entries never enter the transcript.
+    pub fn entries(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (usize, std::ops::Range<usize>, Option<&Arc<Item>>)> {
+        (0..=self.items.len()).map(|n| {
+            let start = self.followups.partition_point(|f| f.after_items < n);
+            let end = if n == self.items.len() {
+                self.followups.len()
+            } else {
+                start + self.followups[start..].partition_point(|f| f.after_items == n)
+            };
+            (n, start..end, self.items.get(n))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,10 +635,23 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+/// Public history only. An unfinished tool has no result and cannot run here.
+pub enum ImportedItem {
+    Text(String),
+    Tool {
+        name: String,
+        input: Value,
+        result: Option<ToolResult>,
+    },
+}
+
 /// A request to the user that is still open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: RequestId,
+    /// Distinguishes a reissued request with an identical provider ID and body.
+    #[serde(default)]
+    pub opened_at: u64,
     pub call: ToolCallId,
     pub ask: Ask,
 }
@@ -637,6 +763,8 @@ impl Turns {
         self.list.push(Arc::new(Turn {
             prompt,
             pictures,
+            question_answers: Vec::new(),
+            followups: Vec::new(),
             state: TurnState::Queued,
             reason: None,
             items: Vec::new(),
@@ -709,10 +837,21 @@ impl Turns {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Rewind {
+    first: usize,
+    end: usize,
+    revision: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     next_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rewinds: Vec<Rewind>,
     info: Option<SessionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal: Option<crate::goals::Goal>,
     process: Process,
     turns: Turns,
     // These end with the process, so a loaded session has none.
@@ -757,10 +896,45 @@ impl Session {
         }
     }
 
+    /// The same thread with a shorter transcript. Invalidate both the previous
+    /// provider session and every incremental reader's cursor.
+    pub fn rewound_before(&self, turn: usize) -> Self {
+        let mut kept = self.before(turn);
+        kept.info = None;
+        kept.next_seq = self.next_seq.saturating_add(1);
+        // A second rewind can happen before the first discarded suffix is
+        // filled. Remember the furthest occupied slot, including that suffix.
+        let end = self
+            .turns
+            .list
+            .len()
+            .max(self.rewinds.last().map_or(0, |r| r.end));
+        let prefix = self.rewinds.partition_point(|r| r.first < turn);
+        kept.rewinds.extend_from_slice(&self.rewinds[..prefix]);
+        kept.rewinds.push(Rewind {
+            first: turn,
+            end,
+            revision: kept.next_seq,
+        });
+        kept
+    }
+
+    /// Only reused turn positions need a revision. A fork has a new thread ID.
+    pub fn turn_revision(&self, turn: usize) -> Option<u64> {
+        let index = self.rewinds.partition_point(|r| r.first <= turn);
+        let rewind = self.rewinds.get(index.checked_sub(1)?)?;
+        (turn < rewind.end).then_some(rewind.revision)
+    }
+
     pub fn apply(&mut self, event: Event) -> Seq {
         let seq = Seq(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);
         // Before the request closes, while it still names its call.
+        if let Event::QuestionAnswered(answer) = &event
+            && let Some(call) = self.asked_about(&answer.request)
+        {
+            call.answers = answer.labels();
+        }
         if let Event::Sent(Command::Answer { request, decision }) = &event
             && let Some(call) = self.asked_about(request)
         {
@@ -802,10 +976,29 @@ impl Session {
             RequestExpiry::None => {}
         }
         match event {
+            Event::QuestionAnswered(answer) => {
+                if let Some(i) = self.running_index().or_else(|| self.oldest_queued()) {
+                    self.turns.turn_mut(i).question_answers.push(answer);
+                }
+            }
+            Event::GoalChanged(goal) => self.goal = goal,
             Event::Attached { pictures } => self.attached = pictures,
             Event::Sent(Command::Prompt(text)) => {
                 let pictures = std::mem::take(&mut self.attached);
                 self.turns.push(Some(text), pictures);
+            }
+            Event::Sent(Command::Steer { text, .. }) => {
+                let pictures = std::mem::take(&mut self.attached);
+                if let Some(index) = self.running_index() {
+                    let turn = self.turns.turn_mut(index);
+                    turn.followups.push(FollowUp {
+                        after_items: turn.items.len(),
+                        text,
+                        pictures,
+                    });
+                } else {
+                    self.diagnostics.unmatched += 1;
+                }
             }
             Event::Sent(Command::Answer { .. }) | Event::RequestWithdrawn { .. } => {}
             Event::Sent(Command::Interrupt) => {
@@ -826,6 +1019,7 @@ impl Session {
                 // A new session of the provider has read nothing yet.
                 if self.info.as_ref().is_some_and(|info| info.id != session) {
                     self.context = None;
+                    self.goal = None;
                 }
                 self.info = Some(SessionInfo {
                     id: session,
@@ -850,6 +1044,7 @@ impl Session {
                 self.asked.push((request.clone(), call.clone()));
                 self.requests.push(Request {
                     id: request,
+                    opened_at: seq.0,
                     call,
                     ask,
                 });
@@ -924,21 +1119,55 @@ impl Session {
         self
     }
 
-    #[cfg(feature = "test-support")]
+    /// A complete text exchange, as saved by the native CLI histories.
     pub fn import_exchange(&mut self, prompt: String, reply: String) {
-        self.import_turn(prompt, reply, Outcome::Completed);
+        let text = (!reply.is_empty()).then_some(ImportedItem::Text(reply));
+        self.import_turn(prompt, text, Outcome::Completed);
     }
 
-    /// Replay a saved exchange without reviving tool calls or permission requests.
-    pub fn import_turn(&mut self, prompt: String, reply: String, outcome: Outcome) {
-        let block = BlockId::new(self.next_block_number());
+    /// Store settled facts. Allocate local block and call IDs so repeated source
+    /// IDs cannot finish a different call or collide across imported turns.
+    pub fn import_turn(
+        &mut self,
+        prompt: String,
+        items: impl IntoIterator<Item = ImportedItem>,
+        outcome: Outcome,
+    ) {
         self.apply(Event::Sent(Command::Prompt(prompt)));
-        if !reply.is_empty() {
-            self.apply(Event::BlockCompleted {
-                block,
-                content: BlockContent::Text(reply),
-                aborted: false,
-            });
+        for item in items {
+            let number = self.next_block_number();
+            let block = BlockId::new(number);
+            match item {
+                ImportedItem::Text(text) => self.apply(Event::BlockCompleted {
+                    block,
+                    content: BlockContent::Text(text),
+                    aborted: false,
+                }),
+                ImportedItem::Tool {
+                    name,
+                    input,
+                    result,
+                } => {
+                    let call = ToolCallId::new(format!("history-{number}"));
+                    self.apply(Event::BlockCompleted {
+                        block,
+                        content: BlockContent::ToolCall {
+                            call: call.clone(),
+                            name,
+                            input,
+                        },
+                        aborted: result.is_none(),
+                    });
+                    let Some(ToolResult { output, is_error }) = result else {
+                        continue;
+                    };
+                    self.apply(Event::ToolFinished {
+                        call,
+                        output,
+                        is_error,
+                    })
+                }
+            };
         }
         self.apply(Event::TurnFinished { outcome });
     }
@@ -951,6 +1180,10 @@ impl Session {
     /// How many events this session has taken in. It only grows.
     pub fn event_count(&self) -> u64 {
         self.next_seq
+    }
+
+    pub fn goal(&self) -> Option<&crate::goals::Goal> {
+        self.goal.as_ref()
     }
 
     /// `None` until the first turn starts.

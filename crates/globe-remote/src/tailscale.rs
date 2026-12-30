@@ -5,6 +5,10 @@
 //! What the program prints can hold keys, so none of it is kept, logged or
 //! shown. A failure has a name from [`Problem`] and no more.
 
+mod forward;
+
+pub use forward::{Forward, forward_guard};
+
 use globe_core::process::{Leftovers, Limit, capture};
 use globe_engine::accounts;
 use serde_json::Value;

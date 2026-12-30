@@ -1,5 +1,5 @@
-//! Questions take a selection, a written answer, or either. The number keys
-//! and arrows choose options only while the empty composer has focus.
+//! Questions can take selections, typed answers and files. Only a question
+//! with choices gets the number keys and arrows from an empty composer.
 use super::{Chat, request_card::Body};
 use crate::{glyph, press::Press, ui};
 use globe_core::{
@@ -7,8 +7,12 @@ use globe_core::{
     session::{Question, RequestId},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_component::input::{Enter, MoveDown, MoveUp};
 use std::rc::Rc;
+
+pub(crate) mod attachments;
+mod fields;
+pub(super) use fields::Fields;
 
 /// Where the keyboard is among the choices.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -53,68 +57,17 @@ impl At {
     }
 }
 
-pub(super) fn editor(i: usize, window: &mut Window, cx: &mut Context<Chat>) -> Entity<InputState> {
-    let field = cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"));
-    cx.subscribe(&field, move |chat, field, event: &InputEvent, cx| {
-        if chat.answer_field(i) != Some(&field) {
-            return;
-        }
-        match event {
-            InputEvent::Focus => chat.show_question(i, None),
-            InputEvent::Change => {
-                if field.read(cx).text().len() > 0
-                    && let Some(chosen) = chat.choices.get_mut(i)
-                {
-                    chosen.clear();
-                }
-            }
-            _ => return,
-        }
-        cx.notify();
-    })
-    .detach();
-    field
-}
-
 impl Chat {
-    fn answer_field(&self, i: usize) -> Option<&Entity<InputState>> {
-        let Body::Question { fields, .. } = &self.card.as_ref()?.body else {
-            return None;
-        };
-        fields.get(i)?.as_ref()
-    }
-
-    /// Read the editors at submission, even if their last change event is pending.
-    pub(super) fn question_answers(&self, cx: &App) -> Option<Vec<Vec<String>>> {
-        let Body::Question { questions, .. } = &self.card.as_ref()?.body else {
-            return Some(Vec::new());
-        };
-        if questions.is_empty() {
-            return None;
-        }
-        (0..questions.len())
-            .map(|i| {
-                if let Some(field) = self.answer_field(i) {
-                    let value = field.read(cx).value();
-                    if !value.is_empty() {
-                        let text = value.trim();
-                        return (!text.is_empty() && !text.contains('\0'))
-                            .then(|| vec![text.to_owned()]);
-                    }
-                }
-                self.choices.get(i).filter(|set| !set.is_empty()).cloned()
-            })
-            .collect()
-    }
-
-    fn open_choices(&self) -> Option<(RequestId, Rc<[Question]>)> {
+    fn open_questions(&self) -> Option<(RequestId, Rc<[Question]>)> {
         let card = self.card.as_ref()?;
-        let Body::Question { questions, .. } = &card.body else {
-            return None;
-        };
-        // A text-only form leaves digits and arrows with the composer.
-        (!questions.get(self.at.question)?.options.is_empty())
-            .then(|| (card.request.clone(), questions.clone()))
+        match &card.body {
+            Body::Question { questions, .. }
+                if !questions.get(self.at.question)?.options.is_empty() =>
+            {
+                Some((card.request.id.clone(), questions.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// Picks a choice, or takes it back.
@@ -126,20 +79,20 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((open, questions)) = self.open_choices() else {
+        let Some((open, questions)) = self.open_questions() else {
             return;
         };
-        if open != *request || self.thread.request_id().as_ref() != Some(request) {
+        if open != *request || !self.current_request(request) {
             return;
         }
         let Some((question, option)) = questions.get(i).and_then(|q| Some((q, q.options.get(j)?)))
         else {
             return;
         };
-        if let Some(field) = self.answer_field(i) {
-            field.update(cx, |input, cx| input.set_value("", window, cx));
-        }
         let count = self.choices.len().max(questions.len());
+        if let Some(input) = self.form().and_then(|form| form.input(i)) {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.choices.resize_with(count, Vec::new);
         let set = &mut self.choices[i];
         let had = set.contains(&option.label);
@@ -168,7 +121,7 @@ impl Chat {
     /// Whether the choice that the arrows went to is chosen already.
     fn marked_is_chosen(&self) -> bool {
         let marked = || {
-            let (_, questions) = self.open_choices()?;
+            let (_, questions) = self.open_questions()?;
             let question = questions.get(self.at.question)?;
             let option = question.options.get(self.at.choice?)?;
             let chosen = self.choices.get(self.at.question)?;
@@ -179,7 +132,7 @@ impl Chat {
 
     /// The question that takes the keys, if one does now.
     fn asks_keys(&self, window: &Window, cx: &App) -> Option<(RequestId, Rc<[Question]>)> {
-        let open = self.open_choices().filter(|_| self.may_ask(window, cx))?;
+        let open = self.open_questions().filter(|_| self.may_ask(window, cx))?;
         self.settled(&open.0, cx).then_some(open)
     }
 
@@ -200,13 +153,21 @@ impl Chat {
             }
             let digit = key.key.parse::<usize>().ok().filter(|n| *n > 0);
             let marks = this.at.choice.is_some() && !this.marked_is_chosen();
+            if key.key == "enter"
+                && this.form_pending()
+                && this.draft_focused(window, cx)
+                && !(marks && this.may_ask(window, cx))
+            {
+                cx.stop_propagation();
+                return;
+            }
             if digit.is_none() && key.key != "space" && !(key.key == "enter" && marks) {
                 return;
             }
             let Some((request, _)) = this.asks_keys(window, cx) else {
                 // Too early to count. Typed into the composer, it would turn the
                 // next Enter into a refusal.
-                if this.open_choices().is_some() && this.may_ask(window, cx) {
+                if this.open_questions().is_some() && this.may_ask(window, cx) {
                     cx.stop_propagation();
                 }
                 return;
@@ -232,22 +193,6 @@ impl Chat {
         self.at = self.at.moved(down, &questions);
         self.show_question(self.at.question, self.at.choice);
         cx.notify();
-    }
-
-    fn show_question(&self, i: usize, choice: Option<usize>) {
-        let Some(Body::Question {
-            questions, scroll, ..
-        }) = self.card.as_ref().map(|card| &card.body)
-        else {
-            return;
-        };
-        let above: usize = questions
-            .iter()
-            .take(i)
-            .map(|q| q.options.len() + 1 + usize::from(q.allow_custom_answer))
-            .sum();
-        let offset = choice.map_or(0, |j| j + usize::from(self.answer_field(i).is_some()));
-        scroll.scroll_to_item(above + 1 + offset);
     }
 
     pub(super) fn questions(
@@ -279,14 +224,26 @@ impl Chat {
                     .text_color(ui::STRONG)
                     .child(text.clone()),
             );
-            if let Some(field) = self.answer_field(i) {
+            if let Some(form) = self.form()
+                && let Some(field) = form.input(i)
+            {
+                let files = form.files.as_ref().filter(|_| q.allow_custom_answer);
                 content = content.child(
                     div()
-                        .id(("answer-field", i))
-                        .debug_selector(move || format!("answer-field-{i}"))
+                        .id(("acp-field", i))
+                        .debug_selector(move || format!("acp-field-{i}"))
                         .flex_shrink_0()
                         .w_full()
-                        .child(Input::new(field).w_full().aria_label(text)),
+                        // GPUI sends the input action before the shell's raw key
+                        // handler, which checks repeats and the current card.
+                        .on_action(|key: &Enter, _, cx| {
+                            if key.secondary {
+                                cx.propagate();
+                            } else {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(attachments::Files::field(field, text, i, files, true, cx)),
                 );
             }
             for j in 0..q.options.len() {
@@ -334,8 +291,35 @@ impl Chat {
             .border_color(if marked { ui::ACCENT } else { ui::NONE })
             .bg(if selected { ui::SELECTED } else { ui::HOVER })
             .hover(|s| s.bg(ui::SELECTED))
-            // The composer keeps the focus, so that typing goes on.
+            // A mouse choice keeps the current editor ready for typing.
             .on_any_mouse_down(|_, window, _| window.prevent_default())
+            .when_some(self.form_key(), |row, key| {
+                let request = request.clone();
+                row.tab_index(0)
+                    .focus(|s| s.border_color(ui::ACCENT))
+                    .on_key_down(cx.listener(move |chat, event: &KeyDownEvent, window, cx| {
+                        let stroke = &event.keystroke;
+                        if stroke.modifiers.modified() || chat.form_key() != Some(key) {
+                            return;
+                        }
+                        match stroke.key.as_str() {
+                            "down" | "right" => window.focus_next(cx),
+                            "up" | "left" => window.focus_prev(cx),
+                            "enter" | "space" => {}
+                            key => {
+                                let Some(n) =
+                                    key.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+                                else {
+                                    return;
+                                };
+                                if !event.is_held && chat.settled(&request, cx) {
+                                    chat.choose(&request, i, n, window, cx);
+                                }
+                            }
+                        }
+                        cx.stop_propagation();
+                    }))
+            })
             .child(
                 marks[usize::from(selected)]
                     .draw(ui::pt(16.), if selected { ui::STRONG } else { ui::MUTED })
@@ -358,7 +342,11 @@ impl Chat {
                         .child((j + 1).to_string()),
                 )
             })
-            .acts_on(request.clone())
-            .on_click(cx.listener(move |this, id, window, cx| this.choose(id, i, j, window, cx)))
+            .acts_on((request.clone(), self.form_key()))
+            .on_click(cx.listener(move |this, (id, key), window, cx| {
+                if this.form_key() == *key {
+                    this.choose(id, i, j, window, cx);
+                }
+            }))
     }
 }

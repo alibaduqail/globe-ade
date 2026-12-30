@@ -85,7 +85,7 @@ fn navigate_search_and_reference_a_file_at_minimum_size(cx: &mut TestAppContext)
     fs::write(root.join("src/a.rs"), "first").unwrap();
     fs::write(root.join("src/b.rs"), "second").unwrap();
     let (view, cx) = browser(cx, root);
-    let mut events = cx.events(&view);
+    let mut events = cx.events::<super::Attach, _>(&view);
     click(cx, "explorer-row-0");
     click(cx, "explorer-up");
     cx.simulate_input("SRC/");
@@ -187,7 +187,7 @@ fn every_file_can_go_to_the_chat_and_only_the_latest_one_shows(cx: &mut TestAppC
     fs::write(root.join("model.parquet"), [0, 1]).unwrap();
     fs::write(root.join("ok"), "").unwrap();
     let (view, cx) = browser(cx, root);
-    let mut events = cx.events(&view);
+    let mut events = cx.events::<super::Attach, _>(&view);
     click(cx, "explorer-row-0");
     assert!(cx.debug_bounds("explorer-nothing").is_some());
     click(cx, "explorer-attach");
@@ -290,6 +290,41 @@ fn a_link_says_where_it_leads(cx: &mut TestAppContext) {
     click(cx, "explorer-back");
     click(cx, "explorer-row-1");
     assert_eq!(text(&view, cx), "rows");
+}
+
+#[gpui::test]
+fn a_reload_through_a_link_blocks_editing_before_the_listing_catches_up(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("latest.csv");
+    fs::write(&path, "rows").unwrap();
+    fs::write(root.join("source.csv"), "rows").unwrap();
+    let (view, cx) = browser(cx, root);
+    view.update(cx, |view, cx| view.open("latest.csv".into(), cx));
+    cx.run_until_parked();
+    let old = view.read_with(cx, |view, _| view.edit_target().unwrap());
+    assert!(cx.debug_bounds("explorer-edit-here").is_some());
+
+    // Closing an editor reloads the preview before the next folder scan.
+    fs::remove_file(&path).unwrap();
+    symlink("source.csv", &path).unwrap();
+    view.update(cx, Explorer::reload);
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), "rows");
+    assert!(view.read_with(cx, |view, _| view.edit_target().is_none()));
+    assert!(cx.debug_bounds("explorer-edit-here").is_none());
+    assert!(cx.debug_bounds("explorer-open").is_none());
+
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "rows").unwrap();
+    view.update(cx, Explorer::reload);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("explorer-edit-here").is_some());
+    let mut edits = cx.events::<crate::document::Edit, _>(&view);
+    view.update(cx, |view, cx| view.edit_here(&old, cx));
+    assert!(edits.try_recv().is_err());
+    click(cx, "explorer-edit-here");
+    assert_eq!(edits.try_recv().unwrap().path, Path::new("latest.csv"));
 }
 
 #[gpui::test]

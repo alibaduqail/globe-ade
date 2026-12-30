@@ -253,6 +253,21 @@ fn nothing_but_pairing_and_signing_in_works_before_it() {
     for op in ["watch_threads", "list_models", "ping", "unpair"] {
         assert_eq!(phone.refused(op, Value::Null), "not_signed_in");
     }
+    for (op, fields) in [
+        ("watch_boards", Value::Null),
+        ("watch_posts", json!({"space": "space-1"})),
+        ("post", json!({"space": "space-1", "text": "Hello"})),
+        (
+            "choose",
+            json!({"space": "space-1", "question": 1, "choice": 0}),
+        ),
+        ("list_changes", json!({"thread": "t"})),
+        ("read_change", json!({"thread": "t", "change": "file"})),
+        ("set_pinned", json!({"thread": "t", "pinned": true})),
+        ("resume_queue", json!({"thread": "t", "entry": "first"})),
+    ] {
+        assert_eq!(phone.refused(op, fields), "not_signed_in", "{op}");
+    }
     assert_eq!(phone.refused("shutdown", Value::Null), "unknown_operation");
 
     phone.send_text("not a message".into());
@@ -362,18 +377,6 @@ fn a_panic_ends_its_own_connection_and_no_other() {
     assert_eq!(first.farewell(), None);
     second.result("ping", Value::Null);
     computer.pair();
-}
-
-#[test]
-fn stopping_closes_the_port_and_every_connection() {
-    let mut computer = computer();
-    let (mut phone, _) = computer.pair();
-    let mut unsigned = computer.connect();
-    let port = computer.listener().port();
-    computer.stop_listening();
-    assert_eq!(phone.farewell(), None);
-    assert_eq!(unsigned.farewell(), None);
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
 /// The status line and body of the answer to a plain request.

@@ -32,6 +32,32 @@ fn install(folder: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn private_agent_installations_are_a_fallback_and_do_not_change_terminal_paths() {
+    let home = tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let shell = home.join("my-shell");
+    let root = home.join(".local/share/globe-ade/providers/claude");
+    let release = root.join("2.1.4");
+    let binary = install(&release.join("bin"), "claude");
+    globe_testing::make_private(&root);
+    symlink("2.1.4", root.join("active")).unwrap();
+    let mut lookup = places(shell.to_str().unwrap(), &home);
+    lookup
+        .folders
+        .retain(|folder| folder.path.starts_with(&home));
+    let managed = lookup.find("claude", &[]).expect("installed private CLI");
+    assert_eq!(
+        managed.canonicalize().unwrap(),
+        binary.canonicalize().unwrap()
+    );
+    assert!(lookup.find("claude", std::slice::from_ref(&root)).is_none());
+    assert_eq!(lookup.find("claude", &[release]), None);
+    assert!(!listed(&lookup.agent_path(&[])).contains(&root.join("active/bin")));
+    let own = install(&shell, "claude");
+    assert_eq!(lookup.find("claude", &[]), Some(own));
+}
+
+#[test]
 fn a_shell_answers_with_what_its_start_files_set_up() {
     for (shell, file) in [
         ("/bin/zsh", ".zshrc"),
@@ -48,7 +74,7 @@ fn a_shell_answers_with_what_its_start_files_set_up() {
         let file = home.path().join(file);
         fs::create_dir_all(file.parent().expect("its folder")).expect("a settings folder");
         let source = if shell.ends_with("tcsh") {
-            "echo Welcome\nsetenv PATH /from/start:$PATH\nsetenv NOTE 'two\\\nlines'\n"
+            "echo Welcome\nsetenv PATH \"/from/start:$PATH\"\nsetenv NOTE 'two\\\nlines'\n"
         } else {
             "echo Welcome\nexport PATH=\"/from/start:$PATH\"\nexport NOTE='two\nlines'\n"
         };
@@ -127,6 +153,13 @@ fn the_users_order_is_kept_and_relative_folders_are_dropped() {
         ["/opt/homebrew/bin", "/usr/local/bin", "/given", "/usr/bin"].map(PathBuf::from)
     );
     assert!(unknown.variables.is_none());
+
+    let controller = Places::controller(Some("/given:.:/usr/bin".into()), home);
+    assert_eq!(
+        listed(&controller.agent_path(&[]))[..4],
+        ["/given", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)
+    );
+    assert!(controller.variables.is_none());
 }
 
 #[test]
@@ -144,6 +177,11 @@ fn a_project_never_supplies_a_program() {
 
     let projects = [project];
     assert_eq!(places.find("my-claude", &projects), None);
+    fs::create_dir_all(&mine).unwrap();
+    let alias = mine.join("my-claude");
+    symlink(theirs.join("my-claude"), &alias).unwrap();
+    assert_eq!(places.find("my-claude", &projects), None);
+    fs::remove_file(alias).unwrap();
     let program = install(&mine, "my-claude");
     assert_eq!(places.find("my-claude", &projects), Some(program));
     // The agent still finds the tools there, after everything else.

@@ -58,6 +58,51 @@ pub(super) fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestCo
 }
 
 #[gpui::test]
+fn accepted_followups_stay_between_replies_and_are_searchable(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("First".into())));
+    let reply = |number, text: &str| Event::BlockCompleted {
+        block: serde_json::from_value(json!(number)).expect("block number"),
+        content: BlockContent::Text(text.into()),
+        aborted: false,
+    };
+    session.apply(reply(1, "Starting"));
+    sync(&view, &session, cx);
+    for text in ["More", "Even more"] {
+        session.apply(Event::Sent(Command::Steer {
+            turn: "t".into(),
+            text: text.into(),
+        }));
+        sync(&view, &session, cx);
+    }
+    session.apply(reply(2, "Done"));
+    session.apply(Event::TurnFinished {
+        outcome: Outcome::Completed,
+    });
+    sync(&view, &session, cx);
+    let expected = ["First", "Starting", "More", "Even more", "Done"];
+    view.read_with(cx, |live, _| {
+        let words = live
+            .sections
+            .iter()
+            .filter(|s| matches!(s.key, Key::Prompt(_) | Key::Item(_)))
+            .map(|s| s.body.source_text().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(words, expected);
+    });
+    let passages = super::said(&session);
+    assert_eq!(
+        passages.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        passages.iter().map(|p| p.yours).collect::<Vec<_>>(),
+        [true, false, true, true, false]
+    );
+}
+
+#[gpui::test]
 fn recorded_tools_expand_and_collapse_independently(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let mut session = Session::new();
@@ -457,6 +502,7 @@ fn the_map_reuses_its_lines_until_rows_or_height_change(cx: &mut TestAppContext)
     // Lay out the rows either side of this small scroll first.
     scroll(cx, 30.);
     scroll(cx, -30.);
+    assert_eq!(count(Part::MapLines, || sync(&view, &session, cx)), 0);
     let rebuilt = count(Part::MapLines, || {
         let at = point(map.right() - px(12.), map.top() + px(20.));
         cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -472,6 +518,39 @@ fn the_map_reuses_its_lines_until_rows_or_height_change(cx: &mut TestAppContext)
     assert!(resized > 0);
     session.apply(Event::Sent(Command::Prompt("Another question".into())));
     assert!(count(Part::MapLines, || sync(&view, &session, cx)) > 0);
+}
+
+#[gpui::test]
+fn clicking_the_middle_of_the_map_can_leave_the_tail_for_an_unmeasured_row(
+    cx: &mut TestAppContext,
+) {
+    let (view, _, cx) = long(cx);
+    let map = cx.debug_bounds("map").unwrap();
+    let middle = point(map.right() - px(12.), map.center().y);
+    cx.simulate_click(middle, Modifiers::default());
+    cx.run_until_parked();
+    let position = view.read_with(cx, |live, _| {
+        let drift = live.drift.borrow();
+        drift.offset() / drift.limit()
+    });
+    assert!((0.4..0.6).contains(&position), "landed at {position}");
+}
+
+#[gpui::test]
+fn the_first_scroll_from_the_tail_moves_only_the_requested_distance(cx: &mut TestAppContext) {
+    let (view, _, cx) = long(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let list = view.read_with(cx, |live, _| live.list.clone());
+    let row = list.item_count() - 4;
+    let at = || list.bounds_for_item(row).unwrap().top();
+    for delta in [80., 1., 28., 60.] {
+        let before = at();
+        scroll(cx, delta);
+        assert_eq!(at() - before, px(delta));
+        cx.update(|_, cx| view.update(cx, Live::follow));
+        cx.run_until_parked();
+        assert_eq!(at(), before);
+    }
 }
 
 #[gpui::test]
@@ -1095,6 +1174,24 @@ fn a_command_that_waits_is_never_said_to_run(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn answer_files_stay_visible_without_a_tool_call(cx: &mut TestAppContext) {
+    use globe_core::session::{
+        AttachedAnswer,
+        attachments::{AnswerFile, Media},
+    };
+    let mut turn = Working::new(cx);
+    let file = AnswerFile::new(1, "reference.txt".into(), Media::File, vec![1]).unwrap();
+    turn.session.apply(Event::QuestionAnswered(AttachedAnswer {
+        request: RequestId::new("request"),
+        opened_at: 3,
+        answers: vec!["First".into(), String::new()],
+        files: vec![file.info],
+    }));
+    turn.finish(Outcome::Completed);
+    assert!(turn.cx.debug_bounds("live-answer-files").is_some());
+}
+
+#[gpui::test]
 fn an_answered_question_stays_readable(cx: &mut TestAppContext) {
     let mut turn = Working::new(cx);
     turn.done("Read", json!({ "file_path": "/project/a.rs" }));
@@ -1186,6 +1283,47 @@ fn click_start(
     cx.simulate_mouse_up(at, button, Modifiers::default());
     cx.run_until_parked();
     asked.take()
+}
+
+#[gpui::test]
+fn a_turn_requested_before_loading_survives_activity_filtering(cx: &mut TestAppContext) {
+    use crate::chat::activity::{Preferences, ToolCalls};
+
+    let (view, cx) = open(cx);
+    cx.update(|_, cx| {
+        cx.set_global(Preferences {
+            calls: ToolCalls::Zen,
+            ..Default::default()
+        });
+    });
+    view.update(cx, |live, cx| live.show_turn(4, cx));
+    cx.run_until_parked();
+    let mut session = Session::new();
+    for number in 1..=40 {
+        session.import_exchange(format!("Question {number}"), "Answer".into());
+    }
+    sync(&view, &session, cx);
+    let viewport = cx.debug_bounds("live-transcript").unwrap();
+    assert!(viewport.contains(&cx.debug_bounds("live-turn-4").unwrap().center()));
+}
+
+#[gpui::test]
+fn a_click_on_a_native_search_result_requests_review_instead_of_launching_a_url(
+    cx: &mut TestAppContext,
+) {
+    use crate::shell::prompt_links::LocalThread;
+    let address = "globe://threads/8f552606-9577-5212-90ff-055276523aa3/7662d24e-6685-4f21-bfeb-4eba392af765?turn=3";
+    let (view, cx) = selectable(&format!("[Open turn 3]({address})"), cx);
+    let clicked = Rc::new(RefCell::new(None));
+    let received = clicked.clone();
+    let _listen = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, link: &LocalThread, _| {
+            *received.borrow_mut() = Some(link.clone())
+        })
+    });
+    assert_eq!(click_start(&view, MouseButton::Left, cx), None);
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(clicked.take().unwrap().turn, Some(3));
 }
 
 #[gpui::test]
@@ -1287,14 +1425,17 @@ fn a_hidden_reply_keeps_all_its_text_but_only_the_tail_to_animate(cx: &mut TestA
         text: "First. ".into(),
     });
     sync(&hidden, &session, cx);
-    for _ in 0..10 {
-        session.apply(Event::BlockDelta {
-            block,
-            text: "word ".repeat(100),
-        });
-        assert!(hidden.update(cx, |live, cx| live.stream(&session, block, cx)));
-        cx.run_until_parked();
-    }
+    let drawn = count(Part::MessageRow, || {
+        for _ in 0..10 {
+            session.apply(Event::BlockDelta {
+                block,
+                text: "word ".repeat(100),
+            });
+            assert!(hidden.update(cx, |live, cx| live.stream(&session, block, cx)));
+            cx.run_until_parked();
+        }
+    });
+    assert_eq!(drawn, 0);
     hidden.read_with(cx, |live, _| {
         assert_eq!(live.reveal.unfinished(), 120);
         let body = &live.sections.last().unwrap().body;

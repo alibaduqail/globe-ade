@@ -85,7 +85,9 @@ impl Before {
     pub fn new(event: &Event, session: &Session) -> Self {
         let turns = session.turns();
         let (part, bytes) = match event {
-            Event::Sent(Command::Prompt(text)) => (Part::Turns, text.len()),
+            Event::Sent(Command::Prompt(text) | Command::Steer { text, .. }) => {
+                (Part::Turns, text.len())
+            }
             Event::Sent(Command::Interrupt) | Event::TurnStarted { .. } | Event::TurnUnprompted => {
                 (Part::Turns, 0)
             }
@@ -253,7 +255,11 @@ fn header(record: &Record, turn: usize) -> Option<TurnHeader> {
     Some(TurnHeader {
         prompt: found.prompt.clone(),
         prompt_id: record.prompt_id(turn).map(str::to_owned),
-        pictures: found.pictures.len(),
+        pictures: found
+            .pictures
+            .iter()
+            .filter(|p| p.document.is_none())
+            .count(),
         state: found.state.clone(),
     })
 }

@@ -23,7 +23,8 @@ Linux)
     archive="$out/$name.tar.xz"
     cargo build --release --locked -p globe >&2
     mkdir "$stage/$name"
-    cp "$target/release/globe" LICENSE "$licenses" assets/fonts/NotoSans-OFL.txt assets/linux/* "$stage/$name/"
+    cp "$target/release/globe" LICENSE LICENSE-T3 "$licenses" assets/fonts/NotoSans-OFL.txt assets/linux/* "$stage/$name/"
+    cp crates/globe/src/collaboration/icons/LICENSE-LUCIDE "$stage/$name/"
     cp assets/providers/LICENSE "$stage/$name/LICENSE-provider-artwork"
     cp assets/icons/deep-jade.png "$stage/$name/app.globe-ade.globe.png"
     # The program keeps the names of its functions, because `crash.log` is no use without

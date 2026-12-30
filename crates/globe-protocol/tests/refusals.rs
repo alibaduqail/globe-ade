@@ -43,6 +43,7 @@ fn a_broken_message_is_refused_with_the_right_code() {
             json!({"thread": "t", "request": "r", "answer": answer}),
         )
     };
+    let title = |title: &str| message("rename", json!({"thread": "t", "title": title}));
     let watch = message(
         "watch_thread",
         json!({"thread": "t", "after": {"run": "r", "seq": limits::MAX_SEQ + 1}}),
@@ -62,6 +63,19 @@ fn a_broken_message_is_refused_with_the_right_code() {
         pair("ABCD2345EFG0", "phone"),
         pair(CODE, "  "),
         pair(CODE, &"x".repeat(limits::DEVICE_NAME_CHARS + 1)),
+        title("  "),
+        title("two\nlines"),
+        title(&"x".repeat(limits::TITLE_CHARS + 1)),
+        message("set_pinned", json!({"thread": "t"})),
+        message("remove_queued", json!({"thread": "t", "entry": ""})),
+        message("read_change", json!({"thread": "t", "change": ""})),
+        message("watch_posts", json!({"space": ""})),
+        message("post", json!({"space": "s", "text": "  "})),
+        message("set_username", json!({"username": "two\nlines"})),
+        message(
+            "set_username",
+            json!({"username": "x".repeat(limits::USERNAME_CHARS + 1)}),
+        ),
         prompt("  \n", "opus"),
         prompt("go", "--dangerously"),
         prompt("go", "opus 4"),
@@ -80,6 +94,9 @@ fn a_broken_message_is_refused_with_the_right_code() {
 
 #[test]
 fn size_limits_say_too_large() {
+    let post = |size| message("post", json!({"space": "s", "text": "x".repeat(size)}));
+    assert!(ClientMessage::parse(&post(limits::POST_BYTES).to_string()).is_ok());
+    assert_eq!(refused(&post(limits::POST_BYTES + 1)), ErrorCode::TooLarge);
     let long = "x".repeat(limits::PROMPT_BYTES + 1);
     assert_eq!(refused(&prompt(&long, "opus")), ErrorCode::TooLarge);
     let denial =
@@ -120,6 +137,22 @@ fn the_version_is_checked_before_anything_a_newer_app_may_have_changed() {
         for op in ["pair", "sign_in"] {
             let newer = message(op, json!({"protocol": version, "proof": {"shape": "new"}}));
             assert_eq!(refused(&newer), ErrorCode::VersionMismatch { update });
+        }
+    }
+}
+
+#[test]
+fn desktop_modes_are_display_only_even_for_a_newer_client() {
+    for mode in ["plan", "edits"] {
+        for target in ["settings", "seen"] {
+            let mut asked = prompt("Go on", "opus");
+            asked[target]["permissions"] = json!(mode);
+            assert_eq!(refused(&asked), ErrorCode::InvalidMessage);
+            let plain = prompt("Go on", "opus");
+            let mut extra = plain.clone();
+            extra[target]["desktop_mode"] = json!(mode);
+            let parsed = ClientMessage::parse(&extra.to_string()).expect("ignored detail");
+            assert_eq!(serde_json::to_value(parsed).expect("a prompt"), plain);
         }
     }
 }

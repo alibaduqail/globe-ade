@@ -1,21 +1,57 @@
-//! What a right click on a prompt offers: to write it again here, or to go on from
-//! there in a new thread.
+//! Reuse a prompt, branch before it, or fork through a completed reply.
+mod rewind;
+
 use super::{Chat, resend::prompt};
 use crate::{
+    live::Message,
     press::Fixed,
     ui::{self, button},
     usage,
 };
+use globe_core::session::{BlockId, ItemContent, Turn};
 use globe_engine::{
     branch::{Branch, No},
-    thread::Action,
+    thread::{Action, Thread},
 };
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
-/// The user wants a new thread that begins before this turn. The shell makes it.
-pub(crate) struct BranchOff(pub usize);
+/// The shell makes the copy. A choice from a menu stays on the reply that
+/// was visible when the menu opened, even if another one finishes.
+#[derive(Clone, Copy)]
+pub(crate) enum BranchOff {
+    Before(usize),
+    After(Reply),
+}
 impl EventEmitter<BranchOff> for Chat {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reply {
+    turn: usize,
+    block: BlockId,
+}
+
+impl Reply {
+    pub(super) fn last_text(turn: &Turn) -> Option<BlockId> {
+        turn.items
+            .iter()
+            .rev()
+            .find_map(|item| match &item.content {
+                ItemContent::Text(text) if !text.trim().is_empty() => Some(item.block),
+                _ => None,
+            })
+    }
+
+    fn valid(self, thread: &Thread) -> bool {
+        thread
+            .record()
+            .session
+            .turns()
+            .get(self.turn)
+            .and_then(|turn| Self::last_text(turn))
+            == Some(self.block)
+    }
+}
 
 /// The user wants to see the thread that this one was begun from.
 pub(crate) struct OpenParent;
@@ -34,10 +70,9 @@ pub(crate) struct ReviewNext;
 impl EventEmitter<ReviewNext> for Chat {}
 
 impl Chat {
-    /// Adds what can be done with the prompt of a turn.
-    pub(super) fn prompt_menu(
+    pub(super) fn message_menu(
         chat: &WeakEntity<Self>,
-        turn: usize,
+        message: Message,
         menu: PopupMenu,
         cx: &App,
     ) -> PopupMenu {
@@ -45,6 +80,13 @@ impl Chat {
             return menu;
         };
         let this = this.read(cx);
+        let turn = match message {
+            Message::Prompt(turn) => turn,
+            Message::Reply(block, selection) => {
+                let menu = this.reply_menu(chat, block, menu);
+                return this.side_reply_menu(chat, block, selection, menu);
+            }
+        };
         let again = {
             let chat = chat.clone();
             PopupMenuItem::new("Use again").on_click(move |_, window, cx| {
@@ -52,8 +94,15 @@ impl Chat {
             })
         };
         let menu = menu.separator().item(again);
+        let prompt_actions = |menu| {
+            let menu = this.edit_prompt_menu(chat, turn, menu, cx);
+            let text = this
+                .thread
+                .read(|t| t.record().session.turns().get(turn)?.prompt.clone());
+            crate::shell::prompt_links::sent_message_menu(menu, text)
+        };
         let from_here = match this.thread.read(|thread| thread.can_branch_off(turn)) {
-            Err(No::NotHere) => return menu,
+            Err(No::NotHere | No::Saving) => return prompt_actions(menu),
             Err(No::NothingKept(why)) => {
                 let why = why.unwrap_or_else(|| "Its files weren’t kept.".into());
                 let why = why.trim_end_matches('.');
@@ -71,8 +120,9 @@ impl Chat {
         };
         let chat = chat.clone();
         let menu = menu.item(from_here.on_click(move |_, _, cx| {
-            let _ = chat.update(cx, |_, cx| cx.emit(BranchOff(turn)));
+            let _ = chat.update(cx, |_, cx| cx.emit(BranchOff::Before(turn)));
         }));
+        let menu = prompt_actions(menu);
         let sent = this.thread.read(|thread| {
             let from = thread.record().sources.get(&turn);
             from.and_then(|from| from.at_ms)
@@ -83,6 +133,75 @@ impl Chat {
                 menu.separator().item(sent)
             }
             None => menu,
+        }
+    }
+
+    fn reply_menu(&self, chat: &WeakEntity<Self>, block: BlockId, menu: PopupMenu) -> PopupMenu {
+        // This lookup runs once on right click. Individual live rows only
+        // carry a block ID and never scan the rest of the transcript.
+        let point = self.thread.read(|thread| {
+            let record = thread.record();
+            let turn = record
+                .session
+                .turns()
+                .iter()
+                .rposition(|turn| Reply::last_text(turn) == Some(block))?;
+            Some((
+                Reply { turn, block },
+                thread.can_fork_after(turn),
+                record.worktree().is_some(),
+            ))
+        });
+        let Some((reply, available, copy)) = point else {
+            return menu;
+        };
+        let title = match (available, copy) {
+            (Err(No::NotHere), _) => return menu,
+            (Err(No::Saving), _) => {
+                return menu
+                    .item(PopupMenuItem::new("Saving files for this reply…").disabled(true));
+            }
+            (Err(No::NothingKept(_)), _) => {
+                return menu.item(
+                    PopupMenuItem::new("Fork unavailable · No saved files for this reply")
+                        .disabled(true),
+                );
+            }
+            (Ok(()), true) => "Fork from this response",
+            (Ok(()), false) => "Fork from this response · Keep current files",
+        };
+        let chat = chat.clone();
+        menu.item(
+            PopupMenuItem::new(title)
+                .disabled(self.branching)
+                .on_click(move |_, _, cx| {
+                    let _ = chat.update(cx, |this, cx| this.fork_reply(reply, cx));
+                }),
+        )
+    }
+
+    pub(crate) fn latest_fork(&self) -> Result<Reply, &'static str> {
+        if self.branching {
+            return Err("Wait for the new thread to open.");
+        }
+        self.thread.read(|thread| {
+            let turn = thread
+                .last_completed_reply()
+                .ok_or("Wait for a completed reply before forking.")?;
+            thread.can_fork_after(turn).map_err(|reason| match reason {
+                No::NotHere => "Open the saved conversation to fork this reply.",
+                No::Saving => "Wait for Globe to finish saving the files for this reply.",
+                No::NothingKept(_) => "There’s no saved copy of the worktree after this reply.",
+            })?;
+            let block = Reply::last_text(&thread.record().session.turns()[turn])
+                .ok_or("This reply has no text.")?;
+            Ok(Reply { turn, block })
+        })
+    }
+
+    pub(crate) fn fork_reply(&self, reply: Reply, cx: &mut Context<Self>) {
+        if !self.branching {
+            cx.emit(BranchOff::After(reply));
         }
     }
 
@@ -97,12 +216,10 @@ impl Chat {
             .thread
             .read(|thread| thread.record().worktree().is_some());
         let says = match copy {
-            true => format!(
-                "Goes on from “{title}”, with a copy of your files as they were before this message."
-            ),
-            false => format!(
-                "Goes on from “{title}”. Your files stay as they are now, because that thread had no copy of its own."
-            ),
+            true => {
+                format!("Continues “{title}” in a new worktree with the files saved at that point.")
+            }
+            false => format!("Continues “{title}” with the current files in the project folder."),
         };
         Some(
             div()
@@ -140,9 +257,15 @@ impl Chat {
         }
     }
 
-    /// See [`globe_engine::thread::Thread::branch_off`].
-    pub(crate) fn branch_off(&self, turn: usize, taken: &[String]) -> Option<Branch> {
-        self.thread.read(|thread| thread.branch_off(turn, taken))
+    pub(crate) fn branch_off(&self, point: BranchOff, taken: &[String]) -> Option<Branch> {
+        if self.branching {
+            return None;
+        }
+        self.thread.read(|thread| match point {
+            BranchOff::Before(turn) => thread.branch_off(turn, taken),
+            BranchOff::After(reply) if reply.valid(thread) => thread.fork_after(reply.turn, taken),
+            BranchOff::After(_) => None,
+        })
     }
 
     /// Says that a new thread is being made from this one.

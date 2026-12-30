@@ -7,8 +7,9 @@
 
 use crate::{
     accounts::Provider,
-    archive::Archive,
-    history::{Delivered, Delivery, Record, Source, millis},
+    archive::{Archive, Saving},
+    engine::SupervisedId,
+    history::{Delivered, Delivery, GroupReceipt, Record, Source, Visibility, millis},
     models::{Catalog, Model},
     store::{Row, Unopened},
     usage::{Backend, Entry},
@@ -22,9 +23,10 @@ use globe_core::{
     readable,
     runtime::{ACCOUNTS, Permissions, Runtime, Settings, Update},
     session::{
-        BlockId, Command, Decision, Event, Grant, Outcome, Picture, Session, Status, Turn,
-        TurnState,
+        BlockId, Command, Decision, Event, Grant, Outcome, Picture, Session, Status, TaskWait,
+        Turn, TurnState,
     },
+    thread_group::ThreadGroup,
     usage::{Limits, Spent},
 };
 use serde::{Deserialize, Serialize};
@@ -37,34 +39,42 @@ use std::{
 
 mod action;
 mod checkout;
+mod goals;
 mod grants;
+pub(crate) mod issues;
+mod links;
 mod log;
 mod message;
+mod organization;
+pub(crate) use organization::Disposition;
 mod mirror;
 mod permissions;
 mod prompts;
+pub mod questions;
 mod queue;
 mod requests;
+pub mod rewind;
 mod selection;
 mod submission;
 mod turn_changes;
 
+pub use crate::history::WorkspaceChoice;
 pub use action::{Acted, Action, Done};
-pub use checkout::LookBack;
 use checkout::Preparation;
 pub(crate) use checkout::branch_name;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
+pub use checkout::{LookBack, TurnChanges};
 pub use log::{Change, TurnHeader};
 pub(crate) use message::opening;
-pub use message::{Message, counted};
+pub use message::{Message, attachment_count, counted};
 pub(crate) use mirror::Live;
-pub use queue::Queue;
+pub use queue::{Queue, QueueChange};
 pub(crate) use requests::denial;
-pub use requests::{Reply, said_against};
+pub use requests::{AnswerBatch, AnswerTarget, Reply, StagedAnswer, said_against};
 use submission::Submission;
-pub use submission::comparison_model;
-pub use turn_changes::TurnChanges;
+pub use submission::{IdlePrompt, comparison_model};
+pub use turn_changes::TurnComparison;
 
 /// The longest that text an agent sent stays only in memory. It leaves time for
 /// the save, so that a crash loses at most 2 s of it.
@@ -84,6 +94,8 @@ pub enum State {
     Stopped,
     /// The reply is over, and something it started still runs.
     Background,
+    /// The provider has finished. Git is still capturing the reply's files.
+    Saving,
     Done,
     /// A new thread with unsent text.
     Draft,
@@ -102,9 +114,25 @@ impl State {
             Self::CutOff => "Cut off",
             Self::Stopped => "Stopped",
             Self::Background => "In background",
+            Self::Saving => "Saving changes",
             Self::Done => "Done",
             Self::Draft => "Draft",
             Self::New => "New",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TopicSnooze {
+    Snooze { until_ms: Option<u64> },
+    Wake,
+}
+
+impl TopicSnooze {
+    pub fn targets(self, summary: &Summary) -> bool {
+        match self {
+            Self::Snooze { .. } => summary.open(),
+            Self::Wake => summary.visibility.snoozed(),
         }
     }
 }
@@ -116,7 +144,11 @@ pub struct Summary<'a> {
     pub branch: Option<Cow<'a, str>>,
     pub state: State,
     pub pinned: bool,
+    pub group: Option<Cow<'a, ThreadGroup>>,
     pub settled: bool,
+    pub visibility: Visibility,
+    pub can_snooze: bool,
+    pub can_archive: bool,
     /// Unsent text puts a new thread at the top of the list.
     pub drafted: bool,
     /// An empty new thread. The list leaves it out, and opening another
@@ -200,12 +232,15 @@ impl Summary<'_> {
         if self.needs_attention {
             return (!before.needs_attention).then_some(Alert::Waiting);
         }
+        if self.visibility != Visibility::Visible {
+            return None;
+        }
         // It was to go on by itself, and nothing went out.
         let missed = before.goes_on_ms.is_some() && self.goes_on_ms.is_none();
         if missed && !self.at_work && self.unread && self.state == State::Error {
             return Some(Alert::Failed);
         }
-        if !before.at_work || self.at_work || !self.unread {
+        if (!before.at_work && before.state != State::Saving) || self.at_work || !self.unread {
             return None;
         }
         match self.state {
@@ -217,7 +252,7 @@ impl Summary<'_> {
     }
 
     pub fn open(&self) -> bool {
-        !self.settled
+        !self.settled && self.visibility == Visibility::Visible
     }
 
     /// Nothing holds it up any more, and the project lacks some of its work. What has a
@@ -238,6 +273,7 @@ impl Summary<'_> {
             branch: self.branch.map(|branch| branch.into_owned().into()),
             note: self.note.map(|note| note.into_owned().into()),
             pull: self.pull.map(|pull| Cow::Owned(pull.into_owned())),
+            group: self.group.map(|group| Cow::Owned(group.into_owned())),
             model: Cow::Owned(self.model.into_owned()),
             ..self
         }
@@ -248,6 +284,7 @@ impl Summary<'_> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     Settled,
+    Archived,
     /// A reply, a stop or a worktree step is in the way.
     Busy,
     /// The owner is holding prompts back. See [`Thread::set_held`].
@@ -270,7 +307,7 @@ pub enum Refusal {
     Unsent,
     /// The thread has started, and only the computer changes this now.
     Sent,
-    /// The model, effort or permissions are no longer what the prompt was written under.
+    /// The workspace or agent settings differ from what the user selected for the prompt.
     SettingsChanged,
     /// The conversation has moved on since the offer was made.
     Outdated,
@@ -314,7 +351,7 @@ pub enum Effect {
     ///
     /// [`git::keep`]: globe_core::git::keep
     Keep(Target, PathBuf, usize, Stop),
-    /// Call [`Thread::time_is_up`] at this time, in milliseconds since 1970.
+    /// Check the snooze or queue at this time, in milliseconds since 1970.
     Wait(u64),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
@@ -343,6 +380,10 @@ struct Agent {
     settings: Settings,
     /// Gone once [`Thread::halt`] ended the process.
     runtime: Option<Runtime>,
+    gateway: Option<crate::mcp_gateway::Gateway>,
+    /// A linked window receives these from the host, which owns the process.
+    mirrored_commands: Option<Arc<globe_core::runtime::acp::Commands>>,
+    last_brief: Option<String>,
     /// What it no longer asks about. See [`Thread::allowed`].
     allowed: Vec<Grant>,
     /// The thread's permissions changed while it held a grant, so it ends as
@@ -355,12 +396,18 @@ struct Agent {
 struct Flight {
     id: String,
     asked: Delivered,
+    /// A client creating a thread supplied its initial draft, even if it
+    /// requested a prompt receipt. A follow-up owns no desktop text.
+    owns_draft: bool,
+    /// A direct follow-up has no saved draft to keep its pictures on refusal.
+    provisional: Vec<Picture>,
     /// The agent's writer has it.
     handed: bool,
 }
 
 pub struct Thread {
     record: Record,
+    group_revision: u64,
     flight: Option<Flight>,
     /// What became of a remote client's prompt, until its owner takes it.
     delivered: Option<(String, Result<Delivered, Refusal>)>,
@@ -375,15 +422,23 @@ pub struct Thread {
     /// Numbers the agents, so that what an old one still says can be told apart.
     agents: u64,
     pending: Option<Command>,
+    merge: Option<Box<prompts::Merge>>,
+    suggestion: Option<String>,
+    pending_answer: Option<requests::PendingAnswer>,
     stopping: bool,
+    delegating: bool,
     /// The transcript is being read.
     opening: bool,
     preparing: Option<Preparation>,
     /// Whether the project was found in a Git repository.
     repository: bool,
+    /// A fresh checkout requested by the desktop, never restored from history.
+    direct_checkout: bool,
     held: bool,
     /// Its engine is being replaced, so it takes no new prompt.
     retiring: bool,
+    pub(crate) rewinding: bool,
+    on_finish: Option<(usize, Disposition)>,
     /// What went wrong with the agent, its folder or a prompt.
     error: Option<String>,
     /// The error that says the worktree is gone. See [`Thread::folder_gone`].
@@ -406,10 +461,8 @@ pub struct Thread {
     tap: Option<Vec<Event>>,
     /// How the copy was before the prompt that is on its way, or why nobody knows.
     kept: Option<Result<Kept, String>>,
-    /// Stops what [`Effect::Keep`] does.
-    keeping: Option<Stop>,
-    /// A reply ended while something else was under way in the folder.
-    keep_later: bool,
+    /// The turn whose files are being saved.
+    keeping: Option<usize>,
     /// The commit of the base branch that [`Record::outside`] was counted against.
     counted_at: Option<String>,
     /// It was on this until a Codex model was chosen, which can't do it.
@@ -431,14 +484,22 @@ const _: fn() = || {
 };
 
 impl Record {
-    pub(crate) fn unused_picture(&self, picture: &Picture) -> bool {
+    pub(crate) fn unused_attachment(&self, picture: &Picture) -> bool {
         let queued = self
             .queue
             .prompts()
             .flat_map(|(_, message)| &message.pictures);
-        let sent = self.session.turns().iter().flat_map(|turn| &turn.pictures);
+        let sent = self
+            .session
+            .turns()
+            .iter()
+            .flat_map(|turn| turn.message_attachments());
         let mut kept = queued.chain(sent).chain(&self.draft_pictures);
-        self.opened() && self.valid_id() && !kept.any(|other| other.file == picture.file)
+        self.opened()
+            && self.valid_id()
+            && !kept.any(|other| {
+                other.file == picture.file && other.document.is_some() == picture.document.is_some()
+            })
     }
 }
 
@@ -450,7 +511,9 @@ impl Thread {
             record.comparison = None;
         }
         let mut thread = Self {
-            repository: record.worktree().is_some(),
+            repository: record.worktree().is_some() || record.repository_fork().is_some(),
+            direct_checkout: false,
+            group_revision: 0,
             record,
             default_model,
             instructions: None,
@@ -458,11 +521,17 @@ impl Thread {
             agent: None,
             agents: 0,
             pending: None,
+            merge: None,
+            suggestion: None,
+            pending_answer: None,
             stopping: false,
+            delegating: false,
             opening: false,
             preparing: None,
             held: false,
             retiring: false,
+            rewinding: false,
+            on_finish: None,
             error: None,
             gone: None,
             no_commit: false,
@@ -480,14 +549,20 @@ impl Thread {
             tap: None,
             kept: None,
             keeping: None,
-            keep_later: false,
             counted_at: None,
             lost_to_codex: None,
             asked_ms: None,
             taken_time: None,
             limited_until: None,
         };
-        thread.drop_what_codex_lacks();
+        thread.fit_provider_modes();
+        if let Some(at) = thread.record.visibility.wake_time() {
+            if at > millis(SystemTime::now()) {
+                thread.effects.push(Effect::Wait(at));
+            } else {
+                thread.record.wake();
+            }
+        }
         // Nothing may start because Globe does, so a time that has passed is over.
         match thread.record.goes_on_ms {
             Some(at) if at > millis(SystemTime::now()) => {
@@ -516,6 +591,10 @@ impl Thread {
         self.archive.as_ref()
     }
 
+    pub(crate) fn replace_archive(&mut self, archive: Option<Archive>) -> Option<Archive> {
+        std::mem::replace(&mut self.archive, archive)
+    }
+
     /// Reads the transcript, unless it is here already.
     pub fn open_transcript(&mut self) {
         if let Some(archive) = &self.archive
@@ -535,7 +614,7 @@ impl Thread {
         let waiting = match self.preparing.take() {
             Some(Preparation::Opening(waiting)) => {
                 self.changed();
-                waiting
+                waiting.map(|s| *s)
             }
             Some(Preparation::OpeningFor(at_ms)) => {
                 self.changed();
@@ -583,6 +662,14 @@ impl Thread {
     }
 
     fn changed(&mut self) {
+        // Errors during checkout or delivery can arrive without an agent event.
+        if (self.error.is_some() || self.save_error.is_some()) && self.record.wake() {
+            if self.save_error.is_some() {
+                self.dirty = true;
+            } else {
+                self.save();
+            }
+        }
         self.effects.push(Effect::Changed);
     }
 
@@ -651,6 +738,9 @@ impl Thread {
 
     /// The worktree step under way, in words.
     pub fn preparing(&self) -> Option<&'static str> {
+        if self.rewinding {
+            return Some("Editing prompt…");
+        }
         self.preparing.as_ref().map(Preparation::label)
     }
 
@@ -665,12 +755,27 @@ impl Thread {
     }
 
     pub(crate) fn held(&self) -> bool {
-        self.held || self.retiring
+        self.held
+            || self.retiring
+            || self.rewinding
+            || matches!(
+                self.preparing,
+                Some(Preparation::Handoff(_) | Preparation::AddingRepository(_))
+            )
     }
 
     /// Refuses new prompts from now on, queued ones too.
     pub(crate) fn retire(&mut self) {
         self.retiring = true;
+        if self.record.queue.sending
+            && let Some(step) = &mut self.preparing
+            && step.has_prompt()
+        {
+            if let Some(submission) = step.cancel() {
+                self.refuse(submission, Refusal::Held);
+            }
+            self.halt_queue();
+        }
     }
 
     pub fn settled(&self) -> bool {
@@ -678,7 +783,7 @@ impl Thread {
     }
 
     pub fn open(&self) -> bool {
-        !self.settled()
+        !self.settled() && self.record.visibility == Visibility::Visible
     }
 
     pub fn vacant(&self) -> bool {
@@ -693,7 +798,7 @@ impl Thread {
 
     /// Whether a prompt has to wait.
     pub fn busy(&self) -> bool {
-        self.preparing.is_some() || self.stopping || self.replying()
+        self.rewinding || self.preparing.is_some() || self.stopping || self.replying()
     }
 
     fn replying(&self) -> bool {
@@ -703,7 +808,33 @@ impl Thread {
     /// Whether ending the agent now would end more than an idle process. A
     /// prompt need not wait for what runs in the background.
     pub fn at_work(&self) -> bool {
-        self.busy() || self.left_running()
+        self.busy() || self.left_running() || self.delegating
+    }
+
+    /// A wait includes a delegate until the parent has consumed its reply.
+    /// Detached tasks can keep the provider alive without delaying this wait.
+    pub fn has_unsettled_work(&self) -> bool {
+        self.busy()
+            || self.delegating()
+            || self.saving_reply().is_some()
+            || !self.queue().is_empty()
+            || self
+                .record
+                .session
+                .background()
+                .iter()
+                .any(|task| task.wait != TaskWait::Detached)
+    }
+
+    pub(crate) fn delegating(&self) -> bool {
+        self.delegating
+    }
+
+    pub(crate) fn set_delegating(&mut self, active: bool) {
+        if active != self.delegating {
+            self.delegating = active;
+            self.changed();
+        }
     }
 
     /// A task or a request that no turn has to be open for.
@@ -728,23 +859,72 @@ impl Thread {
         pull.filter(|pull| pull.open() || !self.record.beyond)
     }
 
+    // An awaited shell changes the displayed status. It does not reopen a provider
+    // turn, keep the agent's tool session alive or block a new prompt.
+    pub fn display_state(&self) -> State {
+        let state = self.state();
+        if state != State::Background {
+            return state;
+        }
+        match self.awaited_task().map(|task| task.wait) {
+            Some(TaskWait::NeedsUser) => State::Waiting,
+            Some(TaskWait::Working) => State::Running,
+            _ => state,
+        }
+    }
+
+    fn awaited_task(&self) -> Option<&globe_core::session::Task> {
+        let tasks = self.record.session.background();
+        tasks
+            .iter()
+            .find(|t| t.wait == TaskWait::NeedsUser)
+            .or_else(|| tasks.iter().find(|t| t.wait == TaskWait::Working))
+    }
+
+    pub(crate) fn wait_for_background(&mut self, ids: &[String], wait: TaskWait) -> Vec<String> {
+        let mut tasks = self.record.session.background().to_vec();
+        let mut matched = Vec::new();
+        let mut changed = false;
+        for id in ids {
+            if let Some(task) = tasks
+                .iter_mut()
+                .find(|t| t.id.as_str() == id && t.wait != TaskWait::Unavailable)
+            {
+                changed |= task.wait != wait;
+                task.wait = wait;
+                matched.push(id.clone());
+            }
+        }
+        if changed {
+            let model = self.active_choice().clone();
+            self.record_event(Event::Background { tasks }, &model);
+            self.changed();
+        }
+        matched
+    }
+
     pub fn summary(&self) -> Summary<'_> {
+        let state = self.display_state();
         Summary {
             title: self.record.heading(),
             branch: self.branch_name().map(Cow::from),
-            state: self.state(),
+            state,
             pinned: self.record.pinned,
+            group: self.record.group.as_ref().map(Cow::Borrowed),
             settled: self.settled(),
+            visibility: self.record.visibility,
+            can_snooze: self.can_snooze(),
+            can_archive: self.can_archive(),
             drafted: self.record.drafted() && self.open() && !self.busy(),
             vacant: self.vacant(),
             unread: self.record.unread,
-            needs_attention: self.needs_attention(),
+            needs_attention: state == State::Waiting || self.needs_attention(),
             busy: self.busy(),
-            at_work: self.at_work(),
+            at_work: self.at_work() || self.links().iter().any(crate::links::Item::working),
             commands: false,
             bypass: self.record.permissions == globe_core::runtime::Permissions::Bypass,
             can_settle: self.can_settle(),
-            note: self.note(),
+            note: self.note(state),
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
             unsaved: self.save_error.is_some(),
@@ -760,9 +940,9 @@ impl Thread {
     }
 
     /// See [`Summary::note`].
-    fn note(&self) -> Option<Cow<'_, str>> {
-        if let Some(step) = self.preparing() {
-            return Some(step.into());
+    fn note(&self, state: State) -> Option<Cow<'_, str>> {
+        if matches!(state, State::Preparing(_) | State::Saving) {
+            return Some(state.label().into());
         }
         let session = &self.record.session;
         let status = session.status();
@@ -789,7 +969,7 @@ impl Thread {
         if self.save_error.is_some() {
             return Some("Couldn’t save this thread".into());
         }
-        if let Some(task) = session.background().first() {
+        if let Some(task) = self.awaited_task().or_else(|| session.background().first()) {
             return Some(readable::line(&task.description).into());
         }
         let last = self.record.last_turn();
@@ -825,7 +1005,15 @@ impl Thread {
             _ if self.record.only_inherited() => State::Done,
             status => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
-                _ if status == Status::Background => State::Background,
+                _ if status == Status::Background
+                    || self.delegating
+                    || self.links().iter().any(crate::links::Item::working) =>
+                {
+                    State::Background
+                }
+                Some(TurnState::Finished(Outcome::Completed)) if self.saving_reply().is_some() => {
+                    State::Saving
+                }
                 Some(TurnState::Finished(Outcome::Completed)) => State::Done,
                 Some(TurnState::Finished(Outcome::Abandoned)) => State::CutOff,
                 Some(_) => State::Stopped,
@@ -835,8 +1023,106 @@ impl Thread {
         }
     }
 
+    // An outstanding launch must notice a manual join followed by a leave.
+    pub(crate) fn group_revision(&self) -> u64 {
+        self.group_revision
+    }
+
+    pub(crate) fn set_group(
+        &mut self,
+        group: Option<ThreadGroup>,
+        expected: Option<Option<&ThreadGroup>>,
+    ) -> Result<(), Refusal> {
+        if self.change_group(group, expected)? {
+            self.save();
+        }
+        Ok(())
+    }
+
+    fn change_group(
+        &mut self,
+        group: Option<ThreadGroup>,
+        expected: Option<Option<&ThreadGroup>>,
+    ) -> Result<bool, Refusal> {
+        if !self.open() || self.record.board_agent().is_some() {
+            return Err(Refusal::NotOpen);
+        }
+        if self.preparing.is_some() || self.held() {
+            return Err(Refusal::Busy);
+        }
+        if self.save_error().is_some() {
+            return Err(Refusal::Unsaved);
+        }
+        let current = self.record.group.as_ref();
+        // Older clients may omit the icon when describing the membership they saw.
+        if let Some(expected) = expected
+            && expected.map(|g| (&g.id, &g.name)) != current.map(|g| (&g.id, &g.name))
+        {
+            return Err(Refusal::SettingsChanged);
+        }
+        if let Some(next) = &group {
+            next.validate().map_err(|why| Refusal::Failed(why.into()))?;
+        }
+        if group == self.record.group {
+            return Ok(false);
+        }
+        self.record.group = group;
+        self.group_revision = self.group_revision.wrapping_add(1);
+        self.changed();
+        Ok(true)
+    }
+
+    // MCP renames retain the icon. Direct edits may replace the full membership.
+    fn agent_membership(
+        &self,
+        mut group: Option<ThreadGroup>,
+    ) -> Result<Option<ThreadGroup>, Refusal> {
+        if let (Some(next), Some(old)) = (&mut group, &self.record.group) {
+            if old.id != next.id {
+                return Err(Refusal::Failed(
+                    "Leave the current topic before joining another one.".into(),
+                ));
+            }
+            if next.icon.is_none() {
+                next.icon.clone_from(&old.icon);
+            }
+        }
+        Ok(group)
+    }
+
+    pub(crate) fn set_agent_group(&mut self, group: Option<ThreadGroup>) -> Result<(), Refusal> {
+        self.set_group(self.agent_membership(group)?, None)
+    }
+
+    pub(crate) fn save_agent_group(
+        &mut self,
+        group: Option<ThreadGroup>,
+        request: Option<&str>,
+    ) -> Result<(GroupReceipt, Saving), Refusal> {
+        if self.archive.is_none() {
+            return Err(Refusal::Unsaved);
+        }
+        self.change_group(self.agent_membership(group)?, None)?;
+        let receipt = self.group_receipt(request);
+        let saving = self.begin_save().ok_or(Refusal::Unsaved)?;
+        Ok((receipt, saving))
+    }
+
+    pub(crate) fn group_receipt(&mut self, request: Option<&str>) -> GroupReceipt {
+        let receipt = GroupReceipt {
+            group: self.record.group.clone(),
+            sequence: self.record.session.event_count(),
+        };
+        if let Some(key) = request {
+            self.record
+                .group_receipts
+                .insert(key.to_owned(), receipt.clone());
+        }
+        receipt
+    }
+
     pub fn toggle_pin(&mut self) -> Result<(), Refusal> {
-        if self.settled() {
+        if !self.open() {
             return Err(Refusal::Settled);
         }
         if self.preparing.is_some() {
@@ -870,7 +1156,115 @@ impl Thread {
 
     /// Drafts too, but not a new thread that holds nothing yet, not even in its copy.
     pub fn can_settle(&self) -> bool {
-        (!self.record.bare() || self.outside() > 0) && !self.at_work()
+        self.record.visibility == Visibility::Visible
+            && (!self.record.bare() || self.outside() > 0)
+            && !self.at_work()
+    }
+
+    fn can_snooze(&self) -> bool {
+        self.open()
+            && !self.vacant()
+            && self.record.session.requests().is_empty()
+            && self.error.is_none()
+            && self.save_error.is_none()
+    }
+
+    pub(crate) fn snooze(&mut self, until_ms: Option<u64>) -> Result<(), Refusal> {
+        if !self.can_snooze() {
+            return Err(Refusal::Busy);
+        }
+        if until_ms.is_some_and(|at| at <= millis(SystemTime::now())) {
+            return Err(Refusal::Outdated);
+        }
+        self.change_snooze(TopicSnooze::Snooze { until_ms });
+        self.save();
+        Ok(())
+    }
+
+    pub(crate) fn wake(&mut self) -> bool {
+        if !self.change_snooze(TopicSnooze::Wake) {
+            return false;
+        }
+        self.save();
+        true
+    }
+
+    pub(crate) fn change_snooze(&mut self, change: TopicSnooze) -> bool {
+        match change {
+            TopicSnooze::Snooze { until_ms } => {
+                if let Some(at) = until_ms {
+                    self.effects.push(Effect::Wait(at));
+                }
+                self.record.visibility = Visibility::Snoozed { until_ms };
+            }
+            TopicSnooze::Wake if !self.record.wake() => return false,
+            TopicSnooze::Wake => {}
+        }
+        self.changed();
+        true
+    }
+
+    fn can_archive(&self) -> bool {
+        self.can_settle() && self.record.queue.is_empty() && self.save_error.is_none()
+    }
+
+    fn archive_thread(&mut self) -> Result<(), Refusal> {
+        if !self.can_archive() {
+            return Err(Refusal::Busy);
+        }
+        // Only an idle process can be left. Keep the provider session and workspace.
+        self.agent = None;
+        self.stop_watches();
+        self.record.visibility = Visibility::Archived;
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    pub(crate) fn follow_parent_archive(&mut self, archive: bool) {
+        let Some(side) = self.record.side_chat() else {
+            return;
+        };
+        if archive {
+            if self.record.visibility == Visibility::Archived
+                || self.at_work()
+                || !self.record.queue.is_empty()
+                || self.save_error.is_some()
+            {
+                return;
+            }
+            if let Some(side) = self
+                .record
+                .parent
+                .as_mut()
+                .and_then(|p| p.side_chat.as_mut())
+            {
+                side.archived_with_parent = true;
+            }
+            self.record.wake();
+            let _ = self.archive_thread();
+        } else if side.archived_with_parent {
+            self.unarchive();
+        }
+    }
+
+    fn unarchive(&mut self) -> bool {
+        if self.record.visibility != Visibility::Archived {
+            return false;
+        }
+        self.record.visibility = Visibility::Visible;
+        if let Some(side) = self
+            .record
+            .parent
+            .as_mut()
+            .and_then(|p| p.side_chat.as_mut())
+        {
+            side.archived_with_parent = false;
+        }
+        self.record.updated_ms = millis(SystemTime::now());
+        self.save();
+        self.changed();
+        true
     }
 
     /// Settles the thread, or reopens it.
@@ -915,6 +1309,7 @@ impl Thread {
     pub fn would_settle(&self, now_ms: u64, in_use: bool) -> bool {
         let merged = self.pull().is_some_and(|pull| pull.stage == Stage::Merged);
         self.open()
+            && !self.watching()
             && (self.record.bare() || self.record.idle(now_ms))
             && !self.at_work()
             && !self.record.unread
@@ -927,6 +1322,7 @@ impl Thread {
     }
 
     fn settle(&mut self) {
+        self.stop_watches();
         // The next prompt starts a new process and resumes the same session.
         self.agent = None;
         self.taken_time = self.record.goes_on_ms.take();
@@ -950,10 +1346,12 @@ impl Thread {
         true
     }
 
-    /// Where the files of this thread's pictures are, if Globe can save any.
+    /// Private storage for this thread's prompt attachments.
     pub fn pictures_folder(&self) -> Option<PathBuf> {
         let archive = self.archive.as_ref()?;
-        Some(archive.pictures_folder(&self.record))
+        self.record
+            .valid_id()
+            .then(|| archive.pictures_folder(&self.record))
     }
 
     /// Where what the user pasted is, if it was too long for the composer.
@@ -969,14 +1367,21 @@ impl Thread {
     }
 
     fn discard_on_save(&self, picture: &Picture) -> bool {
-        // The record can't account for a picture still on its way.
-        self.preparing.is_none()
-            && self.pending.is_none()
-            && self.record.unused_picture(picture)
-            && self
-                .archive
-                .as_ref()
-                .is_some_and(|archive| archive.discard_on_save(&self.record, picture))
+        self.owner_of_unused_attachment(picture)
+            .is_some_and(|archive| archive.discard_on_save(&self.record, picture))
+    }
+
+    fn owner_of_unused_attachment(&self, picture: &Picture) -> Option<&Archive> {
+        // The record can't account for an attachment still on its way.
+        if self.preparing.is_some()
+            || self.pending.is_some()
+            || !self.record.unused_attachment(picture)
+        {
+            return None;
+        }
+        self.archive
+            .as_ref()
+            .filter(|archive| archive.writable_root().is_some())
     }
 
     /// New threads have no history entry until the first save. A persistent
@@ -988,12 +1393,76 @@ impl Thread {
     }
 
     pub fn save(&mut self) {
-        self.last_save = Instant::now();
-        self.dirty = false;
-        if let Some(archive) = &self.archive {
-            let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
+        if let Some(reply) = self.begin_save() {
             self.effects.push(Effect::Save(reply));
         }
+    }
+
+    pub(crate) fn save_schedule_receipt(
+        &mut self,
+        command: &str,
+        receipt: crate::history::ScheduleReceipt,
+    ) -> Option<crate::archive::Saving> {
+        self.record
+            .schedule_receipts
+            .insert(command.to_owned(), receipt);
+        self.begin_save()
+    }
+
+    pub(crate) fn save_launch_output(
+        &mut self,
+        by_turn: usize,
+        json: String,
+    ) -> Result<Option<crate::archive::Saving>, &'static str> {
+        let by_revision = self.record.session.turn_revision(by_turn);
+        let request = self
+            .record
+            .launch_output
+            .as_deref_mut()
+            .ok_or("No output requested.")?;
+        if let Some(previous) = &request.submitted {
+            if previous.by_turn != by_turn
+                || previous.by_revision != by_revision
+                || previous.json != json
+            {
+                return Err("A result was already submitted for this run.");
+            }
+            if !previous.saving {
+                return Ok(None);
+            }
+        } else {
+            request.submitted = Some(crate::history::SubmittedOutput {
+                by_turn,
+                by_revision,
+                json,
+                saving: true,
+            });
+        }
+        self.begin_save()
+            .map(Some)
+            .ok_or("Globe could not save the result.")
+    }
+
+    pub(crate) fn launch_output_saved(&mut self) {
+        if let Some(value) = self
+            .record
+            .launch_output
+            .as_deref_mut()
+            .and_then(|r| r.submitted.as_mut())
+        {
+            value.saving = false;
+        }
+    }
+
+    pub(crate) fn begin_save(&mut self) -> Option<crate::archive::Saving> {
+        if self.rewinding {
+            self.dirty = true;
+            return None;
+        }
+        self.last_save = Instant::now();
+        self.dirty = false;
+        let archive = self.archive.as_ref()?;
+        Some(archive.save(&self.record, std::mem::take(&mut self.unsaved)))
     }
 
     /// When what isn't saved yet has to be.
@@ -1027,6 +1496,36 @@ impl Thread {
     }
 
     fn record_event(&mut self, event: Event, model: &Model) {
+        if let Event::Sent(Command::Prompt(text)) = &event {
+            if !self.acknowledge_merge(text) {
+                return;
+            }
+            self.pending = None;
+        }
+        let event = self.record_answer_event(event);
+        if matches!(
+            event,
+            Event::Sent(Command::Prompt(_) | Command::Steer { .. })
+                | Event::TurnUnprompted
+                | Event::TurnStarted { .. }
+        ) {
+            self.suggestion = None;
+        }
+        // The ordinary end of the work the user snoozed stays quiet.
+        if matches!(
+            event,
+            Event::Sent(Command::Prompt(_) | Command::Steer { .. })
+                | Event::TurnUnprompted
+                | Event::RequestOpened { .. }
+                | Event::ResumeFailed
+                | Event::CutOff { .. }
+                | Event::TurnFinished {
+                    outcome: Outcome::Failed { .. } | Outcome::Abandoned
+                }
+        ) || (matches!(event, Event::ProcessExited { .. }) && self.replying())
+        {
+            self.record.wake();
+        }
         if let Event::TurnStarted {
             session,
             model: resolved,
@@ -1040,6 +1539,7 @@ impl Thread {
                 .iter()
                 .position(|turn| !matches!(turn.state, TurnState::Finished(_)))
                 .unwrap_or(self.record.session.turns().len());
+            self.record.handoff_root = None;
             // The CLI can say twice that a turn begins.
             let before = self.record.sources.remove(&index).unwrap_or_default();
             let (kept, not_kept) = match self.kept.take() {
@@ -1071,10 +1571,7 @@ impl Thread {
             // Enqueue already took its draft. A remote client supplies a draft
             // only when it starts a new thread.
             if !self.acknowledge_queued(&prompt) {
-                let owns_draft = self
-                    .flight
-                    .as_ref()
-                    .is_none_or(|flight| flight.asked == Delivered::Thread);
+                let owns_draft = self.flight.as_ref().is_none_or(|flight| flight.owns_draft);
                 if owns_draft && let Some(since) = prompt.since(&self.record.draft_message()) {
                     self.record.set_draft(since);
                 }
@@ -1083,12 +1580,16 @@ impl Thread {
         }
         if matches!(
             event,
-            Event::Sent(Command::Prompt(_)) | Event::TurnFinished { .. }
+            Event::Sent(Command::Prompt(_) | Command::Steer { .. }) | Event::TurnFinished { .. }
         ) {
             self.record.touch();
         }
         if matches!(event, Event::Sent(Command::Prompt(_))) {
-            self.record_turn();
+            self.record_turn(self.record.session.turns().len(), None);
+        } else if matches!(event, Event::Sent(Command::Steer { .. }))
+            && let Some((turn, earlier)) = self.record.session.turns().split_last()
+        {
+            self.record_turn(earlier.len(), Some(turn.followups.len()));
         }
         if event == Event::TurnUnprompted {
             self.move_deliveries();
@@ -1105,6 +1606,13 @@ impl Thread {
             self.unsaved.push(Row::new(seq, event.clone()));
         }
         self.record.session.apply(event);
+        if self
+            .pending_answer
+            .as_ref()
+            .is_some_and(|pending| self.record.session.request(pending.request()).is_none())
+        {
+            self.pending_answer = None;
+        }
         let waits = self.record.session.status() == Status::WaitingOnUser;
         let now = || millis(SystemTime::now());
         self.asked_ms = waits.then(|| self.asked_ms.unwrap_or_else(now));
@@ -1124,11 +1632,10 @@ impl Thread {
     }
 
     /// Notes which turn a remote client's prompt started.
-    fn record_turn(&mut self) {
+    fn record_turn(&mut self, turn: usize, followup: Option<usize>) {
         let Some(flight) = self.flight.take() else {
             return;
         };
-        let turn = self.record.session.turns().len();
         let found = self
             .record
             .deliveries
@@ -1136,6 +1643,7 @@ impl Thread {
             .find(|d| d.id == flight.id);
         if let Some(delivery) = found {
             delivery.turn = Some(turn);
+            delivery.followup = followup;
         }
         self.delivered = Some((flight.id, Ok(flight.asked)));
     }
@@ -1170,11 +1678,25 @@ impl Thread {
             self.record.deliveries.push(Delivery {
                 id: id.clone(),
                 turn: None,
+                followup: None,
+                cancelled: false,
                 asked,
             });
+            let provisional = match &purpose {
+                Purpose::Prompt(prompt)
+                    if asked == Delivered::Prompt
+                        && !prompt.entry().1.pictures.is_empty()
+                        && SupervisedId::follow_up(&id) =>
+                {
+                    prompt.entry().1.pictures.clone()
+                }
+                _ => Vec::new(),
+            };
             self.flight = Some(Flight {
                 id,
                 asked,
+                owns_draft: false,
+                provisional,
                 handed: false,
             });
         }
@@ -1205,7 +1727,7 @@ impl Thread {
         self.saved(result.clone());
         if let Err(error) = result {
             if let Some(flight) = self.flight.take() {
-                self.record.deliveries.retain(|d| d.id != flight.id);
+                self.remove_delivery(&flight);
                 self.delivered = Some((flight.id, Err(Refusal::Unsaved)));
             }
             self.unread_if_sent(&purpose);
@@ -1218,11 +1740,17 @@ impl Thread {
         {
             self.delivered = Some((flight.id.clone(), Ok(Delivered::Thread)));
         }
+        if let Some(Purpose::Prompt(prompt)) = &purpose
+            && let Some(target) = &prompt.steer_to
+        {
+            self.send_steer(catalog, prompt, target);
+            return;
+        }
         if let Some(purpose) = purpose
             && let Ok(Some((cwd, Purpose::Prompt(submission)))) = self.in_workspace(purpose)
         {
             // A failure shows in `error`.
-            let _ = self.submit_in(catalog, cwd, submission);
+            let _ = self.submit_in(catalog, cwd, *submission);
         }
         self.changed();
     }
@@ -1230,6 +1758,7 @@ impl Thread {
     /// What became of a remote client's prompt, once that is known. Its owner
     /// asks after every operation.
     pub(crate) fn settle_delivery(&mut self) -> Option<(String, Result<Delivered, Refusal>)> {
+        self.settle_merge();
         if let Some(done) = self.delivered.take() {
             return Some(done);
         }
@@ -1252,8 +1781,27 @@ impl Thread {
     /// exists all the same, so its own stays.
     fn forget(&mut self, flight: &Flight) {
         if flight.asked != Delivered::Thread {
-            self.record.deliveries.retain(|d| d.id != flight.id);
+            self.remove_delivery(flight);
             self.save();
+        }
+    }
+
+    fn remove_delivery(&mut self, flight: &Flight) {
+        if self
+            .record
+            .deliveries
+            .first()
+            .is_some_and(|d| d.id == flight.id)
+        {
+            self.record.launch_output = None;
+        }
+        self.record.deliveries.retain(|d| d.id != flight.id);
+        for picture in &flight.provisional {
+            if let Some(archive) = self.owner_of_unused_attachment(picture)
+                && let Some(file) = picture.path(&archive.pictures_folder(&self.record))
+            {
+                archive.delete_provisional(file);
+            }
         }
     }
 
@@ -1261,7 +1809,40 @@ impl Thread {
     pub(crate) fn halt(&mut self) -> Option<Runtime> {
         let agent = self.agent.as_mut()?;
         agent.allowed.clear();
+        agent.gateway = None;
         agent.runtime.take()
+    }
+
+    pub(crate) fn force_stop_agent(&mut self) -> Result<Option<(u64, Runtime)>, Refusal> {
+        // The next prompt may already be leaving without a new turn ID yet.
+        if self.preparing.is_some() || matches!(self.pending, Some(Command::Prompt(_))) {
+            return Err(Refusal::Busy);
+        }
+        let Some(agent) = self.agent() else {
+            return Ok(None);
+        };
+        let runtime = self.halt().ok_or(Refusal::Busy)?;
+        self.stopping = true;
+        self.pause_queue();
+        self.changed();
+        Ok(Some((agent, runtime)))
+    }
+
+    pub(crate) fn finish_force_stop(&mut self, catalog: &Catalog) {
+        // A stopped writer can exit before confirming the interrupt.
+        let interrupted =
+            self.record
+                .session
+                .turn_open()
+                .then_some(Update::Event(Event::TurnFinished {
+                    outcome: Outcome::Interrupted,
+                }));
+        self.receive(
+            catalog,
+            interrupted
+                .into_iter()
+                .chain([Update::Event(Event::ProcessExited { code: None })]),
+        );
     }
 
     /// Starts keeping recent events. Without a watcher nothing is kept.
@@ -1291,6 +1872,8 @@ impl Thread {
     ) -> Option<BlockId> {
         let before = (self.state(), self.at_work());
         let active = self.replying();
+        let turn_open = self.record.session.turn_open();
+        let turns = self.record.turn_count();
         let model = self.active_choice().clone();
         let mut checkpoint = false;
         let mut completed = false;
@@ -1304,6 +1887,7 @@ impl Thread {
                     Event::CutOff { reason }
                 }
                 Update::Error(error) => {
+                    self.wake();
                     // The process ending must not hide why nothing will work.
                     self.error = Some(match self.lost {
                         true => format!("{} {error}", self.lost_message(&model)),
@@ -1312,7 +1896,60 @@ impl Thread {
                     other = true;
                     continue;
                 }
+                Update::SteerReady(turn) => {
+                    if !turn.trim().is_empty()
+                        && self.record.session.turn_open()
+                        && self.queue().live_turn() != Some(turn.as_str())
+                    {
+                        self.end_steering();
+                        self.record.queue.live_turn = Some(turn);
+                        self.changed();
+                        other = true;
+                    }
+                    continue;
+                }
+                Update::SteerRejected {
+                    turn,
+                    reason,
+                    uncertain,
+                } => {
+                    checkpoint |= self.rejected_steer(&turn, reason, uncertain);
+                    continue;
+                }
+                Update::Event(Event::Background { mut tasks }) => {
+                    for task in &mut tasks {
+                        if task.wait == TaskWait::Detached
+                            && let Some(previous) =
+                                self.record.session.background().iter().find(|old| {
+                                    old.id == task.id
+                                        && matches!(
+                                            old.wait,
+                                            TaskWait::Working | TaskWait::NeedsUser
+                                        )
+                                })
+                        {
+                            task.wait = previous.wait;
+                        }
+                    }
+                    Event::Background { tasks }
+                }
                 Update::Event(event) => event,
+                Update::Suggestion(text) => {
+                    let next = self.record.session.turns().last().and_then(|turn| {
+                        globe_core::runtime::suggestions::offer(
+                            text.as_deref()?,
+                            turn.prompt.as_deref()?,
+                            !turn.pictures.is_empty(),
+                        )
+                        .map(str::to_owned)
+                    });
+                    if self.suggestion != next {
+                        self.suggestion = next;
+                        self.changed();
+                        other = true;
+                    }
+                    continue;
+                }
                 Update::Reached(place) => {
                     self.reached(place);
                     continue;
@@ -1323,6 +1960,9 @@ impl Thread {
                     continue;
                 }
                 Update::Limits(limits) => {
+                    if let Some(archive) = &self.archive {
+                        archive.cache_limits(model.provider, limits.clone(), false);
+                    }
                     self.effects.push(Effect::Limits(model.provider, limits));
                     continue;
                 }
@@ -1341,8 +1981,13 @@ impl Thread {
                 self.begin_after_plan(matches!(decision, Decision::AllowForSession { .. }));
             }
             match &event {
+                Event::Sent(Command::Steer { turn, text }) => {
+                    if !self.accepted_steer(turn, text) {
+                        continue;
+                    }
+                    checkpoint = true;
+                }
                 Event::Sent(Command::Prompt(_)) => {
-                    self.pending = None;
                     checkpoint = true;
                 }
                 Event::Sent(Command::Answer {
@@ -1353,6 +1998,9 @@ impl Thread {
                     decision: Decision::AllowForSession { grants, .. },
                     ..
                 }) => self.remember_grants(grants),
+                Event::Sent(Command::Answer { .. }) if self.pending_answer.is_some() => {
+                    checkpoint = true;
+                }
                 Event::ResumeFailed => {
                     self.lost = true;
                     self.error = Some(self.lost_message(&model));
@@ -1363,7 +2011,9 @@ impl Thread {
                 }
                 Event::RequestOpened { .. } => checkpoint = true,
                 Event::TurnFinished { outcome } => {
-                    completed = *outcome == Outcome::Completed && !self.stopping;
+                    self.end_steering();
+                    completed = self.resumes_after_interrupt(outcome)
+                        || (*outcome == Outcome::Completed && !self.stopping);
                     if completed {
                         self.limited_until.take_if(|(limited, _)| *limited == model);
                     }
@@ -1378,6 +2028,7 @@ impl Thread {
                     checkpoint = true;
                 }
                 Event::ProcessExited { .. } => {
+                    self.end_steering();
                     // A follow-up still waiting on its worktree check starts a new process.
                     let unsent = self.record.queue.sending && self.pending.is_none();
                     // An agent that had nothing to do can end at any time, which says
@@ -1391,6 +2042,7 @@ impl Thread {
                     self.agent = None;
                     self.stopping = false;
                     self.pending = None;
+                    self.settle_merge();
                     checkpoint = true;
                 }
                 _ => {}
@@ -1414,6 +2066,11 @@ impl Thread {
         if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
         }
+        // A command can fail before Sent. A snapshot then would replace the
+        // previous reply's files. A whole turn can also arrive in one batch.
+        if ended && (turn_open || self.record.turn_count() > turns) {
+            self.keep_after();
+        }
         // The agent may have begun a turn of its own by now, and the end of that one
         // sends the next prompt.
         if completed && !self.busy() {
@@ -1425,11 +2082,13 @@ impl Thread {
                 // The agent may have changed the branch.
                 self.look();
             }
-            self.keep_after();
             if !self.record.unread {
                 self.record.unread = true;
                 self.dirty = true;
             }
+        }
+        if ended {
+            self.finish_organization(completed);
         }
         if before != (self.state(), self.at_work()) || checkpoint {
             self.changed();
@@ -1485,25 +2144,42 @@ impl Thread {
 
     /// Stops the agent and keeps everything it said. Nothing is left to carry out.
     pub fn shutdown(&mut self) {
+        self.keeping = None;
         if let Some(mut preparing) = self.preparing.take()
             && let Some(submission) = preparing.cancel()
         {
             self.refuse(submission, Refusal::Failed("Not sent.".into()));
         }
-        self.pending = None;
         self.stopping = false;
-        if let Some(agent) = self.agent.take() {
+        let mut closing = self.agent.take();
+        if let Some(agent) = &mut closing {
             // Join the writer before draining the events the owner hasn't taken yet.
-            drop(agent.runtime);
+            drop(agent.runtime.take());
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Spent(spent) = update {
                     self.count(spent, &agent.model);
                 } else if let Update::Reached(place) = update {
                     self.reached(place);
+                } else if let Update::SteerRejected {
+                    turn,
+                    reason,
+                    uncertain,
+                } = update
+                {
+                    self.rejected_steer(&turn, reason, uncertain);
                 } else if let Update::Event(event) = update {
+                    if let Event::Sent(Command::Steer { turn, text }) = &event
+                        && !self.accepted_steer(turn, text)
+                    {
+                        continue;
+                    }
                     self.record_event(event, &agent.model);
                 }
             }
+        }
+        self.pending = None;
+        self.settle_merge();
+        if let Some(agent) = closing {
             self.close_early();
             // A process stopped this way says no last word. Loading the file
             // would add the end for it, so add it now, or a watcher keeps a
@@ -1512,7 +2188,8 @@ impl Thread {
                 self.record_event(Event::ProcessExited { code: None }, &agent.model);
             }
         }
-        // The writer has ended, so a prompt it didn't report never went.
+        self.pending_answer = None;
+        self.end_steering();
         self.halt_queue();
         if self.dirty
             && let Some(archive) = &self.archive

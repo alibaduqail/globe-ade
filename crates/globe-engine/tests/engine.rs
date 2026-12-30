@@ -3,6 +3,8 @@
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
 mod common;
+#[path = "engine/mobile.rs"]
+mod mobile;
 
 use common::{RESULT, limited, offering, replay};
 use globe_core::{
@@ -10,18 +12,20 @@ use globe_core::{
         self, Stop,
         github::{Checks, PullRequest, Stage},
     },
+    portable::{Exchange, ThreadCopy},
     runtime::{ACCOUNTS, Own, Permissions, Update},
     session::{self, BlockState, Event, Item, ItemContent, Outcome, Picture, RequestId, TurnState},
 };
 use globe_engine::{
     accounts::Provider,
     archive::Worker,
-    branch::No,
+    branch::{Branch, No},
     engine::{
-        Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
-        Start, Status, ThreadHandle, ThreadWatch, Verdict,
+        Accepted, Answer, Cursor, Engine, Feed, ImageReceipt, ListChange, Pending, Rejection,
+        Settings, Space, Start, Status, SupervisedAction, SupervisedId, SupervisedImage,
+        SupervisedLaunch, ThreadHandle, ThreadWatch, Verdict,
     },
-    history::{Delivered, Delivery, History, Record, millis},
+    history::{Delivered, Delivery, History, Record, Source, WorkspaceChoice, millis},
     models::{Catalog, Model},
     thread::{Action, Alert, Change, Done, Effect, Message, Refusal, Reply, State, Thread},
 };
@@ -43,6 +47,13 @@ const INTERRUPT: &str = include_str!("../../../fixtures/claude-code/permission-i
 struct Host {
     engine: Engine,
     dir: tempfile::TempDir,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Reap this fixture’s provider before its temporary folder goes away.
+        self.engine.shutdown();
+    }
 }
 
 impl Host {
@@ -150,6 +161,34 @@ fn send(host: &Host, change: &str, thread: &ThreadHandle, text: &str) -> Pending
 
 fn verdict(pending: Pending) -> Verdict {
     pending.recv_blocking().unwrap()
+}
+
+fn uploaded() -> SupervisedImage {
+    let bytes: &[u8] = include_bytes!("../../../assets/icons/sage.png");
+    SupervisedImage {
+        receipt: ImageReceipt {
+            kind: "image".into(),
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "screen.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: bytes.len(),
+        },
+        width: 256,
+        height: 256,
+        data: bytes.into(),
+    }
+}
+
+fn image_id(host: &Host, images: &[SupervisedImage], launch: bool) -> SupervisedId {
+    SupervisedId {
+        launched_by: None,
+        project: host.space(),
+        command: uuid::Uuid::new_v4().to_string(),
+        message: Some(uuid::Uuid::new_v4().to_string()),
+        fingerprint: [1; 32],
+        launch,
+        images: images.iter().map(|i| i.receipt.clone()).collect(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,6 +329,240 @@ fn a_clients_prompts_leave_the_desktop_draft_alone() {
 }
 
 #[test]
+fn a_supervised_image_only_launch_keeps_its_private_picture_and_receipt() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let image = uploaded();
+    let id = image_id(&host, std::slice::from_ref(&image), true);
+    assert!(host.engine.supervised_outcome(&id).is_none());
+    let held = host.engine.hold_steps();
+    let pending = host.engine.launch_supervised(
+        &id,
+        SupervisedLaunch {
+            text: "",
+            title: "Screen",
+            group: None,
+            model: Model::default(),
+            interaction: Default::default(),
+            workspace: WorkspaceChoice::Project,
+        },
+        vec![image.clone()],
+    );
+    let again = host.engine.supervised_outcome(&id).unwrap();
+    drop(held);
+    let accepted = verdict(pending).unwrap();
+    assert_eq!(verdict(again), Ok(accepted.clone()));
+    let Accepted::ThreadStarted(ref thread_id) = accepted else {
+        panic!()
+    };
+    let thread = host.engine.thread(thread_id).unwrap();
+    replied(&thread, 1);
+    let record = thread.record();
+    let turn = &record.session.turns()[0];
+    assert_eq!(turn.prompt.as_deref(), Some(""));
+    assert_eq!(turn.pictures.len(), 1);
+    assert_eq!(turn.pictures[0].file, format!("{}.png", image.receipt.id));
+    assert!(record.draft_pictures.is_empty());
+    let folder = thread.read(Thread::pictures_folder).unwrap();
+    let path = folder.join(&turn.pictures[0].file);
+    assert_eq!(fs::read(&path).unwrap(), image.data.as_ref());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    host.restart();
+    assert_eq!(
+        host.engine.supervised_outcome(&id).map(verdict),
+        Some(Ok(accepted))
+    );
+    assert_eq!(host.received(), 1);
+    assert!(path.is_file());
+}
+
+#[test]
+fn only_the_approved_outside_owner_enables_history_at_creation() {
+    use globe_engine::engine::LaunchGrants;
+
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let space = host.engine.spaces().remove(0);
+    let owner = "mcp:reviewer";
+    let launch = |text| SupervisedLaunch {
+        text,
+        title: "Audit",
+        group: None,
+        model: Model::default(),
+        interaction: Default::default(),
+        workspace: WorkspaceChoice::Project,
+    };
+    let mut created = Vec::new();
+    for draft in [true, false] {
+        for share in [false, true] {
+            let mut id = image_id(&host, &[], true);
+            id.launched_by = Some(owner.into());
+            let requested = uuid::Uuid::new_v4().to_string();
+            if draft {
+                id.message = None;
+            }
+            let start = |history_owner| {
+                verdict(if draft {
+                    host.engine.launch_outside_draft(
+                        &space,
+                        &id,
+                        launch(""),
+                        Some(&requested),
+                        None,
+                        history_owner,
+                    )
+                } else {
+                    host.engine.launch_supervised_at(
+                        &id,
+                        launch("Check the changes"),
+                        vec![],
+                        Some(&requested),
+                        None,
+                        LaunchGrants {
+                            history_owner,
+                            output: None,
+                        },
+                    )
+                })
+            };
+            assert_eq!(
+                start(Some("mcp:unrelated")),
+                Err(Rejection::SettingsChanged)
+            );
+            assert!(host.engine.thread(&requested).is_none());
+            let receipt = Ok(Accepted::ThreadStarted(requested.clone()));
+            assert_eq!(start(share.then_some(owner)), receipt);
+            let handle = host.engine.thread(&requested).unwrap();
+            if !draft {
+                replied(&handle, 1);
+            }
+            assert_eq!(handle.read(Thread::shares_history), share);
+            // Replaying a receipt cannot upgrade a widget owner to history access.
+            assert_eq!(start(Some(owner)), receipt);
+            assert_eq!(handle.read(Thread::shares_history), share);
+            created.push((requested, share));
+        }
+    }
+    host.restart();
+    for (id, share) in created {
+        assert_eq!(
+            host.engine
+                .thread(&id)
+                .unwrap()
+                .read(Thread::shares_history),
+            share
+        );
+    }
+    assert_eq!(host.received(), 2);
+}
+
+#[test]
+fn a_rejected_image_batch_leaves_no_new_files_or_changes_to_the_draft() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let space = &host.engine.spaces()[0];
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .import_exchange("First".into(), "Done".into());
+    record.draft = "Local".into();
+    let thread = host.engine.adopt(record, Model::default());
+    let folder = thread.read(Thread::pictures_folder).unwrap();
+    let (first, second) = (uploaded(), uploaded());
+    let first_file = folder.join(format!("{}.png", first.receipt.id));
+    let taken = format!("{}.png", second.receipt.id);
+    thread.save_picture(&taken, b"original".to_vec()).unwrap();
+    let batch = vec![first.clone(), second];
+    let id = image_id(&host, &batch, false);
+    let pending = thread.act_supervised(space, &id, batch, |t, catalog| {
+        Ok(SupervisedAction::Send {
+            text: "Local",
+            model: t.model(catalog),
+        })
+    });
+    assert_eq!(verdict(pending), Err(Rejection::CouldNotSave));
+    assert_eq!(fs::read(folder.join(&taken)).unwrap(), b"original");
+    assert!(!first_file.exists());
+
+    let id = image_id(&host, std::slice::from_ref(&first), false);
+    let pending = thread.act_supervised(space, &id, vec![first], |t, catalog| {
+        Ok(SupervisedAction::Queue {
+            text: "",
+            model: t.model(catalog),
+        })
+    });
+    assert_eq!(verdict(pending), Err(Rejection::TurnEnded));
+    assert!(!first_file.exists());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(thread.record().draft, "Local");
+    assert!(thread.queue().is_empty());
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn invalid_supervised_images_never_reach_the_archive() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .import_exchange("First".into(), "Done".into());
+    let thread = host.engine.adopt(record, Model::default());
+    let folder = thread.read(Thread::pictures_folder).unwrap();
+    let mut path = uploaded();
+    path.receipt.id = "../outside".into();
+    let mut size = uploaded();
+    size.receipt.size_bytes += 1;
+    let mut mime = uploaded();
+    mime.receipt.mime_type = "image/jpeg".into();
+    let mut dimensions = uploaded();
+    dimensions.width = 2577;
+    let repeated = uploaded();
+    for images in [
+        vec![path],
+        vec![size],
+        vec![mime],
+        vec![dimensions],
+        vec![repeated.clone(), repeated],
+        (0..11).map(|_| uploaded()).collect(),
+    ] {
+        let id = image_id(&host, &images, false);
+        let pending = thread.act_supervised(&host.engine.spaces()[0], &id, images, |t, catalog| {
+            Ok(SupervisedAction::Send {
+                text: "",
+                model: t.model(catalog),
+            })
+        });
+        assert!(matches!(verdict(pending), Err(Rejection::Invalid(_))));
+    }
+    assert!(!folder.exists());
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn an_unsaved_follow_up_loses_only_its_own_provisional_image() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .import_exchange("First".into(), "Done".into());
+    let thread = host.engine.adopt(record, Model::default());
+    let folder = thread.read(Thread::pictures_folder).unwrap();
+    fs::create_dir_all(folder.with_file_name("meta.json")).unwrap();
+    let images = vec![uploaded()];
+    let id = image_id(&host, &images, false);
+    let pending = thread.act_supervised(&host.engine.spaces()[0], &id, images, |t, catalog| {
+        Ok(SupervisedAction::Send {
+            text: "",
+            model: t.model(catalog),
+        })
+    });
+    assert_eq!(verdict(pending), Err(Rejection::CouldNotSave));
+    thread.drain_saves();
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
 fn the_same_prompt_id_sends_once_even_after_a_restart() {
     let mut host = Host::new(&replay(TEXT, &[RESULT]));
     let thread = host.thread();
@@ -315,6 +588,8 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
     lost.deliveries.push(Delivery {
         id: "u".into(),
         turn: None,
+        followup: None,
+        cancelled: false,
         asked: Delivered::Prompt,
     });
     History::new(host.dir.path().join("support"))
@@ -898,13 +1173,13 @@ fn a_client_can_write_to_a_thread_that_plans_first() {
     assert_eq!(launched(&host), [flag(Permissions::Plan)]);
 }
 
-/// The thread was to allow edits until somebody chose a Codex model, so it asks now. A
+/// The thread was to plan first until somebody chose a Codex model, so it asks now. A
 /// client reads that, and picks Claude Code again.
 #[test]
 fn a_client_never_brings_back_a_mode_that_it_was_not_told_of() {
     let host = Host::new(&answering());
     let thread = host.thread();
-    thread.desk_with(|t| t.record_mut().permissions = Permissions::Edits);
+    thread.desk_with(|t| t.record_mut().permissions = Permissions::Plan);
     let codex = Model {
         provider: Provider::Codex,
         ..Model::default()
@@ -1277,7 +1552,7 @@ fn until(thread: &ThreadHandle, done: impl Fn(&Thread) -> bool) {
 fn replied(thread: &ThreadHandle, count: usize) {
     until(thread, |t| {
         assert_eq!(t.error(), None);
-        t.record().session.turns().len() == count && !t.busy()
+        t.record().session.turns().len() == count && !t.busy() && t.state() != State::Saving
     });
     assert_eq!(thread.state(), State::Done);
 }
@@ -1414,6 +1689,7 @@ fn comparison_refuses_attachments_stale_choices_and_a_second_launch() {
     let thread = host.thread();
     let picture = Picture {
         file: "photo.png".into(),
+        document: None,
         width: 1,
         height: 1,
     };
@@ -1616,6 +1892,57 @@ fn a_queued_prompt_waits_for_a_tool_that_opens_and_then_goes() {
     assert!(!thread.queue().paused());
     steps.close();
     replied(&thread, 2);
+}
+
+/// Hold the next prompt at its archive save, before its workspace check.
+fn queued_after_first(host: &Host) -> (ThreadHandle, async_channel::Sender<()>) {
+    let program = host.dir.path().join("held");
+    globe_testing::script(&program, &common::talker(&host.project()));
+    let thread = host.thread();
+    thread.use_program(program);
+    submit(&thread, "First");
+    until(&thread, |t| t.record().session.turn_open());
+    fs::write(thread.read(Thread::working_directory).join("notes"), "x\n").unwrap();
+    submit(&thread, "Second");
+    let held = host.engine.hold_steps();
+    host.release("go");
+    until(&thread, |t| {
+        !t.record().session.turn_open() && t.queue().sending()
+    });
+    (thread, held)
+}
+
+#[test]
+fn cancelling_a_queued_prompt_keeps_the_previous_replys_files() {
+    for checking in [false, true] {
+        let host = if checking {
+            slow_snapshot()
+        } else {
+            in_git("")
+        };
+        let (thread, held) = queued_after_first(&host);
+        if checking {
+            let recording = thread.state();
+            held.try_send(()).unwrap();
+            until(&thread, |t| t.state() != recording);
+        }
+        thread.desk(Action::Stop).unwrap();
+        drop(held);
+        replied(&thread, 1);
+        assert_eq!(thread.read(|t| t.can_fork_after(0)), Ok(()));
+    }
+}
+
+#[test]
+fn draining_during_a_queued_save_never_starts_the_next_reply() {
+    let host = in_git("");
+    let (thread, held) = queued_after_first(&host);
+    until(&thread, |t| t.can_fork_after(0).is_ok());
+    host.engine.drain();
+    drop(held);
+    until(&thread, |t| !t.busy());
+    assert_eq!(thread.record().turn_count(), 1);
+    assert!(thread.queue().paused());
 }
 
 /// As after an install, which ends with new model lists.
@@ -1854,6 +2181,10 @@ fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() 
     ))
     .unwrap();
     client.until(|c| c.finished() && c.status.state == State::Background);
+    let fork = thread.read(|t| t.fork_after(0, &[])).unwrap();
+    let new = make_branch(&host, fork);
+    assert!(new.session.background().is_empty());
+    assert!(!thread.record().session.background().is_empty());
     let agent = thread.agent();
     let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
     thread.desk(auto).unwrap();
@@ -1890,11 +2221,263 @@ fn go_back(host: &Host, from: &ThreadHandle, turn: usize) -> Record {
     let branch = from
         .read(|t| t.branch_off(turn, &["Second".into()]))
         .unwrap();
-    let id = branch.make(&Stop::default()).unwrap();
-    let archive = host.engine.archive().unwrap();
-    let listing = archive.load(host.project(), Some(id.clone()));
-    let records = listing.recv_blocking().unwrap().unwrap().records;
-    records.into_iter().find(|record| record.id == id).unwrap()
+    make_branch(host, branch)
+}
+
+fn make_branch(host: &Host, branch: Branch) -> Record {
+    branch.make(&host.engine, &Stop::default()).unwrap()
+}
+
+#[test]
+fn ordinary_forks_share_the_live_topic_and_respect_leaving() {
+    use globe_core::thread_group::{GroupIcon, ThreadGroup};
+
+    let host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    record.title = "Check the login".into();
+    record
+        .session
+        .import_exchange("First".into(), "Done".into());
+    let mut original = ThreadGroup::from_title("Review");
+    original.icon = Some(GroupIcon::Emoji {
+        emoji: "🌱".into()
+    });
+    record.group = Some(original.clone());
+    let parent = host.engine.adopt(record, Model::default());
+    let fork = || parent.read(|t| t.fork_after(0, &[])).unwrap();
+    let set_topic = |group| {
+        parent
+            .desk(Action::SetGroup {
+                expected: parent.record().group,
+                group,
+            })
+            .unwrap();
+    };
+    host.engine.set_thread_groups_enabled(true);
+    let owner = host.engine.test_owner();
+    owner.set_thread_groups_enabled(false);
+    assert_eq!(make_branch(&host, fork()).group, None);
+    assert_eq!(parent.record().group.as_ref(), Some(&original));
+
+    owner.set_thread_groups_enabled(true);
+    let first = make_branch(&host, fork());
+    assert_eq!(first.group.as_ref(), Some(&original));
+    let pending = fork();
+    set_topic(None);
+    assert_eq!(make_branch(&host, pending).group, None);
+    assert_eq!(parent.record().group, None);
+
+    let stopped = Stop::default();
+    stopped.now();
+    assert!(fork().make(&host.engine, &stopped).is_err());
+    assert_eq!(parent.record().group, None);
+
+    let pending = fork();
+    set_topic(Some(original.clone()));
+    set_topic(None);
+    assert_eq!(make_branch(&host, pending).group, None);
+    assert_eq!(parent.record().group, None);
+
+    let next = make_branch(&host, fork());
+    let fresh = next.group.unwrap();
+    assert_ne!(fresh.id, original.id);
+    assert_eq!(fresh.name, "Check the login");
+    assert_eq!(parent.record().group.as_ref(), Some(&fresh));
+    let saved = host.saved();
+    let topic = |id: &str| saved.iter().find(|r| r.id == id).unwrap().group.clone();
+    assert_eq!(topic(&first.id), Some(original));
+    assert_eq!(topic(parent.id()), Some(fresh.clone()));
+    assert_eq!(topic(&next.id), Some(fresh));
+}
+
+#[test]
+fn a_fork_gets_the_files_after_the_reply_before_any_later_edits() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    until(&old, |t| t.state() == State::Done);
+    let folder = old.read(Thread::working_directory);
+    fs::write(folder.join("notes"), "x\nbetween\n").unwrap();
+    say(&old, "Second");
+    let before = old.record();
+    assert_eq!(old.read(Thread::last_completed_reply), Some(1));
+    assert_eq!(old.read(|t| t.can_fork_after(0)), Ok(()));
+    let fork = old.read(|t| t.fork_after(0, &["First".into()])).unwrap();
+    let record = make_branch(&host, fork);
+    assert_eq!(record.title, "First (2)");
+    assert_eq!(record.session.turns(), &before.session.turns()[..1]);
+    assert_eq!(record.sources.len(), 1);
+    assert!(record.sources[&0].session.is_none());
+    let resume = record.resume(&Model::default()).unwrap();
+    assert!(resume.moved && resume.from.is_some());
+    assert_eq!(resume.from, before.sources[&0].reached);
+    let parent = record.parent().unwrap();
+    assert_eq!((parent.thread.as_str(), parent.turn), (old.id(), 1));
+    let new = host.engine.adopt(record, Model::default());
+    assert_ne!(branch(&new), branch(&old));
+    assert_eq!((runs(&new), runs(&old)), (1, 3));
+    assert_eq!(new.read(Thread::last_kept), before.sources[&0].after);
+    assert_eq!(old.record().session.turns(), before.session.turns());
+    let next = new.read(|t| t.fork_after(0, &[])).unwrap();
+    let next = make_branch(&host, next);
+    assert_eq!(next.family(), old.id());
+    assert_eq!(next.parent().unwrap().thread, new.id());
+    assert_eq!(next.resume(&Model::default()), Some(resume));
+}
+
+#[test]
+fn a_follow_up_that_never_reaches_the_agent_cannot_replace_a_replys_files() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    say(&thread, "First");
+    until(&thread, |t| t.agent().is_none());
+    let notes = thread.read(Thread::working_directory).join("notes");
+    fs::write(&notes, "later edit\n").unwrap();
+    let unsent = Message {
+        text: "Read this".into(),
+        pictures: vec![session::Picture {
+            document: None,
+            file: "missing.png".into(),
+            width: 1,
+            height: 1,
+        }],
+    };
+    thread.desk(Action::Submit(unsent)).unwrap();
+    until(&thread, |t| {
+        t.state() == State::Error && t.agent().is_none() && t.can_fork_after(0) != Err(No::Saving)
+    });
+    assert_eq!(thread.record().turn_count(), 1);
+    let fork = thread.read(|t| t.fork_after(0, &[])).unwrap();
+    let new = host
+        .engine
+        .adopt(make_branch(&host, fork), Model::default());
+    let copy = new.read(Thread::working_directory).join("notes");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "x\n");
+    assert_eq!(fs::read_to_string(notes).unwrap(), "later edit\n");
+}
+
+#[test]
+fn a_local_fork_leaves_the_running_reply_its_grant_queue_and_draft() {
+    let host = Host::new(&offering());
+    let mut record = Record::new_in_workspace(host.project(), WorkspaceChoice::Project);
+    let picture = session::Picture {
+        document: None,
+        file: "first.png".into(),
+        width: 1,
+        height: 1,
+    };
+    let doc = session::Picture::document(
+        "f34cc6be-f3bd-4fe9-8b54-82cdd24676f0",
+        "report.csv".into(),
+        3,
+    )
+    .unwrap();
+    record.session.apply(Event::Attached {
+        pictures: vec![picture.clone(), doc.clone()],
+    });
+    record
+        .session
+        .import_exchange("First".into(), "Done".into());
+    let old = host.engine.adopt(record, Model::default());
+    old.save_picture(&picture.file, b"picture".to_vec())
+        .unwrap();
+    old.save_document(&doc, b"x,5").unwrap();
+    let mut client = Client::new(&old);
+    submit(&old, "Second");
+    grant(&old, &mut client);
+    old.desk(Action::Enqueue("leave".into())).unwrap();
+    old.desk(Action::KeepDraft("Later".into())).unwrap();
+    assert_eq!(old.read(Thread::last_completed_reply), Some(0));
+    assert_eq!(old.read(|t| t.can_fork_after(1)), Err(No::NotHere));
+    let fork = old.read(|t| t.fork_after(0, &[])).unwrap();
+    let record = make_branch(&host, fork);
+    assert_eq!(record.session.turns(), &old.record().session.turns()[..1]);
+    assert!(record.draft.is_empty() && record.draft_pictures.is_empty());
+    assert!(record.worktree().is_none());
+    let new = host.engine.adopt(record, Model::default());
+    assert_eq!(new.read(Thread::workspace_choice), WorkspaceChoice::Project);
+    assert_eq!(new.read(Thread::working_directory), host.project());
+    let folder = new.read(Thread::pictures_folder).unwrap();
+    assert_ne!(folder, old.read(Thread::pictures_folder).unwrap());
+    assert_eq!(fs::read(folder.join(picture.file)).unwrap(), b"picture");
+    fs::remove_file(
+        doc.path(&old.read(Thread::pictures_folder).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc.document_bytes(&folder).unwrap(), b"x,5");
+    assert!(new.agent().is_none() && !holds_a_grant(&new));
+    assert!(new.queue().is_empty());
+    assert!(old.record().session.turn_open() && holds_a_grant(&old));
+    assert_eq!(waiting(&old).0, ["leave"]);
+    assert_eq!(old.record().draft, "Later");
+    host.release("release");
+    replied(&old, 3);
+}
+
+#[test]
+fn a_fork_never_resumes_a_codex_or_acp_session_or_inherits_bypass() {
+    let host = Host::new(&replay(TEXT, &[]));
+    for provider in [Provider::Codex, Provider::Acp] {
+        let model = Model {
+            provider,
+            backend: (provider == Provider::Acp).then(|| uuid::Uuid::new_v4().to_string()),
+            ..Model::default()
+        };
+        let mut record = Record::new(host.project());
+        record.model = Some(model.clone());
+        record.permissions = Permissions::Bypass;
+        record
+            .session
+            .import_exchange("First".into(), "Done".into());
+        record.sources.insert(
+            0,
+            Source {
+                model: model.clone(),
+                session: Some(session::SessionId::new("parent")),
+                reached: Some("answer".into()),
+                ..Source::default()
+            },
+        );
+        let old = Thread::new(record, host.engine.archive(), Model::default());
+        let new = make_branch(&host, old.fork_after(0, &[]).unwrap());
+        assert_eq!(new.permissions, Permissions::Manual);
+        assert_eq!(new.resume(&model), None);
+        assert!(old.record().resume(&model).is_some());
+    }
+}
+
+#[test]
+fn a_fork_requires_a_completed_answer_with_text() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .import_exchange("First".into(), "Done".into());
+    record.session.import_exchange("Silent".into(), "  ".into());
+    record.session.import_turn(
+        "Tool".into(),
+        [session::ImportedItem::Tool {
+            name: "Read".into(),
+            input: serde_json::json!({}),
+            result: None,
+        }],
+        Outcome::Completed,
+    );
+    for outcome in [
+        Outcome::Interrupted,
+        Outcome::Failed { errors: vec![] },
+        Outcome::Abandoned,
+    ] {
+        let text = session::ImportedItem::Text("Partial".into());
+        record.session.import_turn("Again".into(), [text], outcome);
+    }
+    let old = Thread::new(record, host.engine.archive(), Model::default());
+    assert_eq!(old.last_completed_reply(), Some(0));
+    for turn in (1..=old.record().turn_count()).chain([usize::MAX]) {
+        assert_eq!(old.can_fork_after(turn), Err(No::NotHere));
+        assert!(old.fork_after(turn, &[]).is_none());
+    }
 }
 
 /// The CLI is asked to go on from there in a session of its own, once.
@@ -2048,6 +2631,7 @@ fn a_new_thread_after_a_stopped_reply_goes_on_from_the_one_before() {
     assert_eq!(resume, whole.resume(&model).unwrap());
     // It can be told what it doesn't know.
     let new = host.engine.adopt(record, model);
+    assert!(!new.read(Thread::shares_history));
     assert!(
         new.read(|t| t.handoff())
             .unwrap()
@@ -2055,6 +2639,16 @@ fn a_new_thread_after_a_stopped_reply_goes_on_from_the_one_before() {
     );
     submit(&new, "Third, but better");
     replied(&new, 3);
+    let received =
+        fs::read_to_string(new.read(Thread::working_directory).join("received")).unwrap();
+    let last = received.lines().last().unwrap();
+    assert!(
+        matches!(
+            globe_core::claude::parse_host_line(last).map(|line| line.command),
+            Some(session::Command::Prompt(text)) if text.ends_with("Third, but better")
+        ),
+        "{last}"
+    );
     assert!(!new.record().forgets());
     assert_eq!(new.read(|t| t.handoff()), None);
     // With nothing whole before it, it starts fresh.
@@ -2132,7 +2726,7 @@ fn a_new_thread_that_is_not_made_leaves_nothing_behind() {
     let before = trees(&host);
     let make = |stop: &Stop| {
         let branch = old.read(|t| t.branch_off(1, &[])).unwrap();
-        branch.make(stop).unwrap_err()
+        branch.make(&host.engine, stop).unwrap_err()
     };
     let stop = Stop::default();
     stop.now();
@@ -2156,18 +2750,29 @@ fn a_new_thread_that_is_not_made_leaves_nothing_behind() {
 fn no_thread_begins_where_the_files_of_the_copy_were_not_kept() {
     let host = in_git("echo x >> notes");
     let thread = host.thread();
-    submit(&thread, "First");
-    replied(&thread, 1);
-    submit(&thread, "Second");
-    replied(&thread, 2);
+    say(&thread, "First");
+    say(&thread, "Second");
+    let detached = Thread::new(thread.record(), None, Model::default());
+    assert_eq!(detached.can_fork_after(0), Err(No::NotHere));
+    assert!(detached.fork_after(0, &[]).is_none());
+    thread.desk_with(|t| t.record_mut().sources.get_mut(&0).unwrap().after = None);
+    assert_eq!(
+        thread.read(|t| t.can_fork_after(0)),
+        Err(No::NothingKept(None))
+    );
+    assert!(thread.read(|t| t.fork_after(0, &[])).is_none());
     assert_eq!(thread.read(|t| t.can_branch_off(1)), Ok(()));
     assert_eq!(thread.read(|t| t.can_branch_off(2)), Err(No::NotHere));
     thread.desk_with(|t| t.record_mut().sources.get_mut(&1).unwrap().kept = None);
+    assert_eq!(thread.read(|t| t.can_fork_after(1)), Ok(()));
     assert_eq!(
         thread.read(|t| t.can_branch_off(1)),
         Err(No::NothingKept(None))
     );
     assert!(thread.read(|t| t.branch_off(1, &[])).is_none());
+    thread.desk_with(|t| t.record_mut().sources.get_mut(&1).unwrap().after = None);
+    assert_eq!(thread.read(Thread::last_completed_reply), Some(1));
+    assert!(thread.read(|t| t.fork_after(1, &[])).is_none());
 }
 
 /// Has the limit stop a prompt, and chooses to go on this much later.
@@ -2772,20 +3377,43 @@ fn a_time_that_has_passed_is_not_promised() {
     assert_eq!(thread.read(|t| t.goes_on_ms()), None);
 }
 
-/// Git needs a second for each look at the file that the agent writes.
-#[test]
-fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
+fn slow_snapshot() -> Host {
     let host = in_git("echo x >> notes");
     let project = host.project();
     fs::write(project.join(".gitattributes"), "notes filter=slow\n").unwrap();
     git(&project, &["add", "."]);
     git(&project, &["commit", "-m", "Slow"]);
     git(&project, &["config", "filter.slow.clean", "sleep 1; cat"]);
+    host
+}
+
+#[test]
+fn shutdown_keeps_the_files_for_a_reply_that_has_already_ended() {
+    let host = slow_snapshot();
     let thread = host.thread();
     submit(&thread, "First");
-    replied(&thread, 1);
+    until(&thread, |t| t.state() == State::Saving);
+    host.engine.shutdown();
+    assert!(host.saved()[0].sources[&0].after.is_some());
+}
+
+#[test]
+fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
+    let host = slow_snapshot();
+    let thread = host.thread();
+    submit(&thread, "First");
+    until(&thread, |t| t.state() == State::Saving);
+    let saving = thread.read(|t| t.summary().into_owned());
+    assert!(!saving.busy && !saving.at_work);
+    assert_eq!(saving.note.as_deref(), Some(State::Saving.label()));
+    assert_eq!(thread.read(|t| t.can_fork_after(0)), Err(No::Saving));
     thread.desk(Action::OpenFolder).unwrap();
-    until(&thread, Thread::kept_last_reply);
+    until(&thread, |t| t.state() == State::Done);
+    assert_eq!(thread.read(|t| t.can_fork_after(0)), Ok(()));
+    assert_eq!(
+        thread.read(|t| t.summary().alert(&saving)),
+        Some(Alert::Done)
+    );
 }
 
 /// Whoever asks something, or stops a reply and says it in other words, hasn't read what
@@ -2854,8 +3482,7 @@ fn work_that_was_never_committed_still_counts_once_its_folder_is_gone() {
 #[test]
 fn a_turn_that_the_agent_began_is_no_message_to_go_on_from() {
     let build = include_str!("../../../fixtures/claude-code/background-command.jsonl");
-    let work = "#!/bin/sh\nset -eu\necho x >> notes\n";
-    let host = Host::new(&replay(build, &[]).replacen("#!/bin/sh\nset -eu\n", work, 1));
+    let host = Host::new(&common::on_prompt(build, "echo x >> notes"));
     let project = host.project();
     git(&project, &["init", "-b", "main"]);
     git(&project, &["config", "user.name", "Globe"]);
@@ -2870,6 +3497,8 @@ fn a_turn_that_the_agent_began_is_no_message_to_go_on_from() {
         });
     }
     assert!(thread.record().session.turns()[3].prompt.is_none());
+    assert_eq!(thread.read(Thread::last_completed_reply), Some(2));
+    assert_eq!(thread.read(|t| t.can_fork_after(3)), Err(No::NotHere));
     let then = thread.read(Thread::look_back).unwrap();
     assert_eq!(then.said, None);
     let before = thread.record().sources[&2].kept.clone().unwrap();
@@ -2957,7 +3586,316 @@ fn work_that_the_project_has_counts_no_more_once_its_folder_is_gone() {
         }
         fs::rename(&target.root, target.root.with_extension("gone")).unwrap();
         thread.desk(Action::LookForRepository).unwrap();
-        // Repository discovery counts on a worker. A squash needs its new result.
+        // Repository discovery asks Git to count again on a worker. A
+        // squash needs the result of that count even on a busy machine.
         until(&thread, |t| t.outside() == 0);
     }
+}
+
+const HANDOFF: &str = r#"["peer","original","move-1"]"#;
+
+fn reviewed_copy() -> ThreadCopy {
+    ThreadCopy::select(
+        "original",
+        1,
+        [Exchange {
+            user: "Check the release notes".into(),
+            assistant: "The first draft is ready".into(),
+        }]
+        .into_iter(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn handoff_import_retries_share_one_idle_thread_and_bind_the_review_after_restart() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let mut space = host.engine.spaces().remove(0);
+    space.model.provider = Provider::Codex;
+    host.engine.set_spaces(vec![space.clone()]);
+    let gate = std::sync::Barrier::new(2);
+    let import = || {
+        gate.wait();
+        host.engine
+            .import_handoff(&space, reviewed_copy(), HANDOFF, "Release", None)
+            .unwrap()
+    };
+    let [(id, created), (other, also_created)] = std::thread::scope(|scope| {
+        let retry = scope.spawn(import);
+        [import(), retry.join().unwrap()]
+    });
+    assert_eq!(id, other);
+    assert_ne!(created, also_created);
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(!thread.read(Thread::shares_history));
+    assert!(thread.read(|t| t.portable_copy()).is_err());
+    thread
+        .desk(Action::SetHistory {
+            index: 0,
+            enabled: true,
+        })
+        .unwrap();
+    thread.read(|t| {
+        assert_eq!(t.record().title, "Release");
+        assert_eq!(t.choice(), &space.model);
+        assert!(t.supervised());
+        assert!(t.agent().is_none());
+        assert_eq!(t.workspace_choice(), WorkspaceChoice::Project);
+        assert!(!t.at_work() && t.queue().is_empty() && t.record().draft.is_empty());
+        assert!(t.record().resume(&space.model).is_none());
+        assert_eq!(
+            t.portable_copy().unwrap().turns[0].assistant,
+            "The first draft is ready"
+        );
+    });
+    thread.desk(Action::Rename("Local title".into())).unwrap();
+    thread.drain_saves();
+    drop(thread);
+    host.restart();
+    host.engine.set_spaces(vec![space.clone()]);
+    assert_eq!(
+        host.engine
+            .import_handoff(&space, reviewed_copy(), HANDOFF, "Release", None),
+        Ok((id.clone(), false))
+    );
+    let mut changed = reviewed_copy();
+    changed.turns[0].assistant.push('!');
+    for (copy, title) in [(changed, "Release"), (reviewed_copy(), "Local title")] {
+        assert_eq!(
+            host.engine
+                .import_handoff(&space, copy, HANDOFF, title, None),
+            Err(Rejection::SettingsChanged)
+        );
+    }
+    let saved = host.saved();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, id);
+    assert_eq!(saved[0].title, "Local title");
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn handoff_import_keeps_the_reviewed_draft_unsent_and_never_restores_it_over_an_edit() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let space = host.engine.spaces().remove(0);
+    let import = |engine: &Engine, draft: Option<&str>| {
+        engine.import_handoff(&space, reviewed_copy(), HANDOFF, "Release", draft)
+    };
+    for invalid in [
+        "  ",
+        "Password: hidden",
+        "/clear",
+        "See @/tmp/pasted/pasted-42.txt",
+        "a\u{202e}b",
+        &"x".repeat(120_001),
+    ] {
+        assert!(matches!(
+            import(&host.engine, Some(invalid)),
+            Err(Rejection::Invalid(_))
+        ));
+    }
+    assert!(host.saved().is_empty());
+    let draft = "Review the remaining checks.\n  Keep the indentation.";
+    let (id, created) = import(&host.engine, Some(draft)).unwrap();
+    assert!(created);
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    thread.opened().recv_blocking().unwrap_err();
+    thread.read(|t| {
+        assert_eq!(t.record().draft, draft);
+        assert_eq!(t.record().session.turns().len(), 1);
+        assert!(t.supervised() && t.agent().is_none());
+        assert!(!t.at_work() && t.queue().is_empty());
+    });
+    thread
+        .desk(Action::KeepDraft("Edited here".into()))
+        .unwrap();
+    thread.save_draft("Edited here".into()).unwrap();
+    drop(thread);
+    host.restart();
+    for changed in [
+        None,
+        Some("Review the remaining checks.\n Keep the indentation."),
+        Some("Edited here"),
+    ] {
+        assert_eq!(
+            import(&host.engine, changed),
+            Err(Rejection::SettingsChanged)
+        );
+    }
+    assert_eq!(import(&host.engine, Some(draft)), Ok((id.clone(), false)));
+    assert_eq!(
+        host.engine.thread(&id).unwrap().record().draft,
+        "Edited here"
+    );
+    assert_eq!(host.saved().len(), 1);
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn handoff_import_can_retry_a_failed_save_without_rebinding_the_origin() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let space = host.engine.spaces().remove(0);
+    let import = |title| {
+        host.engine
+            .import_handoff(&space, reviewed_copy(), HANDOFF, title, None)
+    };
+    let blocked = host.dir.path().join("support/threads");
+    fs::write(&blocked, "not a directory").unwrap();
+    assert_eq!(import("Release"), Err(Rejection::CouldNotSave));
+    fs::remove_file(blocked).unwrap();
+    assert_eq!(import("Different"), Err(Rejection::SettingsChanged));
+    let (id, created) = import("Release").unwrap();
+    assert!(created);
+    assert_eq!(import("Release"), Ok((id, false)));
+    assert_eq!(host.saved().len(), 1);
+}
+
+#[test]
+fn handoff_import_never_reopens_a_hidden_thread_or_copies_it_again() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let space = host.engine.spaces().remove(0);
+    let import =
+        |engine: &Engine| engine.import_handoff(&space, reviewed_copy(), HANDOFF, "Release", None);
+    let (id, _) = import(&host.engine).unwrap();
+    let thread = host.engine.thread(&id).unwrap();
+    thread.desk(Action::Snooze { until_ms: None }).unwrap();
+    assert_eq!(import(&host.engine), Err(Rejection::NotFound));
+    thread.desk(Action::Wake).unwrap();
+    thread.desk(Action::Archive).unwrap();
+    thread.drain_saves();
+    drop(thread);
+    host.restart();
+    assert_eq!(import(&host.engine), Err(Rejection::NotFound));
+    let saved = host.saved();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].visibility,
+        globe_engine::history::Visibility::Archived
+    );
+    host.engine
+        .thread(&id)
+        .unwrap()
+        .desk(Action::Unarchive)
+        .unwrap();
+    assert_eq!(import(&host.engine), Ok((id, false)));
+}
+
+#[test]
+fn handoff_import_checks_the_review_and_scopes_it_to_the_origin_and_project() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let space = host.engine.spaces().remove(0);
+    let mut other = space.clone();
+    other.root = host.dir.path().join("other");
+    fs::create_dir(&other.root).unwrap();
+    let import = |target: &Space, origin| {
+        host.engine
+            .import_handoff(target, reviewed_copy(), origin, "Release", None)
+    };
+    let mut invalid = space.clone();
+    invalid.model.id = Some("--version".into());
+    host.engine.set_spaces(vec![invalid.clone()]);
+    assert_eq!(import(&invalid, HANDOFF), Err(Rejection::SettingsChanged));
+    assert_eq!(import(&other, HANDOFF), Err(Rejection::NotFound));
+    host.engine.set_spaces(vec![space.clone(), other.clone()]);
+    assert_eq!(import(&other, HANDOFF), Err(Rejection::Busy));
+    host.engine.loaded(&other.root);
+    let mut unsafe_copy = reviewed_copy();
+    unsafe_copy.turns[0].assistant = "Authorization: Bearer example".into();
+    for (copy, title) in [
+        (unsafe_copy, "Release"),
+        (reviewed_copy(), "Password: example"),
+    ] {
+        assert!(matches!(
+            host.engine
+                .import_handoff(&space, copy, HANDOFF, title, None),
+            Err(Rejection::Invalid(_))
+        ));
+    }
+    assert!(host.saved().is_empty());
+    let fresh = |target: &Space, origin| {
+        let (id, created) = import(target, origin).unwrap();
+        assert!(created);
+        id
+    };
+    let first = fresh(&space, HANDOFF);
+    let second = fresh(&space, r#"["other-peer","original","move-1"]"#);
+    let third = fresh(&other, HANDOFF);
+    assert_ne!(first, second);
+    assert_ne!(first, third);
+    let Accepted::ThreadStarted(ordinary) =
+        verdict(host.engine.import_copy(&space, reviewed_copy())).unwrap()
+    else {
+        panic!("expected an ordinary copy")
+    };
+    assert_ne!(ordinary, first);
+    assert_eq!(host.saved().len(), 3);
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn a_draft_id_cannot_overwrite_another_project_or_race_a_new_launch() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let old = host.dir.path().join("other-project");
+    fs::create_dir(&old).unwrap();
+    let mut record = Record::new(old);
+    record
+        .session
+        .import_exchange("Question".into(), "Archived".into());
+    record.visibility = globe_engine::history::Visibility::Archived;
+    let history = History::new(host.dir.path().join("support"));
+    history.save(&record).unwrap();
+    let occupied = record.id;
+    let local = host.thread().id().to_owned();
+    let launch = || SupervisedLaunch {
+        text: "First turn",
+        title: "Draft",
+        group: None,
+        model: Model::default(),
+        interaction: Default::default(),
+        workspace: WorkspaceChoice::Project,
+    };
+    for bad in [
+        &occupied[..],
+        &local,
+        "../outside",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        let id = image_id(&host, &[], true);
+        assert!(
+            verdict(
+                host.engine
+                    .launch_supervised_as(&id, launch(), Vec::new(), Some(bad))
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(host.received(), 0);
+    let requested = uuid::Uuid::new_v4().to_string();
+    let first = image_id(&host, &[], true);
+    let second = image_id(&host, &[], true);
+    let gate = std::sync::Barrier::new(2);
+    let answers = std::thread::scope(|scope| {
+        let (left, right) = (&first, &second);
+        let submit = |id| {
+            gate.wait();
+            host.engine
+                .launch_supervised_as(id, launch(), Vec::new(), Some(&requested))
+        };
+        let other = scope.spawn(move || submit(right));
+        [verdict(submit(left)), verdict(other.join().unwrap())]
+    });
+    let winner = if answers[0].is_ok() { &first } else { &second };
+    assert_eq!(answers.iter().filter(|answer| answer.is_ok()).count(), 1);
+    assert!(answers.contains(&Ok(Accepted::ThreadStarted(requested.clone()))));
+    replied(&host.engine.thread(&requested).unwrap(), 1);
+    host.restart();
+    assert_eq!(
+        verdict(
+            host.engine
+                .launch_supervised_as(winner, launch(), Vec::new(), Some(&requested))
+        ),
+        Ok(Accepted::ThreadStarted(requested))
+    );
+    assert_eq!(host.received(), 1);
 }

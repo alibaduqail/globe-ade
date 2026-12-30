@@ -29,7 +29,10 @@ fn nothing_the_engine_builds_on_is_gpui() {
         String::from_utf8_lossy(&output.stderr)
     );
     let tree = String::from_utf8_lossy(&output.stdout);
-    assert!(tree.contains("globe-core"), "{tree}");
-    let windowed: Vec<_> = tree.lines().filter(|line| line.contains("gpui")).collect();
+    let packages = tree
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().next());
+    assert!(packages.clone().any(|name| name == "globe-core"), "{tree}");
+    let windowed: Vec<_> = packages.filter(|name| name.contains("gpui")).collect();
     assert!(windowed.is_empty(), "{windowed:?}");
 }

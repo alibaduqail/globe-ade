@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 POLL = 15
-LONGEST = 45 * 60
+LONGEST = 90 * 60
 # A line that says all there is to know, and one whose next lines say where or why.
 ALONE = re.compile(r"test .+ FAILED$|error: test failed|##\[error\]")
 EXPLAINED = re.compile(r"error(\[|:)|Diff in |.*panicked at ")
@@ -104,11 +104,22 @@ def wait(number):
                 j for j in jobs if j["conclusion"] not in ("", "success", "skipped", "cancelled")
             ]
             linux = any(j["name"] == "linux" and j["conclusion"] == "success" for j in jobs)
-            at_work = any(j["status"] == "in_progress" for j in jobs)
-            if failed or (linux and not at_work):
+            # A runner can be queuing the phone or Windows checks after Linux
+            # finished. The existing optional Mac result is reported separately.
+            at_work = any(
+                j["status"] == "in_progress"
+                or (j["name"] != "check" and j["status"] != "completed")
+                for j in jobs
+            )
+            if failed:
                 return jobs, failed
             if now["conclusion"] == "cancelled":
-                stop("The run was cancelled. A newer push to the branch does that.")
+                stop("The run was cancelled. Check the job log for a timeout or a superseding push.")
+            if linux and not at_work:
+                missing = [j["name"] for j in jobs if j["name"] != "check" and says_nothing(j)]
+                if missing:
+                    stop("No result for " + ", ".join(missing) + ".")
+                return jobs, failed
             if now["status"] == "completed":
                 stop("The run ended without a result for Linux.")
         time.sleep(POLL)

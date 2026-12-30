@@ -10,7 +10,7 @@
     clippy::indexing_slicing
 )]
 
-use super::{Heard, Space};
+use super::{Heard, Space, spaces::Review};
 use crate::{
     accounts::Provider,
     history::{Outline, Record},
@@ -51,6 +51,17 @@ impl From<io::Error> for LinkError {
     }
 }
 
+/// Files the window must know reached disk before it can forget another copy.
+#[derive(Serialize, Deserialize)]
+pub(super) enum Save {
+    Picture { file: String, data: Vec<u8> },
+    Draft(Message),
+    AddRepository(Box<super::repositories::Request>),
+    ForkTopic { before: u64 },
+    DiscardSideChat(Message),
+    Rewind(Box<crate::thread::rewind::Request>),
+}
+
 /// What the window says.
 #[derive(Serialize, Deserialize)]
 pub(super) enum Up {
@@ -58,8 +69,20 @@ pub(super) enum Up {
     Hello {
         build: String,
     },
+    /// One command from this build. It never registers a window.
+    Command {
+        build: String,
+    },
+    /// A foreground service controller. It never registers a window.
+    Service {
+        build: String,
+    },
     /// For the process that holds the engine, which the engine doesn't read.
     Host(serde_json::Value),
+    DesktopReply {
+        id: String,
+        result: Result<serde_json::Value, String>,
+    },
     /// The window is closing. The engine decides whether it stays.
     Bye,
     /// Ends the engine. `now` stops the running turns. Otherwise they finish
@@ -69,7 +92,15 @@ pub(super) enum Up {
         now: bool,
     },
     Models(Catalog),
+    ThreadGroups(bool),
     Spaces(Vec<Space>),
+    SaveSpaces {
+        ask: u64,
+        snapshot: String,
+        spaces: Vec<Space>,
+        registration: Option<Box<Review>>,
+    },
+    RepositoriesChanged(PathBuf),
     Hold(Box<Hold>),
     /// Every saved thread of this project has been held.
     Loaded(PathBuf),
@@ -82,13 +113,18 @@ pub(super) enum Up {
         heard: Option<u64>,
         action: Action,
     },
-    /// The file of a picture for this thread, made ready by the window. A prompt
-    /// or a draft names it after this has been answered.
-    Picture {
+    CancelRepository {
+        ask: u64,
+    },
+    Save {
         thread: String,
         ask: u64,
-        file: String,
-        data: Vec<u8>,
+        what: Save,
+    },
+    CopyThread {
+        project: String,
+        ask: u64,
+        copy: globe_core::portable::ThreadCopy,
     },
     /// Nothing comes back: what follows is read after the thread is closed.
     Close {
@@ -180,6 +216,14 @@ pub(super) enum Down {
     Created(Box<Sent>),
     /// From the process that holds the engine. See [`Up::Host`].
     Host(serde_json::Value),
+    Visuals {
+        thread: String,
+    },
+    DesktopTool {
+        id: String,
+        thread: String,
+        action: crate::engine::cli::DesktopAction,
+    },
     /// See [`Feed::Limits`](super::Feed::Limits).
     Limits(Provider, Limits),
 }
@@ -228,9 +272,10 @@ impl Line for Up {
     fn limit(tag: &str) -> usize {
         match tag {
             "Hold" => 512 * MIB,
-            "Do" | "Picture" => 32 * MIB,
-            "Models" | "Spaces" => 8 * MIB,
-            "Loaded" | "Close" | "Host" => 64 * KIB,
+            "Do" | "Save" | "SaveSpaces" => 32 * MIB,
+            "Models" | "Spaces" | "DesktopReply" => 8 * MIB,
+            "Host" | "CopyThread" => MIB,
+            "Loaded" | "Close" => 64 * KIB,
             _ => 4 * KIB,
         }
     }
@@ -241,8 +286,8 @@ impl Line for Down {
         match tag {
             "Thread" | "Created" => 512 * MIB,
             "Acted" => 32 * MIB,
-            // It lists every paired phone.
             "Host" => MIB,
+            "DesktopTool" => 8 * MIB,
             "Limits" => 64 * KIB,
             _ => 4 * KIB,
         }
@@ -392,6 +437,10 @@ impl<T: Line> Wire<T> {
 
     pub fn ended(&self) -> bool {
         self.lines.is_closed()
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        !self.ended() && super::serve::there(&self.stream)
     }
 }
 

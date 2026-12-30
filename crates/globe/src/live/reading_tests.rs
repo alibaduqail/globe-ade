@@ -103,6 +103,44 @@ fn a_page_up_skips_nothing_and_a_page_down_undoes_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn switching_activity_visibility_keeps_the_prompt_being_read(cx: &mut TestAppContext) {
+    use crate::chat::activity::{Preferences, ToolCalls};
+
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    for turn in 0..12 {
+        session.apply(Event::Sent(Command::Prompt(format!("Prompt {turn}"))));
+        text(&mut session, 3 * turn + 1, "Examining the checkout");
+        run(&mut session, 3 * turn + 2, "ls src");
+        text(&mut session, 3 * turn + 3, &"The answer. ".repeat(110));
+        finish(&mut session);
+    }
+    sync(&view, &session, cx);
+    for _ in 0..4 {
+        go(&view, cx, Way::Prompt(false));
+    }
+    let prompt = |cx: &VisualTestContext| {
+        let row = row_at_top(&view, cx);
+        view.read_with(cx, |live, _| {
+            let section = live.sections.iter().rfind(|s| s.start <= row).unwrap();
+            section.body.part(0).to_string()
+        })
+    };
+    let before = prompt(cx);
+    assert!(before.starts_with("Prompt"));
+    for calls in [ToolCalls::Zen, ToolCalls::ShowAll] {
+        cx.update(|_, cx| {
+            cx.set_global(Preferences {
+                calls,
+                ..Default::default()
+            })
+        });
+        sync(&view, &session, cx);
+        assert_eq!(prompt(cx), before);
+    }
+}
+
+#[gpui::test]
 fn keys_go_from_prompt_to_prompt(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     sync(&view, &long(), cx);
@@ -228,6 +266,70 @@ fn the_words_that_are_marked_are_the_words_on_screen(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_search_marks_the_prompt_and_a_split_followup_separately(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("unique_identifier\n\n".into())));
+    text(&mut session, 1, "Starting");
+    session.apply(Event::Sent(Command::Steer {
+        turn: "t".into(),
+        text: format!("{}unique_identifier\n", "x".repeat(3065)),
+    }));
+    text(&mut session, 2, "Done");
+    finish(&mut session);
+    sync(&view, &session, cx);
+    go(&view, cx, Way::Start);
+    find(&view, &session, cx, "unique_identifier");
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(0), 2));
+        assert_eq!(live.marks(&live.sections[0], 0), [(0..17, true)]);
+    });
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(1), 2));
+        let followup = live
+            .sections
+            .iter()
+            .find(|section| section.key == super::Key::Prompt((0, Some(0))))
+            .unwrap();
+        assert_eq!(live.marks(&live.sections[0], 0), [(0..17, false)]);
+        assert_eq!(live.marks(followup, 0), [(3065..3072, true)]);
+        assert_eq!(live.marks(followup, 1), [(0..10, true)]);
+    });
+}
+
+#[gpui::test]
+fn a_hidden_tool_only_matches_the_error_on_screen(cx: &mut TestAppContext) {
+    use crate::chat::activity::{Preferences, ToolCalls};
+
+    let (view, cx) = open(cx);
+    cx.update(|_, cx| {
+        cx.set_global(Preferences {
+            calls: ToolCalls::HideAll,
+            ..Default::default()
+        })
+    });
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Read a file".into())));
+    run(&mut session, 1, "cat missing");
+    session.apply(Event::ToolFinished {
+        call: ToolCallId::new("1"),
+        output: "File missing\nMore missing details".into(),
+        is_error: true,
+    });
+    finish(&mut session);
+    sync(&view, &session, cx);
+    find(&view, &session, cx, "missing");
+    assert!(cx.debug_bounds("live-tool-error").is_some());
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(0), 1));
+        let error = live.sections.last().unwrap();
+        assert_eq!(live.match_rows(), [(error.start, true)]);
+        assert_eq!(live.marks(error, 0), [(5..12, true)]);
+    });
+}
+
+#[gpui::test]
 fn a_split_identifier_is_one_match_with_a_mark_in_each_row(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let mut session = Session::new();
@@ -266,6 +368,40 @@ fn a_repeated_code_fence_does_not_interrupt_or_receive_a_match(cx: &mut TestAppC
             assert_eq!(&section.body.part(part)[marks[0].0.clone()], expected);
         }
     });
+}
+
+#[gpui::test]
+fn a_long_command_keeps_line_breaks_but_stays_separate_from_its_description(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Run it".into())));
+    let command = format!("{}prepare\nreport", "line\n".repeat(63));
+    session.apply(Event::BlockCompleted {
+        block: block(1),
+        content: BlockContent::ToolCall {
+            call: ToolCallId::new("1"),
+            name: "Bash".into(),
+            input: json!({ "description": "check", "command": command }),
+        },
+        aborted: false,
+    });
+    finish(&mut session);
+    sync(&view, &session, cx);
+    find(&view, &session, cx, "prepare report");
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(0), 1));
+        let section = live.sections.last().unwrap();
+        for (part, expected) in [(2, "prepare"), (3, "report")] {
+            let marks = live.marks(section, part);
+            assert_eq!(marks.len(), 1);
+            assert!(marks[0].1);
+            assert_eq!(&section.text(part).unwrap()[marks[0].0.clone()], expected);
+        }
+    });
+    find(&view, &session, cx, "check line");
+    assert_eq!(view.read_with(cx, |live, _| live.find_state()), (None, 0));
 }
 
 #[gpui::test]

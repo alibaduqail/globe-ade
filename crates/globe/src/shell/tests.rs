@@ -1,7 +1,10 @@
 // A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
-use super::{CARD_INSET, Shell};
+use super::Shell;
 use crate::history::{History, Record};
 use gpui::{Entity, TestAppContext, px, size};
+
+#[cfg(target_os = "macos")]
+mod captures;
 
 pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(crate::initialize);
@@ -34,15 +37,15 @@ fn linux_controls_have_their_own_row_only_with_client_decorations(cx: &mut TestA
         let maximize = cx.debug_bounds("window-maximize").unwrap();
         assert!(minimize.right() <= maximize.left());
         assert!(maximize.right() <= close.left());
-        assert_eq!(close.right(), card.right() + CARD_INSET);
+        assert_eq!(close.right(), card.right());
         assert!(close.bottom() <= card.top());
-        assert_eq!(card.bottom() + CARD_INSET + close.top(), px(500.));
+        assert_eq!(card.bottom() + close.top(), px(500.));
     }
     cx.simulate_window_decorations_change(handle, gpui::Decorations::Server);
     cx.simulate_resize(size(px(1320.), px(600.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("window-close").is_none());
-    assert_eq!(cx.debug_bounds("card").unwrap().top(), CARD_INSET);
+    assert_eq!(cx.debug_bounds("card").unwrap().top(), px(0.));
 }
 
 #[gpui::test]
@@ -58,8 +61,8 @@ fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
         assert_eq!(sidebar.left(), px(0.));
         assert_eq!(sidebar.size.width, px(264.));
         assert_eq!(card.left(), sidebar.right());
-        assert_eq!(card.right(), px(width) - CARD_INSET);
-        assert_eq!(card.size.height, px(600.) - CARD_INSET * 2.);
+        assert_eq!(card.right(), px(width));
+        assert_eq!(card.size.height, px(600.));
     }
 }
 
@@ -136,7 +139,7 @@ fn sidebar_brand_moves_without_scaling_as_the_divider_moves(cx: &mut TestAppCont
         }
         assert_eq!(brand.center(), point(px(width / 2.), px(22.)));
         assert!(brand.left() >= px(75.));
-        assert!(brand.right() <= cx.debug_bounds("settings").unwrap().left());
+        assert!(brand.right() <= cx.debug_bounds("toggle-sidebar").unwrap().left());
     }
     cx.simulate_mouse_up(point(px(480.), start.y), Left, Modifiers::default());
 }
@@ -158,19 +161,19 @@ fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut Te
     assert!(cx.debug_bounds("sidebar").is_none());
     assert!(cx.debug_bounds("sidebar-handle").is_none());
     let card = cx.debug_bounds("card").unwrap();
-    assert_eq!(card.origin, point(px(8.), px(44.)));
-    assert_eq!(card.right(), px(952.));
-    assert_eq!(card.bottom(), px(792.));
+    assert_eq!(card.origin, point(px(0.), px(44.)));
+    assert_eq!(card.right(), px(960.));
+    assert_eq!(card.bottom(), px(800.));
     let saved = super::Settings::load(&file).unwrap();
     assert!(saved.sidebar_collapsed);
     assert_eq!(saved.sidebar_width, px(360.));
 
-    cx.simulate_keystrokes("secondary-s");
+    cx.simulate_keystrokes("secondary-alt-s");
     assert!(cx.update(|w, _| focus.is_focused(w)));
     assert_eq!(cx.debug_bounds("sidebar").unwrap().right(), px(360.));
     assert_eq!(cx.debug_bounds("card").unwrap().left(), px(360.));
     assert!(!super::Settings::load(&file).unwrap().sidebar_collapsed);
-    cx.simulate_keystrokes("secondary-s");
+    cx.simulate_keystrokes("secondary-alt-s");
     assert!(cx.debug_bounds("sidebar").is_none());
 }
 
@@ -186,18 +189,18 @@ fn linux_uses_control_where_macos_uses_command(cx: &mut TestAppContext) {
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
     let sidebar = |cx: &mut VisualTestContext| cx.debug_bounds("sidebar").is_some();
-    cx.simulate_keystrokes("super-s");
+    cx.simulate_keystrokes("super-alt-s");
     assert!(sidebar(cx));
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("ctrl-alt-s");
     assert!(!sidebar(cx));
-    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("ctrl-alt-s");
     cx.simulate_keystrokes("ctrl-shift-i");
     assert!(cx.debug_bounds("import-projects").is_some());
     cx.simulate_keystrokes("escape");
     add_project(cx);
-    cx.simulate_keystrokes("super-1");
+    cx.simulate_keystrokes("super-alt-1");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
-    cx.simulate_keystrokes("ctrl-1");
+    cx.simulate_keystrokes("ctrl-alt-1");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
 }
 
@@ -229,7 +232,7 @@ fn sidebar_limits_keep_settings_usable_and_restore_the_preferred_width(cx: &mut 
     let brand = cx.debug_bounds("globe-brand").unwrap();
     assert_eq!(brand.center().x, px(110.));
     assert!(brand.bottom() <= px(44.));
-    assert!(brand.right() <= cx.debug_bounds("settings").unwrap().left());
+    assert!(brand.right() <= cx.debug_bounds("toggle-sidebar").unwrap().left());
     add_project(cx);
     click(cx, "settings");
     assert_eq!(cx.debug_bounds("settings-panel").unwrap().left(), px(220.));
@@ -246,7 +249,7 @@ fn sidebar_limits_keep_settings_usable_and_restore_the_preferred_width(cx: &mut 
 
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
-    assert_eq!(cx.debug_bounds("card").unwrap().size.width, px(448.));
+    assert_eq!(cx.debug_bounds("card").unwrap().size.width, px(456.));
     assert_eq!(cx.debug_bounds("globe-brand").unwrap().center().x, px(132.));
     click(cx, "sidebar-handle");
     cx.simulate_resize(size(px(1200.), px(800.)));
@@ -306,7 +309,7 @@ fn finish_slide(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn add_project(cx: &mut VisualTestContext) {
+pub(super) fn add_project(cx: &mut VisualTestContext) {
     click(cx, "space-menu");
     click(cx, "open-folder");
     assert!(cx.did_prompt_for_paths());
@@ -342,46 +345,43 @@ fn space_buttons_stay_put_while_the_sidebar_slides(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_window_gradient_follows_the_swipe_and_returns_or_commits(cx: &mut TestAppContext) {
-    let (_, cx) = setup(cx);
-    let gradient = |cx: &mut VisualTestContext| {
-        cx.update(|w, _| {
-            w.painted_quads()
+fn a_project_swipe_preserves_the_neutral_workspace_and_switches_the_project(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = setup(cx);
+    let check = |cx: &mut VisualTestContext, project| {
+        assert_eq!(shell.read_with(cx, |s, _| s.active), project);
+        cx.update(|window, _| {
+            let window_size = window.viewport_size().scale(window.scale_factor());
+            let full = window
+                .painted_quads()
                 .into_iter()
-                .find(|q| {
-                    q.bounds.size == w.viewport_size().scale(w.scale_factor())
-                        && q.background.as_solid().is_none()
-                })
-                .unwrap()
-                .background
+                .filter(|q| q.bounds.size == window_size)
+                .map(|q| q.background.as_solid())
+                .collect::<Vec<_>>();
+            assert!(full.contains(&Some(crate::ui::SIDEBAR.into())), "{full:?}");
+            assert!(!full.contains(&None), "the workspace has a gradient");
         })
     };
-    let first = gradient(cx);
+    check(cx, 0);
     add_project(cx);
-    let second = gradient(cx);
-    assert_ne!(first, second);
+    check(cx, 1);
     swipe(cx, 66., 0., TouchPhase::Started);
-    let preview = gradient(cx);
-    assert_ne!(preview, first);
-    assert_ne!(preview, second);
+    check(cx, 1);
     swipe(cx, 0., 0., TouchPhase::Ended);
     finish_slide(cx);
-    assert_eq!(gradient(cx), second);
-
+    check(cx, 1);
     swipe(cx, 66., 0., TouchPhase::Started);
     swipe(cx, 32., 0., TouchPhase::Moved);
-    assert_eq!(gradient(cx), preview);
     finish_slide(cx);
-    assert_eq!(gradient(cx), first);
-
+    check(cx, 0);
     click(cx, "toggle-sidebar");
-    cx.simulate_keystrokes("ctrl-tab");
-    assert_eq!(gradient(cx), first);
+    cx.simulate_keystrokes("f6");
     finish_slide(cx);
-    assert_eq!(gradient(cx), second);
+    check(cx, 1);
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.simulate_keystrokes("ctrl-tab");
-    assert_eq!(gradient(cx), first);
+    cx.simulate_keystrokes("f6");
+    check(cx, 0);
 }
 
 #[gpui::test]
@@ -485,6 +485,17 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
     assert!(last.size.height >= px(28.));
 }
 
+fn click_setting(cx: &mut VisualTestContext, selector: &'static str) {
+    let position = cx.debug_bounds("sidebar").unwrap().center();
+    let row = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), position.y - row.y)),
+        ..Default::default()
+    });
+    click(cx, selector);
+}
+
 #[gpui::test]
 fn github_account_is_available_without_a_repository(cx: &mut TestAppContext) {
     let project = tempfile::tempdir().unwrap();
@@ -504,7 +515,7 @@ fn github_account_is_available_without_a_repository(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     assert!(cx.debug_bounds("composer").is_some());
     cx.simulate_keystrokes("secondary-,");
-    click(cx, "github-settings");
+    click_setting(cx, "github-settings");
     assert!(cx.debug_bounds("github-account-panel").is_some());
 }
 
@@ -879,7 +890,7 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
         shell.update(cx, |s, cx| {
             s.use_storage(storage.path().into(), w, cx);
             s.open_folders(paths.into(), w, cx);
-            s.new_thread(w, cx);
+            s.new_in_project(w, cx);
             // Finish the queued reads before GPUI handles their results.
             s.engine.finish_saving();
         });
@@ -928,9 +939,11 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
 mod answer_keys;
 mod attention;
 mod cost;
-mod first_run;
+mod editor;
+pub(super) mod first_run;
 mod inbox;
 mod keyboard;
+mod launches;
 mod leave;
 mod lifecycle;
 mod reading;
@@ -938,6 +951,7 @@ mod recall;
 mod safety;
 mod sidebar;
 mod split;
+mod stash;
 use split::drag;
 
 #[gpui::test]
@@ -1073,7 +1087,7 @@ fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppCo
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
     click(cx, "settings");
-    click(cx, "import-projects");
+    click_setting(cx, "import-projects");
     show_imports(&shell, cx, &folders);
     let list = cx.debug_bounds("import-list").unwrap();
     let button = cx.debug_bounds("import-selected").unwrap();
@@ -1098,7 +1112,7 @@ fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppCo
     assert_eq!(saved.active, 2);
     assert!(cx.debug_bounds("settings-panel").is_none());
     click(cx, "settings");
-    click(cx, "import-projects");
+    click_setting(cx, "import-projects");
     show_imports(&shell, cx, &[folders[0].clone(), folders[2].clone()]);
     // The whole message, in more than one line.
     let list = cx.debug_bounds("import-empty").unwrap();
@@ -1374,7 +1388,7 @@ fn import_projects_keeps_other_folders_out_of_every_bulk_selection(cx: &mut Test
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
     click(cx, "settings");
-    click(cx, "import-projects");
+    click_setting(cx, "import-projects");
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap();
     let candidate = |name: &str| {

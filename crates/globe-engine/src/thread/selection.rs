@@ -1,45 +1,38 @@
 //! Which model and effort the next prompt goes to.
-use super::{Refusal, Thread, counted};
+mod handoff;
+
+use super::{Message, Refusal, Thread};
 use crate::{
     accounts::Provider,
     models::{Catalog, Model},
 };
-use globe_core::{claude, session::ItemContent, usage::Context};
+use globe_core::runtime::{Preamble, acp};
+use globe_core::usage::Context;
+use std::sync::Arc;
 
-const START: &str = "Context from the previous conversation:\n";
-const END: &str = "\n[End of previous conversation]\n\n";
-const HANDOFF_BYTES: usize = 8_192;
-
-// A previous switch put its own excerpt before the user's request.
-fn request(prompt: &str) -> &str {
-    let Some(history) = prompt.strip_prefix(START) else {
-        return prompt;
-    };
-    if let Some((_, request)) = history.rsplit_once(END) {
-        return request;
-    }
-    // Earlier versions marked the end only when they cut at the 8 KiB UTF-8 boundary.
-    if let Some((quoted, request)) = prompt.rsplit_once("… [truncated]\n\n")
-        && (HANDOFF_BYTES - 3..=HANDOFF_BYTES).contains(&quoted.len())
-    {
-        return request;
-    }
-    prompt
-}
-
-fn excerpt(context: &mut String, text: &str, bytes: usize) {
-    if text.len() <= bytes {
-        context.push_str(text);
-        return;
-    }
-    const CUT: &str = "\n… [truncated]\n";
-    let half = (bytes - CUT.len()) / 2;
-    context.push_str(&text[..text.floor_char_boundary(half)]);
-    context.push_str(CUT);
-    context.push_str(&text[text.ceil_char_boundary(text.len() - half)..]);
+#[derive(Default)]
+pub(super) struct Transfer {
+    pub restart: bool,
+    pub history: Option<Preamble>,
 }
 
 impl Thread {
+    pub(crate) fn acp_images(&self) -> Option<bool> {
+        self.agent.as_ref()?.runtime.as_ref()?.acp_images()
+    }
+
+    pub fn acp_commands(&self, model: &Model) -> Option<Arc<acp::Commands>> {
+        let agent = self.agent.as_ref()?;
+        if model.provider != Provider::Acp || !agent.model.same_provider(model) {
+            return None;
+        }
+        agent
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.acp_commands())
+            .or_else(|| agent.mirrored_commands.clone())
+    }
+
     /// The saved choice, which may leave the model to the provider. See [`Self::model`].
     pub fn choice(&self) -> &Model {
         self.record.model.as_ref().unwrap_or(&self.default_model)
@@ -84,7 +77,7 @@ impl Thread {
         let new = self.default_model != default;
         if new {
             self.default_model = default;
-            self.drop_what_codex_lacks();
+            self.fit_provider_modes();
         }
         new
     }
@@ -106,7 +99,7 @@ impl Thread {
         if model != old {
             self.record.queue.paused = true;
         }
-        self.drop_what_codex_lacks();
+        self.fit_provider_modes();
         self.selected();
     }
 
@@ -159,57 +152,133 @@ impl Thread {
         Ok(())
     }
 
-    /// The last exchange, as text for a session that will not have heard it.
+    pub fn shares_history(&self) -> bool {
+        !self.record.history_off && self.record.board_agent().is_none()
+    }
+
+    /// The provider has reported how full the session is. Show recovery before Send.
+    pub fn needs_fresh_context(&self) -> bool {
+        let record = &self.record;
+        self.context().is_some()
+            && !handoff::command(&record.draft)
+            && handoff::room(
+                record,
+                self.choice(),
+                record.resume(self.choice()).as_ref(),
+                &record.draft,
+                &record.draft_pictures,
+            )
+            .is_ok_and(|room| room.restart)
+    }
+
+    /// Enable or disable automatic transfer for this conversation only, while
+    /// the last source the user reviewed is still current.
+    pub fn set_history(&mut self, index: usize, enabled: bool) -> Result<(), Refusal> {
+        if !self.record.opened() || self.record.board_agent().is_some() {
+            return Err(Refusal::NotOpen);
+        }
+        if self.at_work() {
+            return Err(Refusal::Busy);
+        }
+        if self.record.sources.last_key_value().map(|(i, _)| *i) != Some(index) {
+            return Err(Refusal::Outdated);
+        }
+        if self.shares_history() != enabled && !self.record.queue.is_empty() {
+            self.record.queue.paused = true;
+        }
+        self.record.history_off = !enabled;
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// Why adding history is unavailable for this prompt.
+    pub fn handoff_blocked(&self) -> Option<&'static str> {
+        if self.record.board_agent().is_some() {
+            return Some("Previous messages won’t transfer.");
+        }
+        handoff::blocked(&self.record.draft)
+    }
+
+    /// An editable excerpt is available without granting a provider or its
+    /// tools access to the transcript. Only the composer calls this path.
     pub fn handoff(&self) -> Option<String> {
-        let (&index, _) = self.record.sources.last_key_value()?;
-        let goes_on = self.record.resume(self.choice()).is_some();
-        if self.busy() || goes_on && (self.lost || !self.record.forgets()) {
+        if self.at_work() || self.handoff_blocked().is_some() {
             return None;
         }
-        // A summary was for the session that is left behind.
-        let turns = self.record.session.turns().get(..=index)?;
-        let index = turns
-            .iter()
-            .rposition(|turn| !turn.prompt.as_deref().is_some_and(claude::shortens))
-            .unwrap_or(index);
-        let last = turns.get(index)?;
-        let request = request(last.prompt.as_deref().unwrap_or_default());
-        let mut context = String::from(START);
-        let mut between = String::new();
-        if !request.is_empty() {
-            context.push_str("Request: ");
-            between.push('\n');
+        if !self.shares_history() {
+            if self.record.resume(self.choice()).is_some()
+                && (self.lost || !self.record.forgets() && !self.needs_fresh_context())
+            {
+                return None;
+            }
+            return handoff::last_exchange(&self.record);
         }
-        if !last.pictures.is_empty() {
-            let pictures = counted(last.pictures.len());
-            between.push_str(&format!("(It came with {pictures}, not included here.)\n"));
-        }
-        if let Some(author) = self
-            .record
-            .sources
-            .get(&index)
-            .and_then(|s| s.external_author.as_deref())
-        {
-            between.push_str(&format!("Reply from {author:.160}:\n"));
-        }
-        let reply = last
-            .items
-            .iter()
-            .filter_map(|item| match &item.content {
-                ItemContent::Text(text) => Some(text.as_str()),
-                _ => None,
+        self.transfer(self.choice(), &self.record.draft_message(), None)
+            .ok()?
+            .history
+            .map(|context| context.to_string())
+    }
+
+    pub(super) fn transfer(
+        &self,
+        model: &Model,
+        prompt: &Message,
+        repeats: Option<u32>,
+    ) -> Result<Transfer, String> {
+        let record = &self.record;
+        let side = record
+            .side_context()
+            .filter(|_| record.unsent() && self.shares_history());
+        if record.board_agent().is_some()
+            || (side.is_none() && handoff::command(&prompt.text))
+            || side.is_some_and(|side| {
+                globe_core::goals::Command::parse(&prompt.text, !prompt.pictures.is_empty())
+                    .is_some()
+                    || prompt.text.contains(&side.context)
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Share the budget, letting either side use the other's spare room.
-        let bytes = HANDOFF_BYTES - context.len() - between.len() - END.len();
-        let reserve = reply.len().min(bytes / 2);
-        excerpt(&mut context, request, bytes - reserve);
-        context.push_str(&between);
-        let remaining = HANDOFF_BYTES - context.len() - END.len();
-        excerpt(&mut context, &reply, remaining);
-        context.push_str(END);
-        Some(context)
+        {
+            return Ok(Transfer::default());
+        }
+        let resume = record.resume(model);
+        let room = handoff::room(
+            record,
+            model,
+            resume.as_ref(),
+            &prompt.text,
+            &prompt.pictures,
+        )?;
+        let mut transfer = Transfer {
+            restart: room.restart,
+            history: None,
+        };
+        if let Some(side) = side {
+            if handoff::encoded(&side.context) > room.remaining {
+                return Err("Shorten the question or remove attachments to leave room for the side chat context.".into());
+            }
+            transfer.history = Some(Preamble::Brief(side.context.clone()));
+            return Ok(transfer);
+        }
+        let Some((&last, _)) = record.sources.last_key_value() else {
+            return Ok(transfer);
+        };
+        if !self.shares_history()
+            || handoff::blocked(&prompt.text).is_some()
+            || self.lost && resume.is_some()
+        {
+            return Ok(transfer);
+        }
+        let first = if resume.is_none() || room.restart {
+            0
+        } else if record.forgets()
+            && let Some(fork) = &record.fork
+        {
+            fork.known
+        } else {
+            return Ok(transfer);
+        };
+        transfer.history = handoff::history(record, first..=last, prompt, repeats, room.remaining);
+        Ok(transfer)
     }
 }
 
@@ -217,6 +286,76 @@ impl Thread {
 mod tests {
     use super::{Catalog, Model, Thread};
     use crate::history::{Record, Source};
+
+    #[test]
+    fn manual_insert_does_not_enable_automatic_transfer_or_agent_reads() {
+        use crate::{
+            accounts::Provider,
+            thread::{Action, Refusal},
+        };
+        let mut record = Record::new("/project".into());
+        for (index, (prompt, reply)) in [
+            ("Earlier secret", "Private answer"),
+            (
+                "Latest question @/private/pasted/pasted-42.txt",
+                "Recent answer",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            record.session.import_exchange(prompt.into(), reply.into());
+            record.sources.insert(index, Source::default());
+        }
+        let mut thread = Thread::new(
+            record,
+            None,
+            Model {
+                provider: Provider::Codex,
+                ..Model::default()
+            },
+        );
+        let catalog = Catalog::loading();
+        thread.keep_draft("Follow up");
+        let automatic = |thread: &Thread| {
+            thread
+                .transfer(thread.choice(), &thread.record().draft_message(), None)
+                .unwrap()
+                .history
+        };
+        assert!(!thread.shares_history());
+        assert!(automatic(&thread).is_none());
+        assert!(thread.read_handoff(1, 0).is_err());
+        assert!(thread.portable_copy().is_err());
+        let prefix = thread.handoff().unwrap();
+        assert!(prefix.contains("Latest question") && prefix.contains("Recent answer"));
+        assert!(!prefix.contains("Earlier secret") && !prefix.contains("Private answer"));
+        assert!(!prefix.contains("/private/"));
+        assert_eq!(thread.record().draft, "Follow up");
+        thread.keep_draft(format!("{prefix}Follow up"));
+        assert!(thread.handoff().is_none());
+        assert!(automatic(&thread).is_none());
+        assert!(!thread.shares_history());
+        let opt_in = |index| Action::SetHistory {
+            index,
+            enabled: true,
+        };
+        assert_eq!(thread.perform(&catalog, opt_in(0)), Err(Refusal::Outdated));
+        assert!(!thread.shares_history());
+        thread.perform(&catalog, opt_in(1)).unwrap();
+        assert!(
+            automatic(&thread).is_none(),
+            "never attach a second copy to edited text"
+        );
+        thread.keep_draft("Follow up");
+        assert!(
+            automatic(&thread)
+                .unwrap()
+                .to_string()
+                .contains("Earlier secret")
+        );
+        assert!(thread.read_handoff(1, 0).is_ok());
+    }
 
     #[test]
     fn a_second_handoff_keeps_the_latest_exchange_without_quoting_the_first() {

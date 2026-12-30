@@ -1,4 +1,4 @@
-use super::Shell;
+use super::{OpenedFolder, Scratch, Shell};
 use crate::{
     discovery::{Candidate, Discovery},
     glyph, migration,
@@ -167,7 +167,7 @@ impl Picker {
             ("Models and providers", prefs.models),
             ("Branches and worktrees", prefs.worktrees),
             ("Project names", prefs.names),
-            ("Include existing spaces", self.include_existing),
+            ("Include existing projects", self.include_existing),
         ];
         div()
             .id("migration-options")
@@ -410,7 +410,7 @@ impl Picker {
                 .child(div().debug_selector(|| "import-none".into()).min_w_0().text_center().child(if other.is_some() {
                     "No projects to show. Other folders has the ones Globe isn’t sure about."
                 } else if !self.include_existing && !self.existing.is_empty() {
-                    "No new projects. To import chats for projects you already added, turn on “Include existing spaces” in Options."
+                    "No new projects. To import chats for projects you already added, turn on “Include existing projects” in Options."
                 } else {
                     "No project folders found."
                 }))
@@ -549,7 +549,7 @@ impl Shell {
                 }
                 if shell.spaces[shell.active].project.profile == crate::spaces::Profile::default() {
                     let profile = shell.initial_profile(cx);
-                    shell.set_default(profile.model, cx);
+                    shell.apply_default(shell.active, profile.model, cx);
                 }
                 shell.finish_welcome(window, cx);
                 shell
@@ -578,7 +578,7 @@ impl Shell {
         let Some(picker) = &self.picker else { return };
         let paths = picker.selected();
         let options = picker.options;
-        if paths.is_empty() || self.importing.is_some() {
+        if paths.is_empty() || self.importing.is_some() || self.deleting_project() {
             return;
         }
         self.error = None;
@@ -592,19 +592,30 @@ impl Shell {
         } else {
             dirs::home_dir()
         };
-        let (Some(home), Some(storage)) = (home, storage) else {
-            self.complete_import(paths, Default::default(), window, cx);
-            return;
-        };
+        let scratch = cx.try_global::<Scratch>().cloned();
         self.importing = Some(Import::Running("Checking T3 Code…"));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let (sender, stages) = async_channel::unbounded();
             let job = cx.background_spawn(async move {
-                let result = migration::run(&home, storage, &paths, options, |stage| {
-                    let _ = sender.try_send(stage);
-                });
-                (paths, result)
+                let result =
+                    home.zip(storage)
+                        .map_or_else(migration::Report::default, |(home, storage)| {
+                            migration::run(&home, storage, &paths, options, |stage| {
+                                let _ = sender.try_send(stage);
+                            })
+                        });
+                // Only import the selected directory, never its replacement.
+                let folders = paths
+                    .iter()
+                    .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
+                    .map(|root| OpenedFolder {
+                        workspace: OpenedFolder::workspace(root, scratch.as_ref()),
+                        initial_workspace: None,
+                        root: root.clone(),
+                    })
+                    .collect();
+                (paths, folders, result)
             });
             while let Ok(stage) = stages.recv().await {
                 let _ = this.update(cx, |shell, cx| {
@@ -612,10 +623,10 @@ impl Shell {
                     cx.notify();
                 });
             }
-            let (paths, result) = job.await;
+            let (paths, folders, result) = job.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |shell, cx| {
-                    shell.complete_import(paths, result, window, cx)
+                    shell.complete_import(paths, folders, result, window, cx)
                 })
             });
         })
@@ -625,35 +636,32 @@ impl Shell {
     fn complete_import(
         &mut self,
         paths: Vec<PathBuf>,
+        folders: Vec<OpenedFolder>,
         result: migration::Report,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.importing = None;
-        let available: Vec<_> = paths
-            .iter()
-            .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
-            .cloned()
-            .collect();
-        let missing = paths.iter().filter(|path| !available.contains(path));
+        let available = |path: &Path| folders.iter().any(|folder| folder.root == path);
+        let missing = paths.iter().filter(|path| !available(path));
         let missing = missing
             .map(|path| path.file_name().unwrap_or(path.as_os_str()))
             .map(|name| name.to_string_lossy().into_owned());
         let outcome = Outcome {
             chats: result.imported,
             known: result.known,
-            projects: available.len(),
+            projects: folders.len(),
             missing: missing.collect(),
             errors: result.errors,
         };
         if !self.placeholder && result.imported > 0 {
             for (i, space) in self.spaces.iter().enumerate() {
-                if available.contains(&space.project.root) {
+                if available(&space.project.root) {
                     self.load_threads(i, window, cx);
                 }
             }
         }
-        self.add_projects(available, result.profiles, window, cx);
+        self.add_projects(folders, result.profiles, window, cx);
         if self.welcome.is_none() {
             if self.error.is_some() {
                 self.open_settings(window, cx);

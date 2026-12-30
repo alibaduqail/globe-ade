@@ -1,6 +1,6 @@
 //! What a request says, as the card draws it. It is put together once for each
 //! request, because the card is drawn for every key typed under it.
-use super::{Chat, questions};
+use super::{Chat, questions::Fields};
 use crate::{
     live::pieces,
     plan,
@@ -15,15 +15,38 @@ use globe_core::{
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
-use gpui_component::input::InputState;
 use serde_json::Value;
 use std::{cell::Cell, ops::Range, path::Path, rc::Rc};
 
 /// From this many characters on, only the rows in view are drawn.
 const LONG: usize = 20_000;
 
+/// Providers may withdraw and reissue the same id before the next frame.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RequestKey {
+    pub id: RequestId,
+    opened_at: u64,
+}
+
+impl RequestKey {
+    fn new(request: &Request) -> Self {
+        Self {
+            id: request.id.clone(),
+            opened_at: request.opened_at,
+        }
+    }
+
+    pub(super) fn current(thread: &Thread) -> Option<Self> {
+        thread.record().session.requests().first().map(Self::new)
+    }
+
+    pub(super) fn matches(&self, request: &Request) -> bool {
+        self.opened_at == request.opened_at && self.id == request.id
+    }
+}
+
 pub(super) struct Card {
-    pub request: RequestId,
+    pub request: RequestKey,
     pub body: Body,
     pub read: Rc<Cell<Read>>,
     /// Waits for the disk to say what the request would reach. Until then it
@@ -57,7 +80,7 @@ pub(super) enum Body {
     Question {
         questions: Rc<[Question]>,
         scroll: ScrollHandle,
-        fields: Vec<Option<Entity<InputState>>>,
+        form: Option<Box<Fields>>,
     },
 }
 
@@ -400,6 +423,13 @@ pub(super) fn end(read: Rc<Cell<Read>>) -> impl IntoElement {
 }
 
 impl Card {
+    pub fn form(&self) -> Option<&Fields> {
+        match &self.body {
+            Body::Question { form, .. } => form.as_deref(),
+            Body::Permission { .. } => None,
+        }
+    }
+
     /// Everything about the request is on the card.
     pub fn complete(&self) -> bool {
         self.looking.is_none()
@@ -461,35 +491,46 @@ impl Chat {
             let open = !thread.stopping() && thread.pending().is_none();
             let first = thread.record().session.requests().first();
             let first = first.filter(|_| open)?;
-            let same = self.card.as_ref().is_some_and(|c| c.request == first.id);
-            Some((!same).then(|| first.clone()))
+            let form = Fields::turn(thread, first);
+            if form.is_some() && !thread.record().session.turn_open() {
+                return None;
+            }
+            let same = self.card.as_ref().is_some_and(|card| {
+                card.request.matches(first)
+                    && match (card.form(), form) {
+                        (Some(fields), Some(turn)) => fields.matches(first, turn),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            Some((!same).then(|| (first.clone(), form)))
         });
         if matches!(request, Some(None)) {
             return;
         }
-        if let Some(Body::Question { fields, .. }) = self.card.as_ref().map(|card| &card.body)
-            && fields
-                .iter()
-                .flatten()
-                .any(|field| field.focus_handle(cx).is_focused(window))
-        {
+        if self.form_focused(window, cx) {
             self.focus_draft(window, cx);
         }
-        self.card = request.flatten().map(|request| {
+        self.card = request.flatten().map(|(request, turn)| {
+            self.request_serial += 1;
+            self.choices.clear();
             let mut card = self.card_for(&request, None, cx);
             if let Body::Question {
-                questions, fields, ..
+                form, questions, ..
             } = &mut card.body
             {
-                self.at = questions::At::first(questions);
-                *fields = questions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, q)| {
-                        q.allow_custom_answer
-                            .then(|| questions::editor(i, window, cx))
-                    })
-                    .collect();
+                self.at = super::questions::At::first(questions);
+                if let Some(turn) = turn {
+                    let (acp, target) = self.thread.read(|thread| {
+                        (
+                            thread.active_provider() == crate::accounts::Provider::Acp,
+                            thread.answer_target(),
+                        )
+                    });
+                    *form = Some(Box::new(Fields::new(
+                        request, turn, acp, target, window, cx,
+                    )));
+                }
             }
             card
         });
@@ -501,7 +542,7 @@ impl Chat {
             Ask::Question { questions, .. } => Body::Question {
                 questions: questions.clone().into(),
                 scroll: ScrollHandle::new(),
-                fields: Vec::new(),
+                form: None,
             },
             Ask::Permission {
                 tool,
@@ -511,6 +552,11 @@ impl Chat {
                 why,
             } => {
                 let folder = self.working_directory();
+                let grants = if self.on_board() {
+                    &[][..]
+                } else {
+                    grants.as_slice()
+                };
                 let asked = Asked {
                     plan: request.ask.plan().is_some(),
                     tool,
@@ -544,7 +590,7 @@ impl Chat {
             }
         };
         Card {
-            request: request.id.clone(),
+            request: RequestKey::new(request),
             body,
             read: Rc::default(),
             looking,
@@ -567,7 +613,11 @@ fn look(request: &Request, folder: std::path::PathBuf, cx: &mut Context<Chat>) -
         });
         let reach = reach.await;
         let _ = chat.update(cx, |chat, cx| {
-            if chat.card.as_ref().is_some_and(|c| c.request == request.id) {
+            if chat
+                .card
+                .as_ref()
+                .is_some_and(|c| c.request.matches(&request))
+            {
                 chat.card = Some(chat.card_for(&request, Some(&reach), cx));
                 cx.notify();
             }

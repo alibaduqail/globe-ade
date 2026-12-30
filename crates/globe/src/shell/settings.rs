@@ -16,37 +16,105 @@ use gpui::{prelude::*, *};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Panel {
     Appearance,
+    Chat,
     Spaces,
+    Repositories,
+    Issues,
     Import,
     Subscriptions,
+    Generation,
+    Tools,
+    Secrets,
     Usage,
+    Schedules,
+    Workflows,
+    Renders,
+    #[cfg(target_os = "macos")]
+    Voice,
+    #[cfg(target_os = "macos")]
+    Snapshots,
     GitHub,
+    Devices,
+    LocalServer,
+    Service,
     Phone,
+    Ssh,
     Shortcuts,
+    Updates,
+    Policy,
     Notifications,
+    Archive,
 }
 
 impl Panel {
-    const ALL: [Self; 9] = [
+    pub(super) const ALL: &[Self] = &[
         Self::Appearance,
+        Self::Chat,
         Self::Spaces,
-        Self::Import,
         Self::Subscriptions,
+        Self::Generation,
         Self::Usage,
-        Self::GitHub,
-        Self::Phone,
-        Self::Notifications,
         Self::Shortcuts,
+        Self::Notifications,
+        Self::LocalServer,
+        Self::Service,
+        Self::Phone,
+        Self::Ssh,
+        Self::GitHub,
+        Self::Repositories,
+        Self::Issues,
+        Self::Import,
+        Self::Archive,
+        Self::Tools,
+        Self::Secrets,
+        Self::Schedules,
+        Self::Workflows,
+        Self::Renders,
+        Self::Devices,
+        #[cfg(target_os = "macos")]
+        Self::Voice,
+        #[cfg(target_os = "macos")]
+        Self::Snapshots,
+        Self::Updates,
+        Self::Policy,
     ];
+
+    pub(super) fn visible_title(self, connect: bool) -> &'static str {
+        if self == Self::Phone && connect {
+            "Globe Connect"
+        } else {
+            self.title()
+        }
+    }
 
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
-            Self::Spaces => "Spaces",
+            Self::Chat => "Chat",
+            Self::Spaces => "Projects",
             Self::Import => "Import projects",
             Self::Subscriptions => "Accounts",
             Self::Usage => "Usage",
+            Self::Workflows => "Workflows",
+            Self::Repositories => "Repositories",
+            Self::Issues => "Issues",
+            Self::Tools => "Tools and skills",
+            Self::Updates => "Updates",
+            Self::Renders => "Visuals",
+            Self::Devices => "Devices",
+            Self::Ssh => "SSH connections",
+            Self::Secrets => "Secrets",
+            Self::Generation => "Text generation",
+            Self::Service => "Background service",
+            Self::Policy => "Managed policy",
+            Self::Schedules => "Scheduled tasks",
+            #[cfg(target_os = "macos")]
+            Self::Voice => "Voice",
+            #[cfg(target_os = "macos")]
+            Self::Snapshots => "SnapShots",
+            Self::Archive => "Archive",
             Self::GitHub => "GitHub",
+            Self::LocalServer => "Local server",
             Self::Phone => "Phone access",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Notifications => "Notifications",
@@ -57,11 +125,31 @@ impl Panel {
     fn mark(self) -> (&'static str, Glyph) {
         match self {
             Self::Appearance => ("appearance", glyph::APPEARANCE),
+            Self::Chat => ("chat-settings", glyph::COMPOSE),
             Self::Spaces => ("spaces", glyph::SPACES),
             Self::Import => ("import-projects", glyph::IMPORT),
             Self::Subscriptions => ("subscriptions", glyph::ACCOUNTS),
             Self::Usage => ("usage-settings", glyph::USAGE),
+            Self::Workflows => ("workflow-settings", glyph::BRANCH),
+            Self::Repositories => ("project-repositories", glyph::BRANCH),
+            Self::Issues => ("project-issues", glyph::CHECK),
+            Self::Tools => ("tools-settings", glyph::BOX),
+            Self::Updates => ("app-updates", glyph::UP),
+            Self::Renders => ("thread-visuals", glyph::PICTURE),
+            Self::Devices => ("devices", glyph::PHONE),
+            Self::Ssh => ("ssh-settings", glyph::SERVER),
+            Self::Secrets => ("private-requests", glyph::ASKS),
+            Self::Generation => ("text-generation", glyph::BRANCH),
+            Self::Service => ("background-service", glyph::SERVER),
+            Self::Policy => ("managed-policy", glyph::SETTINGS),
+            Self::Schedules => ("scheduled-tasks", glyph::CLOCK),
+            #[cfg(target_os = "macos")]
+            Self::Voice => ("voice-settings", glyph::MICROPHONE),
+            #[cfg(target_os = "macos")]
+            Self::Snapshots => ("snapshot-settings", glyph::PICTURE),
+            Self::Archive => ("archive-settings", glyph::BOX),
             Self::GitHub => ("github-settings", glyph::BRANCH),
+            Self::LocalServer => ("local-server", glyph::SERVER),
             Self::Phone => ("phone", glyph::PHONE),
             Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
             Self::Notifications => ("notifications", glyph::BELL),
@@ -77,9 +165,17 @@ impl Shell {
         }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
+            && self.importing.is_none()
+            && let Some(channel) = self.open_channel()
+        {
+            channel.update(cx, |channel, cx| channel.focus(window, cx));
+            return;
+        }
+        if self.panel.is_none()
             // An import covers the page, and its result is closed with a key.
             && self.importing.is_none()
             && space.page == Page::Chat
+            && !self.popped(&space.threads[space.selected])
         {
             space.threads[space.selected].update(cx, |chat, cx| {
                 chat.draft_focus(window, cx).focus(window, cx);
@@ -97,6 +193,7 @@ impl Shell {
             self.finder = None;
             self.swipe = Swipe::default();
             self.panel = Some(Panel::Appearance);
+            self.settings_scroll = ScrollHandle::new();
             self.page_scroll = ScrollHandle::new();
             self.focus_page(window, cx);
             cx.notify();
@@ -148,7 +245,25 @@ impl Shell {
         }))
     }
 
+    pub(super) fn reset_settings_target(&mut self, cx: &mut Context<Self>) {
+        self.close_computer(cx);
+        self.cancel_registry_read();
+        self.secrets.cancel_provider_edit();
+        self.shortcuts.cancel_edit();
+        self.sharing.reset_draft();
+        self.ssh.reset_draft();
+        self.close_repositories();
+        self.close_issues();
+        self.appearance.close();
+        self.tools.cancel_sign_in();
+        self.close_devices(cx);
+        if self.panel == Some(Panel::Phone) {
+            self.connect.update(cx, |connect, cx| connect.close(cx));
+        }
+    }
+
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_settings_target(cx);
         self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         if self.panel == Some(Panel::GitHub) {
             self.github_account.update(cx, |view, _| view.cancel());
@@ -158,6 +273,7 @@ impl Shell {
         self.picker = None;
         self.profile = None;
         self.panel = None;
+        self.archive = None;
         self.focus_page(window, cx);
         cx.notify();
     }
@@ -171,6 +287,7 @@ impl Shell {
         if self.panel == Some(panel) && self.profile.is_none() {
             return;
         }
+        self.reset_settings_target(cx);
         if self.panel == Some(Panel::GitHub) {
             self.github_account.update(cx, |view, _| view.cancel());
         }
@@ -182,6 +299,10 @@ impl Shell {
             self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         }
         self.panel = Some(panel);
+        if let Some(index) = Panel::ALL.iter().position(|item| *item == panel) {
+            self.settings_scroll.scroll_to_item(index);
+        }
+        self.archive = None;
         self.page_scroll = ScrollHandle::new();
         self.focus_page(window, cx);
         if panel == Panel::Phone {
@@ -193,11 +314,33 @@ impl Shell {
                 view.in_settings = true;
                 view.refresh(cx);
             });
+        } else if panel == Panel::Secrets {
+            self.open_secret_providers(cx);
         } else if panel == Panel::Usage {
             self.usage.update(cx, |view, cx| view.open(cx));
             crate::models::refresh(cx);
         } else if panel == Panel::Import {
             self.refresh_projects(cx);
+        } else if panel == Panel::Workflows {
+            self.open_workflows(cx);
+        } else if panel == Panel::Issues {
+            self.open_issues(window, cx);
+        } else if panel == Panel::Repositories {
+            self.open_repositories(cx);
+        } else if panel == Panel::Tools {
+            self.open_tools(window, cx);
+        } else if panel == Panel::Renders {
+            self.load_renders(window, cx);
+        } else if panel == Panel::Devices {
+            self.open_devices(window, cx);
+        } else if panel == Panel::Generation {
+            self.open_generation(window, cx);
+        } else if panel == Panel::Service {
+            self.open_service(cx);
+        } else if panel == Panel::Schedules {
+            self.open_schedules(cx);
+        } else if panel == Panel::Archive {
+            self.open_archive(window, cx);
         }
         cx.notify();
     }
@@ -232,58 +375,75 @@ impl Shell {
         cx.notify();
     }
 
-    fn navigation(&self, panel: Panel, width: Pixels, cx: &mut Context<Self>) -> Div {
+    fn navigation(&self, panel: Panel, size: Size<Pixels>, cx: &mut Context<Self>) -> Div {
         let project = &self.spaces[self.active].project;
-        div()
+        let short = size.height < px(710.);
+        let connect = self.connect.read(cx).is_set_up();
+        let content = div()
+            .text_color(gpui::white())
             .debug_selector(|| "sidebar".into())
-            .w(width)
+            .w(size.width)
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .px(px(14.))
             .pt(super::SIDEBAR_TOP + px(8.))
-            .pb(px(16.))
-            .gap(px(4.))
+            .pb(px(if short { 10. } else { 16. }))
+            .gap(px(if short { 2. } else { 4. }))
             .child(
                 div()
                     .px(px(10.))
                     .mb(px(4.))
                     .text_size(px(12.))
-                    .text_color(ui::SIDE_MUTED)
+                    .text_color(rgba(0xffffffd9))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Settings"),
             )
-            .children(Panel::ALL.into_iter().map(|item| {
-                let (id, icon) = item.mark();
-                button(id, item.title())
-                    .quiet()
-                    .selected(item == panel)
-                    .bg(if item == panel {
-                        ui::SIDE_SELECTED
-                    } else {
-                        ui::NONE
-                    })
-                    .h(px(34.))
-                    .rounded(px(8.))
-                    .px(px(11.))
-                    .justify_start()
-                    .gap(px(10.))
-                    .text_size(px(14.))
-                    .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
-                    .child(icon.draw(px(16.), rgba(0xffffffe6)))
-                    .child(item.title())
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
-            }))
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("settings-navigation")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(if short { 2. } else { 4. }))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll)
+                    .children(Panel::ALL.iter().copied().map(|item| {
+                        let (id, icon) = item.mark();
+                        let label = item.visible_title(connect);
+                        button(id, label)
+                            .quiet()
+                            .selected(item == panel)
+                            .text_color(gpui::white())
+                            .bg(if item == panel {
+                                rgb(0x29292d)
+                            } else {
+                                rgba(0)
+                            })
+                            .h(px(if short { 28. } else { 34. }))
+                            .rounded(px(8.))
+                            .px(px(11.))
+                            .justify_start()
+                            .gap(px(10.))
+                            .text_size(px(14.))
+                            .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
+                            .child(icon.draw(px(16.), rgba(0xffffffe6)))
+                            .child(label)
+                            .acts_on(Fixed)
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)),
+                            )
+                    })),
+            )
             .children(self.undo_bar(cx).map(|bar| bar.mb(px(8.))))
             .child(
                 div()
                     .px(px(10.))
-                    .text_color(ui::SIDE_MUTED)
+                    .text_color(rgba(0xffffffd9))
                     .text_size(px(12.))
-                    .child("Active space"),
+                    .child("Active project"),
             )
             .child(
                 div()
@@ -298,7 +458,8 @@ impl Shell {
                             .font_weight(FontWeight::MEDIUM)
                             .child(project.name()),
                     ),
-            )
+            );
+        div().w(size.width).h_full().flex_shrink_0().child(content)
     }
 
     pub(super) fn settings_view(
@@ -312,9 +473,9 @@ impl Shell {
         let card_width = viewport.width - sidebar_width - CARD_INSET;
         let compact = card_width < px(643.) || viewport.height < px(640.);
         let title = if self.profile.is_some() {
-            "Edit space"
+            "Edit project"
         } else {
-            panel.title()
+            panel.visible_title(self.connect.read(cx).is_set_up())
         };
         let mut actions = div().flex().items_center().gap(px(8.));
         let heading = div()
@@ -333,13 +494,15 @@ impl Shell {
             );
         let body = match panel {
             Panel::Appearance => {
-                actions = actions.child(
-                    button("reset-theme", "Reset theme")
-                        .acts_on(self.spaces[self.active].id())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_theme(Theme::for_space(this.active), cx)
-                        })),
-                );
+                if !self.appearance.expanded() {
+                    actions = actions.child(
+                        button("reset-theme", "Reset project colors")
+                            .acts_on(self.spaces[self.active].id())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_theme(Theme::for_space(this.active), cx)
+                            })),
+                    );
+                }
                 self.appearance(theme, compact, cx)
             }
             Panel::Spaces => {
@@ -374,7 +537,16 @@ impl Shell {
                         this.subscriptions.update(cx, |view, cx| view.refresh(cx));
                     }),
                 ));
-                div().w_full().child(self.subscriptions.clone())
+                div()
+                    .w_full()
+                    .child(self.local_providers(cx))
+                    .child(self.subscriptions.clone())
+                    .child(
+                        button("account-connect", "Connect to a T3 Code server")
+                            .mt(px(14.))
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(|this, _, w, cx| this.switch_environment(w, cx))),
+                    )
             }
             Panel::Usage => {
                 actions = actions.child(
@@ -384,9 +556,43 @@ impl Shell {
                 );
                 div().w_full().child(self.usage.clone())
             }
-            Panel::GitHub => div().w_full().child(self.github_account.clone()),
-            Panel::Phone => div().w_full().child(self.phone.clone()),
-            Panel::Shortcuts => shortcuts_view(cx),
+            Panel::Workflows => self.workflow_view(cx),
+            Panel::Repositories => self.repository_view(cx),
+            Panel::Issues => self.issues_view(cx),
+            Panel::Tools => self.tools_view(cx),
+            Panel::Updates => self.updates_panel(cx),
+            Panel::Renders => self.renders_view(cx),
+            Panel::Devices => self.devices_panel(cx),
+            Panel::Ssh => self.ssh_panel(cx),
+            Panel::Secrets => self.secrets_panel(cx),
+            Panel::Generation => self.generation_page(cx),
+            Panel::Service => self.service_panel(cx),
+            Panel::Policy => self.policy_page(cx),
+            Panel::Schedules => self.schedule_view(cx),
+            #[cfg(target_os = "macos")]
+            Panel::Voice => self.voice_panel(cx),
+            #[cfg(target_os = "macos")]
+            Panel::Snapshots => self.snapshots_panel(cx),
+            Panel::Archive => self.archive_view(cx),
+            Panel::GitHub => {
+                let page = div().w_full().child(self.github_account.clone());
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let page = page.child(self.github_link_setting(cx));
+                page
+            }
+            Panel::LocalServer => self.local_server_panel(cx),
+            Panel::Phone if self.connect.read(cx).is_set_up() => {
+                div().w_full().child(self.connect.clone())
+            }
+            Panel::Phone => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .children(self.connect.read(cx).notice())
+                .child(self.phone.clone()),
+            Panel::Shortcuts => self.shortcuts_panel(cx),
+            Panel::Chat => self.chat_settings(cx),
             Panel::Notifications => self.notify_panel(cx),
         };
         let heading = heading
@@ -404,9 +610,10 @@ impl Shell {
                         .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
                 )
             }));
+        let own_scroll = matches!(panel, Panel::Import | Panel::Archive);
         let content = div()
             .w_full()
-            .when(panel == Panel::Import, |s| s.h_full())
+            .when(own_scroll, |s| s.h_full())
             .max_w(px(if self.profile.is_some() { 480. } else { 752. }))
             .flex()
             .flex_col()
@@ -419,7 +626,7 @@ impl Shell {
             .w_full()
             .flex_1()
             .min_h_0()
-            .when(panel != Panel::Import, |s| {
+            .when(!own_scroll, |s| {
                 s.overflow_y_scroll().track_scroll(&self.page_scroll)
             })
             .px(px(if compact { 16. } else { 32. }))
@@ -427,7 +634,7 @@ impl Shell {
             .child(
                 div()
                     .w_full()
-                    .when(panel == Panel::Import, |s| s.h_full())
+                    .when(own_scroll, |s| s.h_full())
                     .flex()
                     .justify_center()
                     .child(content),
@@ -442,7 +649,7 @@ impl Shell {
                     .relative()
                     .size_full()
                     .flex()
-                    .child(self.navigation(panel, sidebar_width, cx))
+                    .child(self.navigation(panel, size(sidebar_width, viewport.height), cx))
                     .child(
                         div()
                             .flex_1()
@@ -468,8 +675,11 @@ impl Shell {
 
     /// The place next to `index` in the order of the spaces, unless it's at the end.
     fn beside(&self, index: usize, direction: isize) -> Option<usize> {
-        let to = index.checked_add_signed(direction)?;
-        (to < self.spaces.len()).then_some(to)
+        if direction < 0 {
+            self.project_indices().rfind(|&i| i < index)
+        } else {
+            self.project_indices().find(|&i| i > index)
+        }
     }
 
     fn move_space(&mut self, space: EntityId, direction: isize, cx: &mut Context<Self>) {
@@ -488,8 +698,10 @@ impl Shell {
     }
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
-        let instructions = "Use the arrows to change swipe order. Removing a space keeps its files and threads. Add the folder again to get its threads, look and commands back.";
-        let rows = self.spaces.iter().enumerate().map(|(index, space)| {
+        let instructions = "Use the arrows to reorder projects. Removing a project keeps its files, threads and settings. Reopen its folder to restore it.";
+        let projects = self.project_indices().count();
+        let rows = self.project_indices().map(|index| {
+            let space = &self.spaces[index];
             let project = &space.project;
             let active = index == self.active;
             let path = ui::path(&project.root).replace(['\n', '\r'], " ");
@@ -556,7 +768,7 @@ impl Shell {
                     )
             };
             let mut controls = div().flex().items_center().gap(px(5.));
-            if self.spaces.len() > 1 {
+            if projects > 1 {
                 controls = controls
                     .child(arrow("space-up", glyph::UP, -1))
                     .child(arrow("space-down", glyph::DOWN, 1));
@@ -613,15 +825,23 @@ impl Shell {
                     .line_height(px(20.))
                     .text_color(ui::MUTED)
                     .mb(px(8.))
-                    .child(instructions),
+                    .child(if projects == 0 {
+                        "No projects yet. Scratch threads are in the sidebar."
+                    } else {
+                        instructions
+                    }),
             )
             .children(rows)
     }
 
     fn appearance(&self, theme: Theme, compact: bool, cx: &mut Context<Self>) -> Div {
         let project = &self.spaces[self.active].project;
-        let h = if compact { 118. } else { 192. };
+        if self.appearance.expanded() {
+            return self.appearance_panel(compact, cx);
+        }
+        let h = if compact { 76. } else { 150. };
         let preview = div()
+            .text_color(gpui::white())
             .relative()
             .w_full()
             .h(px(h))
@@ -643,7 +863,7 @@ impl Shell {
                         div()
                             .text_size(px(12.))
                             .text_color(rgba(0xffffffe0))
-                            .child("Current space"),
+                            .child("Current project"),
                     )
                     .child(
                         div()
@@ -657,6 +877,7 @@ impl Shell {
             .w_full()
             .flex()
             .flex_col()
+            .child(self.appearance_bar(cx))
             .child(preview)
             .child(div().h(px(12.)));
         for (name, selected) in [("Top", theme.top), ("Bottom", theme.bottom)] {
@@ -763,66 +984,6 @@ impl Shell {
                     .children(icons),
             )
     }
-}
-
-/// Every shortcut that Globe binds, with each key that works for it.
-fn shortcuts_view(cx: &App) -> Div {
-    let key = |text: String| {
-        div()
-            .flex_shrink_0()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(ui::BORDER)
-            .bg(ui::RAISED)
-            .text_size(px(13.))
-            .text_color(ui::STRONG)
-            .child(text)
-    };
-    let row = |(what, keys): (&'static str, Vec<String>)| {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .py(px(7.))
-            .border_b_1()
-            .border_color(ui::BORDER)
-            .child(div().min_w_0().text_color(ui::TEXT).child(what))
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .gap(px(6.))
-                    .children(keys.into_iter().map(key)),
-            )
-    };
-    let sections = super::shortcuts::list(cx).into_iter().map(|(name, rows)| {
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .pb(px(4.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .children(rows.into_iter().map(row))
-    });
-    div()
-        .debug_selector(|| "shortcuts-list".into())
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(24.))
-        .children(sections)
-        .when(cfg!(target_os = "linux"), |list| {
-            list.child(div().text_color(ui::MUTED).child(
-                "In the terminal, Ctrl+F, G, K, N, J, Q, S, Z and / belong to the program that \
-                 runs there. Add Shift to F, K, N, J and Q to reach Globe.",
-            ))
-        })
 }
 
 // A wireframe horizon lets the preview show contrast against the space's

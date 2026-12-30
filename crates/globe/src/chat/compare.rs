@@ -8,10 +8,13 @@ use crate::{
     press::{Fixed, Subject},
     ui::{self, Tip, button},
 };
-use globe_core::{git, runtime::Permissions};
+use globe_core::{
+    git,
+    runtime::{InteractionMode, Permissions},
+};
 use globe_engine::{
     history::Record,
-    thread::{Action, Message, Refusal, comparison_model},
+    thread::{Action, Message, Refusal, WorkspaceChoice, comparison_model},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::Enter;
@@ -117,6 +120,8 @@ pub(crate) struct Comparison {
     text: String,
     attempts: [Choice; 2],
     original: (Model, Option<String>, &'static str),
+    workspace: WorkspaceChoice,
+    plan: bool,
     instructions: Option<bool>,
     own: std::mem::Discriminant<globe_core::runtime::Own>,
 }
@@ -146,11 +151,15 @@ impl Chat {
 
     fn can_compare(&self, cx: &App) -> bool {
         matches!(self.page, Page::Chat)
+            && !self.behind
+            && !self.detached
+            && self.run_models.is_empty()
             && self.outgoing.is_none()
             && self.opening.is_none()
             && !self.branching
             && !self.bringing()
             && !self.tools.in_use()
+            && !self.tools.at_work(cx)
             && self
                 .thread
                 .read(|thread| thread.repository() && thread.can_compare())
@@ -160,15 +169,17 @@ impl Chat {
     fn comparison_problem(&self, message: &Message) -> Option<&'static str> {
         if !self.thread.engine().caught_up() {
             Some("Wait for Globe to reconnect before comparing models.")
-        } else if self.pictures.pending() {
+        } else if self.pictures.adding() || self.pictures.sending() {
             Some("Wait for the attachment to finish.")
+        } else if message.text.trim_start().starts_with(['/', '／']) {
+            Some("Write a prompt without a slash command to compare models.")
         } else if !message.is_blank() && !message.comparison_text() {
             Some("Remove pictures and pasted files to compare models.")
         } else if self
             .thread
             .read(|t| t.record().permissions == Permissions::Bypass)
         {
-            Some("Turn off Bypass permissions to compare models.")
+            Some("Turn off Full access to compare models.")
         } else {
             None
         }
@@ -235,7 +246,8 @@ impl Chat {
         let model = choice.unwrap_or(&review.left).model.clone();
         let effort = choice.and_then(|choice| choice.effort.clone());
         let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
-        cx.subscribe_in(
+        Self::subscribe_here(
+            cx,
             &picker,
             window,
             |chat, source, picked: &Picked, window, cx| {
@@ -250,6 +262,8 @@ impl Chat {
                 }
                 let choice = review.choice(*side);
                 let (model, effort) = match picked {
+                    // The comparison picker chooses exactly one model per side.
+                    Picked::Models(_) => return,
                     Picked::Model(model) => {
                         (model.clone(), choice.and_then(|c| c.effort.as_deref()))
                     }
@@ -298,7 +312,7 @@ impl Chat {
         let left = &review.left;
         let catalog = cx.global::<Catalog>();
         if !left.current(catalog) || !right.current(catalog) {
-            return Err("Choose two models and effort levels from the current list.");
+            return Err("Choose listed Claude Code or Codex models and effort levels.");
         }
         if left.model == right.model
             || (left.model.same_provider(&right.model)
@@ -327,6 +341,8 @@ impl Chat {
                     record.effort.clone(),
                     permissions::name(record.permissions),
                 ),
+                workspace: thread.workspace_choice(),
+                plan: record.interaction == InteractionMode::Plan,
                 instructions: thread.instructions(),
                 own: std::mem::discriminant(&catalog.own()),
             }
@@ -348,7 +364,7 @@ impl Chat {
                 .into_any_element(),
             None => div().child("Reading the base commit…").into_any_element(),
         };
-        let note = "Manual permissions for both runs. Each counts toward provider usage. Only committed files are included.";
+        let note = "Both runs use Supervised permissions with plan mode off. Each counts toward provider usage. Only committed files are included.";
         let start = button("compare-start", "Start 2 runs")
             .main()
             .when_some(reason, |button, why| button.off(why))

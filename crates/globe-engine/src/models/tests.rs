@@ -183,7 +183,11 @@ fn levels_arrive_after_the_list_and_are_asked_for_once() {
 /// What Codex says of its models and the user's plan, given these replies.
 fn discovered(sent: &mut Vec<u8>, replies: &str) -> (Vec<Group>, Option<Limits>) {
     let said = RefCell::new((Vec::new(), None));
-    let _ = discover(sent, replies.as_bytes(), &|answer| match answer {
+    let probe = super::Probe::Desktop {
+        own: Own::Nothing,
+        known: Vec::new(),
+    };
+    let _ = discover(sent, replies.as_bytes(), &probe, &|answer| match answer {
         Answer::Models(groups) => said.borrow_mut().0 = groups,
         Answer::Limits(limits) => said.borrow_mut().1 = Some(limits),
     });
@@ -206,6 +210,12 @@ fn discovery_keeps_custom_backends_and_follows_pages_without_hidden_models() {
             {"model":"one"}]}}),
         json!({"id":6,"result":{"data":[{"model":"one"}]}}),
         json!({"id":7,"result":{"rateLimits":limit("codex", 9),"rateLimitsByLimitId":{"codex":limit("codex", 9),"other":limit("other", 20)}}}),
+        json!({"id":8,"result":{"data":[{"skills":[
+            {"name":"review","enabled":true,"scope":"user","description":"Review the fix"},
+            {"name":"disabled","enabled":false,"scope":"user"},
+            {"name":"other-project","enabled":true,"scope":"repo"},
+            {"name":"review","enabled":true,"scope":"system"}
+        ]}]}}),
     ]
     .map(|msg| format!("{msg}\n"))
     .concat();
@@ -219,6 +229,11 @@ fn discovery_keeps_custom_backends_and_follows_pages_without_hidden_models() {
     assert_eq!(calls[1]["method"], "initialized");
     assert_eq!(calls[6]["params"]["modelProvider"], "local");
     assert_eq!(calls[7]["method"], "account/rateLimits/read");
+    assert_eq!(calls[8]["method"], "skills/list");
+    for group in &groups {
+        assert_eq!(group.commands.len(), 1);
+        assert_eq!(group.commands[0].name, "review");
+    }
     let used: Vec<_> = limits.unwrap().0.iter().map(|limit| limit.used).collect();
     assert_eq!(used, [9, 20]);
 

@@ -27,8 +27,8 @@ const agentOf = (group: ModelGroup) =>
   group.models[0]?.model.provider ?? group.name.split(' ')[0]!.toLowerCase();
 
 export function ModelScreen({ navigation, route }: NativeStackScreenProps<Routes, 'Model'>) {
-  const { from, settings } = route.params;
-  const { groups } = useModels();
+  const { from, settings, computer } = route.params;
+  const { groups } = useModels(computer);
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight();
   const [picked, setPicked] = useState<string | null>(null);

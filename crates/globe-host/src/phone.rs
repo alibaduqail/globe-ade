@@ -5,12 +5,13 @@
 //! The page in the app only shows the [`Status`] this reports, and sends
 //! [`Ask`]s.
 
+use crate::settings;
+use globe_core::policy::{self, Capability};
 use globe_engine::{engine::Engine, saved_file};
 pub use globe_remote::Problem;
-use globe_remote::{Listener, Options, Tailscale};
+use globe_remote::{Connections, Listener, Options, Tailscale, boards::Service};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
     io::{self, Write},
     path::PathBuf,
     sync::{
@@ -94,6 +95,7 @@ pub struct Status {
 }
 
 /// Where phone access keeps its files and how it reaches Tailscale.
+#[derive(Clone)]
 pub struct Setup {
     /// The folder of the app's settings.
     pub folder: PathBuf,
@@ -103,6 +105,9 @@ pub struct Setup {
     pub port: u16,
     /// How soon to look again after a trouble that can pass by itself.
     pub again: Duration,
+    /// Tailscale and Globe Connect share one limit for incoming phones.
+    pub connections: Connections,
+    pub boards: Option<Service>,
 }
 
 impl Setup {
@@ -113,6 +118,8 @@ impl Setup {
             program: None,
             port: PORT,
             again: AGAIN,
+            connections: Connections::default(),
+            boards: None,
         }
     }
 }
@@ -128,6 +135,7 @@ struct Saved {
 /// What is kept between runs.
 struct Store {
     folder: PathBuf,
+    blocked: bool,
     on: AtomicBool,
     ports: Mutex<Vec<u16>>,
 }
@@ -141,26 +149,29 @@ impl Store {
 
     /// Off unless the file says that it is on.
     fn read(folder: PathBuf) -> Self {
-        let saved: Saved = fs::read(folder.join(Self::FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let read = settings::read::<Saved>(&folder, Self::FILE, 1 << 20);
+        let blocked = read.is_err();
+        let saved = read.unwrap_or_default();
         Self {
             folder,
+            blocked,
             on: saved.on.into(),
             ports: Mutex::new(saved.ports),
         }
     }
 
     fn on(&self) -> bool {
-        self.on.load(Ordering::Relaxed)
+        self.on.load(Ordering::Relaxed) && policy::current().allows(Capability::Remote)
     }
 
     /// Writes what is wanted now, whatever order the writes run in.
     fn write(&self) -> io::Result<()> {
+        if self.blocked {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let ports = lock(&self.ports);
         let saved = Saved {
-            on: self.on(),
+            on: self.on.load(Ordering::Relaxed),
             ports: ports.clone(),
         };
         saved_file::prepare(&self.folder, |out| {
@@ -226,6 +237,10 @@ impl Phone {
     /// phone off, before this returns.
     pub fn ask(&self, ask: Ask) {
         if let Ask::Switch(on) = ask {
+            if on && (self.store.blocked || !policy::current().allows(Capability::Remote)) {
+                let _ = self.jobs.send(Job::Ask(Ask::Report));
+                return;
+            }
             self.store.on.store(on, Ordering::Relaxed);
             if !on {
                 self.close();
@@ -285,13 +300,49 @@ struct Worker {
 }
 
 /// What the phone calls this computer.
-fn computer_name() -> String {
+pub fn computer_name(profile: &std::path::Path) -> String {
+    if let Ok(Some(name)) = crate::service::environment_name(profile) {
+        return name;
+    }
     let system = rustix::system::uname();
     let name = system.nodename().to_string_lossy();
     match name.strip_suffix(".local").unwrap_or(&name) {
         "" => "Computer".into(),
         name => name.into(),
     }
+}
+
+#[test]
+fn phone_startup_reads_the_shared_environment_name() -> Result<(), String> {
+    let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
+    globe_testing::make_private(profile.path());
+    crate::service::set_environment_name(profile.path(), Some("Tools desk"), false)?;
+    assert_eq!(computer_name(profile.path()), "Tools desk");
+    Ok(())
+}
+
+#[test]
+fn redirected_phone_settings_cannot_claim_a_tailscale_handler() -> io::Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+
+    let profile = tempfile::tempdir()?;
+    let elsewhere = profile.path().join("elsewhere");
+    let path = profile.path().join(Store::FILE);
+    let settings = br#"{"on":true,"ports":[8790]}"#;
+    saved_file::prepare(profile.path(), |out| out.write_all(settings))?.persist(&elsewhere)?;
+    symlink(&elsewhere, &path)?;
+    let store = Store::read(profile.path().into());
+    assert!(!store.on());
+    assert!(lock(&store.ports).is_empty());
+    assert!(store.write().is_err());
+    assert!(path.is_symlink());
+    assert_eq!(fs::read(&elsewhere)?.as_slice(), settings);
+    fs::remove_file(&path)?;
+    fs::rename(elsewhere, path)?;
+    let verified = Store::read(profile.path().into());
+    assert!(verified.on());
+    assert_eq!(*lock(&verified.ports), vec![8790]);
+    Ok(())
 }
 
 impl Worker {
@@ -337,6 +388,11 @@ impl Worker {
     fn tell(&mut self) {
         let listener = self.listener();
         self.status.on = self.store.on();
+        if let Err(why) = policy::current().require(Capability::Remote) {
+            self.status.notice = Some(why);
+        } else if self.store.blocked {
+            self.status.notice = Some("Globe couldn’t verify phone-access.json. Repair or move it, then restart Globe to enable phone access.".into());
+        }
         self.status.port = listener.as_ref().map(|listener| listener.port());
         self.status.problem = listener
             .as_ref()
@@ -438,8 +494,10 @@ impl Worker {
         let listen = |port| {
             let options = Options {
                 folder: folder.clone(),
-                name: computer_name(),
+                name: computer_name(&self.store.folder),
                 port,
+                connections: self.setup.connections.clone(),
+                boards: self.setup.boards.clone(),
             };
             Listener::start(self.engine.clone(), options)
         };

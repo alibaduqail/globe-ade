@@ -5,12 +5,12 @@
 mod common;
 
 use common::{
-    ALLOW, Computer, DENY, INTERRUPT, Phone, QUESTION, TEXT, Watched, finish, git, prompt, replay,
-    settings,
+    ALLOW, Computer, DENY, INTERRUPT, Phone, QUESTION, TEXT, Watched, finish, flood, git, prompt,
+    replay, settings,
 };
-use globe_engine::history::Record;
+use globe_engine::{history::Record, thread::Action};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{fs, path::PathBuf, time::Duration};
 
 /// A paired phone that watches a new thread of this computer.
 fn watching(computer: &Computer) -> (Phone, String, Watched) {
@@ -188,15 +188,76 @@ fn what_became_of_a_change_comes_before_a_transcript() {
 }
 
 #[test]
-fn a_new_list_says_which_threads_are_settled() {
+fn the_local_board_is_private_even_when_a_phone_knows_a_thread_id() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let mut saved = serde_json::to_value(Record::new(computer.project())).unwrap();
+    saved["board_agent"] = json!("main");
+    let mut record: Record = serde_json::from_value(saved).unwrap();
+    record
+        .session
+        .import_exchange("Private task".into(), "Result".into());
+    let id = record.id.clone();
+    let _board = computer.engine.adopt(record, Default::default());
+    let (mut phone, _) = computer.pair();
+    let watch = phone.send("watch_threads", Value::Null);
+    phone.reply(&watch);
+    let list = phone.next();
+    assert!(list["threads"].as_array().unwrap().is_empty());
+    for action in ["watch_thread", "mark_read", "list_changes"] {
+        assert_eq!(phone.refused(action, json!({"thread": id})), "not_found");
+    }
+    for (op, fields) in [
+        ("read_change", json!({"thread": id, "change": "file"})),
+        ("load_earlier", json!({"thread": id, "before": "2"})),
+        ("rename", json!({"thread": id, "title": "Rename it"})),
+        ("set_pinned", json!({"thread": id, "pinned": true})),
+        ("remove_queued", json!({"thread": id, "entry": "first"})),
+    ] {
+        assert_eq!(phone.refused(op, fields), "not_found", "{op}");
+    }
+    assert_eq!(
+        phone.refused("send_prompt", prompt(&id, "change it")),
+        "not_found"
+    );
+}
+
+#[test]
+fn archiving_on_the_desktop_stops_an_existing_phone_watch() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let mut record = Record::new(computer.project());
+    record
+        .session
+        .import_exchange("Question".into(), "Answer".into());
+    let handle = computer.engine.adopt(record, Default::default());
+    let (mut phone, keys) = computer.pair();
+    assert_eq!(phone.watch_thread(handle.id(), None).turns.len(), 1);
+
+    handle.desk(Action::Archive).unwrap();
+    assert!(
+        phone.read().is_none(),
+        "the watch sent more of an archived thread"
+    );
+    let mut back = computer.sign_in(&keys);
+    let fields = json!({"thread": handle.id()});
+    assert_eq!(back.refused("watch_thread", fields), "not_found");
+    handle.desk(Action::Unarchive).unwrap();
+    assert_eq!(back.watch_thread(handle.id(), None).turns.len(), 1);
+}
+
+#[test]
+fn a_new_list_distinguishes_settled_and_archived_threads() {
     let computer = Computer::new(&replay(TEXT, &[]));
     let mut ids = Vec::new();
-    for settled in [false, true] {
+    let states = [(false, false), (true, false), (false, true)];
+    for (settled, archived) in states {
         let mut record = Record::new(computer.project());
         record
             .session
             .import_exchange("Question".into(), "Answer".into());
         record.settled = settled;
+        if archived {
+            record.visibility = globe_engine::history::Visibility::Archived;
+        }
         let thread = computer.engine.adopt(record, Default::default());
         ids.push(thread.id().to_owned());
     }
@@ -205,11 +266,34 @@ fn a_new_list_says_which_threads_are_settled() {
     phone.reply(&watch);
     let list = phone.next();
     let threads = list["threads"].as_array().unwrap();
-    for (id, settled) in ids.iter().zip([false, true]) {
+    assert_eq!(
+        threads.len(),
+        2,
+        "only unarchived entries belong in the active list"
+    );
+    for (id, (settled, archived)) in ids.iter().zip(states) {
         let thread = threads.iter().find(|t| t["id"] == id.as_str());
+        if archived {
+            assert!(thread.is_none(), "{list}");
+            for op in ["watch_thread", "list_changes", "mark_read"] {
+                assert_eq!(
+                    phone.refused(op, json!({"thread": id})),
+                    "not_found",
+                    "{op}"
+                );
+            }
+            let handle = computer.engine.thread(id).expect("retained on the host");
+            handle
+                .desk(globe_engine::thread::Action::Unarchive)
+                .expect("restore");
+            let restored =
+                phone.find(|m| m["type"] == "put_thread" && m["thread"]["id"] == id.as_str());
+            assert_eq!(restored["thread"]["archived"], false);
+            assert_eq!(phone.watch_thread(id, None).turns.len(), 1);
+            continue;
+        }
         let thread = thread.unwrap_or_else(|| panic!("{list}"));
         assert_eq!(thread["settled"], settled);
-        // An app from before threads could only be settled needs it.
         assert_eq!(thread["archived"], false);
     }
 }
@@ -285,6 +369,12 @@ fn a_question_is_answered_with_its_options() {
     let question = &request["questions"][0];
     assert_eq!(question["text"], "Do you prefer tabs or spaces?");
     assert_eq!(question["multi_select"], false);
+    assert!(question.get("allow_custom_answer").is_none());
+    let custom = json!({"kind": "choices", "choices": [["Something else"]]});
+    assert_eq!(
+        phone.refused("answer", answer(&thread, &request, custom)),
+        "invalid_message"
+    );
     let chosen = question["options"][0]["label"].as_str().unwrap().to_owned();
     let choices = json!({"kind": "choices", "choices": [[chosen]]});
     phone.result("answer", answer(&thread, &request, choices));
@@ -544,24 +634,6 @@ fn a_bookmark_from_before_a_restart_gets_the_thread_again() {
     assert_eq!(back.turns, watched.turns);
 }
 
-/// Streams 20 MB of reply, which no socket takes without being read.
-fn flood() -> String {
-    let lines: Vec<&str> = TEXT.lines().collect();
-    let first = lines.iter().position(|l| l.contains("text_delta")).unwrap();
-    let step: Value = serde_json::from_str(lines[first]).unwrap();
-    let mut delta = step["msg"].clone();
-    delta["event"]["delta"]["text"] = "BIG".into();
-    let delta = delta.to_string();
-    let (start, end) = delta.split_once("BIG").unwrap();
-    let before = replay(&lines[..first].join("\n"), &[]);
-    let after = replay(&lines[first..].join("\n"), &[]);
-    let after = after.strip_prefix("#!/bin/sh\nset -eu\n").unwrap();
-    format!(
-        "{before}big=$(printf '%010000d' 0)\ni=0\nwhile [ $i -lt 2000 ]; do\n\
-         printf '%s%s%s\\n' '{start}' \"$big\" '{end}'\ni=$((i+1))\ndone\n{after}"
-    )
-}
-
 #[test]
 fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
     let computer = Computer::new(&flood());
@@ -571,21 +643,7 @@ fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
     let mut other = computer.sign_in(&keys);
     let ended = computer.listener().ended();
     other.result("send_prompt", prompt(thread.id(), "Say a lot"));
-    // Only the slow phone is silent. Sending 20 MB can outlast the
-    // connection's idle deadline, so the other phone pings as the app does.
-    std::thread::scope(|scope| {
-        let (finished, wait) = std::sync::mpsc::channel();
-        scope.spawn(move || {
-            finish(&thread);
-            let _ = finished.send(());
-        });
-        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-            wait.recv_timeout(globe_protocol::limits::PING_INTERVAL)
-        {
-            other.result("ping", Value::Null);
-        }
-    });
-    other.result("ping", Value::Null);
+    common::finish_with_pings(thread, &mut other, globe_protocol::limits::PING_INTERVAL);
     // Longer than the largest message may take, which ends both: one is still
     // being written to, and the other has been silent.
     // Either can begin to wait only after the clock has moved, so it moves again.
@@ -718,7 +776,7 @@ recv
 echo '{"id":0,"result":{"userAgent":"codex"}}'
 recv
 recv
-printf '{"id":1,"result":{"thread":{"id":"thread"},"model":"test-model","modelProvider":"openai","cwd":"%s","sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":"user"}}\n' "$(pwd -P)"
+printf '{"id":1,"result":{"thread":{"id":"thread"},"model":"test-model","modelProvider":"openai","cwd":"%s","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted","approvalsReviewer":"user"}}\n' "$(pwd -P)"
 recv
 echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
 echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
@@ -822,4 +880,265 @@ fn a_phone_drives_codex() {
     );
     assert!(received.contains(r#""decision":"decline""#), "{received}");
     assert!(received.contains("turn/interrupt"), "{received}");
+}
+
+fn entries(watched: &Watched) -> Vec<(String, String)> {
+    let prompts = watched.status["queue"]["prompts"].as_array().unwrap();
+    let word = |value: &Value| value.as_str().unwrap().to_owned();
+    prompts
+        .iter()
+        .map(|next| (word(&next["entry"]), word(&next["text"])))
+        .collect()
+}
+
+#[test]
+fn a_paused_queue_is_edited_and_goes_on_from_afar() {
+    let mut computer = Computer::new(&replay(TEXT, &[(" second (", "go")]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread().id().to_owned();
+    let mut watched = phone.watch_thread(&thread, None);
+    phone.result("send_prompt", prompt(&thread, "First."));
+    watched.until(&mut phone, |w| w.text().contains("lets you"));
+    // Two from the window, with the same words, and one from the phone.
+    let there = computer.engine.thread(&thread).unwrap();
+    for _ in 0..2 {
+        there.desk(Action::Enqueue("Again.".into())).unwrap();
+    }
+    phone.result("send_prompt", prompt(&thread, "Last."));
+    watched.until(&mut phone, |w| entries(w).len() == 3);
+    let before = entries(&watched);
+    drop(there);
+
+    // Globe quits, and the names stay.
+    computer.restart();
+    let mut phone = computer.sign_in(&keys);
+    let mut watched = phone.watch_thread(&thread, None);
+    assert_eq!(watched.status["queue"]["paused"], true);
+    assert_eq!(entries(&watched), before);
+    let entry = |at: usize| json!({"thread": thread, "entry": before[at].0});
+
+    // Only the next one starts the queue.
+    assert_eq!(phone.refused("resume_queue", entry(1)), "not_found");
+    let id = "33333333-3333-4333-8333-333333333333";
+    phone.send_as(id, "remove_queued", entry(1));
+    let first = phone.reply(id);
+    assert_eq!(first["result"]["kind"], "done", "{first}");
+    watched.until(&mut phone, |w| entries(w).len() == 2);
+    assert_eq!(entries(&watched), [before[0].clone(), before[2].clone()]);
+    // The same change again, and a question about it, do nothing more.
+    phone.send_as(id, "remove_queued", entry(1));
+    assert_eq!(phone.reply(id), first);
+    let outcome = phone.result("outcome", json!({"of": id}));
+    assert_eq!(outcome["result"]["kind"], "done");
+    assert_eq!(phone.refused("remove_queued", entry(1)), "not_found");
+    assert_eq!(entries(&watched).len(), 2);
+
+    phone.result("remove_queued", entry(2));
+    computer.release("go");
+    assert_eq!(phone.result("resume_queue", entry(0))["kind"], "done");
+    watched.until(&mut phone, |w| {
+        w.finished(2) && entries(w).is_empty() && w.status["state"] == "done"
+    });
+    assert_eq!(watched.turns[1]["prompt"], "Again.");
+    // A late press doesn't start anything else.
+    assert_eq!(phone.refused("resume_queue", entry(0)), "not_found");
+}
+
+#[test]
+fn a_thread_is_organized_from_afar() {
+    let computer = Computer::new(&replay(TEXT, &[(" second (", "go")]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    let set = |field: &str, on: bool| json!({"thread": thread, field: on});
+    let said = |phone: &mut Phone, op: &str, fields: Value| {
+        phone.ask(op, fields)["error"]["message"].clone()
+    };
+    let there = computer.engine.thread(&thread).unwrap();
+    let is = |wanted: [bool; 2]| {
+        let shown = there.read(|t| (t.summary().pinned, t.settled()));
+        assert_eq!(<[bool; 2]>::from(shown), wanted);
+    };
+    assert_eq!(
+        said(&mut phone, "set_settled", set("settled", true)),
+        "This thread has no messages yet."
+    );
+    phone.result("send_prompt", prompt(&thread, "First."));
+    // It still replies.
+    assert_eq!(phone.refused("set_settled", set("settled", true)), "busy");
+    computer.release("go");
+    watched.until(&mut phone, |w| w.finished(1));
+
+    // Saying it twice is saying it once.
+    for _ in 0..2 {
+        phone.result("set_pinned", set("pinned", true));
+        is([true, false]);
+    }
+    for _ in 0..2 {
+        phone.result("set_settled", set("settled", true));
+        is([true, true]);
+    }
+    assert_eq!(
+        said(&mut phone, "set_pinned", set("pinned", false)),
+        "This thread is settled. Reopen it first."
+    );
+    phone.result("set_settled", set("settled", false));
+    assert_eq!(
+        said(&mut phone, "set_archived", set("archived", true)),
+        "Archiving is no longer supported. Use Settle instead."
+    );
+    assert_eq!(
+        phone.refused("set_archived", set("archived", false)),
+        "failed"
+    );
+    is([true, false]);
+    phone.result("rename", json!({"thread": thread, "title": " Worktrees "}));
+    assert_eq!(there.read(|t| t.summary().title.to_string()), "Worktrees");
+    let gone = json!({"thread": "nowhere", "title": "Name"});
+    assert_eq!(phone.refused("rename", gone), "not_found");
+    // Nothing is wrong with its session, and turn 7 never was.
+    let fresh = json!({"thread": thread, "turn": "7"});
+    assert_eq!(phone.refused("start_fresh", fresh), "failed");
+}
+
+/// A thread in a worktree that has every kind of change in it.
+fn changed(computer: &Computer) -> (String, PathBuf) {
+    let project = computer.project();
+    fs::write(project.join("kept.txt"), "one\ntwo\n").unwrap();
+    git(&project, &["init", "-b", "main"]);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-m", "Base"]);
+    let (thread, root) = computer.branched(Record::new(project));
+    fs::write(root.join("kept.txt"), "one\nthree\nfour\n").unwrap();
+    fs::write(root.join("icon.png"), b"\x89PNG\0\0").unwrap();
+    fs::write(root.join("large.txt"), "A line of text.\n".repeat(60_000)).unwrap();
+    (thread.id().to_owned(), root)
+}
+
+/// The entry with this path in a list of changes.
+fn file<'a>(list: &'a Value, path: &str) -> &'a Value {
+    let mut files = list["files"].as_array().unwrap().iter();
+    let found = files.find(|file| file["path"] == path);
+    found.unwrap_or_else(|| panic!("no {path} in {list}"))
+}
+
+#[test]
+fn a_phone_reads_what_an_agent_changed() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (thread, root) = changed(&computer);
+    fs::write(root.join("a\nb \u{202e}.txt"), "").unwrap();
+    let (mut phone, _) = computer.pair();
+    let features = phone.hello["features"].as_array().unwrap();
+    assert!(features.contains(&json!("changes")));
+
+    let list = phone.result("list_changes", json!({"thread": thread}));
+    assert_eq!(
+        (&list["kind"], &list["total"]),
+        (&json!("change_list"), &json!(4))
+    );
+    let kept = file(&list, "kept.txt");
+    assert_eq!(
+        (&kept["kind"], &kept["area"]),
+        (&json!("modified"), &json!("working"))
+    );
+    assert_eq!((&kept["added"], &kept["removed"]), (&json!(2), &json!(1)));
+    let odd = file(&list, "a\u{fffd}b \u{fffd}.txt");
+    let mut read = |change: &Value| {
+        let fields = json!({"thread": thread, "change": change["id"]});
+        phone.result("read_change", fields)
+    };
+    let diff = read(kept);
+    assert_eq!(diff["kind"], "change_diff");
+    let text = diff["diff"].as_str().unwrap();
+    assert!(text.ends_with(" one\n-two\n+three\n+four\n"), "{text}");
+    assert_eq!((diff.get("cut"), diff.get("binary")), (None, None));
+    assert_eq!(read(odd)["kind"], "change_diff");
+
+    let icon = file(&list, "icon.png");
+    assert_eq!((&icon["binary"], icon.get("added")), (&json!(true), None));
+    assert_eq!(read(icon)["binary"], true);
+
+    let large = read(file(&list, "large.txt"));
+    assert_eq!(large["cut"], true);
+    let text = large["diff"].as_str().unwrap();
+    assert!(text.len() <= 256 * 1024 && text.len() > 255 * 1024);
+    assert!(text.ends_with("\n+A line of text.\n"));
+
+    // Nothing but a name from the list finds a file.
+    let kept = kept["id"].clone();
+    let refused = |phone: &mut Phone, thread: &str, change: &Value| {
+        phone.refused("read_change", json!({"thread": thread, "change": change}))
+    };
+    for path in ["kept.txt", "../kept.txt", "/etc/passwd"] {
+        assert_eq!(refused(&mut phone, &thread, &json!(path)), "not_found");
+    }
+    assert_eq!(refused(&mut phone, "nowhere", &kept), "not_found");
+    fs::write(root.join("kept.txt"), "one\ntwo\n").unwrap();
+    assert_eq!(refused(&mut phone, &thread, &kept), "not_found");
+}
+
+#[test]
+fn a_thread_without_a_worktree_has_a_reason_and_no_changes() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    git(&computer.project(), &["init", "-b", "main"]);
+    let thread = computer.thread();
+    let (mut phone, _) = computer.pair();
+    let list = phone.ask("list_changes", json!({"thread": thread.id()}));
+    assert_eq!(list["error"]["code"], "failed");
+    let why = list["error"]["message"].as_str().unwrap();
+    assert!(why.starts_with("This thread works in the project's own folder."));
+    let fields = json!({"thread": thread.id(), "change": "anything"});
+    assert_eq!(phone.refused("read_change", fields), "failed");
+}
+
+#[test]
+fn a_long_list_of_changes_ends_and_says_how_many_there_are() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (thread, root) = changed(&computer);
+    for i in 0..600 {
+        fs::write(root.join(format!("new-{i}")), "").unwrap();
+    }
+    let (mut phone, _) = computer.pair();
+    let list = phone.result("list_changes", json!({"thread": thread}));
+    assert_eq!(list["files"].as_array().unwrap().len(), 500);
+    assert_eq!(list["total"], 603);
+}
+
+/// What Git itself would run for the repository is covered in `globe-core`.
+/// Here, that a phone's way there is the guarded one.
+#[test]
+fn a_phone_makes_the_repository_run_nothing() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (thread, root) = changed(&computer);
+    let ran = root.join("ran");
+    let filter = format!("touch '{}'; cat", ran.display());
+    fs::write(root.join(".gitattributes"), "*.txt filter=mark\n").unwrap();
+    git(&root, &["config", "filter.mark.clean", &filter]);
+    let (mut phone, _) = computer.pair();
+    let list = phone.result("list_changes", json!({"thread": thread}));
+    for change in list["files"].as_array().unwrap() {
+        let fields = json!({"thread": thread, "change": change["id"]});
+        phone.result("read_change", fields);
+    }
+    assert!(!ran.exists());
+    git(&root, &["add", "."]);
+    assert!(
+        ran.exists(),
+        "the filter does nothing, so this proves nothing"
+    );
+}
+
+#[test]
+fn a_connection_answers_while_it_reads_changes() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (thread, _) = changed(&computer);
+    let (mut phone, _) = computer.pair();
+    // One after the other, in the order asked.
+    let asked: Vec<_> = (0..4)
+        .map(|_| phone.send("list_changes", json!({"thread": thread})))
+        .collect();
+    phone.result("ping", Value::Null);
+    for id in asked {
+        let reply = phone.find(|m| m["type"] == "reply");
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["kind"], "change_list");
+    }
 }

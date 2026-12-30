@@ -1,0 +1,501 @@
+use super::super::{Accepted, Pending, RunStatus, UNKNOWN, accepted, wait};
+use super::{
+    Book, Definition, Engine, Entry, Interrupt, PROJECT, Phase, Registry, Step,
+    definition::TEXT_LIMIT, lock, store::FULL,
+};
+use crate::{
+    engine::{SupervisedId, SupervisedLaunch},
+    history::WorkspaceChoice,
+    models::Model,
+};
+use globe_core::{
+    runtime::InteractionMode,
+    session::{ItemContent, Outcome, TurnState},
+};
+use jiff::{Timestamp, tz::TimeZone};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const UNCERTAIN: &str =
+    "Globe cannot confirm delivery. Check the agent thread. Resume only rechecks its receipt.";
+const TIMEOUT: &str = "The agent exceeded its time limit. Resume to retry this step.";
+const CONCURRENT: usize = 4;
+
+struct Delivery {
+    id: SupervisedId,
+    text: String,
+    title: String,
+    model: Option<Model>,
+    interaction: InteractionMode,
+    workspace: WorkspaceChoice,
+    deadline: Option<i64>,
+}
+
+impl Entry {
+    fn delivery(&self, definition: &Definition) -> Result<Delivery, String> {
+        let current = self.steps.last().ok_or(UNCERTAIN)?;
+        let Some(Step::Agent {
+            name,
+            brief,
+            title,
+            provider,
+            model,
+            plan,
+            worktree,
+            timeout_seconds,
+            ..
+        }) = definition.steps.get(self.steps.len() - 1)
+        else {
+            return Err(UNCERTAIN.into());
+        };
+        let project = self.project.clone().ok_or(PROJECT)?;
+        let text = self.text(brief)?;
+        let key = format!("{}.{}.{}", self.run_id, name, current.attempts);
+        let id = SupervisedId {
+            launched_by: None,
+            project,
+            command: format!("orbit.workflow.{key}"),
+            message: Some(format!("orbit.workflow.message.{key}")),
+            fingerprint: Sha256::digest(text.as_bytes()).into(),
+            launch: true,
+            images: Vec::new(),
+        };
+        let started = current
+            .started_at
+            .parse::<Timestamp>()
+            .map_err(|_| UNCERTAIN)?;
+        Ok(Delivery {
+            id,
+            text,
+            title: title
+                .as_ref()
+                .map(|text| self.text(text))
+                .transpose()?
+                .unwrap_or_else(|| format!("{} · {name}", self.workflow))
+                .chars()
+                .take(120)
+                .collect(),
+            model: provider.model(model.clone()),
+            interaction: if *plan {
+                InteractionMode::Plan
+            } else {
+                InteractionMode::Default
+            },
+            workspace: if *worktree {
+                WorkspaceChoice::NewWorktree
+            } else {
+                WorkspaceChoice::Project
+            },
+            deadline: timeout_seconds
+                .map(|seconds| started.as_millisecond() + i64::from(seconds) * 1000),
+        })
+    }
+
+    fn due(&self, enabled: bool) -> Option<i64> {
+        match self.phase {
+            Phase::Agent { stop: Some(_), .. } => Some(0),
+            Phase::Agent { .. } | Phase::Ready if enabled => Some(0),
+            Phase::Sleep { until } if enabled => Some(until),
+            Phase::Ask { until, .. } | Phase::Wait { until, .. } if enabled => until,
+            _ => None,
+        }
+    }
+
+    fn interrupted(&mut self, now: Timestamp, uncertain: bool) -> bool {
+        match &self.phase {
+            Phase::Agent {
+                stop: Some(Interrupt::Cancel(reason)),
+                ..
+            } => {
+                let reason = if uncertain {
+                    format!(
+                        "{reason} Globe could not confirm that the agent stopped. Check its thread."
+                    )
+                } else {
+                    reason.clone()
+                };
+                self.cancelled(reason, now);
+            }
+            Phase::Agent {
+                stop: Some(Interrupt::Timeout),
+                ..
+            } => self.fail(if uncertain { UNCERTAIN } else { TIMEOUT }, uncertain, now),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Registry {
+    // A decision can arrive during a transcript read. Only the revision the
+    // observer read may accept its result or authorize a new delivery.
+    fn replace(&mut self, entry: &mut Entry, now: Timestamp) -> Result<bool, String> {
+        let Some(index) = self
+            .book
+            .runs
+            .iter()
+            .position(|saved| saved.run_id == entry.run_id && saved.revision == entry.revision)
+        else {
+            return Ok(false);
+        };
+        if self.closed
+            || !self
+                .book
+                .in_scope(&self.book.runs[index], self.hook_project.as_deref())
+            || self.book.runs[index].due(self.book.enabled).is_none()
+        {
+            return Ok(false);
+        }
+        entry.touch(now)?;
+        let mut next = self.book.clone();
+        next.runs[index] = entry.clone();
+        let stopping = matches!(entry.phase, Phase::Agent { stop: Some(_), .. })
+            || matches!(
+                self.book.runs[index].phase,
+                Phase::Agent { stop: Some(_), .. }
+            );
+        if let Err(error) = self.commit(next, now, stopping) {
+            if stopping || error != FULL {
+                return Err(error);
+            }
+            let mut recovery = self.book.clone();
+            let prior = &mut recovery.runs[index];
+            // Once sent, the only safe recovery is to read the same receipt.
+            prior.fail(FULL, matches!(prior.phase, Phase::Agent { .. }), now);
+            prior.touch(now)?;
+            self.commit(recovery, now, true)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+impl Book {
+    pub(super) fn in_scope(&self, run: &Entry, project: Option<&str>) -> bool {
+        let Some(project) = project else {
+            return true;
+        };
+        // Child definitions cannot invoke further children. Pure children
+        // inherit their parent's trigger even though they have no project.
+        let root = match &run.parent_run_id {
+            Some(id) => self.runs.iter().find(|parent| parent.run_id == *id),
+            None => Some(run),
+        };
+        root.is_some_and(|r| r.project.as_deref() == Some(project) && r.has_project_trigger())
+    }
+
+    fn due(&self, project: Option<&str>) -> Option<i64> {
+        self.runs
+            .iter()
+            .filter(|run| self.in_scope(run, project))
+            .filter_map(|run| run.due(self.enabled))
+            .chain(self.timer_due().filter(|_| project.is_none()))
+            .min()
+    }
+}
+
+impl Engine {
+    pub fn poll_workflows(&self) -> bool {
+        let Ok(store) = self.workflow_store() else {
+            return false;
+        };
+        let Ok(mut state) = store.try_lock() else {
+            return true;
+        };
+        if state.closed {
+            return false;
+        }
+        if state.busy {
+            return true;
+        }
+        let Some(due) = state.book.due(state.hook_project.as_deref()) else {
+            return false;
+        };
+        let now = Timestamp::now();
+        let zone_changed = state.hook_project.is_none()
+            && state.book.timer_due().is_some()
+            && state.timer_zone.as_ref() != Some(&TimeZone::system());
+        if (now.as_millisecond() < due && !zone_changed)
+            || Instant::now() < state.refresh
+            || self.needs_spaces()
+            || self.loading_threads()
+        {
+            return true;
+        }
+        state.busy = true;
+        drop(state);
+        let engine = self.clone();
+        thread::spawn(move || {
+            let result = engine.advance_workflows(now);
+            if let Ok(store) = engine.workflow_store() {
+                let mut state = lock(store);
+                state.busy = false;
+                state.refresh =
+                    Instant::now() + Duration::from_secs(if result.is_ok() { 1 } else { 30 });
+            }
+            if let Err(error) = result {
+                eprintln!("Globe workflow: {error}");
+            }
+        });
+        true
+    }
+
+    pub(super) fn advance_workflows(&self, now: Timestamp) -> Result<(), String> {
+        let store = self.workflow_store()?;
+        let jobs = {
+            let mut registry = lock(store);
+            if registry.closed {
+                return Ok(());
+            }
+            if registry.hook_project.is_none() {
+                registry.fire_timer(now, &TimeZone::system())?;
+            }
+            let project = registry.hook_project.as_deref();
+            let book = &registry.book;
+            let active = book
+                .runs
+                .iter()
+                .filter(|r| book.in_scope(r, project) && matches!(r.phase, Phase::Agent { .. }))
+                .count();
+            let mut launch = active < CONCURRENT;
+            let mut jobs = Vec::new();
+            for run in book.runs.iter().rev().filter(|r| {
+                book.in_scope(r, project)
+                    && r.due(book.enabled)
+                        .is_some_and(|ms| ms <= now.as_millisecond())
+            }) {
+                if matches!(run.phase, Phase::Ready) {
+                    if !launch {
+                        continue;
+                    }
+                    launch = false;
+                }
+                jobs.push((run.clone(), book.run_plan(run)?));
+            }
+            jobs
+        };
+        for (mut run, definition) in jobs {
+            match &run.phase {
+                Phase::Sleep { .. } => {
+                    run.complete(None, now);
+                    run.advance(&definition, now);
+                }
+                Phase::Ask { .. } | Phase::Wait { .. } => {
+                    run.unanswered(&definition, "Timed out.".into(), now);
+                }
+                Phase::Ready => {
+                    let delivery = run.delivery(&definition)?;
+                    let spaces = self.spaces();
+                    if self.service_ready(&delivery.id.project)
+                        && let Some(space) = spaces
+                            .iter()
+                            .find(|space| space.id() == delivery.id.project)
+                        && space.root.is_dir()
+                        && space.root.canonicalize().as_ref().ok() == Some(&space.root)
+                    {
+                        let model = delivery.model.unwrap_or_else(|| space.model.clone());
+                        // Both the project model and interpolated prompt can change
+                        // between an approved start and a later agent step.
+                        if run.actor.is_some()
+                            && let Err(error) = super::Request::check_launch(&model, &delivery.text)
+                        {
+                            run.fail(&error, false, now);
+                            lock(store).replace(&mut run, now)?;
+                            continue;
+                        }
+                        run.phase = Phase::Agent {
+                            waiting: false,
+                            stop: None,
+                        };
+                        run.steps.last_mut().expect("agent step").started_at = now.to_string();
+                        // From this commit onward a crash permits reconciliation
+                        // only. A missing receipt never authorizes another send.
+                        if !lock(store).replace(&mut run, now)? {
+                            continue;
+                        }
+                        let pending = self.launch_supervised(
+                            &delivery.id,
+                            SupervisedLaunch {
+                                text: &delivery.text,
+                                title: &delivery.title,
+                                group: None,
+                                model,
+                                interaction: delivery.interaction,
+                                workspace: delivery.workspace,
+                            },
+                            Vec::new(),
+                        );
+                        lock(store).pending.insert(delivery.id.command, pending);
+                        continue;
+                    }
+                    run.fail(PROJECT, false, now);
+                }
+                Phase::Agent { .. } => {
+                    if !self.observe_workflow(&mut run, &definition, now)? {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            lock(store).replace(&mut run, now)?;
+        }
+        Ok(())
+    }
+
+    fn workflow_acknowledgement(&self, id: &SupervisedId) -> Result<Option<String>, String> {
+        let store = self.workflow_store()?;
+        let pending: Option<Pending> = lock(store).pending.remove(&id.command);
+        let pending = pending
+            .or_else(|| self.supervised_outcome(id))
+            .ok_or(UNKNOWN)?;
+        if pending.is_empty() && !pending.is_closed() {
+            lock(store).pending.insert(id.command.clone(), pending);
+            return Ok(None);
+        }
+        match accepted(pending)? {
+            Accepted::ThreadStarted(id) => Ok(Some(id)),
+            _ => Err(UNKNOWN.into()),
+        }
+    }
+
+    fn observe_workflow(
+        &self,
+        run: &mut Entry,
+        definition: &Definition,
+        now: Timestamp,
+    ) -> Result<bool, String> {
+        let delivery = run.delivery(definition)?;
+        let step = run.steps.last_mut().expect("agent step");
+        let first = step.thread_id.is_none();
+        if first {
+            match self.workflow_acknowledgement(&delivery.id) {
+                Ok(None) => return Ok(false),
+                Ok(Some(thread)) => step.thread_id = Some(thread),
+                Err(error) => {
+                    let uncertain = error == UNKNOWN;
+                    if !run.interrupted(now, uncertain) {
+                        run.fail(if uncertain { UNCERTAIN } else { &error }, uncertain, now);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        let key = delivery.id.encode().map_err(|_| UNCERTAIN)?;
+        let observation = step
+            .thread_id
+            .as_ref()
+            .and_then(|thread| self.thread(thread))
+            .and_then(|handle| {
+                if handle.slot.space != delivery.id.project {
+                    return None;
+                }
+                let _ = handle.opened().recv_blocking();
+                handle
+                    .read_open(|thread| {
+                        let record = thread.record();
+                        if !record.opened() {
+                            return None;
+                        }
+                        let turn = record.deliveries.iter().find(|d| d.id == key)?.turn?;
+                        let submitted = record.session.turns().get(turn)?;
+                        let live = !matches!(submitted.state, TurnState::Finished(_));
+                        let outcome = match submitted.state {
+                            TurnState::Finished(Outcome::Completed) => {
+                                (thread.saving_reply() != Some(turn)).then(|| {
+                                    let reply = submitted.items.iter().rev().find_map(|item| {
+                                        if let ItemContent::Text(text) = &item.content {
+                                            Some(text.clone())
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    (RunStatus::Completed, reply)
+                                })
+                            }
+                            _ => wait::outcome(thread, &key)
+                                .map(|result| (result.status, result.error)),
+                        };
+                        Some((turn, live, thread.stopping(), outcome))
+                    })
+                    .flatten()
+                    .map(|state| (handle, state))
+            });
+        let Some((handle, (turn, live, stopping, outcome))) = observation else {
+            if !run.interrupted(now, true) {
+                run.fail(UNCERTAIN, true, now);
+            }
+            return Ok(true);
+        };
+        let Phase::Agent { stop, .. } = &mut run.phase else {
+            return Ok(false);
+        };
+        if live
+            && stop.is_none()
+            && delivery
+                .deadline
+                .is_some_and(|ms| now.as_millisecond() >= ms)
+        {
+            *stop = Some(Interrupt::Timeout);
+            if !lock(self.workflow_store()?).replace(run, now)? {
+                return Ok(false);
+            }
+        }
+        if matches!(run.phase, Phase::Agent { stop: Some(_), .. }) {
+            if !live {
+                run.interrupted(now, false);
+                return Ok(true);
+            }
+            if !stopping {
+                // The numbered turn is checked under the engine lock, so a
+                // user's follow-up can never become the target of this stop.
+                let _ = accepted(self.stop(&Uuid::new_v4().to_string(), handle.id(), turn));
+            }
+            return Ok(first);
+        }
+        let Phase::Agent { waiting, .. } = &mut run.phase else {
+            return Ok(false);
+        };
+        let Some((status, text)) = outcome else {
+            return Ok(std::mem::replace(waiting, false) || first);
+        };
+        match status {
+            RunStatus::Waiting => return Ok(!std::mem::replace(waiting, true) || first),
+            RunStatus::Stopped | RunStatus::Failed => {
+                run.fail(text.as_deref().unwrap_or("The agent stopped."), false, now)
+            }
+            RunStatus::Completed => {
+                let reply = text
+                    .unwrap_or_else(|| "Child task completed without an assistant result.".into());
+                if reply.len() > TEXT_LIMIT {
+                    run.fail(
+                        "The agent reply exceeds 64 KiB. Open its thread to read the result.",
+                        false,
+                        now,
+                    );
+                } else {
+                    let value = match definition.steps.get(run.steps.len() - 1) {
+                        Some(Step::Agent {
+                            returns: Some(shape),
+                            ..
+                        }) => match shape.parse(&reply) {
+                            Ok(data) => data,
+                            Err(reason) => {
+                                run.fail(reason, false, now);
+                                return Ok(true);
+                            }
+                        },
+                        _ => Value::String(reply),
+                    };
+                    run.complete(Some(value), now);
+                    run.advance(definition, now);
+                }
+            }
+        }
+        Ok(true)
+    }
+}

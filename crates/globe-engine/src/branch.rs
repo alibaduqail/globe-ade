@@ -1,16 +1,16 @@
-//! A new thread that goes on from an earlier prompt of another one. The other one
-//! stays as it is.
+//! A new thread that starts before a prompt or after a reply in another thread.
 use crate::{
     accounts::Provider,
     archive::Archive,
-    history::{Fork, History, Parent, Record},
+    engine::Engine,
+    history::{Fork, History, Parent, Record, WorkspaceChoice},
     saved_file,
     thread::{Thread, branch_name},
 };
 use globe_core::{
     git::{self, Kept, Stop, Target, Worktree},
     runtime::Permissions,
-    session::{Outcome, Turn, TurnState},
+    session::{ItemContent, Outcome, Turn, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,6 +24,7 @@ use std::{
 /// Everything it takes to make the thread. [`Branch::make`] does it.
 pub struct Branch {
     record: Record,
+    fork_revision: Option<u64>,
     /// The copy to begin from. A thread without one works in the project's folder.
     files: Option<(Target, Kept)>,
     /// The folder of the pictures that the conversation shows.
@@ -31,11 +32,20 @@ pub struct Branch {
     archive: Archive,
 }
 
-/// Why no thread can begin at a prompt.
+#[derive(Clone, Copy)]
+enum Point {
+    Before,
+    After,
+    Transfer,
+}
+
+/// Why no thread can begin at this point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum No {
     /// The transcript or its storage isn't here.
     NotHere,
+    /// Git is still capturing the files for this reply.
+    Saving,
     /// There is a copy, and nothing was kept of how it was then. The reason is there
     /// if Globe tried.
     NothingKept(Option<String>),
@@ -78,67 +88,150 @@ fn free_name(title: &str, taken: &[String]) -> String {
     names.find(|name| !taken.contains(name)).unwrap_or_default()
 }
 
+fn completed_reply(turn: &Turn) -> bool {
+    turn.prompt.is_some()
+        && turn.state == TurnState::Finished(Outcome::Completed)
+        && turn
+            .items
+            .iter()
+            .any(|item| matches!(&item.content, ItemContent::Text(text) if !text.trim().is_empty()))
+}
+
 impl Thread {
     /// Whether a new thread could begin before this turn.
     pub fn can_branch_off(&self, turn: usize) -> Result<(), No> {
+        self.branch_files(turn, Point::Before).map(drop)
+    }
+
+    /// Whether a new thread could continue from this reply.
+    pub fn can_fork_after(&self, turn: usize) -> Result<(), No> {
+        self.branch_files(turn, Point::After).map(drop)
+    }
+
+    pub(crate) fn can_transfer_after(&self, turn: usize) -> bool {
+        // A repository fork can return excerpts but cannot create another fork.
+        if self.record().repository_fork().is_some() {
+            return self
+                .record()
+                .session
+                .turns()
+                .get(turn)
+                .is_some_and(|turn| completed_reply(turn));
+        }
+        self.branch_files(turn, Point::Transfer).is_ok()
+    }
+
+    /// The latest answer, even if its files aren't available yet.
+    pub fn last_completed_reply(&self) -> Option<usize> {
+        let turns = self.record().session.turns();
+        turns.iter().rposition(|turn| completed_reply(turn))
+    }
+
+    fn branch_files(&self, turn: usize, point: Point) -> Result<Option<(Target, &Kept)>, No> {
         let record = self.record();
-        let asked = record.session.turns().get(turn);
-        if self.archive().is_none() || !asked.is_some_and(|turn| turn.prompt.is_some()) {
+        let asked = record.session.turns().get(turn).ok_or(No::NotHere)?;
+        let valid = match point {
+            Point::Before => asked.prompt.is_some(),
+            Point::After | Point::Transfer => completed_reply(asked),
+        };
+        if self.archive().is_none() || !valid || record.repository_fork().is_some() {
             return Err(No::NotHere);
         }
-        let from = record.sources.get(&turn);
-        if record.worktree().is_some() && from.is_none_or(|from| from.kept.is_none()) {
-            let why = from.and_then(|from| from.not_kept.clone());
-            return Err(No::NothingKept(why));
+        if record.worktree().is_none() {
+            return Ok(None);
         }
-        Ok(())
+        let target = self.target().ok_or(No::NotHere)?;
+        let source = record.sources.get(&turn).ok_or(No::NothingKept(None))?;
+        let kept = match point {
+            Point::Before => source
+                .kept
+                .as_ref()
+                .ok_or_else(|| No::NothingKept(source.not_kept.clone()))?,
+            Point::After | Point::Transfer if self.saving_reply() == Some(turn) => {
+                return Err(No::Saving);
+            }
+            Point::After | Point::Transfer => source.after.as_ref().ok_or(No::NothingKept(None))?,
+        };
+        // A context transfer checks the whole snapshot but never recreates it.
+        if !matches!(point, Point::Transfer) {
+            kept.single_repository()
+                .map_err(|why| No::NothingKept(Some(why)))?;
+        }
+        Ok(Some((target, kept)))
     }
 
     /// A thread with everything before this turn. The prompt is its draft, and gives
     /// it a name that is none of `taken`.
     pub fn branch_off(&self, turn: usize, taken: &[String]) -> Option<Branch> {
-        self.can_branch_off(turn).ok()?;
+        self.branch_at(turn, Point::Before, taken)
+    }
+
+    /// A thread with the conversation through this reply and an empty composer.
+    pub fn fork_after(&self, turn: usize, taken: &[String]) -> Option<Branch> {
+        self.branch_at(turn, Point::After, taken)
+    }
+
+    pub(crate) fn transfer_after(&self, turn: usize) -> Option<Branch> {
+        self.branch_at(turn, Point::Transfer, &[])
+    }
+
+    fn branch_at(&self, turn: usize, point: Point, taken: &[String]) -> Option<Branch> {
+        let files = self.branch_files(turn, point).ok()?;
         let old = self.record();
         let asked = old.session.turns().get(turn)?;
-        let mut record = Record::new(old.project.clone());
-        let prompt = asked.prompt.as_deref().unwrap_or_default();
+        let prompt = asked.prompt.as_deref()?;
+        let workspace = match (point, &files) {
+            (Point::After | Point::Transfer, None) => WorkspaceChoice::Project,
+            _ => WorkspaceChoice::NewWorktree,
+        };
+        let mut record = Record::new_in_workspace(old.project.clone(), workspace);
+        let inherited = match point {
+            Point::Before => {
+                record.draft = prompt.to_owned();
+                record.draft_pictures = asked.pictures.clone();
+                // Claude can read a long paste without asking only beside this thread.
+                let own = self.archive()?.pictures_folder(&record);
+                if let Some((from, to)) = self.pasted_folder().zip(pasted(&own)) {
+                    let [from, to] = [from, to].map(|folder| folder.display().to_string());
+                    record.draft = record.draft.replace(&from, &to);
+                }
+                turn
+            }
+            Point::After | Point::Transfer => turn + 1,
+        };
         // Without anything said yet, it is a new thread like any other.
-        if turn > 0 {
-            record.name_after(prompt);
+        if inherited > 0 {
+            record.title = crate::history::message_title(prompt, &asked.pictures);
             record.title = free_name(&record.title, taken);
         }
         record.model = old.model.clone();
+        record.history_off = old.history_off;
         record.effort = old.effort.clone();
         // Each thread asks for this one itself.
         record.permissions = match old.permissions {
             Permissions::Bypass => Permissions::Manual,
             permissions => permissions,
         };
-        record.session = old.session.before(turn);
-        let sources = old.sources.range(..turn);
+        record.session = old.session.before(inherited);
+        let sources = old.sources.range(..inherited);
         record.sources = sources.map(|(at, from)| (*at, from.clone())).collect();
-        record.fork = old.fork_at(turn);
+        record.fork = old.fork_at(inherited);
         record.parent = Some(Parent {
             thread: old.id.clone(),
-            turn,
+            turn: inherited,
             first: old.family().to_owned(),
+            delegation: None,
+            side_chat: None,
+            side_context: old.side_context().cloned(),
         });
         if let Some(mut last) = record.sources.last_entry() {
             last.get_mut().session = None;
         }
-        record.draft = prompt.to_owned();
-        // An agent reads what was pasted without a question only beside its own thread.
-        let own = self.archive()?.pictures_folder(&record);
-        if let Some((from, to)) = self.pasted_folder().zip(pasted(&own)) {
-            let [from, to] = [from, to].map(|folder| folder.display().to_string());
-            record.draft = record.draft.replace(&from, &to);
-        }
-        record.draft_pictures = asked.pictures.clone();
         record.touch();
-        let kept = old.sources.get(&turn).and_then(|from| from.kept.clone());
-        let files = self.target().zip(kept);
+        let files = files.map(|(target, kept)| (target, kept.clone()));
         record.began_with = files.as_ref().map(|(_, kept)| kept.clone());
         Some(Branch {
+            fork_revision: matches!(point, Point::After).then_some(self.group_revision()),
             files,
             pictures: self.pictures_folder()?,
             archive: self.archive()?.clone(),
@@ -147,18 +240,97 @@ impl Thread {
     }
 }
 
+pub(crate) struct StagedFork {
+    record: Record,
+    staging: tempfile::TempDir,
+    archive: Archive,
+}
+
+impl StagedFork {
+    pub(crate) fn publish(self) -> Result<Record, String> {
+        History::new(self.archive.root().to_owned())
+            .publish_fork(&self.record, self.staging.path())
+            .map_err(|why| format!("Couldn’t save the new thread. {why}"))?;
+        Ok(self.record)
+    }
+}
+
 impl Branch {
+    pub(crate) fn stage_project_fork(
+        mut self,
+        reviewed: Option<&Kept>,
+        prepare: impl FnOnce(&mut Record),
+    ) -> Result<StagedFork, String> {
+        if self.files.as_ref().map(|(_, kept)| kept) != reviewed {
+            return Err("The worktree checkpoint changed before the fork.".into());
+        }
+        if reviewed.is_some() {
+            // A context-only fork changes folders. Never resume a provider in
+            // the original checkout or advertise its files as the new thread's.
+            self.record.workspace_choice = WorkspaceChoice::Project;
+            self.record.starting_workspace = WorkspaceChoice::Project;
+            self.record.began_with = None;
+            self.record.fork = None;
+            for source in self.record.sources.values_mut() {
+                source.session = None;
+                source.reached = None;
+                source.kept = None;
+                source.after = None;
+                source.not_kept = None;
+            }
+        }
+        prepare(&mut self.record);
+        let staging = tempfile::tempdir_in(self.archive.root()).map_err(|e| e.to_string())?;
+        save(
+            &self.record,
+            &self.pictures,
+            staging.path(),
+            &Stop::default(),
+        )?;
+        Ok(StagedFork {
+            record: self.record,
+            staging,
+            archive: self.archive,
+        })
+    }
+
     /// Makes the copy and writes the thread down, so that reading the project lists
-    /// it. Returns its id. It can take as long as a checkout.
-    pub fn make(self, stop: &Stop) -> Result<String, String> {
+    /// it. It can take as long as a checkout. Run off the UI thread.
+    pub fn make(self, engine: &Engine, stop: &Stop) -> Result<Record, String> {
+        let archive = self.archive.clone();
+        let project = self.record.project.clone();
+        let revision = self
+            .fork_revision
+            .filter(|_| engine.thread_groups_enabled());
+        let id = self.create(stop)?;
+        let listing = archive.load(project, Some(id.clone())).recv_blocking();
+        let record = listing
+            .map_err(|_| "Globe storage stopped.")??
+            .records
+            .into_iter()
+            .find(|record| record.id == id)
+            .ok_or("Couldn’t read the new thread.")?;
+        if let Some(before) = revision
+            && let Some(parent) = record.parent().and_then(|p| engine.thread(&p.thread))
+            && let Some(model) = parent.read_open(|t| t.default_model().clone())
+        {
+            let child = engine.adopt(record, model);
+            child.inherit_fork_topic(before);
+            return Ok(child.record());
+        }
+        Ok(record)
+    }
+
+    fn create(self, stop: &Stop) -> Result<String, String> {
         let Self {
             mut record,
             files,
             pictures,
             archive,
+            ..
         } = self;
         let Some((old, kept)) = files else {
-            save(&record, &pictures, &archive, stop)?;
+            save(&record, &pictures, archive.root(), stop)?;
             return Ok(record.id);
         };
         let name = match record.untitled() {
@@ -175,7 +347,7 @@ impl Branch {
         let note = note.map_err(|why| format!("Couldn’t save the new thread. {why}"))?;
         let made = making.make(&old, &archive, stop).and_then(|tree| {
             record = record.clone().in_worktree(tree);
-            save(&record, &pictures, &archive, stop).inspect_err(|_| making.remove())
+            save(&record, &pictures, archive.root(), stop).inspect_err(|_| making.remove())
         });
         // Until now, the next Globe would have removed what this one left.
         let _ = fs::remove_file(note.path);
@@ -250,17 +422,25 @@ fn pasted(pictures: &Path) -> Option<PathBuf> {
     Some(pictures.parent()?.join("pasted"))
 }
 
-/// Writes the thread down, with the pictures that it shows and the texts that its draft
-/// names.
-fn save(record: &Record, pictures: &Path, archive: &Archive, stop: &Stop) -> Result<(), String> {
-    let folder = archive.pictures_folder(record);
+/// Copy each message attachment and the long pastes still named in the draft.
+fn save(record: &Record, pictures: &Path, root: &Path, stop: &Stop) -> Result<(), String> {
+    let history = History::new(root.to_owned());
+    let folder = history.pictures_folder(record);
     let turns = record.session.turns().iter();
-    let shown = turns.flat_map(|turn| &turn.pictures);
+    let shown = turns.flat_map(|turn| turn.message_attachments());
     for picture in shown.chain(&record.draft_pictures) {
         let (Some(from), Some(to)) = (picture.path(pictures), picture.path(&folder)) else {
             continue;
         };
         if !to.exists() {
+            if picture.document.is_some() {
+                let data = picture
+                    .document_bytes(pictures)
+                    .map_err(|_| "An attached file is missing or changed.")?;
+                saved_file::save_document(root, &folder, picture, &data)
+                    .map_err(|_| "Couldn’t copy an attached file to the new thread.")?;
+                continue;
+            }
             fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             // One that is missing shows as missing, as in the other thread.
             let _ = fs::copy(from, to);
@@ -279,7 +459,6 @@ fn save(record: &Record, pictures: &Path, archive: &Archive, stop: &Stop) -> Res
     if stop.stopped() {
         return Err("Stopped.".into());
     }
-    let history = History::new(archive.root().to_owned());
     match history.import(record) {
         Ok(true) => Ok(()),
         Ok(false) => Err("The new thread is there already.".into()),

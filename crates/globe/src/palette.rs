@@ -57,12 +57,14 @@ impl Candidate {
 
 pub(crate) struct Palette {
     search: Entity<InputState>,
+    scope: Option<&'static str>,
     catalog: Vec<Candidate>,
     // Catalog positions stay stable when files arrive and break ties in shell order.
     results: Vec<(u8, usize)>,
     cursor: usize,
     scroll: UniformListScrollHandle,
     status: Option<String>,
+    empty: &'static str,
     /// How many of the catalog are not files.
     commands: usize,
     files: Option<Follow>,
@@ -75,11 +77,13 @@ impl Palette {
     pub(crate) fn new(
         entries: Vec<Entry>,
         cwd: Option<PathBuf>,
+        scope: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search commands, spaces, threads and files")
+            InputState::new(window, cx)
+                .placeholder(scope.unwrap_or("Search commands, projects, threads and files"))
         });
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -90,20 +94,18 @@ impl Palette {
 
         let mut palette = Self {
             search,
-            commands: entries.len(),
+            scope,
+            commands: 0,
             files: None,
             reading: None,
-            catalog: entries
-                .into_iter()
-                .enumerate()
-                .map(|(i, entry)| Candidate::new(entry, Pick::Index(i)))
-                .collect(),
+            catalog: Vec::new(),
+            empty: "No matches.",
             results: Vec::new(),
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
             status: None,
         };
-        palette.filter(None, cx);
+        palette.set_choices(entries, "No matches.", cx);
         if let Some(root) = cwd {
             palette.status = Some("Looking for files…".into());
             palette.files = Some(Folder::each(&root, cx, |this, listed, cx| match listed {
@@ -115,6 +117,22 @@ impl Palette {
             }));
         }
         palette
+    }
+
+    pub(crate) fn set_choices(
+        &mut self,
+        entries: Vec<Entry>,
+        empty: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.commands = entries.len();
+        self.empty = empty;
+        self.catalog = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| Candidate::new(entry, Pick::Index(i)))
+            .collect();
+        self.filter(None, cx);
     }
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -285,7 +303,7 @@ impl Render for Palette {
                 cx.stop_propagation();
                 if let Some(&(_, index)) = this.results.get(this.cursor) {
                     this.choose(this.catalog[index].pick.clone(), cx);
-                } else {
+                } else if this.scope.is_none() {
                     this.choose(this.elsewhere(cx), cx);
                 }
             }))
@@ -306,9 +324,10 @@ impl Render for Palette {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                Input::new(&self.search)
-                                    .cleanable(true)
-                                    .aria_label("Search commands, spaces, threads and files"),
+                                Input::new(&self.search).cleanable(true).aria_label(
+                                    self.scope
+                                        .unwrap_or("Search commands, projects, threads and files"),
+                                ),
                             ),
                     )
                     .child(
@@ -340,16 +359,20 @@ impl Render for Palette {
                                     .items_start()
                                     .gap(px(10.))
                                     .text_color(ui::MUTED)
-                                    .child(
-                                        "No command, space, thread name or file has these words.",
-                                    )
-                                    .child(
-                                        button("palette-elsewhere", "Find them in all threads")
-                                            .acts_on(Fixed)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.choose(this.elsewhere(cx), cx);
-                                            })),
-                                    ),
+                                    .child(if self.scope.is_some() {
+                                        self.empty
+                                    } else {
+                                        "No matching command, project, thread or file."
+                                    })
+                                    .when(self.scope.is_none(), |empty| {
+                                        empty.child(
+                                            button("palette-elsewhere", "Find them in all threads")
+                                                .acts_on(Fixed)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.choose(this.elsewhere(cx), cx);
+                                                })),
+                                        )
+                                    }),
                             )
                         },
                         |el| el.child(rows),
@@ -357,22 +380,23 @@ impl Render for Palette {
             )
             .children(
                 // What has this name can hide what was said about it.
-                (!self.results.is_empty() && !self.words(cx).is_empty()).then(|| {
-                    div().flex().child(
-                        button(
-                            "palette-said",
-                            format!("Find “{}” in all threads", self.words(cx)),
+                (self.scope.is_none() && !self.results.is_empty() && !self.words(cx).is_empty())
+                    .then(|| {
+                        div().flex().child(
+                            button(
+                                "palette-said",
+                                format!("Find “{}” in all threads", self.words(cx)),
+                            )
+                            .quiet()
+                            .small()
+                            .max_w_full()
+                            .truncate()
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose(this.elsewhere(cx), cx);
+                            })),
                         )
-                        .quiet()
-                        .small()
-                        .max_w_full()
-                        .truncate()
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.choose(this.elsewhere(cx), cx);
-                        })),
-                    )
-                }),
+                    }),
             )
             .child(
                 div()
@@ -415,7 +439,7 @@ mod tests {
                 detail: detail.into(),
             })
             .collect();
-            let view = cx.new(|cx| Palette::new(entries, cwd, window, cx));
+            let view = cx.new(|cx| Palette::new(entries, cwd, None, window, cx));
             view.read(cx).focus_handle(cx).focus(window, cx);
             Root::new(view, window, cx)
         });

@@ -40,16 +40,22 @@ impl Chat {
     fn context_mark(&self, fill: &Fill, cx: &mut Context<Self>) -> Option<Button> {
         let (percent, window) = (fill.percent()?, fill.window?);
         let provider = self.thread.read(Thread::active_provider);
-        let now = match provider {
-            Provider::Claude => ". Type /compact to do it now",
-            Provider::Codex => "",
-        };
-        let provider = provider.name();
         let held = format!("{} of {} tokens", short(fill.used), short(window));
-        let tip = format!(
-            "This thread fills {held}, all that the model can take in at once. \
-             {provider} shortens the conversation by itself before that is full{now}"
-        );
+        let tip = match provider {
+            Provider::Acp => format!("The agent reports {held} in this thread’s context window."),
+            Provider::Claude | Provider::Codex => {
+                let now = if provider == Provider::Claude {
+                    ". Type /compact to do it now"
+                } else {
+                    ""
+                };
+                format!(
+                    "This thread fills {held}, all that the model can take in at once. \
+                     {} shortens the conversation by itself before that is full{now}",
+                    provider.name()
+                )
+            }
+        };
         Some(
             mark("context", format!("Context {percent}%"))
                 .name(format!("Context {percent}% full, {held}"))

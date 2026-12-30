@@ -1,22 +1,34 @@
 //! One review belongs to one checkout for its whole lifetime.
 use crate::{
     chat::{Starts, starts},
+    diff_find::Finder,
+    live::OpenFile,
+    split_diff::Mode,
     text_size::{self, TextSize},
 };
 use globe_core::{
-    git::{self, Area, Change, Changes, Lines, Preview, Stop, Target, Workspace},
+    git::{self, Area, Change, Changes, HistoryEntry, Lines, Preview, Stop, Target, Workspace},
     readable::visible,
 };
-use globe_engine::thread::LookBack;
+use globe_engine::{
+    engine::ThreadHandle,
+    thread::{LookBack, TurnChanges},
+};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use std::{collections::HashMap, path::Path, path::PathBuf, sync::Arc};
 
 pub(crate) mod comments;
+mod find;
+mod history;
 mod keyboard;
 pub(crate) mod patch;
 mod view;
+mod working;
+use history::Picker;
 use patch::Patch;
+pub(crate) use view::counts;
+pub(crate) use working::OpenWorking;
 
 pub(crate) struct Closed;
 impl EventEmitter<Closed> for Review {}
@@ -48,6 +60,10 @@ pub(crate) struct Review {
     focus: FocusHandle,
     message: Entity<TextareaState>,
     filter: Entity<InputState>,
+    finder: Option<Entity<Finder>>,
+    layout: Mode,
+    /// Scroll once the text has wrapped to the width of the new column.
+    reveal_in_line: Option<Reveal>,
     /// The rows of the list: the files that match the filter, under headings.
     rows: Vec<Row>,
     files: UniformListScrollHandle,
@@ -62,16 +78,45 @@ pub(crate) struct Review {
     comments: comments::Comments,
     /// The project lacks something of this, as the chat knew when it opened the page.
     pub adds: bool,
-    /// How the files were before the last message, or an earlier one, if the chat knows.
-    pub earlier: Option<LookBack>,
-    /// The page shows only what changed since then.
-    recent: bool,
+    thread: Option<ThreadHandle>,
+    earlier: Option<LookBack>,
+    turns: Vec<TurnChanges>,
+    picker_scroll: UniformListScrollHandle,
+    source: Source,
     /// The user comes back to this page, until its list is read again.
     back: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reveal {
+    Word(usize),
+    Comment,
+}
+
+#[derive(Clone)]
+enum Source {
+    Current,
+    Since(LookBack),
+    Turn(Arc<TurnChanges>),
+    Commit(HistoryEntry),
+}
+
+impl Source {
+    fn from_turn(turn: TurnChanges) -> Self {
+        Self::Turn(Arc::new(turn))
+    }
+
+    fn turn(&self) -> Option<usize> {
+        match self {
+            Self::Turn(turn) => Some(turn.number),
+            _ => None,
+        }
+    }
+}
+
 enum Phase {
     Ready,
+    Choosing(Picker),
     Confirm {
         job: Job,
         title: &'static str,
@@ -136,7 +181,7 @@ enum Row {
 }
 
 struct Snapshot {
-    changes: Arc<Changes>,
+    changes: Listing,
     /// Something of all the work isn't merged, also where only a part is shown.
     unmerged: bool,
     /// The repository around the project, if that is only a folder in it. The list has
@@ -145,6 +190,46 @@ struct Snapshot {
     /// The selected file, unless the filter leaves none to select.
     index: Option<usize>,
     body: Body,
+    working: Option<OpenFile>,
+}
+
+/// Only a live checkout can supply the inputs for a commit, push or merge.
+enum Listing {
+    Current(Arc<Changes>),
+    ReadOnly {
+        files: Vec<Change>,
+        branch: Option<String>,
+    },
+}
+
+impl Listing {
+    fn files(&self) -> &[Change] {
+        match self {
+            Self::Current(changes) => &changes.files,
+            Self::ReadOnly { files, .. } => files,
+        }
+    }
+
+    fn files_mut(&mut self) -> &mut [Change] {
+        match self {
+            Self::Current(changes) => &mut Arc::make_mut(changes).files,
+            Self::ReadOnly { files, .. } => files,
+        }
+    }
+
+    fn current(&self) -> Option<&Arc<Changes>> {
+        match self {
+            Self::Current(changes) => Some(changes),
+            Self::ReadOnly { .. } => None,
+        }
+    }
+
+    fn branch(&self) -> Option<&String> {
+        match self {
+            Self::Current(changes) => changes.branch.as_ref(),
+            Self::ReadOnly { branch, .. } => branch.as_ref(),
+        }
+    }
 }
 
 /// What the right side shows of the selected file.
@@ -160,22 +245,23 @@ enum Body {
 impl Body {
     /// Reads a change, and returns it as it is now with what there is to show.
     /// That is what Stage and Discard may touch.
-    fn read(place: &Workspace, file: &Change) -> (Option<Change>, Self) {
+    fn read(place: &Workspace, file: &Change) -> (Option<Change>, Self, Option<OpenFile>) {
         match git::diff(place, file) {
             Ok(Preview { change, patch }) => {
                 let body = match patch {
                     Ok(text) => Self::Patch(Patch::new(&change.path, &text)),
                     Err(why) => Self::Note(why),
                 };
-                (Some(change), body)
+                let working = working::file(place, &change, &body);
+                (Some(change), body, working)
             }
-            Err(why) => (None, Self::Failed(why)),
+            Err(why) => (None, Self::Failed(why), None),
         }
     }
 
-    fn rows(&self) -> usize {
+    fn rows(&self, layout: Mode) -> usize {
         match self {
-            Self::Patch(patch) => patch.rows.len(),
+            Self::Patch(patch) => patch.split.count(layout),
             _ => 0,
         }
     }
@@ -241,54 +327,86 @@ impl Snapshot {
         worked: bool,
         before: Option<&Changes>,
         follow: &Follow,
-        earlier: Option<&LookBack>,
+        source: &Source,
     ) -> Result<Self, String> {
-        let mut changes = match (job.touches(), before) {
-            (Some(files), Some(before)) => git::recheck(place, before, files)?,
-            _ => git::changes(place)?,
+        let historical = |files| {
+            (
+                Listing::ReadOnly {
+                    files,
+                    branch: None,
+                },
+                false,
+            )
         };
-        let unmerged = changes.unmerged().next().is_some();
-        if let (Workspace::Worktree(target), Some(then)) = (place, earlier) {
-            changes.files = git::since(target, &then.kept, &then.stores, &Stop::default())?;
-        }
+        let (mut changes, unmerged) = match source {
+            Source::Current => {
+                let changes = match (job.touches(), before) {
+                    (Some(files), Some(before)) => git::recheck(place, before, files)?,
+                    _ => git::changes(place)?,
+                };
+                let unmerged = changes.unmerged().next().is_some();
+                (Listing::Current(Arc::new(changes)), unmerged)
+            }
+            Source::Since(then) => {
+                let target = copy(place).ok_or("This thread has no copy to compare.")?;
+                let changes = git::changes(place)?;
+                let unmerged = changes.unmerged().next().is_some();
+                let branch = changes.branch;
+                let files = git::since(target, &then.kept, &then.stores, &Stop::default())?;
+                (Listing::ReadOnly { files, branch }, unmerged)
+            }
+            Source::Turn(turn) => {
+                let target = copy(place).ok_or("This thread has no copy to compare.")?;
+                let unavailable = |why: &str| format!("Turn {} is unavailable. {why}", turn.number);
+                let (start, end) = turn.snapshots.as_ref().map_err(|why| unavailable(why))?;
+                let (files, _) =
+                    git::during_turn(target, start, end, &turn.stores, &Stop::default())
+                        .map_err(|why| unavailable(&why))?;
+                historical(files)
+            }
+            Source::Commit(entry) => {
+                historical(git::commit_changes(place, entry, &Stop::default())?)
+            }
+        };
         let known = |file: &Change| {
             let mut before = before.iter().flat_map(|before| &before.files);
             before.any(|old| old == file)
         };
         let news = |file: &Change| file.area == Area::Working && !known(file);
-        let news = follow.back.then(|| changes.files.iter().position(news));
+        let news = follow.back.then(|| changes.files().iter().position(news));
         let index = news.flatten();
-        let index = index.or_else(|| follow.find(&changes.files, follow.leaves && worked));
-        let selected = index.and_then(|index| changes.files.get_mut(index));
-        let body = match selected {
+        let index = index.or_else(|| follow.find(changes.files(), follow.leaves && worked));
+        let selected = index.and_then(|index| changes.files_mut().get_mut(index));
+        let (body, working) = match selected {
             Some(file) => {
-                let (now, body) = Body::read(place, file);
+                let (now, body, working) = Body::read(place, file);
                 *file = now.unwrap_or_else(|| file.clone());
-                body
+                (body, working)
             }
-            None => Body::Patch(Patch::default()),
+            None => (Body::Patch(Patch::default()), None),
         };
         #[expect(clippy::disallowed_methods, reason = "it runs in the background")]
         let around = match place {
             Workspace::Project(path) => git::checkout_root(path).filter(|root| root != path),
-            Workspace::Worktree(_) => None,
+            Workspace::Worktree(_) | Workspace::Repository(_) => None,
         };
         let around = around.and_then(|root| Some(root.file_name()?.to_string_lossy().into()));
         Ok(Self {
             around,
             unmerged,
-            changes: Arc::new(changes),
+            changes,
             index,
             body,
+            working,
         })
     }
 
     fn file(&self) -> Option<&Change> {
-        self.changes.files.get(self.index?)
+        self.changes.files().get(self.index?)
     }
 
     fn in_conflict(&self) -> impl Iterator<Item = &Path> {
-        let files = self.changes.files.iter();
+        let files = self.changes.files().iter();
         files
             .filter(|file| Part::of(file) == Part::Conflict)
             .map(|file| &*file.path)
@@ -296,7 +414,7 @@ impl Snapshot {
 }
 
 /// The lines that all of these add and remove.
-fn total<'a>(files: impl IntoIterator<Item = &'a Change>) -> Lines {
+pub(crate) fn total<'a>(files: impl IntoIterator<Item = &'a Change>) -> Lines {
     let mut total = Lines::default();
     for lines in files.into_iter().filter_map(|file| file.lines) {
         total.added += lines.added;
@@ -372,7 +490,7 @@ impl Job {
                 merged.map(|_| "Merged into the base branch.".into())
             }
             Self::Push(changes) => {
-                let pushed = git::push(copy(place)?, changes, stop);
+                let pushed = git::push(place, changes, stop);
                 pushed.map(|_| "Pushed branch to origin.".into())
             }
         })
@@ -382,7 +500,9 @@ impl Job {
     fn starts_files(&self, place: &Workspace) -> bool {
         let there = |changes, there| !started(changes, there).is_empty();
         match self {
-            Self::Commit(_, changes) if copy(place).is_none() => there(changes, Starts::Here),
+            Self::Commit(_, changes) | Self::Push(changes) if copy(place).is_none() => {
+                there(changes, Starts::Here)
+            }
             Self::Commit(_, changes) | Self::Push(changes) => there(changes, Starts::Copy),
             Self::Merge(changes) => there(changes, Starts::There),
             _ => false,
@@ -452,15 +572,20 @@ impl Job {
             ),
             Self::Push(changes) => {
                 let branch = changes.branch.as_deref()?;
+                let starts = if copy(place).is_some() {
+                    Starts::Copy
+                } else {
+                    Starts::Here
+                };
                 (
                     "Push",
                     format!(
                         "{}{}{}{}Push {branch} at {} to origin/{branch}?",
-                        started(changes, Starts::Copy),
+                        started(changes, starts),
                         workflows(changes),
                         secrets(changes),
                         marked(changes, Area::Committed),
-                        &changes.head[..8]
+                        changes.head.get(..8)?
                     ),
                 )
             }
@@ -474,7 +599,7 @@ impl Job {
 fn copy(place: &Workspace) -> Option<&Target> {
     match place {
         Workspace::Worktree(target) => Some(target),
-        Workspace::Project(_) => None,
+        Workspace::Project(_) | Workspace::Repository(_) => None,
     }
 }
 
@@ -507,7 +632,13 @@ fn secrets(changes: &Changes) -> String {
 }
 
 impl Review {
-    pub fn new(place: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        place: Workspace,
+        thread: Option<ThreadHandle>,
+        turn: Option<TurnChanges>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
@@ -520,10 +651,10 @@ impl Review {
         })
         .detach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
-        cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filtered(cx);
-            }
+        cx.subscribe(&filter, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => this.filtered(cx),
+            InputEvent::Blur => cx.notify(),
+            _ => {}
         })
         .detach();
         let mut review = Self {
@@ -532,6 +663,9 @@ impl Review {
             focus: cx.focus_handle().tab_stop(true),
             message,
             filter,
+            finder: None,
+            layout: Mode::default(),
+            reveal_in_line: None,
             rows: Vec::new(),
             files: UniformListScrollHandle::new(),
             lines: ListState::new(0, ListAlignment::Top, px(60.)),
@@ -543,8 +677,11 @@ impl Review {
             notice_scroll: ScrollHandle::new(),
             comments: comments::Comments::default(),
             adds: false,
+            thread,
             earlier: None,
-            recent: false,
+            turns: Vec::new(),
+            picker_scroll: UniformListScrollHandle::new(),
+            source: turn.map_or(Source::Current, Source::from_turn),
             back: false,
         };
         cx.observe_global::<TextSize>(|review, _| review.lines.remeasure())
@@ -555,7 +692,18 @@ impl Review {
 
     /// Shows the page again, with the message and the place that were left. What is new
     /// since then comes first.
-    pub fn reopen(&mut self, place: Workspace, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reopen(
+        &mut self,
+        place: Workspace,
+        turn: Option<TurnChanges>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if turn.is_some() || self.place.path() != place.path() {
+            self.keep_comment(cx);
+            self.source = turn.map_or(Source::Current, Source::from_turn);
+            self.clear_snapshot(cx);
+        }
         self.place = place;
         // Whoever is writing a comment goes on with that.
         self.back = self.comments.field().is_none();
@@ -571,27 +719,93 @@ impl Review {
         )
     }
 
-    /// Shows only what changed since the last message, or everything.
-    fn look_at(&mut self, recent: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recent != recent {
-            self.keep_comment(cx);
-            self.recent = recent;
-            self.start(Job::Refresh, window, cx);
+    pub(crate) fn workspace(&self) -> &Workspace {
+        &self.place
+    }
+
+    pub(crate) fn with_repository(&self, text: &str) -> String {
+        if !text.is_empty() && matches!(self.place, Workspace::Repository(_)) {
+            let path = self.place.path();
+            format!("Repository {}\n\n{text}", visible(&path.to_string_lossy()))
+        } else {
+            text.into()
         }
+    }
+
+    fn history(&mut self) {
+        if let Some(thread) = &self.thread
+            && !matches!(self.place, Workspace::Repository(_))
+        {
+            (self.earlier, self.turns) = thread.read(|t| (t.look_back(), t.turn_changes()));
+        }
+    }
+
+    fn look_at(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Ready | Phase::Choosing(_)) {
+            return;
+        }
+        self.keep_comment(cx);
+        self.focus.focus(window, cx);
+        self.source = source;
+        self.start(Job::Refresh, window, cx);
+        // A slow read must not put today's files under yesterday's heading.
+        self.clear_snapshot(cx);
+    }
+
+    fn clear_snapshot(&mut self, cx: &mut Context<Self>) {
+        let old = self.snapshot.take();
+        cx.background_spawn(async move { drop(old) }).detach();
+        self.rows.clear();
+        self.lines.reset(0);
+    }
+
+    fn switch_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.layout;
+        self.layout = previous.next();
+        self.reveal_in_line = None;
+        if let Some(snapshot) = &self.snapshot
+            && let Body::Patch(patch) = &snapshot.body
+        {
+            let mut top = self.lines.logical_scroll_top();
+            let last = patch.split.count(previous).saturating_sub(1);
+            let source = if let Some(row) = self.editing_row(snapshot, patch, window, cx) {
+                self.reveal_in_line = Some(Reveal::Comment);
+                Some(row)
+            } else {
+                patch.split.original(previous, top.item_ix.min(last))
+            };
+            let height = px(LINE * text_size::scale(cx));
+            self.lines
+                .reset_with_uniform_height(patch.split.count(self.layout), height);
+            if let Some(item) = source.and_then(|i| patch.split.display(self.layout, i)) {
+                top.item_ix = item;
+                // A large offset in a wrapped line may skip the whole new row.
+                if top.offset_in_item >= height || self.reveal_in_line.is_some() {
+                    top.offset_in_item = px(0.);
+                }
+                self.lines.scroll_to(top);
+            }
+        }
+        self.reveal_match(cx);
+        cx.notify();
     }
 
     /// The comment that is being written, or the list. There, letters stage and commit.
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         let file = self.snapshot.as_ref().and_then(Snapshot::file);
         let writing = self.comments.field().filter(|_| {
-            let files = self.snapshot.iter().flat_map(|s| &s.changes.files);
-            self.comments.in_view(file, files)
+            let files = self.snapshot.iter().flat_map(|s| s.changes.files());
+            self.comments.in_view(file, files, self.source.historical())
         });
         writing.map_or_else(|| self.focus.clone(), |field| field.focus_handle(cx))
     }
 
     pub fn busy(&self) -> bool {
         matches!(self.phase, Phase::Writing(_))
+    }
+
+    pub(crate) fn has_commit_message(&self, cx: &App) -> bool {
+        !self.message.read(cx).value().trim().is_empty()
     }
 
     /// The selected file with its part of the list, and the message.
@@ -606,6 +820,7 @@ impl Review {
     fn set_phase(&mut self, phase: Phase, cx: &mut Context<Self>) {
         // Invalidate both GPUI's pressed button and its listener on every transition.
         self.revision += 1;
+        self.finder = None;
         self.phase = phase;
         cx.notify();
     }
@@ -618,7 +833,7 @@ impl Review {
         };
         let words = self.words(cx);
         let mut part = None;
-        for (index, file) in snapshot.changes.files.iter().enumerate() {
+        for (index, file) in snapshot.changes.files().iter().enumerate() {
             let (of, shown) = (Part::of(file), matches(file, &words));
             // A commit takes the staged files, whether or not the filter shows them.
             if (shown || of == Part::Staged) && part.replace(of) != Some(of) {
@@ -646,6 +861,7 @@ impl Review {
 
     /// Shows what another filter leaves.
     fn filtered(&mut self, cx: &mut Context<Self>) {
+        self.finder = None;
         self.arrange(cx);
         let none = |snapshot: &Snapshot| snapshot.index.is_none();
         if self.snapshot.as_ref().is_some_and(none) {
@@ -679,11 +895,12 @@ impl Review {
         if !matches!(self.phase, Phase::Ready) || snapshot.index == Some(index) {
             return;
         }
-        let Some(file) = snapshot.changes.files.get(index).cloned() else {
+        let Some(file) = snapshot.changes.files().get(index).cloned() else {
             return;
         };
         snapshot.index = Some(index);
         snapshot.body = Body::Reading;
+        snapshot.working = None;
         // Its field goes with the line, and the words stay.
         self.keep_comment(cx);
         self.lines.reset(0);
@@ -692,19 +909,23 @@ impl Review {
         let place = self.place.clone();
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(async move { Body::read(&place, &file) });
-            let (now, body) = read.await;
+            let (now, body, working) = read.await;
             let _ = this.update(cx, |review, cx| {
                 review.reading = None;
                 review.revision += 1;
                 if let Some(snapshot) = &mut review.snapshot {
                     if let Some(now) = now {
-                        Arc::make_mut(&mut snapshot.changes).files[index] = now;
+                        snapshot.changes.files_mut()[index] = now;
                     }
                     let line = px(LINE * text_size::scale(cx));
-                    review.lines.reset_with_uniform_height(body.rows(), line);
+                    review
+                        .lines
+                        .reset_with_uniform_height(body.rows(review.layout), line);
                     snapshot.body = body;
+                    snapshot.working = working;
                 }
                 review.settle_comments();
+                review.reveal_match(cx);
                 cx.notify();
             });
         }));
@@ -722,7 +943,7 @@ impl Review {
                 ..Follow::default()
             };
         };
-        let files = &snapshot.changes.files;
+        let files = snapshot.changes.files();
         let shown = self.listed();
         if matches!(job, Job::Commit(..)) {
             let rest = shown.filter(|i| files[*i].area == Area::Working);
@@ -739,8 +960,13 @@ impl Review {
             .filter(|i| Some(*i) != snapshot.index)
             .partition(|i| Some(*i) < snapshot.index);
         let near = after.into_iter().chain(before.into_iter().rev());
+        // On the way back from a commit prefer this file's edits to the branch diff.
+        let mut here = place(file);
+        if matches!(self.source, Source::Current) && snapshot.changes.current().is_none() {
+            here.0 = Area::Working;
+        }
         Follow {
-            here: Some(place(file)),
+            here: Some(here),
             near: near.map(|i| place(&files[i])).collect(),
             leaves: job.touches().is_some_and(|files| files.contains(file)),
             words,
@@ -749,14 +975,32 @@ impl Review {
     }
 
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(job, Job::Refresh) {
+            self.history();
+            match &self.source {
+                Source::Since(_) => {
+                    self.source = self.earlier.clone().map_or(Source::Current, Source::Since);
+                }
+                Source::Turn(old) if old.snapshots.is_err() => {
+                    if let Some(now) = self.turns.iter().find(|t| t.number == old.number) {
+                        self.source = Source::from_turn(now.clone());
+                    }
+                }
+                _ => {}
+            }
+        } else if !matches!(self.source, Source::Current) {
+            return;
+        }
         self.rest(window, cx);
         self.reading = None;
         let place = self.place.clone();
         let follow = self.follow(&job, cx);
         self.back = false;
-        let before = self.snapshot.as_ref().map(|s| s.changes.clone());
-        self.recent &= self.earlier.is_some();
-        let earlier = self.earlier.clone().filter(|_| self.recent);
+        let before = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.changes.current().cloned());
+        let source = self.source.clone();
         let stop = Stop::default();
         self.notice = None;
         self.set_phase(
@@ -766,24 +1010,22 @@ impl Review {
             },
             cx,
         );
+        let revision = self.revision;
         cx.spawn_in(window, async move |this, cx| {
             let (notice, snapshot, job) = cx
                 .background_spawn(async move {
                     let notice = job.apply(&place, &stop);
                     let worked = matches!(notice, Some(Ok(_)));
-                    let snapshot = Snapshot::load(
-                        &place,
-                        &job,
-                        worked,
-                        before.as_deref(),
-                        &follow,
-                        earlier.as_ref(),
-                    );
+                    let snapshot =
+                        Snapshot::load(&place, &job, worked, before.as_deref(), &follow, &source);
                     (notice, snapshot, job)
                 })
                 .await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |review, cx| {
+                    if review.revision != revision {
+                        return;
+                    }
                     if let Job::Commit(sent, _) = &job
                         && matches!(notice, Some(Ok(_)))
                         && &review.message.read(cx).value() == sent
@@ -797,8 +1039,7 @@ impl Review {
                         Ok(snapshot) => review.show(snapshot, cx),
                         Err(error) => {
                             review.notice = Some(Err(error));
-                            review.snapshot = None;
-                            review.rows.clear();
+                            review.clear_snapshot(cx);
                         }
                     }
                     // A hook or remote ends what it prints with the reason.
@@ -811,7 +1052,7 @@ impl Review {
     }
 
     fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        if let Some(branch) = &snapshot.changes.branch
+        if let Some(branch) = snapshot.changes.branch()
             && let Workspace::Worktree(target) = &mut self.place
             && *branch != target.tree.branch
         {
@@ -827,10 +1068,11 @@ impl Review {
         let same = same_file && old.is_some_and(|old| old.body == snapshot.body);
         if !same {
             let top = self.lines.logical_scroll_top();
+            let rows = snapshot.body.rows(self.layout);
             self.lines
-                .reset_with_uniform_height(snapshot.body.rows(), px(LINE * text_size::scale(cx)));
+                .reset_with_uniform_height(rows, px(LINE * text_size::scale(cx)));
             // Somebody who reads on after a refresh stays about there.
-            if same_file && top.item_ix < snapshot.body.rows() {
+            if same_file && top.item_ix < rows {
                 self.lines.scroll_to(top);
             }
         }

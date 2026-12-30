@@ -1,5 +1,5 @@
 //! What became of the threads' branches on GitHub, for a list of all of them.
-use super::{Gh, INVALID, ORIGIN, nodes, repository, string};
+use super::{Gh, INVALID, ORIGIN, STALE, nodes, origin_name, string};
 use crate::git::command::text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,8 +115,7 @@ impl Gh {
         project: &Path,
         branches: &[String],
     ) -> Result<BTreeMap<String, Option<PullRequest>>, String> {
-        let origin = ["remote", "get-url", "--all", "origin"].map(OsStr::new);
-        let repo = repository(&text(project, &origin).map_err(|_| ORIGIN)?)?;
+        let repo = origin_name(project)?;
         let (owner, name) = repo.split_once('/').ok_or(ORIGIN)?;
         let mut args = vec![
             format!("query={}", query(branches.len())),
@@ -127,6 +126,9 @@ impl Gh {
         args.extend(named.map(|(i, branch)| format!("b{i}={branch}")));
         let args: Vec<_> = args.iter().flat_map(|arg| ["-f", arg]).collect();
         let response = self.api("graphql", &args)?;
+        if origin_name(project)? != repo {
+            return Err(STALE.into());
+        }
         let there = &response["data"]["repository"];
         if !response["errors"].is_null()
             || !string(&there["nameWithOwner"])?.eq_ignore_ascii_case(&repo)
@@ -165,7 +167,7 @@ fn request(pr: &Value) -> Result<PullRequest, String> {
     })
 }
 
-fn checks(rollup: &Value) -> Result<Checks, String> {
+pub(super) fn checks(rollup: &Value) -> Result<Checks, String> {
     if rollup.is_null() {
         return Ok(Checks::None);
     }

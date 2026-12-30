@@ -6,35 +6,109 @@ use std::{
     sync::Arc,
 };
 
+pub mod agent_clone;
 mod changes;
+mod clone;
 mod command;
 mod files;
 pub mod github;
+mod guard;
+pub mod handoff;
+mod history;
 mod hooks;
+pub mod issues;
 mod keep;
 mod project;
+mod repositories;
+pub mod rewind;
 mod since;
 mod worktree;
 
 pub use changes::{
-    all_in, base_tip, changes, commit, diff, discard, outside, outside_on_branch, push, recheck,
-    stage, unstage,
+    DIFF_PREVIEW_BYTES, Shown, all_in, base_tip, changes, commit, diff, discard, outside,
+    outside_on_branch, preview, push, recheck, stage, unstage,
 };
+pub use clone::CloneSource;
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
+pub use guard::guarded;
+pub use history::{HistoryEntry, commit_changes, recent_commits};
 pub use hooks::Started;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Brought, Standing, bring_home, init, installed, standing};
-pub use since::{during_turn, since};
+pub use repositories::{Companion, CompanionReview, NestedWorktree, RepositoryStatus};
+pub use since::{during_turn, since, turn_patch};
+pub use worktree::external;
 pub use worktree::{
-    Again, Merged, Pin, Restore, Start, checkout_root, comparison_pin, create, discover,
-    has_commit, linked_target, merge, recreate, take_back,
+    Again, CheckoutIdentity, Merged, Pin, RepositoryScope, Restore, SparseCheckout, Start,
+    checkout_identity, checkout_root, comparison_pin, create, discover, has_commit, linked_target,
+    merge, recreate, take_back,
 };
 use worktree::{Place, validate};
 
-// An origin URL can include credentials. Callers only need equality.
+const OWNER_ONLY: u32 = 0o700;
+
+// Keep credentials opaque even when a repository is shown or shared.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RemoteOrigin(String);
+
+impl RemoteOrigin {
+    /// Only the host and repository path belong in a link. SSH ports,
+    /// account names and HTTPS credentials remain local.
+    pub fn web_url(&self) -> Option<String> {
+        let raw = self.0.as_str();
+        if raw.contains(['\\', '\r', '\n', '\t']) || raw.trim() != raw {
+            return None;
+        }
+        let url = if let Some(scp) = raw.strip_prefix("git@") {
+            let (host, path) = scp.split_once(':')?;
+            if host.contains(['@', '/', '#', '?']) || path.starts_with('/') {
+                return None;
+            }
+            url::Url::parse(&format!("ssh://git@{host}/{path}")).ok()?
+        } else {
+            url::Url::parse(raw).ok()?
+        };
+        match url.scheme() {
+            "https" if url.port().is_none() => {}
+            "ssh" if url.username() == "git" && url.password().is_none() => {}
+            _ => return None,
+        }
+        let host = url.domain()?;
+        let path = url.path().strip_suffix(".git").unwrap_or(url.path());
+        if path.len() <= 1 || path.contains("//") {
+            return None;
+        }
+        Some(format!("https://{host}{path}"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_shared_origin_never_includes_login_details_or_transport_options() {
+    for value in [
+        "git@github.com:org/code.git",
+        "ssh://git@github.com:2222/org/code.git",
+        "https://alice:example@github.com/org/code?key=example#private",
+    ] {
+        let origin = RemoteOrigin(value.into());
+        assert_eq!(
+            origin.web_url().as_deref(),
+            Some("https://github.com/org/code")
+        );
+        assert_eq!(format!("{origin:?}"), "RemoteOrigin(…)");
+    }
+    for value in [
+        "ssh://other@example.com/org/repo",
+        "git@foo@bar:path",
+        "/some/local/repo",
+        "file:///tmp/path",
+        "http://github.com/org/repo",
+        "https://github.com:8443/org/code",
+    ] {
+        assert!(RemoteOrigin(value.into()).web_url().is_none());
+    }
+}
 
 impl fmt::Debug for RemoteOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -79,6 +153,10 @@ pub struct Worktree {
     pub base: Option<String>,
     pub start: String,
     pub subdir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse: Option<SparseCheckout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<Companion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +172,8 @@ pub enum Workspace {
     /// The project itself, for a thread without a worktree.
     Project(PathBuf),
     Worktree(Target),
+    /// A particular checkout selected for review, Git operations or a manual action.
+    Repository(Arc<RepositoryScope>),
 }
 
 impl From<&Target> for Workspace {
@@ -109,12 +189,17 @@ impl From<&Workspace> for Workspace {
 }
 
 impl Workspace {
+    pub fn repository(path: &Path) -> Result<Self, String> {
+        Ok(Self::Repository(Arc::new(RepositoryScope::open(path)?)))
+    }
+
     /// The checkout this is in, proven to be the right one. The project's own is
     /// whatever is there now.
     fn place(&self) -> Result<Place, Unusable> {
         match self {
             Self::Project(path) => worktree::project_place(path).map_err(Unusable::Other),
             Self::Worktree(target) => validate(target),
+            Self::Repository(scope) => scope.place().map_err(Unusable::Other),
         }
     }
 
@@ -125,6 +210,7 @@ impl Workspace {
         match self {
             Self::Project(path) => worktree::lock_now(path).map(Some),
             Self::Worktree(_) => Ok(None),
+            Self::Repository(scope) => worktree::lock_now(&scope.place()?.root).map(Some),
         }
     }
 
@@ -133,6 +219,7 @@ impl Workspace {
         match self {
             Self::Project(path) => path,
             Self::Worktree(target) => &target.project,
+            Self::Repository(scope) => &scope.root,
         }
     }
 
@@ -140,6 +227,7 @@ impl Workspace {
         match self {
             Self::Project(path) => path.clone(),
             Self::Worktree(target) => target.root.join(&target.tree.subdir),
+            Self::Repository(scope) => scope.root.clone(),
         }
     }
 
@@ -149,8 +237,9 @@ impl Workspace {
             Self::Project(path) => Checked {
                 folder: path.clone(),
                 branch: None,
+                head: None,
             },
-            Self::Worktree(target) => validate(target)?.checked(),
+            Self::Worktree(_) | Self::Repository(_) => self.place()?.checked(),
         })
     }
 }
@@ -163,16 +252,27 @@ impl Workspace {
 pub struct Checked {
     folder: PathBuf,
     branch: Option<String>,
+    head: Option<String>,
 }
 
 impl Checked {
-    /// For a missing project subfolder, Git may have checked its enclosing repository.
-    pub fn folder(&self) -> &Path {
+    /// A missing project subfolder can fall back to the enclosing checkout.
+    pub fn path(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn matches_handoff(&self, root: &Path, tree: &Worktree) -> bool {
+        self.folder == root
+            && self.branch.as_ref() == Some(&tree.branch)
+            && self.head.as_ref() == Some(&tree.start)
     }
 
     pub fn into_path(self) -> PathBuf {
         self.folder
+    }
+
+    pub fn head(&self) -> Option<&str> {
+        self.head.as_deref()
     }
 
     /// The branch a worktree is on. Nothing in the middle of a rebase.
@@ -230,10 +330,18 @@ pub struct Change {
     pub kind: char,
     /// Nothing for a binary file, or one that is too large to count.
     pub lines: Option<Lines>,
+    /// Known to be a binary file.
+    pub binary: bool,
     seen: Seen,
 }
 
 impl Change {
+    /// Takes in what Git counted: nothing, or no lines for a binary file.
+    fn count(&mut self, counted: Option<&Option<Lines>>) {
+        self.binary = matches!(counted, Some(None));
+        self.lines = counted.copied().flatten();
+    }
+
     /// Every path that Git has to be told about.
     fn paths(&self) -> impl Iterator<Item = &Path> {
         self.from.iter().chain([&self.path]).map(PathBuf::as_path)
@@ -255,9 +363,8 @@ enum Seen {
     /// file has none, a tracked file has one, and a conflict has three stages.
     Working(Disk, Vec<IndexEntry>),
     Index(IndexEntry),
-    /// The two commits that differ.
-    Commits(Arc<(String, String)>),
-    /// The files at an earlier moment, and now.
+    Commits(Arc<Comparison>),
+    /// The files at two moments, either of which can be in the past.
     Since(Arc<since::Since>),
 }
 
@@ -282,6 +389,13 @@ enum Disk {
     Module(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Comparison {
+    root: PathBuf,
+    from: String,
+    to: String,
+}
+
 /// A change as it is now, with its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
@@ -302,6 +416,7 @@ pub struct Outside {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changes {
+    workspace: Workspace,
     origin: Option<RemoteOrigin>,
     pub head: String,
     /// Nothing while the worktree is on no branch, as in a rebase.

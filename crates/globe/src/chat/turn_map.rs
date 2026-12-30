@@ -14,7 +14,7 @@ use globe_core::{
     git::{self, Change, Stop, Workspace},
     readable::visible,
 };
-use globe_engine::thread::{Thread, TurnChanges};
+use globe_engine::thread::{Thread, TurnComparison as TurnChanges};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use std::path::{Path, PathBuf};
@@ -208,22 +208,26 @@ impl Chat {
             return;
         };
         if reply.entity_id() != *id
-            || !matches!(self.page, Page::Chat)
+            || !self.can_open_tool(cx)
             || self.bringing()
-            || self.rename.is_some()
             || self.thread.read(Reply::latest).as_ref() != Some(reply.read(cx))
         {
             return;
         }
         let theme = self.graph.read(cx).theme;
         let graph = cx.new(|_| Graph::new(theme));
-        cx.subscribe_in(&graph, window, |chat, graph, OpenFile(path), window, cx| {
-            if let Page::TurnMap(map) = &chat.page
-                && map.graph == *graph
-            {
-                chat.choose_map_file(map.visit(), path, window, cx);
-            }
-        })
+        Self::subscribe_here(
+            cx,
+            &graph,
+            window,
+            |chat, graph, OpenFile(path), window, cx| {
+                if let Page::TurnMap(map) = &chat.page
+                    && map.graph == *graph
+                {
+                    chat.choose_map_file(map.visit(), path, window, cx);
+                }
+            },
+        )
         .detach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter changed files"));
         cx.subscribe(&filter, |chat, input, event: &InputEvent, cx| {
@@ -404,10 +408,10 @@ impl Chat {
             let check = cx
                 .background_spawn(async move {
                     let cwd = workspace.check().map_err(String::from)?;
-                    if cwd.folder() != workspace.path() {
+                    if cwd.path() != workspace.path() {
                         return Err("The project folder is missing from this copy.".into());
                     }
-                    open_relative(cwd.folder(), &path).map_err(|why| {
+                    open_relative(cwd.path(), &path).map_err(|why| {
                         format!("Couldn’t open this file in the current copy. {why}")
                     })?;
                     Ok::<_, String>((cwd, path))

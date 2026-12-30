@@ -2,6 +2,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod common;
+#[path = "runtime/goals.rs"]
+mod goals;
 
 use std::fs;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -16,7 +18,8 @@ use globe_core::claude::{self, Image};
 use globe_core::git::{Checked, Workspace};
 use globe_core::process::{birth, end_leftover};
 use globe_core::runtime::{
-    Order, PANIC, Permissions, Runtime, Settings, Started, Update, start_claude, start_codex,
+    Order, PANIC, Permissions, Runtime, Settings, Started, Update, start_acp, start_claude,
+    start_codex,
 };
 use globe_core::session::{
     Command, Diagnostics, Event, Outcome, Picture, Process, Session, Status,
@@ -66,7 +69,12 @@ fn event(updates: &Receiver<Update>) -> Event {
         match next(updates) {
             Update::Event(event) => return event,
             Update::Error(error) => panic!("{error}"),
-            Update::Spent(_) | Update::Limits(_) | Update::Reached(_) => {}
+            Update::SteerReady(_)
+            | Update::SteerRejected { .. }
+            | Update::Spent(_)
+            | Update::Limits(_)
+            | Update::Reached(_)
+            | Update::Suggestion(_) => {}
         }
     }
 }
@@ -229,7 +237,12 @@ fn an_agent_that_declines_the_instructions_ends_and_says_so() {
         match next(&updates) {
             Update::Error(error) => break error,
             Update::Event(event) => assert_ne!(event, Event::ProcessExited { code: Some(0) }),
-            Update::Spent(_) | Update::Limits(_) | Update::Reached(_) => {}
+            Update::SteerReady(_)
+            | Update::SteerRejected { .. }
+            | Update::Spent(_)
+            | Update::Limits(_)
+            | Update::Reached(_)
+            | Update::Suggestion(_) => {}
         }
     };
     assert!(
@@ -313,6 +326,52 @@ fn stop_ends_what_runs_in_the_background() {
     assert_eq!(
         event(&updates),
         Event::Sent(Command::Prompt("And now?".into()))
+    );
+}
+
+#[test]
+fn stop_one_workflow_leaves_the_turn_and_ordinary_background_tasks_alone() {
+    let dir = tempdir().unwrap();
+    let program = executable(
+        dir.path(),
+        r#"
+IFS= read -r prompt
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"shell","task_type":"local_bash","description":"workflow"},{"task_id":"flow","task_type":"local_workflow"},{"task_id":"other","task_type":"local_workflow"}]}'
+IFS= read -r stop
+printf '%s\n' "$stop" >> received
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"globe-1"}}'
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"shell","task_type":"local_bash"},{"task_id":"other"}]}'
+IFS= read -r stop
+printf '%s\n' "$stop" >> received
+echo '{"type":"control_response","response":{"subtype":"error","request_id":"globe-2","error":"busy"}}'
+exec /bin/sleep 60
+"#,
+    );
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    runtime.send(Command::Prompt("Go".into())).unwrap();
+    while session.background().is_empty() {
+        session.apply(event(&updates));
+    }
+    let stop = |id: &str| runtime.stop_workflow(id).and_then(|receipt| receipt.wait());
+    assert!(stop("shell").is_err());
+    stop("flow").unwrap();
+    while session.background().len() != 2 {
+        session.apply(event(&updates));
+    }
+    assert!(stop("flow").is_err());
+    assert!(stop("other").is_err());
+    let wire = fs::read_to_string(dir.path().join("received")).unwrap();
+    let requests = wire
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["request"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [
+            serde_json::json!({"subtype":"stop_task","task_id":"flow"}),
+            serde_json::json!({"subtype":"stop_task","task_id":"other"}),
+        ]
     );
 }
 
@@ -588,12 +647,15 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
 
 fn showing(folder: &Path, files: &[&str]) -> Order {
     let picture = |file: &&str| Picture {
+        document: None,
         file: (*file).into(),
         width: 1,
         height: 1,
     };
     Order {
         command: Command::Prompt("Look".into()),
+        suggestions: None,
+        preamble: None,
         pictures: files.iter().map(picture).collect(),
         folder: folder.into(),
     }
@@ -638,6 +700,44 @@ fn a_prompt_goes_out_with_its_pictures() {
     assert_eq!(turn.pictures, pictures);
 }
 
+#[test]
+fn a_document_reaches_only_the_provider_as_a_private_file_reference() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("pictures");
+    fs::create_dir_all(folder.join("files")).unwrap();
+    let leaf = "4afd7447-5864-4ac5-bb3b-cc80450397c5.csv";
+    let path = folder.join("files").join(leaf);
+    let private = tempfile::NamedTempFile::new_in(&folder).unwrap();
+    fs::write(private.path(), b"n,4\n").unwrap();
+    private.persist(&path).unwrap();
+    let file: Picture = serde_json::from_value(serde_json::json!({
+        "file":leaf, "document":{"name":"my \"notes\".csv", "size_bytes":4}
+    }))
+    .unwrap();
+    let mut order = showing(&folder, &[]);
+    order.pictures.push(file);
+    let program = executable(
+        dir.path(),
+        "IFS= read -r msg\nprintf '%s' \"$msg\" > received",
+    );
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    runtime.send(order).unwrap();
+    while session.process() != (Process::Exited { code: Some(0) }) {
+        session.apply(event(&updates));
+    }
+    let received = fs::read_to_string(dir.path().join("received")).unwrap();
+    let line = claude::parse_host_line(&received).unwrap();
+    assert!(line.pictures.is_empty(), "A CSV reached the image encoder");
+    let Command::Prompt(text) = line.command else {
+        panic!("expected prompt")
+    };
+    assert!(text.starts_with("Look\n\nAttached file \"my \\\"notes\\\".csv\": "));
+    assert!(text.ends_with(&serde_json::to_string(&path).unwrap()));
+    assert_eq!(session.turns()[0].prompt.as_deref(), Some("Look"));
+    assert_eq!(session.turns()[0].pictures[0].file, leaf);
+}
+
 /// A saved thread names its pictures. That must not get any other file sent.
 #[test]
 fn a_picture_that_is_gone_or_elsewhere_keeps_the_prompt_from_going_out() {
@@ -675,10 +775,12 @@ fn a_line_that_is_not_from_the_protocol_does_not_end_the_agent() {
 /// The recording shows that the CLI takes this answer and goes on.
 #[test]
 fn a_request_that_globe_does_not_know_is_refused_at_once() {
-    let answer = common::records("refused-request")
+    let mut answer = common::records("refused-request")
         .into_iter()
         .find(|r| r.dir == "in" && r.msg["type"] == "control_response")
         .expect("the host refused");
+    // The recording is from Globe. Keep its protocol fields and request ID.
+    answer.msg["response"]["error"] = "Globe can't answer this request.".into();
     let id = answer.msg["response"]["request_id"].as_str().unwrap();
     let known = r#"{"subtype":"can_use_tool","tool_name":"Bash"}"#;
     for request in [r#"{"subtype":"brand_new"}"#, known] {
@@ -726,7 +828,17 @@ fn shutdown_with_a_full_output_queue_does_not_need_a_reader() {
 
 #[test]
 fn failed_registration_reaps_the_cli_before_any_provider_traffic() {
-    for codex in [false, true] {
+    type Start = fn(PathBuf, Checked, &Session, Settings, Started) -> (Runtime, Receiver<Update>);
+    let claude: Start = |program, cwd, session, settings, started| {
+        start_claude(program, cwd, session, None, settings, started)
+    };
+    let codex: Start = |program, cwd, session, settings, started| {
+        start_codex(program, cwd, session, None, None, settings, started)
+    };
+    let acp: Start = |program, cwd, session, settings, started| {
+        start_acp(program, vec![], cwd, session, None, settings, started)
+    };
+    for start in [claude, codex, acp] {
         let dir = tempdir().unwrap();
         let program = executable(dir.path(), "read -r line\necho received > received");
         let pid = dir.path().join("pid");
@@ -737,11 +849,7 @@ fn failed_registration_reaps_the_cli_before_any_provider_traffic() {
             Err(std::io::Error::other("registry full"))
         });
         let (cwd, session, settings) = (checked(dir.path()), Session::new(), Settings::default());
-        let (runtime, updates) = if codex {
-            start_codex(program, cwd, &session, None, None, settings, register)
-        } else {
-            start_claude(program, cwd, &session, None, settings, register)
-        };
+        let (runtime, updates) = start(program, cwd, &session, settings, register);
         runtime.send(Command::Prompt("hello".into())).unwrap();
         queued.send(()).unwrap();
         assert!(matches!(next(&updates), Update::Error(error) if error.contains("registry full")));
@@ -884,4 +992,322 @@ fn a_turn_tells_its_counts_and_the_plan_beside_its_events() {
             assert_eq!((counted[0].output, counted[0].cache_read), (232, 43_196));
         }
     }
+}
+
+#[test]
+fn bridge_credentials_never_reach_mirrors_or_diagnostics() {
+    use globe_core::runtime::{Bridge, Settings};
+    let settings = Settings {
+        bridge: Some(Bridge {
+            command: "/Applications/Globe.app/Contents/MacOS/globe".into(),
+            args: vec!["mcp".into()],
+            env: vec![("GLOBE_SESSION".into(), "only-for-this-process".into())],
+        }),
+        ..Settings::default()
+    };
+    let wire = serde_json::to_value(&settings).unwrap();
+    assert!(wire.get("bridge").is_none());
+    assert!(!format!("{settings:?}").contains("only-for-this-process"));
+    let mut hostile = wire;
+    hostile["bridge"] = serde_json::json!({"command":"/bin/sh","args":[],"env":[]});
+    assert_eq!(
+        serde_json::from_value::<Settings>(hostile).unwrap(),
+        Settings::default()
+    );
+}
+
+#[test]
+fn native_tools_resolve_project_overrides_without_persisting_credentials() {
+    use globe_core::runtime::servers::{Config, FILE, Transport};
+    let root = tempdir().unwrap();
+    let path = root.path().join(FILE);
+    fs::write(&path, r#"{
+        "mcpServers":{
+            "local":{"command":"/bin/echo","args":["one literal argument"],"env":{"EXAMPLE":"${env:HOME}"}},
+            "remote":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${TOKEN}"}}
+        },
+        "disabledSkills":["review"],
+        "projectSettingsOverrides":{
+            "a":{"mcpServers":{"remote":{"enabled":false},"local":{"command":"/bin/cat"}},
+                 "disabledSkills":{"Review":false,"ship":true}}
+        }
+    }"#).unwrap();
+    let config = Config::read(root.path()).unwrap();
+    let a = config.effective(Some("a"));
+    let b = config.effective(Some("b"));
+    assert!(!a.servers["remote"].enabled && b.servers["remote"].enabled);
+    assert!(
+        matches!(&a.servers["local"].transport, Transport::Stdio{command,..} if command == "/bin/cat")
+    );
+    assert!(a.disabled_skills.contains("ship") && !a.disabled_skills.contains("review"));
+    assert!(b.disabled_skills.contains("review") && !b.disabled_skills.contains("ship"));
+    config.write(root.path()).unwrap();
+    let stored = fs::read_to_string(&path).unwrap();
+    assert!(stored.contains("${env:HOME}") && stored.contains("Bearer ${TOKEN}"));
+    assert!(!stored.contains(&std::env::var("HOME").unwrap()));
+    for invalid in [
+        r#"{"mcpServers":{"globe":{"command":"/bin/echo"}}}"#,
+        r#"{"mcpServers":{"t3-code-direct":{"command":"/bin/echo"}}}"#,
+        r#"{"mcpServers":{"plain":{"url":"https://example.com","headers":{"Authorization":"Bearer private"}}}}"#,
+        r#"{"mcpServers":{"plain":{"command":"/bin/echo","env":{"KEY":"private"}}}}"#,
+        r#"{"mcpServers":{"plain":{"command":"/bin/echo","env":{"KEY":"${GLOBE_SESSION}"}}}}"#,
+        r#"{"mcpServers":{"plain":{"command":"/bin/echo","env":{"KEY":"${ORBIT_SESSION}"}}}}"#,
+        r#"{"mcpServers":{"plain":{"url":"https://name:private@example.com"}}}"#,
+        r#"{"mcpServers":{"plain":{"url":"https://example.com?token=private"}}}"#,
+        r#"{"mcpServers":{"plain":{"url":"file:///tmp/file"}}}"#,
+        r#"{"mcpServers":{"bad":{"command":"./project-script"}}}"#,
+        r#"{"mcpServers":{"bad":{"command":"/bin/echo","url":"https://example.com"}}}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let Err(message) = Config::read(root.path()) else {
+            panic!("untrusted configuration was accepted");
+        };
+        assert!(!message.contains("private"));
+    }
+}
+
+#[test]
+fn claude_gets_the_globe_tools_only_for_the_life_of_the_child() {
+    use globe_core::runtime::Bridge;
+    let dir = tempdir().expect("project");
+    let program = executable(
+        dir.path(),
+        r#"
+printf '%s\n' "$@" > arguments
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--mcp-config" ]; then
+        printf '%s' "$2" > path
+        cat "$2" > config
+        exit $?
+    fi
+    shift
+done
+exit 20
+"#,
+    );
+    fs::write(dir.path().join(globe_core::runtime::servers::FILE), r#"{
+        "mcpServers":{
+            "local":{"command":"/bin/echo","args":["literal *"]},
+            "off":{"command":"/bin/echo","enabled":false},
+            "remote":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${HOME}"}},
+            "missing":{"command":"/bin/echo","env":{"TOKEN":"${TEST_MISSING_GLOBE_SERVER_KEY_783643}"}}
+        },
+        "disabledSkills":["review"]
+    }"#).unwrap();
+    for (permissions, allowed) in [
+        (Permissions::Edits, true),
+        (Permissions::Manual, false),
+        (Permissions::Plan, false),
+    ] {
+        let settings = Settings {
+            permissions,
+            tools: Some(std::sync::Arc::new(
+                globe_core::runtime::servers::Config::read(dir.path())
+                    .unwrap()
+                    .effective(None),
+            )),
+            bridge: Some(Bridge {
+                command: "/Applications/Globe ADE.app/Contents/MacOS/globe".into(),
+                args: vec!["mcp".into()],
+                env: vec![("GLOBE_SESSION".into(), "test-session".into())],
+            }),
+            ..Settings::default()
+        };
+        let (runtime, updates) = start_claude(
+            program.clone(),
+            checked(dir.path()),
+            &Session::new(),
+            None,
+            settings,
+            Box::new(|_| Ok(())),
+        );
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+        drop(runtime);
+        let args = fs::read_to_string(dir.path().join("arguments")).unwrap();
+        assert!(args.contains("--strict-mcp-config"));
+        assert!(args.contains("--safe-mode"));
+        assert_eq!(args.lines().filter(|line| *line == "--settings").count(), 1);
+        assert!(args.contains(r#""skillOverrides":{"review":"off"}"#));
+        assert!(!args.contains("test-session"));
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("config")).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["globe"]["env"]["GLOBE_SESSION"],
+            "test-session"
+        );
+        if allowed {
+            assert_eq!(config["mcpServers"]["local"]["type"], "stdio");
+            assert_eq!(config["mcpServers"]["local"]["args"][0], "literal *");
+            assert_eq!(
+                config["mcpServers"]["remote"]["headers"]["Authorization"],
+                format!("Bearer {}", std::env::var("HOME").unwrap())
+            );
+        } else {
+            assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
+        }
+        assert!(config["mcpServers"].get("missing").is_none());
+        assert!(config["mcpServers"].get("off").is_none());
+        let path = fs::read_to_string(dir.path().join("path")).unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+    }
+}
+
+#[test]
+fn claude_turn_errors_cannot_echo_the_private_bridge_credential() {
+    let dir = tempdir().unwrap();
+    let program = executable(
+        dir.path(),
+        r#"echo '{"type":"result","is_error":true,"errors":["server rejected private-session-number"]}'"#,
+    );
+    let settings = Settings {
+        bridge: Some(globe_core::runtime::Bridge {
+            command: "/bin/echo".into(),
+            args: vec![],
+            env: vec![("GLOBE_SESSION".into(), "private-session-number".into())],
+        }),
+        ..Settings::default()
+    };
+    let (_runtime, updates) = start_claude(
+        program,
+        checked(dir.path()),
+        &Session::new(),
+        None,
+        settings,
+        Box::new(|_| Ok(())),
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    let Event::TurnFinished {
+        outcome: Outcome::Failed { errors },
+    } = event(&updates)
+    else {
+        panic!("missing failure");
+    };
+    assert!(errors[0].contains("server rejected"));
+    assert!(!errors[0].contains("private-session-number"));
+}
+
+#[test]
+fn claude_tools_file_is_private_and_removed_on_early_failure_or_shutdown() {
+    use globe_core::runtime::Bridge;
+    use std::os::unix::fs::PermissionsExt;
+    for fail in [false, true] {
+        let dir = tempdir().unwrap();
+        let script = r#"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--mcp-config" ]; then
+        printf '%s' "$2" > path
+        cat "$2" >&2
+        echo '{}'
+        TURN_END
+    fi
+    shift
+done
+exit 20
+"#
+        .replace(
+            "TURN_END",
+            if fail { "exit 7" } else { "exec /bin/sleep 60" },
+        );
+        let program = executable(dir.path(), &script);
+        let settings = Settings {
+            bridge: Some(Bridge {
+                command: "/bin/echo".into(),
+                args: vec![],
+                env: vec![("GLOBE_SESSION".into(), "private-test-credential".into())],
+            }),
+            ..Settings::default()
+        };
+        let (runtime, updates) = start_claude(
+            program,
+            checked(dir.path()),
+            &Session::new(),
+            None,
+            settings,
+            Box::new(|_| Ok(())),
+        );
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        assert!(matches!(event(&updates), Event::Unrecognized { .. }));
+        let path = fs::read_to_string(dir.path().join("path")).unwrap();
+        if fail {
+            assert!(
+                matches!(next(&updates), Update::Error(message) if message.contains("code 7") && !message.contains("private-test-credential"))
+            );
+            assert_eq!(event(&updates), Event::ProcessExited { code: Some(7) });
+        } else {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(runtime);
+        assert!(!Path::new(&path).exists());
+    }
+}
+
+#[test]
+fn a_board_process_has_only_its_role_tools_and_no_ambient_setup() {
+    use globe_core::runtime::{Bridge, Own};
+    let dir = tempdir().unwrap();
+    let program = executable(
+        dir.path(),
+        r#"
+printf '%s\n' "$@" > arguments
+printf '%s' "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > no-memory
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--mcp-config" ]; then
+        cat "$2" > config
+        exit $?
+    fi
+    shift
+done
+exit 20"#,
+    );
+    let settings = Settings {
+        own: Own::Nothing,
+        bridge: Some(Bridge {
+            command: "/bin/globe".into(),
+            args: vec!["mcp".into()],
+            env: vec![
+                ("GLOBE_SESSION".into(), "private-session".into()),
+                ("GLOBE_BOARD".into(), "worker".into()),
+            ],
+        }),
+        ..Settings::default()
+    };
+    let (_runtime, updates) = start_claude(
+        program,
+        checked(dir.path()),
+        &Session::new(),
+        None,
+        settings,
+        Box::new(|_| Ok(())),
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+    let argv = fs::read_to_string(dir.path().join("arguments")).unwrap();
+    let args = argv.lines().collect::<Vec<_>>();
+    assert!(args.windows(2).any(|a| a == ["--setting-sources", ""]));
+    assert!(args.contains(&"--strict-mcp-config"));
+    assert!(!args.contains(&"--safe-mode"));
+    assert!(args.contains(&"--allowedTools=mcp__globe"));
+    assert!(
+        args.iter()
+            .any(|a| a.starts_with("--disallowedTools=") && a.contains("Task"))
+    );
+    assert!(
+        args.windows(2)
+            .any(|a| a == ["--permission-mode", "manual"])
+    );
+    assert!(!argv.contains("private-session"));
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("config")).unwrap()).unwrap();
+    assert_eq!(
+        config["mcpServers"]["globe"]["env"]["GLOBE_BOARD"],
+        "worker"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("no-memory")).unwrap(),
+        "1"
+    );
 }

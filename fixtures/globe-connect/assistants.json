@@ -1,0 +1,27 @@
+{
+  "about": "The messages about cloud assistants on /v1/device. Written by hand and replayed by relay/test/assistants.test.ts. Every name and key here is made up.",
+  "computer": [
+    { "type": "assistant_add", "id": 1, "assistant": "AAECAwQFBgcICQoLDA0ODw", "maker": "grok" },
+    { "type": "assistant_code", "id": 2, "assistant": "AAECAwQFBgcICQoLDA0ODw" },
+    { "type": "assistant_key", "id": 3, "assistant": "AAECAwQFBgcICQoLDA0ODw" },
+    { "type": "assistant_wake", "id": 4, "assistant": "AAECAwQFBgcICQoLDA0ODw", "url": "https://hooks.example.com/routine/1", "key": "example_key" },
+    { "type": "assistant_wake", "id": 5, "assistant": "AAECAwQFBgcICQoLDA0ODw" },
+    { "type": "assistant_say", "id": 6, "assistant": "AAECAwQFBgcICQoLDA0ODw", "seq": 41, "task": "relay-12", "what": { "type": "assigned", "project": "Rocket", "title": "Check the launch page", "text": "Read the page and list what is wrong." } },
+    { "type": "assistant_say", "id": 7, "assistant": "AAECAwQFBgcICQoLDA0ODw", "seq": 42, "task": "relay-12", "what": { "type": "posted", "by": "Claude Orchestrator", "from": "main", "text": "The page is at example.com." } },
+    { "type": "assistant_say", "id": 8, "assistant": "AAECAwQFBgcICQoLDA0ODw", "seq": 45, "task": "relay-12", "what": { "type": "state", "state": "sent_back", "text": "Check the links too." } },
+    { "type": "assistant_say", "id": 9, "assistant": "AAECAwQFBgcICQoLDA0ODw", "seq": 46, "task": "relay-12", "what": { "type": "removed", "seq": 42 } },
+    { "type": "assistant_say", "id": 10, "assistant": "AAECAwQFBgcICQoLDA0ODw", "seq": 47, "task": "relay-11", "what": { "type": "state", "state": "done" } },
+    { "type": "assistant_heard", "id": 11, "assistant": "AAECAwQFBgcICQoLDA0ODw", "n": 2 },
+    { "type": "assistant_remove", "id": 12, "assistant": "AAECAwQFBgcICQoLDA0ODw" }
+  ],
+  "relay": [
+    { "type": "assistant_said", "assistant": "AAECAwQFBgcICQoLDA0ODw", "n": 1, "at": 1800000000000, "task": "relay-12", "what": { "type": "posted", "text": "Three links are dead." } },
+    { "type": "assistant_said", "assistant": "AAECAwQFBgcICQoLDA0ODw", "n": 2, "at": 1800000060000, "task": "relay-12", "what": { "type": "report", "state": "ready", "text": "The list is in my last post." } },
+    { "type": "assistants", "assistants": [{ "assistant": "AAECAwQFBgcICQoLDA0ODw", "linked": true, "looked": 1800000060000, "wakes": false, "seq": 47 }] }
+  ],
+  "answers": [
+    { "type": "done", "id": 1 },
+    { "type": "done", "id": 2, "code": "ACDEFHJK", "until": 1800000600000 },
+    { "type": "done", "id": 3, "key": "EBESExQVFhcYGRobHB0eHw.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" }
+  ]
+}

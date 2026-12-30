@@ -10,6 +10,12 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// Match Globe's profile permissions even when the test shell allows group writes.
+pub fn make_private(path: impl AsRef<Path>) {
+    let mode = if path.as_ref().is_dir() { 0o700 } else { 0o600 };
+    fs::set_permissions(path, Permissions::from_mode(mode)).expect("make fixture private");
+}
+
 /// Writes a shell script that can be run at `path`, replacing the one before it.
 ///
 /// Tests start processes in parallel, and each one holds a copy of every open file

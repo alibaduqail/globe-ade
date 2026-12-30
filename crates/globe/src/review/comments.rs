@@ -1,6 +1,8 @@
 //! What the user has to say about lines of a change. All of it goes into one message.
 use super::{
-    Body, Commented, Quote, Review, name,
+    Body, Commented, Patch, Quote, Reveal, Review, Snapshot, Source,
+    history::Historical,
+    name,
     patch::{self, Line},
 };
 use crate::{
@@ -20,6 +22,8 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Spot {
     path: PathBuf,
+    /// Saved comparisons can contain the same path, line and text.
+    target: Option<Historical>,
     /// A file that is staged and was changed again is in the list twice.
     area: Area,
     number: u32,
@@ -32,19 +36,20 @@ impl Hash for Spot {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let Self {
             path,
+            target,
             area,
             number,
             before,
             text,
         } = self;
-        (path, area, number, before, &**text).hash(state);
+        (path, target, area, number, before, &**text).hash(state);
     }
 }
 
 impl Subject for Spot {}
 
 impl Spot {
-    pub fn of(file: &Change, line: &Line) -> Option<Self> {
+    pub fn of(file: &Change, line: &Line, target: Option<Historical>) -> Option<Self> {
         let (number, before) = match (line.new, line.old) {
             (Some(new), _) => (new, false),
             (None, old) => (old?, true),
@@ -55,6 +60,7 @@ impl Spot {
         };
         Some(Self {
             path: path.clone(),
+            target,
             area: file.area,
             number,
             before,
@@ -76,7 +82,12 @@ impl Spot {
             (false, true) => " (before the change)",
             (false, false) => "",
         };
-        let place = format!("{}:{}{when}\n", name(&self.path), self.number);
+        let source = match &self.target {
+            Some(Historical::Turn(n)) => format!(" (turn {n})"),
+            Some(Historical::Commit(oid)) => format!(" (commit {})", &oid[..8]),
+            None => String::new(),
+        };
+        let place = format!("{}:{}{source}{when}\n", name(&self.path), self.number);
         match text {
             "" => place,
             _ => format!("{place}> {}{more}\n", &text[..end]),
@@ -130,12 +141,21 @@ impl Comments {
 
     /// Each comment goes with its line, which another edit can have moved. `files` are
     /// all that changed, and `lines` those of `file`, which is on screen.
-    fn settle(&mut self, files: &[Change], file: &Change, lines: &[Spot]) {
+    fn settle(
+        &mut self,
+        files: &[Change],
+        file: &Change,
+        lines: &[Spot],
+        target: Option<Historical>,
+    ) {
         let writing = self.writing.as_mut();
         let writing = writing.map(|open| (&mut open.spot, &mut open.gone, &mut open.away));
         let list = self.list.iter_mut();
         let list = list.map(|c| (&mut c.spot, &mut c.gone, &mut c.away));
         for (spot, gone, away) in list.chain(writing) {
+            if spot.target != target {
+                continue;
+            }
             let own = |file: &Change| spot.is_in(file) && file.area == spot.area;
             // The other half of the file has it, if there is one.
             if !spot.is_in(file) || !own(file) && files.iter().any(own) {
@@ -175,10 +195,13 @@ impl Comments {
         &self,
         file: Option<&Change>,
         files: impl IntoIterator<Item = &'a Change>,
+        target: Option<Historical>,
     ) -> bool {
         self.writing.as_ref().is_some_and(|open| {
             let shown = file.is_some_and(|file| open.spot.is_in(file));
-            shown || !files.into_iter().any(|file| open.spot.is_in(file))
+            open.spot.target != target
+                || shown
+                || !files.into_iter().any(|file| open.spot.is_in(file))
         })
     }
 
@@ -197,11 +220,39 @@ pub(crate) fn comments(number: usize) -> String {
 }
 
 impl Review {
+    pub(super) fn editing_row(
+        &self,
+        snapshot: &Snapshot,
+        patch: &Patch,
+        window: &Window,
+        cx: &App,
+    ) -> Option<usize> {
+        let open = self.comments.writing.as_ref()?;
+        let spot = &open.spot;
+        if !open.field.focus_handle(cx).is_focused(window)
+            || spot.target != self.source.historical()
+            || !spot.is_in(snapshot.file()?)
+        {
+            return None;
+        }
+        if open.gone || open.away {
+            return Some(0);
+        }
+        patch.rows.iter().position(|row| {
+            let patch::Row::Line(line) = row else {
+                return false;
+            };
+            let number = if spot.before { line.old } else { line.new };
+            number == Some(spot.number) && line.text == spot.text
+        })
+    }
+
     /// Opens a field below the line, with what was said about it before.
     pub(super) fn comment_on(&mut self, spot: &Spot, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
+        self.finder = None;
         self.keep_comment(cx);
         let old = self.comments.list.iter().find(|old| old.spot == *spot);
         let id = old.map(|old| old.id);
@@ -303,6 +354,7 @@ impl Review {
         if self.busy() {
             return;
         }
+        self.finder = None;
         self.keep_comment(cx);
         let said = self.comments.said(cx).join("\n\n");
         self.comments.list.clear();
@@ -314,18 +366,23 @@ impl Review {
 
     /// Finds the lines of the comments again, after the text on screen was read.
     pub(super) fn settle_comments(&mut self) {
+        if self.comments.list.is_empty() && self.comments.writing.is_none() {
+            return;
+        }
         let Some(snapshot) = &self.snapshot else {
             return;
         };
         let (Some(file), Body::Patch(patch)) = (snapshot.file(), &snapshot.body) else {
             return;
         };
+        let target = self.source.historical();
         let lines = patch.rows.iter().filter_map(|row| match row {
-            patch::Row::Line(line) => Spot::of(file, line),
+            patch::Row::Line(line) => Spot::of(file, line, target.clone()),
             _ => None,
         });
         let lines: Vec<_> = lines.collect();
-        self.comments.settle(&snapshot.changes.files, file, &lines);
+        self.comments
+            .settle(snapshot.changes.files(), file, &lines, target);
     }
 
     /// The cards of these comments, and the field in place of the one that is open.
@@ -361,8 +418,9 @@ impl Review {
         let Some(file) = file else {
             return Vec::new();
         };
+        let target = self.source.historical();
         let here = |spot: &Spot, gone: bool, away: bool| {
-            spot.is_in(file) && (away || gone && spot.area == file.area)
+            spot.target == target && spot.is_in(file) && (away || gone && spot.area == file.area)
         };
         let note = |spot: &Spot, away: bool| {
             let (number, text) = (spot.number, spot.text.trim());
@@ -379,13 +437,20 @@ impl Review {
         let Some(snapshot) = &self.snapshot else {
             return Vec::new();
         };
-        let files = &snapshot.changes.files;
-        let here = |spot: &Spot, _: bool, _: bool| !files.iter().any(|file| spot.is_in(file));
+        let files = snapshot.changes.files();
+        let target = self.source.historical();
+        let here = |spot: &Spot, _: bool, _: bool| {
+            spot.target != target || !files.iter().any(|file| spot.is_in(file))
+        };
         let note = |spot: &Spot, _: bool| {
             let (file, text) = (name(&spot.path), spot.text.trim());
-            Some(match self.recent {
-                true => format!("{file}: {text}"),
-                false => format!("{file} isn’t changed any more: {text}"),
+            Some(match &spot.target {
+                Some(Historical::Turn(n)) => format!("Turn {n} · {file}: {text}"),
+                Some(Historical::Commit(oid)) => format!("Commit {} · {file}: {text}", &oid[..8]),
+                None if matches!(self.source, Source::Current) => {
+                    format!("{file} isn’t changed any more: {text}")
+                }
+                None => format!("{file}: {text}"),
             })
         };
         self.cards(here, note, cx)
@@ -404,13 +469,14 @@ impl Review {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .gap(px(8.))
                     // Its first line is level with the buttons.
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(ui::pt(55.))
                             .py(ui::pt(3.))
                             .child(comment.words.clone()),
                     )
@@ -448,6 +514,7 @@ impl Review {
             .child(
                 div()
                     .debug_selector(|| "git-comment-field".into())
+                    .relative()
                     .rounded(px(6.))
                     .bg(ui::SUNKEN)
                     .child(
@@ -457,7 +524,24 @@ impl Review {
                             .aria_label(format!("Comment on line {}", writing.spot.number))
                             .w_full()
                             .text_size(ui::pt(13.)),
-                    ),
+                    )
+                    .when(self.reveal_in_line == Some(Reveal::Comment), |field| {
+                        let input = writing.field.clone();
+                        field.child(
+                            canvas(
+                                cx.processor(move |this, bounds, window, cx| {
+                                    let caret = input.read(cx).prepaint_caret_geometry();
+                                    window.request_autoscroll(
+                                        caret.map_or(bounds, |c| c.cursor_bounds()),
+                                    );
+                                    this.reveal_in_line = None;
+                                }),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    }),
             )
             .child(
                 div().flex().justify_end().gap(px(8.)).child(

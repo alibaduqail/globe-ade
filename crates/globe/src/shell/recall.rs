@@ -884,11 +884,15 @@ impl Shell {
             for thread in &space.threads {
                 let chat = thread.read(cx);
                 let summary = chat.summary();
-                if summary.vacant || summary.drafted {
+                if summary.vacant
+                    || summary.drafted
+                    || summary.visibility == crate::history::Visibility::Archived
+                {
                     continue;
                 }
                 let mut around = vec![space_name.clone()];
                 around.extend(summary.settled.then(|| "Settled".to_owned()));
+                around.extend(summary.visibility.snoozed().then(|| "Snoozed".to_owned()));
                 around.extend(status::age(summary.used_ms, now));
                 let title: SharedString = summary.title.into_owned().into();
                 let source = Source {

@@ -17,7 +17,7 @@ use gpui::{AppContext, BorrowAppContext, Entity, TestAppContext, VisualTestConte
 use std::path::{Path, PathBuf};
 
 /// Opens Globe with one saved space in `folder`, next to its settings.
-fn open<'a>(
+pub(super) fn open<'a>(
     cx: &'a mut TestAppContext,
     data: &Path,
     folder: &str,
@@ -40,15 +40,19 @@ fn open<'a>(
     }
     .save(&file)
     .unwrap();
+    cx.update(crate::initialize);
     launch(cx, file)
 }
 
-fn launch(cx: &mut TestAppContext, file: PathBuf) -> (Entity<Shell>, &mut VisualTestContext) {
-    cx.update(crate::initialize);
+pub(in crate::shell) fn launch(
+    cx: &mut TestAppContext,
+    file: PathBuf,
+) -> (Entity<Shell>, &mut VisualTestContext) {
     // The archive answers from a thread of its own.
     cx.executor().allow_parking();
+    let startup = Startup::begin(Some(file));
     let (root, cx) = cx.add_window_view(|window, cx| {
-        let shell = cx.new(|cx| Shell::new(Startup::begin(Some(file)), window, cx));
+        let shell = cx.new(|cx| Shell::new(startup, window, cx));
         gpui_component::Root::new(shell, window, cx)
     });
     let shell = root.read_with(cx, |root, _| {
@@ -73,6 +77,7 @@ fn continue_with_codex(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
 fn skip_starts_the_first_chat_on_the_ready_provider(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let file = data.path().join("spaces.json");
+    cx.update(crate::initialize);
     let (shell, cx) = launch(cx, file.clone());
     continue_with_codex(&shell, cx);
     click(cx, "welcome-skip");
@@ -92,6 +97,7 @@ fn skip_keeps_an_explicit_thread_choice(cx: &mut TestAppContext) {
     use globe_engine::thread::Action;
 
     let data = tempfile::tempdir().unwrap();
+    cx.update(crate::initialize);
     let (shell, cx) = launch(cx, data.path().join("spaces.json"));
     continue_with_codex(&shell, cx);
     shell.read_with(cx, |s, cx| {
@@ -115,6 +121,7 @@ fn skip_keeps_an_explicit_thread_choice(cx: &mut TestAppContext) {
 fn only_new_profiles_take_the_ready_provider(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let home = data.path().canonicalize().unwrap();
+    cx.update(crate::initialize);
     let (shell, cx) = launch(cx, home.join("spaces.json"));
     continue_with_codex(&shell, cx);
     let fresh = home.join("Fresh");
@@ -124,7 +131,8 @@ fn only_new_profiles_take_the_ready_provider(cx: &mut TestAppContext) {
     // A profile can explicitly choose Claude and leave the model to its CLI.
     let profiles = [(imported.clone(), Default::default())].into();
     shell.update_in(cx, |s, window, cx| {
-        s.add_projects(vec![fresh, imported], profiles, window, cx);
+        let folders = crate::shell::startup::OpenedFolder::read(vec![fresh, imported], None);
+        s.add_projects(folders, profiles, window, cx);
     });
     cx.run_until_parked();
     shell.read_with(cx, |s, cx| {
@@ -165,6 +173,7 @@ fn skip_never_adopts_an_existing_folder_or_follows_a_link(cx: &mut TestAppContex
     fs::write(other.join("keep"), "mine").unwrap();
     fs::create_dir(&parent).unwrap();
     symlink(&other, &untitled).unwrap();
+    cx.update(crate::initialize);
     let (shell, cx) = launch(cx, file.clone());
     click(cx, "welcome-next");
     let refused = |cx: &mut VisualTestContext| {
@@ -190,6 +199,194 @@ fn skip_never_adopts_an_existing_folder_or_follows_a_link(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(Settings::load(&file).unwrap().projects[0].root, other);
     assert!(cx.debug_bounds("error").is_none());
+}
+
+fn current(shell: &Entity<Shell>, cx: &VisualTestContext) -> Entity<Chat> {
+    shell.read_with(cx, |s, _| {
+        let space = &s.spaces[s.active];
+        space.threads[space.selected].clone()
+    })
+}
+
+#[gpui::test]
+fn scratch_picker_shortcut_and_palette_keep_drafts_in_separate_folders(cx: &mut TestAppContext) {
+    use globe_core::runtime::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, data.path(), "Atlas");
+    let atlas = current(&shell, w);
+    shell.update(w, |s, _| {
+        let profile = &mut s.spaces[0].project.profile;
+        profile.permissions = Permissions::Bypass;
+        profile.environment.setup = "echo project-only".into();
+        profile.environment.setup_worktrees = true;
+    });
+    w.simulate_input("Keep the project draft");
+    click(w, "space-menu");
+    click(w, "no-project");
+    w.run_until_parked();
+    let scratch = current(&shell, w);
+    let first = scratch.read_with(w, |chat, _| chat.working_directory());
+    let root = data.path().join("scratch");
+    assert_eq!(first.parent(), Some(root.as_path()));
+    for dir in [&root, &first] {
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert!(first.read_dir().unwrap().next().is_none());
+    assert!(w.debug_bounds("git-bar").is_none());
+    assert!(w.debug_bounds("scratch-open").is_some());
+    shell.read_with(w, |s, cx| {
+        let chat = scratch.read(cx);
+        let handle = s.engine.thread(chat.id()).unwrap();
+        assert_eq!(handle.record().permissions, Permissions::Manual);
+        assert!(!chat.summary().busy);
+        assert_eq!(
+            s.spaces[s.active].environment.read(cx),
+            &crate::environment::Environment::default()
+        );
+    });
+    w.simulate_input("First scratch note");
+    w.simulate_keystrokes("secondary-alt-n");
+    w.run_until_parked();
+    let second = current(&shell, w).read_with(w, |chat, _| chat.working_directory());
+    assert_ne!(first, second);
+    assert_eq!(second.parent(), Some(root.as_path()));
+    click(w, "new-thread");
+    assert!(w.debug_bounds("new-thread-project").is_some());
+    assert!(w.debug_bounds("finder-0").is_some());
+    assert!(w.debug_bounds("finder-1").is_none());
+    assert!(w.debug_bounds("finder-2").is_none());
+    w.simulate_input("No project");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    let third = current(&shell, w).read_with(w, |chat, _| chat.working_directory());
+    assert_ne!(second, third);
+    assert!(second.is_dir(), "leaving a thread keeps its files");
+    w.simulate_keystrokes("secondary-k");
+    w.simulate_input("No project");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    let fourth = current(&shell, w).read_with(w, |chat, _| chat.working_directory());
+    assert_ne!(third, fourth);
+    assert_eq!(fourth.parent(), Some(root.as_path()));
+    let saved = Settings::load(&data.path().join("spaces.json")).unwrap();
+    assert_eq!(saved.projects.len(), 3, "only the latest blank is kept");
+    w.simulate_input("Second scratch note");
+    click(w, "scratch-open");
+    w.simulate_path_prompt_response(|_| Some(vec![data.path().join("Atlas")]));
+    w.run_until_parked();
+    assert_eq!(current(&shell, w), atlas);
+    assert_eq!(
+        atlas
+            .read_with(w, |chat, cx| chat.draft_text(cx))
+            .as_deref(),
+        Some("Keep the project draft")
+    );
+    for (note, folder) in [
+        ("First scratch note", first),
+        ("Second scratch note", fourth),
+    ] {
+        w.simulate_keystrokes("secondary-k");
+        w.simulate_input(note);
+        w.simulate_keystrokes("enter");
+        w.run_until_parked();
+        current(&shell, w).read_with(w, |chat, cx| {
+            assert_eq!(chat.working_directory(), folder);
+            assert_eq!(chat.draft_text(cx).as_deref(), Some(note));
+        });
+    }
+}
+
+#[gpui::test]
+fn scratch_from_welcome_restores_the_draft_after_restart(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("spaces.json");
+    cx.update(crate::initialize);
+    let (shell, w) = launch(cx, file.clone());
+    w.simulate_resize(size(px(720.), px(600.)));
+    w.run_until_parked();
+    click(w, "welcome-next");
+    click(w, "welcome-scratch");
+    w.run_until_parked();
+    assert!(w.debug_bounds("welcome").is_none());
+    assert!(w.debug_bounds("composer").is_some());
+    assert!(!data.path().join("GlobeProjects/Untitled").exists());
+    let folder = current(&shell, w).read_with(w, |chat, _| chat.working_directory());
+    assert_eq!(folder.parent(), Some(data.path().join("scratch").as_path()));
+    w.simulate_input("Coffee tasting notes");
+    w.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    w.run_until_parked();
+    current(&shell, w).read_with(w, |chat, _| chat.drain());
+    drop(shell);
+    w.update(|window, _| window.remove_window());
+    w.run_until_parked();
+    // A replacement link on disk cannot redirect the next host to another folder.
+    let saved = data.path().join("saved");
+    std::fs::rename(&folder, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &folder).unwrap();
+    let (shell, w) = launch(cx, file.clone());
+    assert!(w.debug_bounds("welcome").is_some());
+    shell.read_with(w, |s, _| {
+        assert!(s.engine.spaces().iter().all(|space| space.root != folder));
+    });
+    click(w, "welcome-next");
+    click(w, "welcome-scratch");
+    w.run_until_parked();
+    let settings = Settings::load(&file).unwrap();
+    assert!(
+        settings
+            .projects
+            .iter()
+            .any(|project| project.root == folder)
+    );
+    drop(shell);
+    w.update(|window, _| window.remove_window());
+    w.run_until_parked();
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&saved, &folder).unwrap();
+    let (shell, w) = launch(cx, file);
+    let barrier = shell.read_with(w, |s, _| {
+        s.engine.archive().unwrap().load("/none".into(), None)
+    });
+    barrier.recv_blocking().unwrap().unwrap();
+    w.run_until_parked();
+    w.simulate_keystrokes("secondary-k");
+    w.simulate_input("Coffee tasting notes");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    current(&shell, w).read_with(w, |chat, cx| {
+        assert_eq!(chat.working_directory(), folder);
+        assert_eq!(chat.draft_text(cx).as_deref(), Some("Coffee tasting notes"));
+    });
+    w.simulate_keystrokes("secondary-n");
+    w.run_until_parked();
+    assert_ne!(
+        current(&shell, w).read_with(w, |chat, _| chat.working_directory()),
+        folder
+    );
+}
+
+#[gpui::test]
+fn scratch_rejects_a_redirected_folder_without_switching_threads(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, data.path(), "Atlas");
+    let project = data.path().join("Atlas");
+    std::os::unix::fs::symlink(&project, data.path().join("scratch")).unwrap();
+    let original = current(&shell, w);
+    w.simulate_input("Stay in Atlas");
+    w.simulate_keystrokes("secondary-alt-n");
+    w.run_until_parked();
+    assert!(w.debug_bounds("error").is_some());
+    assert_eq!(current(&shell, w), original);
+    assert!(project.read_dir().unwrap().next().is_none());
+    assert_eq!(
+        original
+            .read_with(w, |chat, cx| chat.draft_text(cx))
+            .as_deref(),
+        Some("Stay in Atlas")
+    );
 }
 
 #[gpui::test]
@@ -456,14 +653,24 @@ fn with_no_cli_the_accounts_page_says_to_install_one(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     };
+    cx.simulate_resize(size(px(720.), px(460.)));
     report(Status::Missing, Status::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_some());
+    let body = cx.debug_bounds("welcome-accounts").unwrap();
+    for target in ["provider-Claude Code", "provider-Codex", "install-Codex"] {
+        let row = cx.debug_bounds(target).unwrap();
+        assert!(
+            row.top() >= body.top() && row.bottom() <= body.bottom(),
+            "{target} must be visible before scrolling. {row:?} in {body:?}"
+        );
+    }
     // The answer stays on screen while Globe looks again.
     come_back(cx);
     assert!(cx.debug_bounds("needs-cli").is_some());
     report(Status::SignedOut, Status::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_none());
     assert!(cx.debug_bounds("sign-in-Claude Code").is_some());
+    assert!(cx.debug_bounds("provider-Codex").unwrap().bottom() <= body.bottom());
 }
 
 #[gpui::test]
@@ -608,4 +815,184 @@ fn the_users_own_setup_is_off_until_chosen_and_stays_as_chosen(cx: &mut TestAppC
     click(cx, "own-skills");
     cx.run_until_parked();
     assert_eq!(own(cx), Own::Nothing);
+}
+
+#[gpui::test]
+fn clone_from_welcome_opens_the_checkout_with_its_workspace_choice(cx: &mut TestAppContext) {
+    use crate::chat::tests::worktrees::git;
+    use globe_core::runtime::Permissions;
+    use globe_engine::thread::WorkspaceChoice;
+    use std::fs;
+
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("spaces.json");
+    cx.update(crate::initialize);
+    let (shell, w) = launch(cx, file.clone());
+    w.simulate_resize(size(px(720.), px(500.)));
+    w.run_until_parked();
+    click(w, "welcome-next");
+    w.run_until_parked();
+    click(w, "welcome-new");
+    click(w, "new-project-clone");
+    w.run_until_parked();
+    assert!(w.debug_bounds("new-project-git").is_none());
+    let root = data.path().canonicalize().unwrap();
+    let source = root.join("Globe 草.git");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--template=", "-b", "main"]);
+    fs::write(source.join("t3.json"), r#"{"defaultThreadEnvMode":"local","scripts":[{"name":"Setup","command":"touch ran","runOnWorktreeCreate":true}]}"#).unwrap();
+    git(&source, &["add", "t3.json"]);
+    git(&source, &["commit", "-m", "Workspace"]);
+    w.simulate_input(source.to_str().unwrap());
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    let cloned = root.join("GlobeProjects/Globe 草");
+    assert!(w.debug_bounds("welcome").is_none());
+    assert!(w.debug_bounds("composer").is_some());
+    assert_eq!(
+        git(&cloned, &["remote", "get-url", "origin"]),
+        source.to_str().unwrap()
+    );
+    assert!(!cloned.join("ran").exists());
+    assert_eq!(Settings::load(&file).unwrap().projects[0].root, cloned);
+    shell.read_with(w, |s, cx| {
+        assert_eq!(s.spaces.len(), 1);
+        let space = &s.spaces[s.active];
+        assert_eq!(space.project.root, cloned);
+        let handle = s
+            .engine
+            .thread(space.threads[space.selected].read(cx).id())
+            .unwrap();
+        handle.read(|thread| {
+            assert_eq!(thread.workspace_choice(), WorkspaceChoice::Project);
+            assert_eq!(thread.record().permissions, Permissions::Manual);
+            assert!(thread.vacant());
+        });
+    });
+}
+
+#[gpui::test]
+fn clone_retries_invalid_input_and_keeps_existing_folders_and_drafts(cx: &mut TestAppContext) {
+    use crate::chat::tests::worktrees::{git, project};
+    use std::fs;
+
+    let data = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, data.path(), "Atlas");
+    let atlas = current(&shell, w);
+    w.simulate_input("Stay here");
+    click(w, "space-menu");
+    click(w, "clone-repository");
+    w.run_until_parked();
+    assert!(w.debug_bounds("clone-origin").is_some());
+    click(w, "welcome-back");
+    w.run_until_parked();
+    assert_eq!(current(&shell, w), atlas);
+    w.simulate_keystrokes("secondary-k");
+    w.simulate_input("Clone repository");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    w.simulate_input("--upload-pack=wrong");
+    w.simulate_resize(size(px(640.), px(460.)));
+    click(w, "new-project-make");
+    w.run_until_parked();
+    let error = w.debug_bounds("new-project-error").unwrap();
+    let change = w.debug_bounds("new-project-change").unwrap();
+    let make = w.debug_bounds("new-project-make").unwrap();
+    assert!(
+        change.bottom() <= error.top() && error.bottom() < make.top(),
+        "Change {change:?}, validation error {error:?} and submit {make:?} must stay separate"
+    );
+
+    let root = data.path().canonicalize().unwrap();
+    let target = root.join("Folder 草");
+    fs::create_dir(&target).unwrap();
+    let source = project(&root);
+    let taken = target.join("sample project");
+    fs::create_dir(&taken).unwrap();
+    fs::write(taken.join("keep"), "untouched").unwrap();
+    click(w, "new-project-change");
+    w.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+    w.run_until_parked();
+    click(w, "clone-origin");
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input(source.to_str().unwrap());
+    click(w, "new-project-make");
+    w.run_until_parked();
+    assert!(w.debug_bounds("new-project-error").is_some());
+    assert_eq!(fs::read_to_string(taken.join("keep")).unwrap(), "untouched");
+    assert!(!taken.join(".git").exists());
+    assert_eq!(current(&shell, w), atlas);
+
+    click(w, "new-project-name");
+    w.simulate_input("../escape");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(!root.join("escape").exists());
+    w.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(
+        w.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("../escape")
+    );
+    assert!(w.debug_bounds("new-project-error").is_some());
+    w.simulate_input("Second copy");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    let clone = target.join("Second copy");
+    assert!(w.debug_bounds("welcome").is_none());
+    assert_eq!(
+        current(&shell, w).read_with(w, |chat, _| chat.working_directory()),
+        clone
+    );
+    assert_eq!(git(&clone, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read_to_string(clone.join("module")).unwrap(), "base");
+    assert_eq!(
+        fs::read_to_string(source.join("module")).unwrap(),
+        "user changes"
+    );
+    assert_eq!(
+        atlas
+            .read_with(w, |chat, cx| chat.draft_text(cx))
+            .as_deref(),
+        Some("Stay here")
+    );
+    assert_eq!(target.read_dir().unwrap().count(), 2);
+}
+
+#[gpui::test]
+fn clone_cancel_and_failed_source_leave_the_destination_available(cx: &mut TestAppContext) {
+    use crate::chat::tests::worktrees::project;
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    let (shell, w) = open(cx, &root, "Atlas");
+    let old = current(&shell, w);
+    let source = project(&root);
+    let parent = root.join("Destination");
+    std::fs::create_dir(&parent).unwrap();
+    click(w, "space-menu");
+    click(w, "clone-repository");
+    click(w, "new-project-change");
+    w.simulate_path_prompt_response(|_| Some(vec![parent.clone()]));
+    w.run_until_parked();
+    click(w, "clone-origin");
+    w.simulate_input(root.join("Atlas").to_str().unwrap());
+    w.simulate_keystrokes("enter");
+    assert!(w.debug_bounds("new-project-error").is_some());
+    assert!(parent.read_dir().unwrap().next().is_none());
+    assert_eq!(current(&shell, w), old);
+
+    click(w, "clone-origin");
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input(source.to_str().unwrap());
+    assert!(w.debug_bounds("new-project-error").is_none());
+    // Dispatch both keys before the background executor runs the transfer.
+    w.simulate_keystrokes("enter escape");
+    assert!(w.debug_bounds("new-project-error").is_some());
+    assert!(parent.read_dir().unwrap().next().is_none());
+    assert_eq!(current(&shell, w), old);
+    click(w, "new-project-make");
+    w.run_until_parked();
+    assert!(w.debug_bounds("welcome").is_none());
+    assert!(parent.join("sample project/.git").is_dir());
 }

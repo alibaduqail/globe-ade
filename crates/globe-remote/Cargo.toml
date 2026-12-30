@@ -14,6 +14,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+globe-connect = { path = "../globe-connect" }
 async-channel = "2"
 async-io = "2"
 # The socket's frames. No runtime: `async-io` drives it.
@@ -31,6 +32,7 @@ sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+globe-connect = { path = "../globe-connect", features = ["test-support"] }
 globe-core = { path = "../globe-core", features = ["test-support"] }
 globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-remote = { path = ".", features = ["test-support"] }

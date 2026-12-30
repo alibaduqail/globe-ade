@@ -1,13 +1,43 @@
-//! "Skip for now" leaves the first chat in a folder of Globe's own. An empty
-//! thread there says so and offers a project.
+//! A draft in the welcome folder follows the first project the user opens.
+//! Explicit scratch threads keep their own folder and draft.
 use super::Chat;
 use crate::{press::Fixed, ui::button};
 use gpui::{prelude::*, *};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The folders Globe makes for someone who has not chosen a project.
-pub(crate) struct Scratch(pub [PathBuf; 2]);
+#[derive(Clone)]
+pub(crate) struct Scratch {
+    pub root: PathBuf,
+    pub welcome: [PathBuf; 2],
+}
 impl Global for Scratch {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Project,
+    Welcome,
+    Scratch,
+}
+
+impl Origin {
+    pub fn of(folder: &Path, cx: &App) -> Self {
+        cx.try_global::<Scratch>()
+            .map_or(Self::Project, |s| s.origin(folder))
+    }
+}
+
+impl Scratch {
+    pub fn origin(&self, folder: &Path) -> Origin {
+        if folder.parent() == Some(self.root.as_path()) {
+            Origin::Scratch
+        } else if self.welcome.iter().any(|p| p == folder) {
+            Origin::Welcome
+        } else {
+            Origin::Project
+        }
+    }
+}
 
 /// The user wants to open a project, which the shell does.
 pub(crate) struct OpenProject;
@@ -23,8 +53,7 @@ impl EventEmitter<OpenAccounts> for Chat {}
 
 impl Chat {
     pub(super) fn in_scratch(&self, cx: &App) -> bool {
-        cx.try_global::<Scratch>()
-            .is_some_and(|scratch| scratch.0.contains(&self.working_directory()))
+        Origin::of(&self.working_directory(), cx) != Origin::Project
     }
 
     pub(super) fn open_project_button(&self, cx: &mut Context<Self>) -> Div {
@@ -51,7 +80,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let text = self.draft_value(cx);
-        if !self.in_scratch(cx) || !self.unsent() || text.trim().is_empty() {
+        if Origin::of(&self.working_directory(), cx) != Origin::Welcome
+            || !self.unsent()
+            || text.trim().is_empty()
+        {
             return None;
         }
         self.draft(window, cx);

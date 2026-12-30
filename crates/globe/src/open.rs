@@ -218,7 +218,9 @@ impl Editor {
 
     #[cfg_attr(test, expect(dead_code, reason = "tests start no editor"))]
     fn start(&self, path: &Path, line: Option<usize>) -> Result<(), String> {
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        globe_core::credentials::strip(&mut command);
+        let mut child = command
             .args(self.arguments(path, line))
             .env("PATH", login_shell::path())
             .stdin(Stdio::null())

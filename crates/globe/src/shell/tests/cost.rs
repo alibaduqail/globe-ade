@@ -259,3 +259,36 @@ fn github_saying_the_same_again_draws_nothing(cx: &mut TestAppContext) {
     assert_eq!(sidebar(Checks::Running, cx), 0);
     assert!(sidebar(Checks::Passed, cx) > 0);
 }
+
+#[gpui::test]
+fn the_inbox_reads_background_summaries_and_only_builds_visible_rows(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    add_project(cx);
+    click(cx, "clear-project-filter");
+    let built = Rc::new(Cell::new(0));
+    let transcripts = built.clone();
+    cx.update(|_, cx| {
+        cx.observe_new::<Live>(move |_, _, _| transcripts.set(transcripts.get() + 1))
+            .detach();
+    });
+    let mut saved = records(&shell, cx, 400, 1);
+    let now = crate::history::millis(std::time::SystemTime::now());
+    for (i, row) in saved.iter_mut().enumerate() {
+        row.updated_ms = now - 1_000 * i as u64;
+    }
+    let drawn = count(Part::ThreadRow, || list(&shell, cx, saved));
+    assert!((1..35).contains(&drawn), "{drawn} for 400 rows");
+    assert_eq!(
+        built.get(),
+        0,
+        "reading the inbox should not open any saved chat"
+    );
+    assert!(cx.debug_bounds("thread-title-0-0").is_some());
+    assert!(cx.debug_bounds("thread-title-0-399").is_none());
+    let looks = count(Part::DiskLookup, || redraw(cx));
+    assert_eq!(looks, 0, "a cross-project redraw must not touch the disk");
+    let visible = count(Part::ThreadRow, || redraw(cx));
+    assert!((5..15).contains(&visible), "{visible} visible rows");
+    click(cx, "thread-title-0-1");
+    assert_eq!(built.get(), 1, "only the requested conversation opens");
+}

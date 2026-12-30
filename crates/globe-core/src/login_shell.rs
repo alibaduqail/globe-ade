@@ -5,6 +5,8 @@
 //! Until it answers, and when it can't, the usual install folders and the PATH
 //! that Globe was started with have to do.
 
+pub mod managed;
+
 use crate::process::{Leftovers, Limit, capture};
 use std::{
     env,
@@ -40,6 +42,7 @@ struct Folder {
 
 /// Where to look for a program, first match first.
 struct Places {
+    home: PathBuf,
     folders: Vec<Folder>,
     /// Installs that are trusted even if a link leads from there into a project.
     usual: Vec<PathBuf>,
@@ -101,6 +104,14 @@ pub fn pass_on(command: &mut Command) {
         true => command.env(TERMINAL, "1"),
         false => command.env_remove(TERMINAL),
     };
+}
+
+/// A headless controller already has the invoking CLI's PATH. It must not
+/// source login files or put a system installation ahead of that selection.
+pub fn use_controller_path() {
+    let home = env::home_dir().unwrap_or_else(|| "/".into());
+    let places = Places::controller(env::var_os("PATH"), &home);
+    state().places = Some(Arc::new(places));
 }
 
 /// Asks the shell in the background. Asking again picks up what the user has
@@ -186,6 +197,22 @@ pub fn find(name: &str) -> Option<PathBuf> {
     read(|places, projects| places.find(name, projects))
 }
 
+/// Recheck a saved absolute program after the user opens another project
+/// or an installer changes the target of a symlink.
+pub fn outside_projects(path: &Path, project: &Path) -> bool {
+    path.canonicalize().is_ok_and(|real| {
+        !path.starts_with(project) && !real.starts_with(project) && !in_project(path, &real)
+    })
+}
+
+pub(crate) fn in_project(path: &Path, real: &Path) -> bool {
+    read(|_, projects| {
+        projects
+            .iter()
+            .any(|p| path.starts_with(p) || real.starts_with(p))
+    })
+}
+
 /// What the shell exports besides its PATH, if it answered.
 pub fn variables() -> Option<Arc<Variables>> {
     read(|places, _| places.variables.clone())
@@ -196,14 +223,12 @@ fn join<'a>(folders: impl Iterator<Item = &'a Folder>) -> OsString {
 }
 
 impl Places {
+    fn controller(path: Option<OsString>, home: &Path) -> Self {
+        Self::from_folders(env::split_paths(&path.unwrap_or_default()), home, None)
+    }
+
     fn new(answer: Option<Variables>, inherited: Option<OsString>, home: &Path) -> Self {
         let inherited = inherited.unwrap_or_default();
-        let usual: Vec<PathBuf> = HOMEBREW
-            .into_iter()
-            .chain(SYSTEM)
-            .map(PathBuf::from)
-            .chain([home.join(".local/bin")])
-            .collect();
         let path = answer.as_ref().and_then(|variables| {
             let (_, path) = variables.iter().find(|(name, _)| name == "PATH")?;
             Some(path.clone())
@@ -216,8 +241,22 @@ impl Places {
                 .chain(env::split_paths(&inherited))
                 .collect(),
         };
+        Self::from_folders(first.into_iter(), home, answer)
+    }
+
+    fn from_folders(
+        first: impl Iterator<Item = PathBuf>,
+        home: &Path,
+        answer: Option<Variables>,
+    ) -> Self {
+        let usual: Vec<PathBuf> = HOMEBREW
+            .into_iter()
+            .chain(SYSTEM)
+            .map(PathBuf::from)
+            .chain([home.join(".local/bin")])
+            .collect();
         let mut folders: Vec<Folder> = Vec::new();
-        for path in first.into_iter().chain(usual.iter().cloned()) {
+        for path in first.chain(usual.iter().cloned()) {
             // A relative one would mean another folder in each project.
             if path.is_absolute()
                 && !path.as_os_str().as_bytes().contains(&b':')
@@ -230,10 +269,13 @@ impl Places {
         // These describe the shell that was asked, not the next command.
         let own = ["PATH", "PWD", "OLDPWD", "SHLVL", "TERM", "_"];
         let variables = answer.map(|mut variables| {
-            variables.retain(|(name, _)| !own.iter().any(|own| name == own));
+            variables.retain(|(name, _)| {
+                !crate::credentials::reserved(name) && !own.iter().any(|own| name == own)
+            });
             Arc::new(variables)
         });
         Self {
+            home: home.to_owned(),
             folders,
             usual,
             variables,
@@ -263,7 +305,12 @@ impl Places {
             .find(|path| {
                 fs::metadata(path)
                     .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+                    && (projects.is_empty()
+                        || path
+                            .canonicalize()
+                            .is_ok_and(|real| !projects.iter().any(|root| real.starts_with(root))))
             })
+            .or_else(|| managed::fallback(&self.home, name, projects))
     }
 }
 

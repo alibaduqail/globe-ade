@@ -4,6 +4,7 @@
 
 use super::{Engine, Inner, Listed, Space, ThreadHandle, lock};
 use crate::{
+    accounts::Provider,
     models::{Catalog, Model},
     thread::{Change, Message, State, Thread},
 };
@@ -12,7 +13,29 @@ use globe_core::{
     runtime::Permissions,
     session::{Request, Turn},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub(super) struct Listeners(Mutex<Vec<Sender<()>>>);
+
+impl Listeners {
+    pub(super) fn subscribe(&self) -> Receiver<()> {
+        let (send, recv) = async_channel::bounded(1);
+        let mut listeners = lock(&self.0);
+        listeners.retain(|tx| !tx.is_closed());
+        listeners.push(send);
+        recv
+    }
+
+    pub(super) fn notify(&self) {
+        lock(&self.0).retain(|tx| {
+            !matches!(
+                tx.try_send(()),
+                Err(async_channel::TrySendError::Closed(()))
+            )
+        });
+    }
+}
 
 /// The changes a watcher of the list may fall behind by.
 const LIST_BACKLOG: usize = 1024;
@@ -25,7 +48,7 @@ const THREAD_BACKLOG: usize = 256;
 pub enum ListChange {
     Space(Space),
     SpaceRemoved(String),
-    Thread(Listed),
+    Thread(Box<Listed>),
     ThreadRemoved(String),
 }
 
@@ -58,13 +81,19 @@ pub enum Start {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub state: State,
+    /// Capturing the final worktree snapshot can finish after the agent has
+    /// gone idle. Notify subscribers even when no new message has arrived.
+    pub reviewable_turn: Option<usize>,
+    /// A failed capture can finish without changing the visible status.
+    pub saving_turn: Option<usize>,
     pub error: Option<String>,
-    /// A paused queue waits for the person at the computer.
+    /// A paused queue waits until somebody resumes it.
     pub paused: bool,
-    /// Each waiting prompt, with the change id of a remote client's.
-    pub queue: Vec<(Option<String>, Message)>,
+    pub queue: Vec<Waiting>,
     /// The one request that can be answered now.
     pub request: Option<Request>,
+    /// The provider that asked, even if the next prompt will go to another.
+    pub active_provider: Provider,
     /// Whether a decline takes its reason to the agent. Otherwise the reason is
     /// queued as the next prompt.
     pub decline_carries_reply: bool,
@@ -78,6 +107,19 @@ pub struct Status {
     /// the session.
     pub allowed_for_session: bool,
     pub unread: bool,
+    /// The turn to name in [`Organize::StartFresh`](super::Organize::StartFresh),
+    /// once the agent can't resume its session.
+    pub lost: Option<usize>,
+}
+
+/// One prompt in the queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// See [`Queue::names`](crate::thread::Queue::names).
+    pub name: String,
+    /// The change id of a remote client's.
+    pub change: Option<String>,
+    pub message: Message,
 }
 
 impl Status {
@@ -89,13 +131,24 @@ impl Status {
         let edits = record.permissions == Permissions::Edits;
         Self {
             state: summary.state,
+            saving_turn: thread.saving_reply().map(|index| index + 1),
+            reviewable_turn: record
+                .sources
+                .last_key_value()
+                .and_then(|(&index, source)| source.checkpoints().map(|_| index + 1)),
             error: thread.error().map(str::to_owned),
-            paused: thread.queue().paused(),
+            paused: thread.queue().paused() && thread.goes_on_ms().is_none(),
             queue: thread
                 .queue()
-                .prompts()
-                .map(|(id, message)| (id.map(str::to_owned), message.clone()))
+                .names()
+                .zip(thread.queue().prompts())
+                .map(|(name, (change, message))| Waiting {
+                    name: name.to_owned(),
+                    change: change.map(str::to_owned),
+                    message: message.clone(),
+                })
                 .collect(),
+            active_provider: thread.active_provider(),
             request: waiting
                 .then(|| record.session.requests().first().cloned())
                 .flatten(),
@@ -106,6 +159,11 @@ impl Status {
             running_permissions: thread.still_running_on(),
             allowed_for_session: !thread.allowed().is_empty() || edits,
             unread: summary.unread,
+            lost: record
+                .sources
+                .last_key_value()
+                .filter(|_| thread.session_lost())
+                .map(|(turn, _)| *turn),
         }
     }
 }
@@ -133,9 +191,39 @@ pub(super) struct Watched {
     pushes: Vec<Sender<Push>>,
     seq: u64,
     status: Status,
+    // Thread subscribers also project sidebar fields that can change without
+    // a session event, for example when another client pins a thread.
+    title: String,
+    pinned: bool,
+    group: Option<globe_core::thread_group::ThreadGroup>,
+    open: bool,
+    // Saving a queued message and receiving a provider turn ID change
+    // which actions a subscriber can take without changing the prompt.
+    editable: usize,
+    live: bool,
+    // A later turn can satisfy an earlier wait without changing the transcript.
+    has_output: bool,
 }
 
 impl Engine {
+    /// A one-shot list for the selected project. Unlike watch_threads this
+    /// leaves no subscription behind when a client searches the workspace.
+    pub fn project_threads(&self, space: &Space) -> Vec<ThreadHandle> {
+        let id = space.id();
+        let lists = lock(&self.0.lists);
+        if lists.closed || !lists.spaces.contains(space) {
+            return Vec::new();
+        }
+        lists
+            .listed
+            .values()
+            .filter(|row| row.space == id)
+            .filter_map(|row| lists.threads.get(&row.id))
+            .filter(|slot| slot.space == id)
+            .map(|slot| self.handle(slot.clone()))
+            .collect()
+    }
+
     /// Watches every space and thread, including those other clients start.
     pub fn watch_threads(&self) -> ListWatch {
         let (sender, changes) = async_channel::bounded(LIST_BACKLOG);
@@ -180,10 +268,28 @@ impl ThreadHandle {
             ),
         };
         let status = Status::of(&inner.thread, &self.engine.catalog());
-        if !inner.closed {
+        // A CLI can subscribe after its prompt was accepted but while shutdown
+        // is still collecting the last events or saving the reply.
+        let finishing = self.engine.0.linked.is_none()
+            && (inner.thread.agent().is_some() || status.saving_turn.is_some());
+        if !inner.closed || finishing {
             // Every mutation is published before its lock opens, so whoever
             // watches already is as far as this.
-            let watched = inner.watched.get_or_insert_with(|| Watched {
+            let Inner {
+                thread, watched, ..
+            } = &mut *inner;
+            let watched = watched.get_or_insert_with(|| Watched {
+                title: thread.record().title.clone(),
+                pinned: thread.record().pinned,
+                group: thread.record().group.clone(),
+                open: thread.open(),
+                editable: thread.queue().pending_entries().count(),
+                live: thread.queue().live_turn().is_some(),
+                has_output: thread
+                    .record()
+                    .launch_output
+                    .as_ref()
+                    .is_some_and(|r| r.json().is_some()),
                 pushes: Vec::new(),
                 seq,
                 status: status.clone(),
@@ -209,7 +315,31 @@ impl ThreadHandle {
             if let Some(changes) = inner.thread.changes_since(watched.seq) {
                 let seq = inner.thread.record().session.event_count();
                 let status = Status::of(&inner.thread, &self.engine.catalog());
-                let status = (status != watched.status).then(|| {
+                let record = inner.thread.record();
+                let open = inner.thread.open();
+                let editable = inner.thread.queue().pending_entries().count();
+                let live = inner.thread.queue().live_turn().is_some();
+                let has_output = record
+                    .launch_output
+                    .as_ref()
+                    .is_some_and(|r| r.json().is_some());
+                let changed = watched.title != record.title
+                    || watched.pinned != record.pinned
+                    || watched.group != record.group
+                    || watched.open != open
+                    || watched.editable != editable
+                    || watched.live != live
+                    || watched.has_output != has_output;
+                let status = (changed || status != watched.status).then(|| {
+                    if changed {
+                        watched.title.clone_from(&record.title);
+                        watched.pinned = record.pinned;
+                        watched.group.clone_from(&record.group);
+                        watched.open = open;
+                        watched.editable = editable;
+                        watched.live = live;
+                        watched.has_output = has_output;
+                    }
                     watched.status = status.clone();
                     status
                 });

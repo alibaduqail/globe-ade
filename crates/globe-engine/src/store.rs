@@ -5,12 +5,13 @@
 //! - `events.jsonl`: the events since, which most saves only add to
 //!
 //! What its prompts show is in `pictures`, a file for each.
+//! Each attached answer owns a private folder in `answers`.
 //!
 //! Builds before this one wrote a file for each thread, in `threads/v1`. Those
 //! are read, copied into a folder, and never changed.
 
 use crate::{
-    history::{Outline, Record},
+    history::{Outline, Record, millis},
     saved_file,
 };
 use globe_core::session::{Event, Process, Session};
@@ -24,6 +25,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -107,6 +109,7 @@ struct Stored {
     log: Option<Stamp>,
     /// The number of the first event that isn't there.
     next: u64,
+    turns: usize,
 }
 
 /// Keep an unexpected file under a second name. The original must stay in
@@ -166,6 +169,7 @@ fn read_transcript(folder: &Path) -> io::Result<(Session, Place)> {
             snapshot: snapshot_stamp,
             log: log_stamp,
             next: session.event_count(),
+            turns: session.turns().len(),
         })
     };
     settle(&mut session);
@@ -175,13 +179,12 @@ fn read_transcript(folder: &Path) -> io::Result<(Session, Place)> {
 /// A transcript that is only on disk. Reading it needs nothing else, so it
 /// waits for no save and no worktree.
 pub struct Unopened {
-    pub(crate) id: String,
     folder: PathBuf,
 }
 
 /// What [`History::opened`] has to know before the thread is saved again.
 pub(crate) struct Opened {
-    id: String,
+    folder: PathBuf,
     place: Place,
 }
 
@@ -189,7 +192,6 @@ impl Unopened {
     /// The transcript of a record in this data folder.
     pub(crate) fn of(root: &Path, record: &Record) -> Self {
         Self {
-            id: record.id.clone(),
             folder: History::new(root.to_owned()).folder(record),
         }
     }
@@ -205,20 +207,22 @@ impl Unopened {
             let folder = self.folder.display();
             format!("Couldn’t read this conversation. Its files are still in {folder}. {error}")
         })?;
-        let id = self.id;
-        Ok((session, Opened { id, place }))
+        let folder = self.folder;
+        Ok((session, Opened { folder, place }))
     }
 }
 
 /// Reading changes nothing on disk, because another Globe may be writing there.
 pub struct History {
     root: PathBuf,
+    // Legacy imports can share a thread id across projects. The v2 folder
+    // identifies the transcript even before a v1 file has been copied there.
     /// The threads that this has read in full or written.
-    stored: RefCell<HashMap<String, Stored>>,
+    stored: RefCell<HashMap<PathBuf, Stored>>,
     /// The threads whose log holds lines that couldn't be read.
-    damaged: RefCell<HashSet<String>>,
+    damaged: RefCell<HashSet<PathBuf>>,
     /// Files of earlier builds that have no folder yet, by thread.
-    old: RefCell<BTreeMap<String, Old>>,
+    old: RefCell<BTreeMap<PathBuf, Old>>,
 }
 
 struct Old {
@@ -267,6 +271,12 @@ fn ready(
     Ok(file)
 }
 
+fn ready_snapshot(path: &Path, record: &Record) -> io::Result<NamedTempFile> {
+    ready(path, |file| {
+        Ok(serde_json::to_writer(file, &record.session)?)
+    })
+}
+
 /// Follows no link, so that a file here can't stand for one elsewhere.
 fn read(path: &Path) -> io::Result<Vec<u8>> {
     read_stamped(path).map(|(bytes, _)| bytes)
@@ -293,13 +303,13 @@ impl History {
     }
 
     /// Takes note of a transcript that was read, so that saves can add to it.
-    pub(crate) fn opened(&self, Opened { id, place }: Opened) {
+    pub(crate) fn opened(&self, Opened { folder, place }: Opened) {
         match place {
             Place::At(stored) => {
-                self.stored.borrow_mut().insert(id, stored);
+                self.stored.borrow_mut().insert(folder, stored);
             }
             Place::Damaged => {
-                self.damaged.borrow_mut().insert(id);
+                self.damaged.borrow_mut().insert(folder);
             }
             Place::Cut => {}
         }
@@ -309,7 +319,6 @@ impl History {
     pub(crate) fn open(&self, record: &mut Record) -> Result<(), String> {
         if !record.opened() {
             let unopened = Unopened {
-                id: record.id.clone(),
                 folder: self.folder(record),
             };
             let (session, opened) = unopened.read()?;
@@ -321,6 +330,79 @@ impl History {
 
     fn folder(&self, record: &Record) -> PathBuf {
         self.directory("v2", &record.project).join(&record.id)
+    }
+
+    // The caller holds the live session guards here. Copying files and writing
+    // the transcript already finished in a private directory on this volume.
+    pub(crate) fn publish_fork(&self, record: &Record, staged: &Path) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        if !record.valid_id() {
+            return Err(invalid("Invalid fork id"));
+        }
+        let source = History::new(staged.to_owned()).folder(record);
+        let parent = self.directory("v2", &record.project);
+        fs::create_dir_all(&parent)?;
+        renameat_with(
+            CWD,
+            source,
+            CWD,
+            parent.join(&record.id),
+            RenameFlags::NOREPLACE,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn discard_unused_side_chat(&self, record: &Record) -> io::Result<()> {
+        if !record.valid_id() || record.side_chat_parent().is_none() || !record.unsent() {
+            return Err(invalid("Only an unused side chat can be discarded."));
+        }
+        let folder = self.folder(record);
+        if !folder.try_exists()? {
+            return Ok(());
+        }
+        let saved = self.read_folder(&folder, &record.project)?;
+        // A crash can leave a first turn on disk before the outline catches up.
+        let (session, place) = read_transcript(&folder)?;
+        if saved.side_chat_parent() != record.side_chat_parent()
+            || !saved.unsent()
+            || !saved.queue.is_empty()
+            || !session.turns().is_empty()
+            || !matches!(place, Place::At(_))
+        {
+            return Err(invalid("This side chat has saved work."));
+        }
+        fs::remove_dir_all(&folder)?;
+        self.stored.borrow_mut().remove(&folder);
+        Ok(())
+    }
+
+    /// A client-supplied ID can collide with the history of a project that
+    /// isn't currently loaded. An incomplete folder reserves its name too.
+    pub(crate) fn contains_thread_id(&self, id: &str) -> io::Result<bool> {
+        for version in ["v2", "v1"] {
+            let projects = match fs::read_dir(self.root.join(version)) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in projects {
+                let project = entry?;
+                if !project.file_type()?.is_dir() {
+                    continue;
+                }
+                let path = if version == "v2" {
+                    project.path().join(id)
+                } else {
+                    v1::path(&project.path(), id)
+                };
+                match path.symlink_metadata() {
+                    Ok(_) => return Ok(true),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a thread of this project was saved under this id.
@@ -349,7 +431,7 @@ impl History {
             .write(&folder, record, rows)
             .map_err(|error| format!("Couldn’t save thread at {}: {error}", folder.display()))?;
         if let Some(stored) = stored {
-            self.stored.borrow_mut().insert(record.id.clone(), stored);
+            self.stored.borrow_mut().insert(folder, stored);
         }
         Ok(())
     }
@@ -357,7 +439,7 @@ impl History {
     fn write(&self, folder: &Path, record: &Record, rows: &[Row]) -> io::Result<Option<Stored>> {
         // An earlier build wrote this thread after it was copied, and the record
         // comes from what it wrote. A thread that was open before stays as it is.
-        if let Some(old) = self.old.borrow_mut().remove(&record.id)
+        if let Some(old) = self.old.borrow_mut().remove(folder)
             && old.written == record.copied_ms
             && folder.join(META).exists()
             && v1::copied(folder) != old.written
@@ -365,7 +447,7 @@ impl History {
             saved_file::set_aside(folder)?;
         }
         // If keeping a file fails, a retry still needs to know what changed.
-        let mut stored = self.stored.borrow().get(&record.id).copied();
+        let mut stored = self.stored.borrow().get(folder).copied();
         if record.opened()
             && let Some(previous) = stored
         {
@@ -375,9 +457,6 @@ impl History {
                 stored = None;
             }
         }
-        // Once a write starts, a failure must force the next save to write everything.
-        self.stored.borrow_mut().remove(&record.id);
-        let next = record.session.event_count();
         // Ready before the transcript changes, so that only a rename comes
         // between a turn and what goes with it, such as the queue it left.
         let bytes = serde_json::to_vec(&Meta::new(record))?;
@@ -387,14 +466,29 @@ impl History {
         } else {
             Some(ready(&folder.join(META), |file| file.write_all(&bytes))?)
         };
-        // The transcript is on disk and nowhere else, so it stays as it is.
+        // A list row changes only metadata. Keep any transcript stamps and
+        // turn count that an earlier open or save established.
         if !record.opened() {
             if let Some(new) = new {
                 new.persist(folder.join(META))?;
             }
-            return Ok(None);
+            return Ok(stored.map(|known| Stored { meta, ..known }));
         }
+        // Once a transcript write starts, a failure must force a full save.
+        self.stored.borrow_mut().remove(folder);
+        let next = record.session.event_count();
+        let turns = record.session.turns().len();
+        // A fork retains its sequence counter. A shorter transcript can have
+        // the same next event as the original, even after removing whole turns.
+        let replacing = stored.is_some_and(|stored| stored.turns > turns);
+        let previous = if replacing {
+            let (session, place) = read_transcript(folder)?;
+            matches!(place, Place::At(_)).then_some(session)
+        } else {
+            None
+        };
         let stored = match stored {
+            Some(_) if replacing => self.replace(folder, record)?,
             Some(stored) if stored.next == next => stored,
             Some(stored) => match self.extend(folder, rows, next, stored)? {
                 Some(longer) => longer,
@@ -405,7 +499,18 @@ impl History {
         if let Some(new) = new {
             new.persist(folder.join(META))?;
         }
-        Ok(Some(Stored { meta, ..stored }))
+        if let Some(previous) = previous {
+            for turn in previous.turns().iter().skip(turns) {
+                for answer in &turn.question_answers {
+                    crate::thread::AnswerTarget::discard_saved(folder, answer);
+                }
+            }
+        }
+        Ok(Some(Stored {
+            meta,
+            turns,
+            ..stored
+        }))
     }
 
     /// Adds to the log, if that brings it up to date and leaves it short enough.
@@ -441,16 +546,14 @@ impl History {
     /// and until then its events are numbered below the snapshot's next one.
     fn replace(&self, folder: &Path, record: &Record) -> io::Result<Stored> {
         let path = folder.join(SNAPSHOT);
-        let file = ready(&path, |file| {
-            Ok(serde_json::to_writer(file, &record.session)?)
-        })?;
+        let file = ready_snapshot(&path, record)?;
         let snapshot = Stamp::of(&file.persist(path)?.metadata()?);
         let log = folder.join(EVENTS);
-        if self.damaged.borrow().contains(&record.id) && log.exists() {
+        if self.damaged.borrow().contains(folder) && log.exists() {
             // Nothing else has what couldn't be read.
             saved_file::set_aside(&log)?;
         }
-        self.damaged.borrow_mut().remove(&record.id);
+        self.damaged.borrow_mut().remove(folder);
         match fs::remove_file(log) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -459,6 +562,7 @@ impl History {
             meta: None,
             snapshot,
             log: None,
+            turns: record.session.turns().len(),
             next: record.session.event_count(),
         })
     }
@@ -473,11 +577,30 @@ impl History {
         if folder.join(META).try_exists()? || v1::path(&old, &record.id).try_exists()? {
             return Ok(false);
         }
-        self.replace(&folder, record)?;
+        if folder.try_exists()? && !folder.symlink_metadata()?.is_dir() {
+            return Err(invalid("Expected a thread folder"));
+        }
+        if folder.join(EVENTS).try_exists()? {
+            return Err(invalid("Saved events are missing their thread metadata"));
+        }
         let path = folder.join(META);
         let meta = ready(&path, |file| {
             Ok(serde_json::to_writer(file, &Meta::new(record))?)
         })?;
+        // Publish the snapshot without overwriting another import. A crash
+        // between the two renames can leave this exact snapshot to finish.
+        let snapshot = folder.join(SNAPSHOT);
+        let file = ready_snapshot(&snapshot, record)?;
+        if let Err(error) = file.persist_noclobber(&snapshot) {
+            if error.error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error.error);
+            }
+            if read(&snapshot)? != fs::read(error.file.path())? {
+                return Err(invalid(
+                    "A different conversation is missing its thread metadata",
+                ));
+            }
+        }
         match meta.persist_noclobber(path) {
             Ok(_) => Ok(true),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -537,13 +660,14 @@ impl History {
                 // Only its time is newer, as after a backup was put back.
                 Ok(record) if record.updated_ms < last_used => {}
                 Ok(record) => {
-                    self.stored.borrow_mut().remove(&record.id);
+                    let folder = self.folder(&record);
+                    self.stored.borrow_mut().remove(&folder);
                     let old = Old {
                         project: project.to_owned(),
                         file: path,
                         written: record.copied_ms,
                     };
-                    self.old.borrow_mut().insert(record.id.clone(), old);
+                    self.old.borrow_mut().insert(folder, old);
                     found.insert(record.id.clone(), record);
                 }
                 Err(error) => {
@@ -585,6 +709,14 @@ impl History {
         let outline = record.outline.take().ok_or_else(|| invalid("No outline"))?;
         // Nobody has seen how that ended.
         record.unread |= outline.cut_off();
+        if outline.cut_off()
+            || record
+                .visibility
+                .wake_time()
+                .is_some_and(|at| at <= millis(SystemTime::now()))
+        {
+            record.wake();
+        }
         record.outline = Some(outline.settled());
         // A crash can leave a first turn on disk before the outline says so.
         // A large turn goes straight into the snapshot, leaving no log.
@@ -601,17 +733,17 @@ impl History {
     /// Copies one thread of an earlier build into a folder of its own. Returns
     /// whether there was one left. Call it when no other work waits.
     pub fn convert_one(&self) -> bool {
-        let Some((id, old)) = self.old.borrow_mut().pop_first() else {
+        let Some((folder, old)) = self.old.borrow_mut().pop_first() else {
             return false;
         };
         let copied = v1::read(&old.file, &old.project)
             .map_err(|error| error.to_string())
             .and_then(|record| {
-                if v1::copied(&self.folder(&record)) == old.written {
+                if v1::copied(&folder) == old.written {
                     // Another Globe has copied it, and may have gone on with it.
                     return Ok(());
                 }
-                self.old.borrow_mut().insert(id, old);
+                self.old.borrow_mut().insert(folder, old);
                 self.save(&record)
             });
         if let Err(error) = copied {

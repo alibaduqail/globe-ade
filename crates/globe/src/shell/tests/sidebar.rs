@@ -2,7 +2,7 @@
 use super::{click, drag, finish_slide, setup};
 use crate::{
     chat::Chat,
-    history::{Listing, Record, millis},
+    history::{Listing, Record, Visibility, millis},
     shell::{Shell, status, thread_groups::DROP_HINT},
     work::{Part, count},
 };
@@ -102,12 +102,22 @@ fn the_new_thread_shortcut_makes_room_for_commands_in_a_narrow_sidebar(cx: &mut 
         w.run_until_parked();
         let new = w.debug_bounds("new-thread").unwrap();
         let commands = w.debug_bounds("command-bar").unwrap();
-        assert!(new.right() < commands.left());
+        assert!(commands.right() < new.left());
+        let filter = w.debug_bounds("space-menu").unwrap();
+        let inbox = w.debug_bounds("all-projects").unwrap();
+        let folder = w.debug_bounds("open-project").unwrap();
+        assert!(commands.right() < filter.left());
+        assert!(filter.right() < inbox.left());
+        assert!(inbox.right() < folder.left());
+        assert!(folder.right() < new.left());
+        let search = w.debug_bounds("commands-shortcut");
         let shortcut = w.debug_bounds("new-thread-shortcut");
         if width == 680. {
             assert!(shortcut.is_none());
+            assert!(search.is_none());
         } else {
             assert!(shortcut.unwrap().right() <= new.right());
+            assert!(search.unwrap().right() <= commands.right());
         }
     }
 }
@@ -178,7 +188,7 @@ fn the_question_that_has_waited_longest_comes_first(cx: &mut TestAppContext) {
     feed(&first, w, vec![started()]);
     let tops = ["thread-2", "thread-3", "thread-1"].map(|id| top(w, id));
     assert!(tops.is_sorted(), "{tops:?}");
-    w.simulate_keystrokes("secondary-shift-a");
+    w.simulate_keystrokes("secondary-alt-a");
     w.run_until_parked();
     let open = shell.read_with(w, |s, _| s.spaces[0].threads[s.spaces[0].selected].clone());
     assert_eq!(open, first);
@@ -234,12 +244,12 @@ fn the_switcher_keeps_recent_spaces_and_swipes_between_them(cx: &mut TestAppCont
     assert_eq!(shown(w), [0, 3, 5, 6, 8]);
     // Moving between spaces that are shown leaves the row alone.
     let active = |w: &VisualTestContext| shell.read_with(w, |s, _| s.active);
-    w.simulate_keystrokes("ctrl-tab");
+    w.simulate_keystrokes("f6");
     assert_eq!((active(w), shown(w)), (5, vec![0, 3, 5, 6, 8]));
     super::swipe(w, -100., 0., gpui::TouchPhase::Started);
     assert_eq!((active(w), shown(w)), (6, vec![0, 3, 5, 6, 8]));
     for expected in [8, 0] {
-        w.simulate_keystrokes("ctrl-tab");
+        w.simulate_keystrokes("f6");
         assert_eq!(active(w), expected);
     }
     super::swipe(w, 100., 0., gpui::TouchPhase::Started);
@@ -393,7 +403,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     click(w, "new-thread");
     let draft = chat(&shell, w, 0, 1);
     move_to(w, 600., 300.);
-    w.simulate_keystrokes("secondary-s");
+    w.simulate_keystrokes("secondary-alt-s");
     w.run_until_parked();
     let card = w.debug_bounds("card").unwrap();
     assert!(w.debug_bounds("peek").is_none());
@@ -430,7 +440,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     // Showing the sidebar while it peeks keeps it.
     move_to(w, 3., 300.);
     wait(w, 200);
-    w.simulate_keystrokes("secondary-s");
+    w.simulate_keystrokes("secondary-alt-s");
     w.run_until_parked();
     assert!(w.debug_bounds("peek").is_none());
     assert_eq!(w.debug_bounds("card").unwrap().left(), px(264.));
@@ -507,4 +517,453 @@ fn a_row_under_a_dragged_thread_says_what_dropping_does(cx: &mut TestAppContext)
     assert!(w.debug_bounds("split-right").is_some());
     assert!(w.debug_bounds("drop-hint-1").is_none());
     drag(w, "thread-0", "thread-1");
+}
+
+/// Load a saved conversation without creating a view for it.
+fn inbox_record(
+    shell: &Entity<Shell>,
+    w: &mut VisualTestContext,
+    space: usize,
+    title: &str,
+    age_minutes: u64,
+    pinned: bool,
+    settled: bool,
+) -> Entity<Chat> {
+    let thread = w.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let mut record = Record::new(s.spaces[space].project.root.clone());
+            record.title = title.into();
+            record
+                .session
+                .import_exchange("Prompt".into(), "Answer".into());
+            record.updated_ms = millis(SystemTime::now()) - age_minutes * 60_000;
+            record.pinned = pinned;
+            record.settled = settled;
+            let id = record.id.clone();
+            s.list_threads(
+                space,
+                Ok(Listing {
+                    records: vec![record],
+                    ..Default::default()
+                }),
+                window,
+                cx,
+            );
+            s.spaces[space]
+                .threads
+                .iter()
+                .find(|chat| chat.read(cx).id() == id)
+                .unwrap()
+                .clone()
+        })
+    });
+    w.run_until_parked();
+    thread
+}
+
+fn current(shell: &Entity<Shell>, w: &VisualTestContext) -> Entity<Chat> {
+    shell.read_with(w, |s, _| {
+        s.spaces[s.active].threads[s.spaces[s.active].selected].clone()
+    })
+}
+
+#[gpui::test]
+fn snoozed_background_work_stays_quiet_until_it_needs_attention(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1160.), px(860.)));
+    let _dir = add_spaces(&shell, w, &["harbor"]);
+    w.simulate_input("Current draft");
+    let draft = current(&shell, w);
+    let background = inbox_record(&shell, w, 1, "Deep work", 10, true, false);
+    let visibility =
+        |w: &VisualTestContext| background.read_with(w, |chat, _| chat.summary().visibility);
+    let choose = |w: &mut VisualTestContext, selector, keys: &str| {
+        let row = w.debug_bounds(selector).unwrap().center();
+        w.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+        w.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+        w.run_until_parked();
+        w.simulate_keystrokes(keys);
+        w.run_until_parked();
+    };
+    feed(&background, w, vec![prompt(), started()]);
+    // Split, unpin, then the first snooze preset. No archive while working.
+    choose(w, "thread-title-1-0", "down down down enter");
+    assert!(visibility(w).snoozed());
+    assert_eq!(current(&shell, w), draft);
+    assert!(w.debug_bounds("snoozed").is_some());
+    assert!(w.debug_bounds("pinned-threads").is_none());
+    feed(&background, w, vec![finished()]);
+    assert!(visibility(w).snoozed());
+    click(w, "snoozed");
+    choose(w, "thread-title-1-1", "down enter");
+    assert_eq!(visibility(w), Visibility::Visible);
+    // Snooze while the agent is running. The next approval brings its row back.
+    feed(&background, w, vec![prompt(), started()]);
+    choose(w, "thread-title-1-1", "down down down enter");
+    assert!(visibility(w).snoozed());
+    feed(&background, w, vec![question()]);
+    assert_eq!(visibility(w), Visibility::Visible);
+    assert!(w.debug_bounds("snoozed").is_none());
+    assert!(top(w, "waiting-threads") < top(w, "thread-title-1-1"));
+    assert_eq!(current(&shell, w), draft);
+    assert!(!background.read_with(w, |chat, _| chat.summary().can_snooze));
+    assert!(!background.read_with(w, |chat, _| chat.summary().can_archive));
+}
+
+#[gpui::test]
+fn archiving_another_projects_thread_and_undo_keep_the_active_draft(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1160.), px(860.)));
+    let _dir = add_spaces(&shell, w, &["harbor"]);
+    w.simulate_input("Keep me here");
+    let draft = current(&shell, w);
+    let other = inbox_record(&shell, w, 1, "Coffee", 10, false, false);
+    let row = w.debug_bounds("thread-title-1-0").unwrap().center();
+    w.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+    w.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+    w.simulate_keystrokes("up up up enter");
+    w.run_until_parked();
+    assert_eq!(
+        other.read_with(w, |chat, _| chat.summary().visibility),
+        Visibility::Archived
+    );
+    assert!(w.debug_bounds("thread-title-1-0").is_none());
+    assert!(w.debug_bounds("thread-title-1-1").is_none());
+    assert_eq!(current(&shell, w), draft);
+    click(w, "undo");
+    assert!(other.read_with(w, |chat, _| chat.summary().open()));
+    assert_eq!(current(&shell, w), draft);
+    w.simulate_input("!");
+    assert_eq!(
+        draft.read_with(w, |chat, _| chat.summary().title),
+        "Keep me here!"
+    );
+}
+
+#[gpui::test]
+fn inbox_mixes_projects_in_activity_order_and_the_keyboard_follows_the_rows(
+    cx: &mut TestAppContext,
+) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1160.), px(860.)));
+    let _dir = add_spaces(&shell, w, &["harbor", "orchard"]);
+    let first = inbox_record(&shell, w, 0, "Change a title", 30, false, false);
+    let second = inbox_record(&shell, w, 1, "Change a title", 10, false, false);
+    let newest = inbox_record(&shell, w, 2, "Fix an empty response", 2, false, false);
+    let pin = inbox_record(&shell, w, 1, "Pinned", 120, true, false);
+    let settled = inbox_record(&shell, w, 2, "Settled", 45, false, true);
+    let order = [
+        "pinned-threads",
+        "thread-title-1-1",
+        "other-threads",
+        "thread-title-2-0",
+        "thread-title-1-0",
+        "thread-title-0-0",
+        "settled",
+    ];
+    let tops = order.map(|id| top(w, id));
+    assert!(tops.is_sorted(), "{tops:?}");
+    assert!(w.debug_bounds("thread-title-2-1").is_none());
+    click(w, "thread-title-1-0");
+    assert_eq!(current(&shell, w), second);
+    assert!(w.debug_bounds("clear-project-filter").is_none());
+    assert_eq!(order.map(|id| top(w, id)), tops);
+    for (keys, expected) in [
+        ("secondary-}", first),
+        ("secondary-}", pin),
+        ("secondary-}", newest),
+        ("secondary-{", chat(&shell, w, 1, 1)),
+    ] {
+        w.simulate_keystrokes(keys);
+        w.run_until_parked();
+        assert_eq!(current(&shell, w), expected);
+    }
+    click(w, "settled");
+    click(w, "thread-title-2-1");
+    assert_eq!(current(&shell, w), settled);
+    click(w, "settled");
+    assert!(
+        w.debug_bounds("thread-title-2-1").is_some(),
+        "keep the selected settled thread visible"
+    );
+    click(w, "thread-title-0-0");
+    assert!(w.debug_bounds("thread-title-2-1").is_none());
+}
+
+#[gpui::test]
+fn a_project_filter_scopes_the_list_and_new_threads_until_cleared(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1160.), px(860.)));
+    w.update(|_, cx| cx.set_reduce_motion(true));
+    let _dir = add_spaces(&shell, w, &["harbor", "orchard"]);
+    let harbor = inbox_record(&shell, w, 1, "Harbor task", 10, false, false);
+    let orchard = inbox_record(&shell, w, 2, "Orchard task", 3, false, false);
+    click(w, "space-menu");
+    w.simulate_input("harb");
+    w.simulate_keystrokes("enter");
+    assert_eq!(current(&shell, w), harbor);
+    assert!(w.debug_bounds("thread-title-1-0").is_some());
+    assert!(w.debug_bounds("thread-title-2-0").is_none());
+    w.simulate_keystrokes("secondary-}");
+    assert_eq!(current(&shell, w), harbor);
+    click(w, "new-thread");
+    assert!(w.debug_bounds("finder").is_none());
+    w.simulate_input("Harbor draft");
+    click(w, "clear-project-filter");
+    assert!(w.debug_bounds("thread-title-2-0").is_some());
+    click(w, "new-thread");
+    assert!(w.debug_bounds("new-thread-project").is_some());
+    assert!(w.debug_bounds("all-projects").is_none());
+    w.simulate_input("orch");
+    w.simulate_keystrokes("enter");
+    assert_ne!(current(&shell, w), orchard);
+    assert_eq!(shell.read_with(w, |s, _| s.active), 2);
+    w.simulate_input("Orchard draft");
+    assert_eq!(
+        harbor.read_with(w, |chat, _| chat.summary().title),
+        "Harbor task"
+    );
+    assert_eq!(
+        chat(&shell, w, 1, 0).read_with(w, |chat, _| chat.summary().title),
+        "Harbor draft"
+    );
+    assert_eq!(
+        current(&shell, w).read_with(w, |chat, _| chat.summary().title),
+        "Orchard draft"
+    );
+    w.simulate_keystrokes("secondary-n");
+    assert!(w.debug_bounds("new-thread-project").is_some());
+    w.simulate_keystrokes("escape");
+    assert!(w.debug_bounds("new-thread-project").is_none());
+    let compose = w.debug_bounds("new-thread").unwrap().center();
+    w.simulate_click(
+        compose,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    w.run_until_parked();
+    assert!(w.debug_bounds("finder").is_none());
+    assert!(current(&shell, w).read_with(w, |chat, _| chat.summary().vacant));
+    assert_eq!(shell.read_with(w, |s, _| s.active), 2);
+    w.simulate_keystrokes("secondary-alt-s secondary-n");
+    w.run_until_parked();
+    assert!(w.debug_bounds("new-thread-project").is_some());
+    w.simulate_input("harb");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert_eq!(shell.read_with(w, |s, _| s.active), 1);
+    assert!(
+        w.debug_bounds("sidebar").is_none(),
+        "a picker must not unhide the sidebar permanently"
+    );
+}
+
+#[gpui::test]
+fn a_background_request_moves_out_of_working_and_an_unseen_reply_stays_unread(
+    cx: &mut TestAppContext,
+) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1160.), px(860.)));
+    let _dir = add_spaces(&shell, w, &["harbor"]);
+    let open = inbox_record(&shell, w, 0, "Here", 30, false, false);
+    let background = inbox_record(&shell, w, 1, "Work", 15, false, false);
+    let other = inbox_record(&shell, w, 1, "Another thread", 20, false, false);
+    feed(&background, w, vec![prompt(), started()]);
+    assert!(top(w, "thread-title-0-0") < top(w, "running-threads"));
+    assert!(w.debug_bounds("thread-title-1-0").is_none());
+    click(w, "running-threads");
+    assert!(top(w, "running-threads") < top(w, "thread-title-1-0"));
+    click(w, "running-threads");
+    assert!(w.debug_bounds("thread-title-1-0").is_none());
+    feed(&background, w, vec![question()]);
+    assert!(top(w, "waiting-threads") < top(w, "thread-title-1-0"));
+    assert!(top(w, "thread-title-1-0") < top(w, "thread-title-0-0"));
+    assert_eq!(current(&shell, w), open);
+    feed(&background, w, vec![finished()]);
+    assert!(background.read_with(w, |chat, _| chat.summary().unread));
+    assert!(w.debug_bounds("thread-status-1-0").is_some());
+    click(w, "thread-title-1-1");
+    assert_eq!(current(&shell, w), other);
+    assert!(background.read_with(w, |chat, _| chat.summary().unread));
+    click(w, "thread-title-1-0");
+    assert_eq!(current(&shell, w), background);
+    assert!(!background.read_with(w, |chat, _| chat.summary().unread));
+}
+
+#[gpui::test]
+fn pressing_a_row_cannot_open_another_project_that_moves_into_its_place(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1160.), px(860.)));
+    let _dir = add_spaces(&shell, w, &["harbor", "orchard"]);
+    let active = inbox_record(&shell, w, 0, "Local", 30, false, false);
+    inbox_record(&shell, w, 1, "Title", 10, false, false);
+    let pressed = w.debug_bounds("thread-title-1-0").unwrap().center();
+    w.simulate_mouse_down(pressed, MouseButton::Left, Modifiers::default());
+    let moved = inbox_record(&shell, w, 2, "Title", 5, false, false);
+    assert!(
+        w.debug_bounds("thread-title-2-0")
+            .unwrap()
+            .contains(&pressed)
+    );
+    w.simulate_mouse_up(pressed, MouseButton::Left, Modifiers::default());
+    assert_eq!(current(&shell, w), active);
+    click(w, "thread-title-2-0");
+    assert_eq!(current(&shell, w), moved);
+}
+
+#[gpui::test]
+fn background_menu_actions_and_undo_keep_the_active_draft(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1100.), px(780.)));
+    let _dir = add_spaces(&shell, w, &["harbor"]);
+    w.simulate_input("Draft stays here");
+    let draft = current(&shell, w);
+    let background = inbox_record(&shell, w, 1, "Work", 10, false, false);
+    let menu = |w: &mut VisualTestContext, keys: &str| {
+        let row = w.debug_bounds("thread-title-1-0").unwrap().center();
+        w.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+        w.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+        w.run_until_parked();
+        assert!(w.debug_bounds("thread-menu").is_some());
+        w.simulate_keystrokes(keys);
+        w.run_until_parked();
+        assert!(w.debug_bounds("thread-menu").is_none());
+    };
+    menu(w, "up enter");
+    assert!(background.read_with(w, |chat, _| chat.summary().settled));
+    assert_eq!(current(&shell, w), draft);
+    click(w, "undo");
+    assert!(!background.read_with(w, |chat, _| chat.summary().settled));
+    assert_eq!(current(&shell, w), draft);
+    menu(w, "up up enter");
+    w.simulate_input("Background renamed");
+    w.simulate_keystrokes("enter");
+    assert_eq!(current(&shell, w), background);
+    assert_eq!(
+        background.read_with(w, |chat, _| chat.summary().title),
+        "Background renamed"
+    );
+    assert_eq!(
+        draft.read_with(w, |chat, _| chat.summary().title),
+        "Draft stays here"
+    );
+}
+
+#[gpui::test]
+fn toolbar_opens_a_project_without_filtering_and_rows_fit_the_smallest_sidebar(
+    cx: &mut TestAppContext,
+) {
+    let (shell, w) = setup(cx);
+    let folder = tempfile::tempdir().unwrap();
+    w.simulate_resize(size(px(720.), px(500.)));
+    w.run_until_parked();
+    let local = inbox_record(&shell, w, 0, "My first task", 12, false, false);
+    click(w, "open-project");
+    assert!(w.did_prompt_for_paths());
+    w.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files);
+        Some(vec![folder.path().into()])
+    });
+    w.run_until_parked();
+    finish_slide(w);
+    let here = inbox_record(
+        &shell,
+        w,
+        1,
+        "A long title for the narrower of the two windows",
+        4,
+        false,
+        false,
+    );
+    assert_eq!(current(&shell, w), here);
+    for (width, height, sidebar) in [(720., 500., 220.), (1480., 900., 480.)] {
+        w.simulate_resize(size(px(width), px(height)));
+        w.run_until_parked();
+        super::drag_sidebar(w, sidebar);
+        let bar = w.debug_bounds("sidebar").unwrap();
+        let card = w.debug_bounds("card").unwrap();
+        assert_eq!(bar.right(), card.left());
+        assert_eq!(card.right(), px(width));
+        let header = [
+            "command-bar",
+            "space-menu",
+            "all-projects",
+            "open-project",
+            "new-thread",
+        ];
+        let mut right = bar.left();
+        for id in header {
+            let control = w.debug_bounds(id).unwrap();
+            assert!(
+                right <= control.left() && control.right() <= bar.right(),
+                "{id}: {control:?}"
+            );
+            right = control.right();
+        }
+        let row = w.debug_bounds("thread-0").unwrap();
+        let name = w.debug_bounds("thread-project-1-0").unwrap();
+        let title = w.debug_bounds("thread-title-1-0").unwrap();
+        let detail = w.debug_bounds("thread-line-0").unwrap();
+        let provider = w.debug_bounds("thread-provider-1-0").unwrap();
+        let age = w.debug_bounds("thread-age-1-0").unwrap();
+        assert!(name.bottom() <= title.top() && title.bottom() <= detail.top());
+        assert!(name.right() <= age.left() && detail.right() <= provider.left());
+        assert!(row.top() <= name.top() && detail.bottom() <= row.bottom());
+        assert!(bar.left() < row.left() && row.right() < bar.right());
+        assert!(row.left() <= title.left() && title.right() <= row.right());
+        assert!(age.right() <= row.right() && provider.right() <= row.right());
+        assert!(w.debug_bounds("thread-title-0-0").is_some());
+    }
+    click(w, "command-bar");
+    w.simulate_input("My first task");
+    w.simulate_keystrokes("enter");
+    assert_eq!(current(&shell, w), local);
+}
+
+#[gpui::test]
+fn a_reused_saved_id_cannot_open_the_other_projects_conversation(cx: &mut TestAppContext) {
+    use crate::history::History;
+    let (shell, w) = setup(cx);
+    let _dir = add_spaces(&shell, w, &["one", "two", "three", "four"]);
+    let storage = tempfile::tempdir().unwrap();
+    let history = History::new(storage.path().into());
+    for [first, second] in [[1, 2], [4, 3]] {
+        let root = |i: usize| shell.read_with(w, |s, _| s.spaces[i].project.root.clone());
+        let mut original = Record::new(root(first));
+        original.title = "Only in the first project".into();
+        let mut duplicate = Record::new(root(second));
+        duplicate.id = original.id.clone();
+        duplicate.title = "Other project, reused id".into();
+        let mut independent = Record::new(root(second));
+        independent.title = "Unaffected conversation".into();
+        for record in [&original, &duplicate, &independent] {
+            history.save(record).unwrap();
+        }
+        for (index, path) in [(first, &original.project), (second, &duplicate.project)] {
+            let listing = history.list(path).unwrap();
+            assert_eq!(listing.unreadable, 0);
+            w.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.list_threads(index, Ok(listing), window, cx);
+                })
+            });
+        }
+        w.update(|window, cx| shell.update(cx, |s, cx| s.switch(second, window, cx)));
+        w.run_until_parked();
+        shell.read_with(w, |s, cx| {
+            let labels = |i: usize| {
+                s.spaces[i]
+                    .threads
+                    .iter()
+                    .map(|thread| thread.read(cx).summary().title.into_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(labels(first), ["Only in the first project"]);
+            assert_eq!(labels(second), ["Unaffected conversation"]);
+        });
+        assert!(w.debug_bounds("unread-threads").is_some());
+        assert_eq!(history.list(&duplicate.project).unwrap().records.len(), 2);
+    }
 }

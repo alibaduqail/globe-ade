@@ -1,7 +1,7 @@
 use super::{EVENTS, History, LOG, META, Row, SNAPSHOT};
 use crate::{
     accounts::Provider,
-    history::{Record, Source},
+    history::{Record, Source, Visibility},
     models::Model,
 };
 use globe_core::{
@@ -139,6 +139,96 @@ fn same(loaded: &Session, wanted: &Session) {
     assert_eq!(loaded.process(), wanted.process());
     assert_eq!(loaded.event_count(), wanted.event_count());
     assert_eq!(loaded.diagnostics(), wanted.diagnostics());
+}
+
+#[test]
+fn truncating_saved_history_removes_only_the_discarded_answer_files() {
+    use globe_core::session::{
+        AttachedAnswer, RequestId,
+        attachments::{AnswerFile, Media},
+    };
+    use std::os::unix::fs::DirBuilderExt;
+    let disk = Disk::new();
+    let mut writer = Writer::new(&disk);
+    let mut paths = Vec::new();
+    for i in 0..2 {
+        let file = AnswerFile::new(0, "notes.md".into(), Media::File, vec![1]).unwrap();
+        let folder = disk.file(&writer.record, "answers").join(i.to_string());
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)
+            .unwrap();
+        let path = folder.join(format!("{}.md", file.info.id));
+        fs::write(&path, &file.data).unwrap();
+        paths.push(path);
+        writer.apply(&[
+            prompt("Discuss"),
+            Event::QuestionAnswered(AttachedAnswer {
+                request: RequestId::new("q"),
+                opened_at: i,
+                answers: vec!["notes.md".into()],
+                files: vec![file.info],
+            }),
+            Event::TurnFinished {
+                outcome: Outcome::Completed,
+            },
+        ]);
+    }
+    let other = paths[1].with_file_name("unmanaged");
+    fs::write(&other, b"keep").unwrap();
+    writer.record.session = writer.record.session.before(1);
+    writer.history.save(&writer.record).unwrap();
+    assert!(paths[0].is_file());
+    assert!(!paths[1].exists());
+    assert_eq!(fs::read(other).unwrap(), b"keep");
+    let mut loaded = disk.only(&writer.record);
+    writer.history.open(&mut loaded).unwrap();
+    assert_eq!(loaded.session.turns().len(), 1);
+}
+
+#[test]
+fn rewinding_after_a_log_restore_keeps_the_restore_and_revises_the_new_run() {
+    let disk = Disk::new();
+    let history = disk.open();
+    let mut record = Record::new("/a".into());
+    history.save(&record).unwrap();
+    say(&history, &mut record, "First");
+    say(&history, &mut record, "Second");
+    let old_run = record.run_id(1);
+    // A sidebar save has no transcript. It must not forget the writer's stamps.
+    let mut listed = history.list(&record.project).unwrap().records.remove(0);
+    assert!(!listed.opened());
+    listed.title = "Renamed".into();
+    history.save(&listed).unwrap();
+    record.title = listed.title;
+    let path = disk.file(&record, EVENTS);
+    let original = disk.log(&record);
+    let restored = original.replace("Second", "Edited");
+    assert_ne!(restored, original);
+    assert_eq!(restored.len(), original.len());
+    let replacement = path.with_file_name("restored");
+    fs::write(&replacement, &restored).unwrap();
+    set_time(
+        &replacement,
+        fs::metadata(&path).unwrap().modified().unwrap(),
+    );
+    fs::rename(replacement, &path).unwrap();
+
+    record.session = record.session.rewound_before(1);
+    history.save(&record).unwrap();
+    assert_eq!(prompts(&disk.only(&record)), ["First"]);
+    let kept = disk.file(&record, "events.jsonl.kept-1");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), restored);
+    say(&history, &mut record, "Replacement");
+    let listed = disk.open().list(&record.project).unwrap().records.remove(0);
+    assert!(!listed.opened());
+    assert_ne!(listed.run_id(1), old_run);
+    let opened = disk.only(&record);
+    assert_eq!(prompts(&opened), ["First", "Replacement"]);
+    assert_eq!(opened.turn_for_run(&old_run), None);
+    assert_eq!(opened.turn_for_run(&listed.run_id(1)), Some(1));
+    assert_eq!(fs::read_to_string(kept).unwrap(), restored);
 }
 
 #[test]
@@ -315,6 +405,7 @@ fn the_names_of_events_on_disk_never_change() {
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         let kind = match event {
             Event::Sent(_) => "Sent",
+            Event::QuestionAnswered(_) => "QuestionAnswered",
             Event::TurnStarted { .. } => "TurnStarted",
             Event::BlockStarted { .. } => "BlockStarted",
             Event::BlockDelta { .. } => "BlockDelta",
@@ -335,10 +426,11 @@ fn the_names_of_events_on_disk_never_change() {
             Event::Attached { .. } => "Attached",
             Event::Retrying(_) => "Retrying",
             Event::ContextUsed { .. } => "ContextUsed",
+            Event::GoalChanged(_) => "GoalChanged",
         };
         kinds.insert(kind);
     }
-    assert_eq!(kinds.len(), 21, "a line for every event: {kinds:?}");
+    assert_eq!(kinds.len(), 23, "a line for every event: {kinds:?}");
 }
 
 #[test]
@@ -413,7 +505,7 @@ fn a_file_of_an_earlier_build_is_copied_and_never_changed() {
         ..Source::default()
     };
     record.sources.insert(0, source);
-    let old = disk.write_v1(&record, &["updated_ms", "settled"]);
+    let old = disk.write_v1(&record, &["updated_ms", "settled", "workspace_choice"]);
     let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     set_time(&old, written);
     let original = fs::read(&old).unwrap();
@@ -423,6 +515,10 @@ fn a_file_of_an_earlier_build_is_copied_and_never_changed() {
     same(&first.session, &restarted(&record.session));
     assert_eq!(first.sources[&0].resolved, "opus");
     assert_eq!(first.updated_ms, 1_700_000_000_000);
+    assert_eq!(
+        first.workspace_choice,
+        crate::thread::WorkspaceChoice::NewWorktree
+    );
     assert!(!first.settled);
     assert!(history.convert_one());
     assert!(!history.convert_one(), "there was only one");
@@ -520,6 +616,197 @@ fn files_from_before_models_resume_only_on_claude_even_in_a_codex_space() {
 }
 
 #[test]
+fn history_transfer_requires_consent_and_keeps_each_choice_after_restart() {
+    use crate::{
+        models::Catalog,
+        thread::{Action, Thread},
+    };
+
+    let disk = Disk::new();
+    let mut record = Record::new("/a".into());
+    assert!(!Thread::new(record.clone(), None, Model::default()).shares_history());
+    record
+        .session
+        .import_exchange("Earlier".into(), "Reply".into());
+    record.sources.insert(0, Source::default());
+    let old = disk.write_v1(&record, &["history_off"]);
+    let original = fs::read(&old).unwrap();
+    let history = start(&disk);
+    let mut thread = Thread::new(disk.only(&record), None, Model::default());
+    assert!(!thread.shares_history());
+    for enabled in [true, false] {
+        let before = thread.record().head();
+        thread
+            .perform(
+                &Catalog::loading(),
+                Action::SetHistory { index: 0, enabled },
+            )
+            .unwrap();
+        let changed = thread.record().head();
+        assert!(!before.same_head(&changed));
+        let wire = serde_json::to_value(&changed).unwrap();
+        assert_eq!(wire["history_off"], !enabled);
+        assert!(changed.same_head(&serde_json::from_value(wire).unwrap()));
+        history.save(thread.record()).unwrap();
+        thread = Thread::new(disk.only(&record), None, Model::default());
+        assert_eq!(thread.shares_history(), enabled);
+        assert_eq!(prompts(thread.record()), ["Earlier"]);
+    }
+    assert_eq!(fs::read(old).unwrap(), original);
+}
+
+#[test]
+fn a_globe_comparison_keeps_its_reviewed_copy_across_an_upgrade() {
+    let disk = Disk::new();
+    let pin = serde_json::json!({
+        "branch": "main", "commit": "a".repeat(40),
+        "project": "/a", "repository": [12, 34]
+    });
+    let model = Model {
+        provider: Provider::Codex,
+        id: Some("review".into()),
+        backend: Some("local".into()),
+    };
+    let mut draft = Record::comparison_draft(
+        "/a".into(),
+        "Compare".into(),
+        model.clone(),
+        Some("high".into()),
+        serde_json::from_value(pin.clone()).unwrap(),
+    );
+    draft.updated_ms = 7;
+    // Globe wrote this before workspace selection, interaction mode and visibility.
+    let legacy = serde_json::json!({
+        "id": draft.id, "project": "/a", "comparison": pin, "title": "New thread",
+        "archived": false, "pinned": false, "settled": false, "updated_ms": 7,
+        "draft": "Compare", "model": model, "effort": "high", "permissions": "manual",
+        "sources": {}, "outline": {"turns": 0, "last": null}
+    });
+    let folder = disk.open().folder(&draft);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(META), legacy.to_string()).unwrap();
+    fs::write(
+        folder.join(SNAPSHOT),
+        serde_json::to_vec(&Session::new()).unwrap(),
+    )
+    .unwrap();
+
+    let history = disk.open();
+    let mut listed = history.list(&draft.project).unwrap().records.remove(0);
+    assert!(!listed.opened());
+    assert!(listed.history_off);
+    assert!(draft.same_head(&listed));
+    assert_eq!(listed.permissions, Permissions::Manual);
+    assert_eq!(
+        listed.workspace_choice,
+        crate::history::WorkspaceChoice::NewWorktree
+    );
+    listed.draft.clear();
+    history.save(&listed).unwrap();
+    let mut restored = disk.only(&draft);
+    assert_eq!(restored.comparison, draft.comparison);
+    assert!(!restored.vacant());
+    let pinned = restored.head();
+    restored.comparison = None;
+    assert!(!pinned.same_head(&restored));
+    assert!(restored.vacant());
+}
+
+#[test]
+fn an_import_keeps_its_identity_when_the_provider_session_is_forgotten() {
+    use crate::{history::Origin, thread::Thread};
+    use globe_core::session::SessionId;
+
+    let disk = Disk::new();
+    let history = disk.open();
+    let mut record = Record::new("/a".into());
+    let model = Model {
+        provider: Provider::Codex,
+        backend: Some("local".into()),
+        ..Model::default()
+    };
+    let id = "11111111-1111-4111-8111-111111111111";
+    record.origin = Some(Origin {
+        t3: true,
+        native_ids: vec![(Provider::Codex, id.into())],
+        updated_ms: 12,
+        turns: 1,
+        branch: None,
+        linked_root: None,
+    });
+    record
+        .session
+        .import_exchange("Before".into(), "Done".into());
+    record.sources.insert(
+        0,
+        Source {
+            model: model.clone(),
+            session: Some(SessionId::new(id)),
+            ..Source::default()
+        },
+    );
+    assert!(history.import(&record).unwrap());
+    let mut imported = disk.only(&record);
+    assert_eq!(imported.resume(&model), Some(SessionId::new(id).into()));
+    let builtin = Model {
+        backend: None,
+        ..model.clone()
+    };
+    assert!(imported.resume(&builtin).is_none());
+    let source = imported.sources.get_mut(&0).unwrap();
+    source.external_author = Some("External".into());
+    assert!(imported.resume(&model).is_none());
+    let mut thread = Thread::new(disk.only(&record), None, model.clone());
+    thread.start_fresh(0).unwrap();
+    history.save(thread.record()).unwrap();
+    assert!(!history.import(&record).unwrap());
+    let restored = disk.only(&record);
+    assert_eq!(restored.origin, record.origin);
+    assert!(restored.resume(&model).is_none());
+    assert_eq!(prompts(&restored), ["Before"]);
+}
+
+#[test]
+fn an_interrupted_import_can_finish_without_replacing_saved_work() {
+    let disk = Disk::new();
+    let history = disk.open();
+    let mut original = Record::new("/a".into());
+    original
+        .session
+        .import_exchange("Original".into(), "Reply".into());
+    original
+        .session
+        .apply(Event::ProcessExited { code: Some(0) });
+    assert!(history.import(&original).unwrap());
+    let meta = disk.file(&original, META);
+    let snapshot = disk.file(&original, SNAPSHOT);
+    let before = fs::read(&snapshot).unwrap();
+    fs::remove_file(&meta).unwrap();
+
+    let mut another = original.clone();
+    another
+        .session
+        .import_exchange("New".into(), "Other".into());
+    assert!(history.import(&another).is_err());
+    assert!(!meta.exists());
+    assert_eq!(fs::read(&snapshot).unwrap(), before);
+    assert!(history.import(&original).unwrap());
+    assert_eq!(prompts(&disk.only(&original)), ["Original"]);
+
+    // The snapshot still matches the import, but this chat has since acquired a log.
+    let mut saved = history.load(&original.project).unwrap().remove(0);
+    history.save(&saved).unwrap();
+    say(&history, &mut saved, "Local");
+    let log = disk.log(&saved);
+    assert!(!log.is_empty());
+    assert_eq!(fs::read(snapshot).unwrap(), before);
+    fs::remove_file(&meta).unwrap();
+    assert!(history.import(&original).is_err());
+    assert_eq!(disk.log(&saved), log);
+    assert!(!meta.exists());
+}
+
+#[test]
 fn an_import_never_replaces_a_thread() {
     let disk = Disk::new();
     let mut record = Record::new("/a".into());
@@ -575,8 +862,34 @@ fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
     assert!(!record.vacant());
 }
 
-/// Archiving is gone. What was archived is settled, and stays as the user
-/// leaves it from then on.
+#[test]
+fn an_expired_snooze_returns_at_its_deadline_and_an_unknown_visibility_is_left_alone() {
+    let disk = Disk::new();
+    let mut record = Record::new("/a".into());
+    record.draft = "The next task".into();
+    record.updated_ms = 10;
+    record.visibility = Visibility::Snoozed { until_ms: Some(20) };
+    disk.open().save(&record).unwrap();
+    let path = disk.file(&record, META);
+    let original = fs::read(&path).unwrap();
+    for _ in 0..2 {
+        let listed = disk.open().list(&record.project).unwrap();
+        assert_eq!(listed.records[0].visibility, Visibility::Visible);
+        assert_eq!(listed.records[0].updated_ms, 20);
+        assert_eq!(listed.records[0].draft, "The next task");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    let mut unknown: Value = serde_json::from_slice(&original).unwrap();
+    unknown["visibility"] = "Future".into();
+    let bytes = serde_json::to_vec(&unknown).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let listed = disk.open().list(&record.project).unwrap();
+    assert!(listed.records.is_empty());
+    assert_eq!(listed.unreadable, 1);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+/// The legacy archived flag still means settled.
 #[test]
 fn a_thread_that_an_earlier_version_archived_is_settled() {
     let mut record = Record::new("/a".into());
@@ -585,12 +898,13 @@ fn a_thread_that_an_earlier_version_archived_is_settled() {
     // Nothing showed that, so nobody can have cleared it.
     record.unread = true;
     let old = Disk::new();
-    old.write_v1(&record, &[]);
+    old.write_v1(&record, &["visibility"]);
     let new = Disk::new();
     new.open().save(&record).unwrap();
     for disk in [old, new] {
         let mut loaded = disk.only(&record);
         assert!(loaded.settled && !loaded.archived && !loaded.unread);
+        assert_eq!(loaded.visibility, Visibility::Visible);
         loaded.touch();
         disk.open().save(&loaded).unwrap();
         assert!(!disk.only(&record).settled);
@@ -598,6 +912,33 @@ fn a_thread_that_an_earlier_version_archived_is_settled() {
         let meta = fs::read(disk.file(&record, META)).unwrap();
         let meta: serde_json::Value = serde_json::from_slice(&meta).unwrap();
         assert_eq!(meta["archived"], false);
+    }
+}
+
+#[test]
+fn legacy_imports_with_the_same_id_upgrade_and_keep_separate_logs() {
+    let disk = Disk::new();
+    let history = disk.open();
+    let mut a = Record::new("/a".into());
+    let mut b = Record::new("/b".into());
+    b.id.clone_from(&a.id);
+    for record in [&mut a, &mut b] {
+        disk.write_v1(record, &[]);
+        *record = history.load(&record.project).unwrap().remove(0);
+    }
+    while history.convert_one() {}
+    for record in [&a, &b] {
+        assert!(disk.file(record, META).is_file());
+    }
+    for text in ["First", "Second"] {
+        say(&history, &mut a, text);
+        say(&history, &mut b, "Other");
+    }
+    assert_eq!(prompts(&disk.only(&a)), ["First", "Second"]);
+    assert_eq!(prompts(&disk.only(&b)), ["Other", "Other"]);
+    for record in [&a, &b] {
+        assert!(!disk.log(record).is_empty());
+        assert!(!disk.file(record, "snapshot.json.kept-1").exists());
     }
 }
 

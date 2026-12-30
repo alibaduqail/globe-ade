@@ -2,6 +2,7 @@
 use super::{NextWaiting, Shell, Space, shortcuts};
 use crate::{
     chat::{Chat, State, Summary, color},
+    history::Visibility,
     motion::reduce_motion,
     press::Fixed,
     ui::{self, button},
@@ -77,7 +78,7 @@ impl Tally {
         let count = self.waiting();
         Some(match count {
             0 | 1 => badge
-                .bg(rgb(0x272032))
+                .bg(ui::SIDEBAR)
                 .child(mark.icon(px(if count == 1 { 13. } else { 11. }), cx)),
             _ => badge
                 .debug_selector(|| "needs-you-count".into())
@@ -117,6 +118,23 @@ pub(super) fn age(then_ms: u64, now_ms: u64) -> Option<String> {
     };
     let s = if count == 1 { "" } else { "s" };
     Some(format!("{count} {unit}{s} ago"))
+}
+
+/// Compact activity time. A status takes this slot while the agent needs attention.
+pub(super) fn elapsed(then_ms: u64, now_ms: u64) -> String {
+    if then_ms == 0 {
+        return String::new();
+    }
+    let minutes = now_ms.saturating_sub(then_ms) / 60_000;
+    match minutes {
+        0 => "now".into(),
+        1..60 => format!("{minutes}m"),
+        60..1_440 => format!("{}h", minutes / 60),
+        1_440..10_080 => format!("{}d", minutes / 1_440),
+        10_080..86_400 => format!("{}w", minutes / 10_080),
+        86_400..525_600 => format!("{}mo", minutes / 43_200),
+        _ => format!("{}y", minutes / 525_600),
+    }
 }
 
 /// About as much of a title as the sidebar shows.
@@ -173,6 +191,16 @@ pub(super) type Twins = HashMap<usize, String>;
 /// the tooltip has it.
 pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64, cx: &App) -> String {
     let mut parts: Vec<String> = twin.cloned().into_iter().collect();
+    if let Visibility::Snoozed { until_ms } = chat.visibility {
+        parts.push(match until_ms {
+            Some(at) => match crate::usage::when(at, cx) {
+                Some(when) => format!("Wakes {when}"),
+                None => "Wakes later".into(),
+            },
+            None => "Snoozed indefinitely".into(),
+        });
+        return parts.join(" · ");
+    }
     if let Some(at) = later(chat, cx) {
         parts.push(at);
         return parts.join(" · ");
@@ -271,6 +299,12 @@ pub(super) fn state(chat: &Summary) -> &'static str {
 /// Everything about a thread that its row has no room for.
 pub(super) fn tip(chat: &Summary, now_ms: u64, cx: &App) -> String {
     let mut lines = vec![chat.title.to_string()];
+    if let Some(group) = &chat.group {
+        lines.push(format!(
+            "Topic · {}",
+            globe_core::readable::visible(&group.name)
+        ));
+    }
     lines.extend(later(chat, cx));
     lines.extend(chat.note.as_ref().map(ToString::to_string));
     let state = [Some(state(chat).to_owned()), age(chat.used_ms, now_ms)];
@@ -320,7 +354,7 @@ impl Mark {
             State::Done => return None,
             State::Stopped => Self::Stopped,
             State::Draft => Self::Draft,
-            State::New => return None,
+            State::Saving | State::New => return None,
         })
     }
 
@@ -338,42 +372,41 @@ impl Mark {
         }
     }
 
+    pub(super) fn caption(self) -> &'static str {
+        match self {
+            Self::Done => "Done",
+            Self::Running => "Working",
+            Self::Later => "Later",
+            _ => self.label(),
+        }
+    }
+
+    pub(super) fn ink(self) -> Rgba {
+        rgb(color(match self {
+            Self::Waiting => State::Waiting,
+            Self::Running => State::Running,
+            Self::Failed | Self::CutOff => State::Failed,
+            Self::Done => State::Done,
+            Self::Later | Self::Stopped | Self::Paused => State::Stopped,
+            Self::Draft => State::Draft,
+        }))
+    }
+
     pub fn icon(self, edge: Pixels, cx: &App) -> Svg {
-        let (art, color): (&[u8], _) = match self {
-            Self::Waiting => (
-                include_bytes!("../../../../assets/status/waiting.svg"),
-                color(State::Waiting),
-            ),
-            Self::Running => (
-                include_bytes!("../../../../assets/status/running.svg"),
-                color(State::Running),
-            ),
-            Self::Failed | Self::CutOff => (
-                include_bytes!("../../../../assets/status/failed.svg"),
-                color(State::Failed),
-            ),
-            Self::Done => (
-                include_bytes!("../../../../assets/status/done.svg"),
-                color(State::Done),
-            ),
-            Self::Later => (
-                include_bytes!("../../../../assets/status/later.svg"),
-                color(State::Stopped),
-            ),
-            Self::Stopped | Self::Paused => (
-                include_bytes!("../../../../assets/status/stopped.svg"),
-                color(State::Stopped),
-            ),
-            Self::Draft => (
-                include_bytes!("../../../../assets/status/draft.svg"),
-                color(State::Draft),
-            ),
+        let art: &[u8] = match self {
+            Self::Waiting => include_bytes!("../../../../assets/status/waiting.svg"),
+            Self::Running => include_bytes!("../../../../assets/status/running.svg"),
+            Self::Failed | Self::CutOff => include_bytes!("../../../../assets/status/failed.svg"),
+            Self::Done => include_bytes!("../../../../assets/status/done.svg"),
+            Self::Later => include_bytes!("../../../../assets/status/later.svg"),
+            Self::Stopped | Self::Paused => include_bytes!("../../../../assets/status/stopped.svg"),
+            Self::Draft => include_bytes!("../../../../assets/status/draft.svg"),
         };
         let icon = svg()
             .data(art)
             .size(edge)
             .flex_shrink_0()
-            .text_color(rgb(color));
+            .text_color(self.ink());
         if self != Self::Running || reduce_motion(cx) {
             return icon;
         }
@@ -430,7 +463,8 @@ impl Space {
                 // Held messages wait for the user as long as they are there.
                 let held = chat.queued > 0 && chat.paused;
                 let later = waits(&chat);
-                let shown = chat.at_work || chat.unread || later || held && chat.open();
+                let shown = chat.visibility == Visibility::Visible
+                    && (chat.at_work || chat.unread || later || held && chat.open());
                 shown.then(|| Mark::of(&chat)).flatten()
             });
             if let Some(mark) = mark {
@@ -445,9 +479,10 @@ impl Space {
     pub(super) fn twins(&self, cx: &App) -> Twins {
         let mut titles = HashMap::<String, Vec<usize>>::new();
         for (i, thread) in self.threads.iter().enumerate() {
-            let title = thread
-                .read(cx)
-                .with_summary(|chat| (!chat.vacant).then(|| chat.title.to_string()));
+            let title = thread.read(cx).with_summary(|chat| {
+                (!chat.vacant && chat.visibility != Visibility::Archived)
+                    .then(|| chat.title.to_string())
+            });
             titles.entry(title.unwrap_or_default()).or_default().push(i);
         }
         titles.remove("");

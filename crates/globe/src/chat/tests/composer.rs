@@ -134,6 +134,85 @@ fn a_narrow_row_drops_the_name_of_the_level_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_git_composer_keeps_compare_clear_of_the_model_and_send_controls(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = super::worktrees::project(tmp.path());
+    let worker = Worker::start(tmp.path().join("support"));
+    let (_chat, w) = open(cx, Record::new(root), &worker);
+    super::wait_for(w, "comparison control", |w| {
+        w.debug_bounds("compare-models").is_some()
+    });
+    for width in [740., 448., 330., 200.] {
+        w.simulate_resize(size(px(width), px(600.)));
+        w.run_until_parked();
+        let model = w.debug_bounds("choose-model").unwrap();
+        let permissions = w.debug_bounds("choose-permissions").unwrap();
+        let compare = w.debug_bounds("compare-models").unwrap();
+        let send = w.debug_bounds("send").unwrap();
+        assert!(model.right() < permissions.left(), "{width}");
+        assert!(permissions.right() < compare.left(), "{width}");
+        assert!(compare.right() <= px(width), "{width}");
+        assert!(
+            compare.right() < send.left() || compare.bottom() <= send.top(),
+            "{width}"
+        );
+    }
+}
+
+#[gpui::test]
+fn sharing_can_be_enabled_on_a_resumable_chat_and_revoked_after_an_insert(cx: &mut TestAppContext) {
+    use crate::history::Source;
+    use globe_core::session::SessionId;
+    use globe_engine::thread::Thread;
+
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = Worker::start(dir.path().join("support"));
+    let mut record = Record::new(dir.path().into());
+    for (index, prompt) in ["one", "two"].into_iter().enumerate() {
+        record
+            .session
+            .import_exchange(prompt.into(), format!("answer {index}"));
+        record.sources.insert(
+            index,
+            Source {
+                model: Model::default(),
+                session: Some(SessionId::new("00000000-1111-4222-8333-444444444444")),
+                resolved: "sonnet".into(),
+                ..Source::default()
+            },
+        );
+    }
+    let (chat, w) = open(cx, record, &worker);
+    let sharing = |w: &VisualTestContext| {
+        chat.read_with(w, |chat, _| chat.thread.read(Thread::shares_history))
+    };
+    assert!(!sharing(w));
+    assert!(w.debug_bounds("handoff").is_none());
+    click(w, "handoff-toggle");
+    assert!(sharing(w));
+    w.simulate_input("next question");
+    click(w, "choose-model");
+    w.simulate_input("astra");
+    click(w, "model-gpt-6.3-astra");
+    w.simulate_keystrokes("escape");
+    click(w, "handoff");
+    let draft = chat.read_with(w, |chat, cx| chat.typed(cx));
+    assert!(draft.contains("answer 0") && draft.contains("answer 1"));
+    assert!(draft.ends_with("next question"));
+    click(w, "handoff-toggle");
+    assert!(!sharing(w));
+    w.simulate_input(" with edits");
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.typed(cx), format!("{draft} with edits"));
+        assert_eq!(chat.turns().len(), 2);
+    });
+}
+
+#[gpui::test]
 fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
@@ -205,6 +284,8 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
             .read(|t| !t.busy() && (t.queue().is_empty() || t.queue().paused()))
     };
     for (pause, draft) in [
+        (false, "unsent"),
+        (true, "unsent"),
         (false, "second"),
         (false, "second\n\nNew details"),
         (true, "second topic"),
@@ -902,10 +983,20 @@ fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
     });
     let (chat, w) = open(cx, record, &worker);
     let program = super::worktrees::codex(&root, &root, "gpt-6.2-sol");
+    let approval = serde_json::json!({"granular": {
+        "mcp_elicitations": true,
+        "request_permissions": false,
+        "rules": false,
+        "sandbox_approval": false,
+        "skill_approval": false
+    }});
     let script = fs::read_to_string(&program)
         .unwrap()
-        .replace("workspaceWrite", "dangerFullAccess")
-        .replace("on-request", "never");
+        .replace("readOnly", "dangerFullAccess")
+        .replace(
+            r#""approvalPolicy":"untrusted""#,
+            &format!(r#""approvalPolicy":{approval}"#),
+        );
     globe_testing::script(&program, &script);
     chat.update(w, |c, _| c.thread.use_program(program));
     choose(w, "permissions-bypass");
@@ -916,7 +1007,8 @@ fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
     let turn: serde_json::Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["sandboxPolicy"]["type"], "dangerFullAccess");
-    assert_eq!(turn["params"]["approvalPolicy"], "never");
+    assert_eq!(turn["params"]["approvalPolicy"], approval);
+    assert_eq!(turn["params"]["approvalsReviewer"], "user");
     chat.update(w, |c, _| c.shutdown());
 }
 
@@ -968,7 +1060,7 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
         }
     }
     click(w, "choose-permissions");
-    w.simulate_keystrokes("down down down down enter");
+    w.simulate_keystrokes("down down down enter");
     assert_eq!(permissions(&chat, w), Permissions::Auto);
     w.simulate_input("typed");
     chat.read_with(w, |c, cx| {
@@ -1012,7 +1104,7 @@ fn bypass_asks_once_in_each_thread_before_it_turns_on(cx: &mut TestAppContext) {
     assert!(!marked(w));
 
     click(w, "choose-permissions");
-    w.simulate_keystrokes("down down down down down enter");
+    w.simulate_keystrokes("down down down down enter");
     w.run_until_parked();
     w.simulate_keystrokes("down enter");
     w.run_until_parked();

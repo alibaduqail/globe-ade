@@ -162,6 +162,39 @@ fn every_version_of_every_provider_is_in_one_list(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn provider_shortcuts_clear_search_and_jump_within_the_focused_list(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = open(cx, Model::default());
+    let mut events = cx.events(&picker);
+    cx.simulate_input("opus");
+    assert!(cx.debug_bounds("model-jump-hint").is_some());
+    cx.simulate_keystrokes("secondary-shift-down");
+    assert!(cx.debug_bounds("model-gpt-6.3-astra").is_some());
+    assert!(events.try_recv().is_err());
+    cx.simulate_keystrokes("secondary-9");
+    assert!(events.try_recv().is_err());
+    cx.simulate_keystrokes("secondary-2");
+    assert_eq!(picked!(events), [codex("gpt-6.2-sol"), Picked::Done]);
+    cx.simulate_keystrokes("secondary-shift-up secondary-shift-up enter");
+    assert_eq!(picked!(events), [codex("gpt-6.2-sol"), Picked::Done]);
+}
+
+#[gpui::test]
+fn model_numbers_follow_filtered_versions_and_open_their_effort(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    cx.simulate_input("opus 5");
+    cx.simulate_keystrokes("secondary-2");
+    assert!(cx.debug_bounds("model-jump-hint").is_none());
+    cx.simulate_keystrokes("up enter");
+    assert_eq!(
+        picked!(events),
+        [claude("claude-opus-5-5"), level("high"), Picked::Done]
+    );
+}
+
+#[gpui::test]
 fn arrows_move_between_families_and_versions(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let (picker, cx) = open(cx, Model::default());

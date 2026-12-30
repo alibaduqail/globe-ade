@@ -56,6 +56,8 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
             start: "0".repeat(40),
             base: Some("main".into()),
             subdir: "".into(),
+            sparse: None,
+            companions: Vec::new(),
         };
         record.in_worktree(tree)
     });

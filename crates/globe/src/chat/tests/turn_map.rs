@@ -345,11 +345,22 @@ fn current_file_uses_the_verified_subfolder_after_files_used_the_root(cx: &mut T
     let other = target.root.join(DEEP);
     fs::create_dir_all(other.parent().unwrap()).unwrap();
     fs::write(&other, "UNRELATED_ROOT_FILE").unwrap();
-    let (_chat, w) = open(cx, record, &worker);
+    let (chat, w) = open(cx, record, &worker);
     click(w, "files");
     wait_for(w, "Files falls back to the checkout root", |w| {
-        w.debug_bounds("explorer").is_some()
+        w.debug_bounds("explorer-search").is_some()
     });
+    w.update(|window, cx| {
+        chat.update(cx, |chat, cx| chat.open_file(DEEP.into(), None, window, cx));
+    });
+    wait_for(w, "preview under the root", |w| {
+        w.debug_bounds("explorer-preview").is_some()
+    });
+    w.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(
+        w.read_from_clipboard().unwrap().text().as_deref(),
+        Some("UNRELATED_ROOT_FILE")
+    );
     click(w, "tool-back");
     w.run_until_parked();
     fs::rename(&parked, &app).unwrap();
@@ -360,6 +371,27 @@ fn current_file_uses_the_verified_subfolder_after_files_used_the_root(cx: &mut T
     click(w, "turn-map-current");
     w.run_until_parked();
     assert!(w.debug_bounds("explorer-preview").is_some());
+    w.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(
+        w.read_from_clipboard().unwrap().text().as_deref(),
+        Some("later_edit")
+    );
+    click(w, "panel-tab-files");
+    wait_for(w, "Files opened in the restored subfolder", |w| {
+        w.debug_bounds("explorer-search").is_some() && w.debug_bounds("explorer-row-0").is_some()
+    });
+    assert_eq!(
+        chat.read_with(w, |chat, cx| {
+            chat.editable_files().unwrap().read(cx).root().to_owned()
+        }),
+        app
+    );
+    assert!(spoken(w).contains("other.rs"));
+    click(w, "panel-tab-file-1");
+    wait_for(w, "tab in the restored subfolder", |w| {
+        w.debug_bounds("explorer-preview").is_some()
+    });
+    w.write_to_clipboard(gpui::ClipboardItem::new_string("clear".to_owned()));
     w.simulate_keystrokes("secondary-a secondary-c");
     assert_eq!(
         w.read_from_clipboard().unwrap().text().as_deref(),

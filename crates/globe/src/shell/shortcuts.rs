@@ -5,35 +5,85 @@
 //! Not every keyboard has every key. A shortcut needs one that all of them have,
 //! such as a letter or an arrow, and shows that one. Never write `shift-` with a
 //! punctuation key: a keyboard reports the character that Shift makes of it.
+mod chord;
+pub(super) mod composer;
+mod keymap;
+mod panels;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod preview;
+mod profile;
+mod script_id;
+mod scripts;
+pub(crate) use scripts::ScriptGuard;
+#[cfg(test)]
+mod tests;
+mod view;
+
+pub(super) use view::Shortcuts;
+
 use super::{
-    AllowRequest, CloseWindow, DenyRequest, EditSpace, ImportProjects, LastThread, NewThread,
-    NextSpace, NextThread, NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight,
+    AllowRequest, CloseWindow, DenyRequest, EditSpace, ImportProjects, LastThread, NewScratch,
+    NewThread, NextSpace, NextThread, NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight,
     PreviousSpace, PreviousThread, Quit, SettleThread, ShowShortcuts, StopReply, TakeBack,
     ToggleSidebar, ToggleTerminal,
+    controls::{ChooseModel, ChoosePermissions, TogglePlan, ToggleWorkspace},
     reading::{
         EarlierPrompt, Find, FindEverywhere, FindNext, FindPrevious, LaterPrompt, PageBack, PageOn,
         ToEnd, ToStart,
     },
 };
-use crate::text_size::{LargerText, SmallerText, UsualTextSize};
-use gpui::{
-    Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Modifiers, OperatingSystem,
+use crate::{
+    document::SaveFile,
+    terminal::{
+        CloseTerminal, NewTerminal, NextTerminal, PreviousTerminal, SelectTerminalOutput,
+        SplitTerminal, StackTerminal, TerminalEnd, TerminalPageDown, TerminalPageUp, TerminalStart,
+    },
+    text_size::{LargerText, SmallerText, UsualTextSize},
 };
+#[cfg(target_os = "macos")]
+use gpui::Modifiers;
+use gpui::{Action, App, KeyBinding, Keystroke, OperatingSystem};
 use gpui_component::kbd::Kbd;
-use std::rc::Rc;
 
-struct Shortcut {
+#[derive(Clone, PartialEq, Action)]
+#[action(no_json)]
+pub(super) struct ProjectSlot(pub(super) usize);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(no_json)]
+pub(super) struct RunScript(pub(super) String);
+
+struct Shortcut<'a> {
+    command: &'a str,
     section: &'static str,
-    what: &'static str,
+    what: &'a str,
     /// The first is the one Globe shows.
     keys: Vec<&'static str>,
     action: Box<dyn Action>,
 }
 
-const SECTIONS: [&str; 5] = ["Threads", "Spaces", "Reading", "Tools", "Globe"];
+const SECTIONS: [&str; 6] = [
+    "Threads", "Projects", "Reading", "Tools", "Globe", "Terminal",
+];
 
-fn table(linux: bool) -> Vec<Shortcut> {
-    let entry = |section, what, keys: &[&'static str], action: Box<dyn Action>| Shortcut {
+fn script_entry(command: &str) -> Option<Shortcut<'_>> {
+    let id = script_id::parse(command)?;
+    Some(Shortcut {
+        command,
+        what: id,
+        section: "Project actions",
+        keys: Vec::new(),
+        action: Box::new(RunScript(id.to_owned())),
+    })
+}
+
+fn lookup(command: &str, linux: bool) -> Option<Shortcut<'_>> {
+    script_entry(command).or_else(|| table(linux).into_iter().find(|e| e.command == command))
+}
+
+fn table(linux: bool) -> Vec<Shortcut<'static>> {
+    let entry = |command, section, what, keys: &[&'static str], action: Box<dyn Action>| Shortcut {
+        command,
         section,
         what,
         keys: keys.to_vec(),
@@ -44,140 +94,316 @@ fn table(linux: bool) -> Vec<Shortcut> {
         true => ("ctrl-pagedown", "ctrl-pageup"),
         false => ("secondary-alt-down", "secondary-alt-up"),
     };
-    let [threads, spaces, reading, tools, globe] = SECTIONS;
-    vec![
-        entry(threads, "New thread", &["secondary-n"], Box::new(NewThread)),
+    let [threads, spaces, reading, tools, globe, terminal] = SECTIONS;
+    let in_shell = |mac: &'static str, linux_key: &'static str| if linux { linux_key } else { mac };
+    let mut commands = vec![
+        entry(
+            "chat.new",
+            threads,
+            "New thread",
+            &["secondary-n"],
+            Box::new(NewThread),
+        ),
+        entry(
+            "thread.popout",
+            threads,
+            "Pop out or return thread",
+            &[],
+            Box::new(super::PopOutThread),
+        ),
+        entry(
+            "theme.choose",
+            globe,
+            "Themes and fonts",
+            &["secondary-alt-t"],
+            Box::new(super::ChangeTheme),
+        ),
+        entry(
+            "theme.cycle",
+            globe,
+            "Cycle appearance",
+            &["secondary-alt-shift-t"],
+            Box::new(super::ChangeAppearance),
+        ),
+        entry(
+            "chat.newWithoutProject",
+            threads,
+            "New thread without a project",
+            &["secondary-alt-n"],
+            Box::new(NewScratch),
+        ),
+        #[cfg(target_os = "macos")]
+        entry(
+            "composer.dictation",
+            threads,
+            "Start or stop dictation",
+            &["secondary-shift-d"],
+            Box::new(super::voice::ToggleVoice),
+        ),
+        entry(
+            "composer.delegate",
+            threads,
+            "Delegate draft to a new agent",
+            &["secondary-shift-u"],
+            Box::new(super::DelegateDraft),
+        ),
+        entry(
+            "composer.stash",
+            threads,
+            "Stash or restore prompt",
+            &["secondary-s"],
+            Box::new(super::stash::StashPrompt),
+        ),
+        entry(
+            "composer.sendBackground",
+            threads,
+            "Start in background or send and go to next thread",
+            &["secondary-alt-enter"],
+            Box::new(super::SendBackground),
+        ),
+        entry(
+            "modelPicker.toggle",
+            threads,
+            "Choose model and effort",
+            &["secondary-shift-m"],
+            Box::new(ChooseModel),
+        ),
+        entry(
+            "composer.permissions",
+            threads,
+            "Choose permissions",
+            &["secondary-shift-a"],
+            Box::new(ChoosePermissions),
+        ),
+        entry(
+            "composer.mode",
+            threads,
+            "Toggle plan mode",
+            &["secondary-shift-p"],
+            Box::new(TogglePlan),
+        ),
+        entry(
+            "composer.workspace",
+            threads,
+            "Switch between local and new worktree",
+            &["secondary-shift-x"],
+            Box::new(ToggleWorkspace),
+        ),
+        entry(
+            "navigation.back",
+            globe,
+            "Go back",
+            &["secondary-["],
+            Box::new(super::navigation::GoBack),
+        ),
+        entry(
+            "navigation.forward",
+            globe,
+            "Go forward",
+            &["secondary-]"],
+            Box::new(super::navigation::GoForward),
+        ),
+        entry(
+            "thread.recent.next",
+            threads,
+            "Next recent thread",
+            &[],
+            Box::new(super::navigation::NextRecent),
+        ),
+        entry(
+            "thread.recent.previous",
+            threads,
+            "Previous recent thread",
+            &[],
+            Box::new(super::navigation::PreviousRecent),
+        ),
         // A keyboard reports Shift and a bracket as the brace, without Shift.
         entry(
+            "thread.next",
             threads,
             "Next thread",
-            &[next, "secondary-}"],
+            &[next, "secondary-}", "ctrl-tab"],
             Box::new(NextThread),
         ),
         entry(
+            "thread.previous",
             threads,
             "Previous thread",
-            &[previous, "secondary-{"],
+            &[previous, "secondary-{", "ctrl-shift-tab"],
             Box::new(PreviousThread),
         ),
         entry(
+            "thread.nextWaiting",
             threads,
             "Next thread that needs you",
-            &["secondary-shift-a"],
+            &["secondary-alt-a"],
             Box::new(NextWaiting),
         ),
         entry(
+            "thread.last",
             threads,
             "Back to the last thread",
             &["secondary-b"],
             Box::new(LastThread),
         ),
         entry(
+            "thread.settle",
             threads,
             "Settle or reopen the thread",
             &["secondary-shift-s"],
             Box::new(SettleThread),
         ),
         entry(
+            "thread.undo",
             threads,
             "Undo settling",
             &["secondary-z"],
             Box::new(TakeBack),
         ),
         entry(
+            "request.allow",
             threads,
             "Allow what the agent asks for",
             &["secondary-enter"],
             Box::new(AllowRequest),
         ),
         entry(
+            "request.deny",
             threads,
             "Deny what the agent asks for",
             &["secondary-d"],
             Box::new(DenyRequest),
         ),
         entry(
+            "thread.stop",
             threads,
             "Stop the reply",
             &["secondary-."],
             Box::new(StopReply),
         ),
         entry(
+            "pane.right",
             threads,
             "Go to the pane on the right",
             &["secondary-alt-right"],
             Box::new(PaneRight),
         ),
         entry(
+            "pane.left",
             threads,
             "Go to the pane on the left",
             &["secondary-alt-left"],
             Box::new(PaneLeft),
         ),
-        entry(spaces, "Next space", &["ctrl-tab"], Box::new(NextSpace)),
         entry(
+            "workspace.focusNext",
             spaces,
-            "Previous space",
-            &["ctrl-shift-tab"],
+            "Next project",
+            &["f6", "secondary-f6"],
+            Box::new(NextSpace),
+        ),
+        entry(
+            "workspace.focusPrevious",
+            spaces,
+            "Previous project",
+            &["shift-f6", "secondary-shift-f6"],
             Box::new(PreviousSpace),
         ),
         entry(
+            "project.edit",
             spaces,
-            "Edit space",
+            "Edit project",
             &["secondary-shift-e"],
             Box::new(EditSpace),
         ),
         entry(
+            "project.import",
             spaces,
             "Import projects",
             &["secondary-shift-i"],
             Box::new(ImportProjects),
         ),
+        #[cfg(target_os = "macos")]
         entry(
+            "reading.readAloud",
             reading,
-            "Find in the thread",
+            "Read latest reply aloud or stop",
+            &["secondary-shift-r"],
+            Box::new(super::voice::ToggleReadAloud),
+        ),
+        #[cfg(target_os = "macos")]
+        entry(
+            "reading.pause",
+            reading,
+            "Pause or resume reading",
+            &[],
+            Box::new(super::voice::PauseReadAloud),
+        ),
+        entry(
+            "chat.find",
+            reading,
+            "Find in a thread, file or diff",
             &["secondary-f"],
             Box::new(Find),
         ),
         entry(
+            "projectSearch.toggle",
             reading,
             "Find in all threads",
             &["secondary-shift-f"],
             Box::new(FindEverywhere),
         ),
-        entry(reading, "Next match", &["secondary-g"], Box::new(FindNext)),
         entry(
+            "chat.findNext",
+            reading,
+            "Next match",
+            &["secondary-g"],
+            Box::new(FindNext),
+        ),
+        entry(
+            "chat.findPrevious",
             reading,
             "Previous match",
             &["secondary-shift-g"],
             Box::new(FindPrevious),
         ),
         entry(
+            "thread.previousTurn",
             reading,
             "Previous prompt",
             &["alt-up"],
             Box::new(EarlierPrompt),
         ),
-        entry(reading, "Next prompt", &["alt-down"], Box::new(LaterPrompt)),
         entry(
+            "thread.nextTurn",
+            reading,
+            "Next prompt",
+            &["alt-down"],
+            Box::new(LaterPrompt),
+        ),
+        entry(
+            "reading.pageUp",
             reading,
             "Page up, also in a long request and in Settings",
             &["pageup"],
             Box::new(PageBack),
         ),
         entry(
+            "reading.pageDown",
             reading,
             "Page down, also in a long request and in Settings",
             &["pagedown"],
             Box::new(PageOn),
         ),
         entry(
+            "reading.start",
             reading,
             "Start of the thread",
             &["secondary-home"],
             Box::new(ToStart),
         ),
         entry(
+            "reading.end",
             reading,
             "End of the thread",
             &["secondary-end"],
@@ -185,114 +411,307 @@ fn table(linux: bool) -> Vec<Shortcut> {
         ),
         // The first two are one key on many keyboards, with and without Shift.
         entry(
+            "text.larger",
             reading,
             "Larger text",
             &["secondary-+", "secondary-="],
             Box::new(LargerText),
         ),
         entry(
+            "text.smaller",
             reading,
             "Smaller text",
             &["secondary--"],
             Box::new(SmallerText),
         ),
         entry(
+            "text.reset",
             reading,
             "Usual text size",
             &["secondary-0"],
             Box::new(UsualTextSize),
         ),
         entry(
+            "editor.save",
+            tools,
+            "Save the file in the editor",
+            &["secondary-s"],
+            Box::new(SaveFile),
+        ),
+        entry(
+            "terminal.toggle",
             tools,
             "Show or hide the terminal",
             &["secondary-j", "ctrl-`"],
             Box::new(ToggleTerminal),
         ),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         entry(
+            "browser.open",
+            tools,
+            "Open browser",
+            &["secondary-shift-b"],
+            Box::new(super::OpenBrowser),
+        ),
+        #[cfg(target_os = "macos")]
+        entry(
+            "composer.snapshot",
+            tools,
+            "Attach window snapshot",
+            &[],
+            Box::new(super::snapshots::TakeSnapshot),
+        ),
+        entry(
+            "devices.open",
+            tools,
+            "Devices",
+            &[],
+            Box::new(super::OpenDevices),
+        ),
+        entry(
+            "updates.open",
+            tools,
+            "Updates",
+            &[],
+            Box::new(super::OpenUpdates),
+        ),
+        entry(
+            "workflows.open",
+            tools,
+            "Workflows",
+            &["secondary-alt-w"],
+            Box::new(super::OpenWorkflows),
+        ),
+        entry(
+            "issues.open",
+            tools,
+            "Issues",
+            &["secondary-alt-i"],
+            Box::new(super::OpenIssues),
+        ),
+        entry(
+            "repositories.open",
+            tools,
+            "Repositories",
+            &["secondary-alt-r"],
+            Box::new(super::OpenRepositories),
+        ),
+        entry(
+            "tools.open",
+            tools,
+            "Tools and skills",
+            &["secondary-alt-m"],
+            Box::new(super::OpenTools),
+        ),
+        entry(
+            "visuals.open",
+            tools,
+            "Visuals",
+            &["secondary-alt-v"],
+            Box::new(super::OpenRenders),
+        ),
+        entry(
+            "board.open",
+            tools,
+            "Message board",
+            &["secondary-alt-b"],
+            Box::new(super::OpenBoard),
+        ),
+        entry(
+            "schedules.open",
+            tools,
+            "Scheduled tasks",
+            &[],
+            Box::new(super::OpenSchedules),
+        ),
+        entry(
+            "sidebar.toggle",
             tools,
             "Show or hide the sidebar",
-            &["secondary-s"],
+            &["secondary-alt-s"],
             Box::new(ToggleSidebar),
         ),
         entry(
+            "environment.switch",
+            globe,
+            "Switch between local projects and a T3 Code server",
+            &["secondary-shift-h"],
+            Box::new(super::server::SwitchEnvironment),
+        ),
+        entry(
+            "commandPalette.toggle",
             globe,
             "Search and commands",
             &["secondary-k"],
             Box::new(OpenCommands),
         ),
-        entry(globe, "Settings", &["secondary-,"], Box::new(OpenSettings)),
         entry(
+            "settings.open",
+            globe,
+            "Settings",
+            &["secondary-,"],
+            Box::new(OpenSettings),
+        ),
+        entry(
+            "settings.keyboard",
             globe,
             "Keyboard shortcuts",
             &["secondary-/"],
             Box::new(ShowShortcuts),
         ),
         entry(
+            "window.close",
             globe,
             "Close the window",
             &["secondary-w"],
             Box::new(CloseWindow),
         ),
-        entry(globe, "Quit Globe", &["secondary-q"], Box::new(Quit)),
-    ]
+        entry(
+            "app.quit",
+            globe,
+            "Quit Globe ADE",
+            &["secondary-q"],
+            Box::new(Quit),
+        ),
+        entry(
+            "terminal.new",
+            terminal,
+            "New terminal",
+            &[in_shell("secondary-n", "ctrl-alt-n")],
+            Box::new(NewTerminal),
+        ),
+        entry(
+            "terminal.close",
+            terminal,
+            "Close active terminal",
+            &[in_shell("secondary-w", "ctrl-alt-w")],
+            Box::new(CloseTerminal),
+        ),
+        entry(
+            "terminal.split",
+            terminal,
+            "Split side by side",
+            &[in_shell("secondary-d", "ctrl-alt-d")],
+            Box::new(SplitTerminal),
+        ),
+        entry(
+            "terminal.splitVertical",
+            terminal,
+            "Split above and below",
+            &[in_shell("secondary-shift-d", "ctrl-alt-shift-d")],
+            Box::new(StackTerminal),
+        ),
+        entry(
+            "terminal.next",
+            terminal,
+            "Next terminal",
+            &[in_shell("secondary-}", "ctrl-alt-]")],
+            Box::new(NextTerminal),
+        ),
+        entry(
+            "terminal.previous",
+            terminal,
+            "Previous terminal",
+            &[in_shell("secondary-{", "ctrl-alt-[")],
+            Box::new(PreviousTerminal),
+        ),
+        #[cfg(target_os = "macos")]
+        entry(
+            "terminal.clear",
+            terminal,
+            "Clear terminal",
+            &["secondary-k"],
+            Box::new(crate::terminal::ClearTerminal),
+        ),
+        entry(
+            "terminal.pageUp",
+            terminal,
+            "Scroll up one page",
+            &["shift-pageup"],
+            Box::new(TerminalPageUp),
+        ),
+        entry(
+            "terminal.pageDown",
+            terminal,
+            "Scroll down one page",
+            &["shift-pagedown"],
+            Box::new(TerminalPageDown),
+        ),
+        entry(
+            "terminal.start",
+            terminal,
+            "Start of terminal output",
+            &["secondary-shift-home"],
+            Box::new(TerminalStart),
+        ),
+        entry(
+            "terminal.end",
+            terminal,
+            "Latest terminal output",
+            &["secondary-shift-end"],
+            Box::new(TerminalEnd),
+        ),
+        entry(
+            "terminal.selectAll",
+            terminal,
+            "Select all terminal output",
+            &[in_shell("secondary-a", "ctrl-shift-a")],
+            Box::new(SelectTerminalOutput),
+        ),
+    ];
+    let projects = [
+        ("project.jump.1", "Go to project 1", "secondary-alt-1"),
+        ("project.jump.2", "Go to project 2", "secondary-alt-2"),
+        ("project.jump.3", "Go to project 3", "secondary-alt-3"),
+        ("project.jump.4", "Go to project 4", "secondary-alt-4"),
+        ("project.jump.5", "Go to project 5", "secondary-alt-5"),
+        ("project.jump.6", "Go to project 6", "secondary-alt-6"),
+        ("project.jump.7", "Go to project 7", "secondary-alt-7"),
+        ("project.jump.8", "Go to project 8", "secondary-alt-8"),
+        ("project.jump.9", "Go to project 9", "secondary-alt-9"),
+    ];
+    commands.extend(
+        projects
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (command, name, key))| {
+                entry(command, spaces, name, &[key], Box::new(ProjectSlot(slot)))
+            }),
+    );
+    let thread_slots = [
+        ("thread.jump.1", "Go to thread 1", "secondary-1"),
+        ("thread.jump.2", "Go to thread 2", "secondary-2"),
+        ("thread.jump.3", "Go to thread 3", "secondary-3"),
+        ("thread.jump.4", "Go to thread 4", "secondary-4"),
+        ("thread.jump.5", "Go to thread 5", "secondary-5"),
+        ("thread.jump.6", "Go to thread 6", "secondary-6"),
+        ("thread.jump.7", "Go to thread 7", "secondary-7"),
+        ("thread.jump.8", "Go to thread 8", "secondary-8"),
+        ("thread.jump.9", "Go to thread 9", "secondary-9"),
+    ];
+    commands.extend(
+        thread_slots
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (command, name, key))| {
+                entry(
+                    command,
+                    threads,
+                    name,
+                    &[key],
+                    Box::new(super::navigation::ThreadSlot(slot)),
+                )
+            }),
+    );
+    commands.extend(composer::shortcuts());
+    commands.extend(panels::shortcuts());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    preview::extend(&mut commands);
+    commands
 }
 
-/// On Linux these belong to the program in the terminal. Beside some is what
-/// does the same there, with Shift as in other terminals.
-const TERMINAL: [(&str, Option<&str>); 14] = [
-    ("secondary-k", Some("ctrl-shift-k")),
-    ("secondary-n", Some("ctrl-shift-n")),
-    ("secondary-j", Some("ctrl-shift-j")),
-    ("secondary-q", Some("ctrl-shift-q")),
-    ("secondary-f", Some("ctrl-shift-f")),
-    ("secondary-g", None),
-    ("secondary-b", None),
-    ("secondary-w", None),
-    ("secondary-home", None),
-    ("secondary-end", None),
-    ("secondary-s", None),
-    // The end of what is typed, which closes a shell.
-    ("secondary-d", None),
-    ("secondary-z", None),
-    ("secondary-/", None),
-];
-
 pub(super) fn bind(cx: &mut App) {
-    let linux = cx.platform_info().os == OperatingSystem::Linux;
-    let context = |text| KeyBindingContextPredicate::parse(text).expect("a valid context");
-    let (inside, outside) = (Rc::new(context("Terminal")), Rc::new(context("!Terminal")));
-    // A field has its own use for some of the keys that move through the thread.
-    // The composer is too short to need them.
-    let composer = Rc::new(context("Conversation > Input"));
-    let mut bindings = Vec::new();
-    for shortcut in table(linux) {
-        // `label` reads the last one.
-        for keys in shortcut.keys.into_iter().rev() {
-            let taken = TERMINAL.iter().find(|(taken, _)| linux && *taken == keys);
-            // In the terminal, the key stands in for another one.
-            let held = keys.replace("secondary-", "ctrl-");
-            let mut instead = TERMINAL.iter().filter_map(|(_, instead)| *instead);
-            let lent = linux && instead.any(|instead| instead == held);
-            // Without Command or Control, a key is for the program on any system.
-            let bare = !keys.contains("secondary-") && !keys.contains("ctrl-");
-            let mut bind = |keys: &str, context| {
-                // macOS moves these to a key that the keyboard has.
-                let moves = keys.ends_with(['{', '}', '`', '/']);
-                let action = shortcut.action.boxed_clone();
-                let binding = KeyBinding::load(keys, action, context, moves, None, cx);
-                bindings.push(binding.expect("a valid shortcut"));
-            };
-            if let Some((_, Some(instead))) = taken {
-                bind(instead, Some(inside.clone()));
-            }
-            if shortcut.section == "Reading" {
-                bind(keys, Some(composer.clone()));
-            }
-            let elsewhere = bare || lent || taken.is_some();
-            bind(keys, elsewhere.then(|| outside.clone()));
-        }
-    }
-    cx.bind_keys(bindings);
+    keymap::install(&keymap::Overrides::default(), cx);
 }
 
 fn format(binding: &KeyBinding) -> Option<String> {
@@ -312,15 +731,30 @@ pub(super) fn label(action: &dyn Action, cx: &App) -> String {
     binding.and_then(format).unwrap_or_default()
 }
 
-/// What a shortcut does, and every key for it.
-type Row = (&'static str, Vec<String>);
+struct Row<'a> {
+    command: Option<&'a str>,
+    what: &'a str,
+    keys: Vec<String>,
+}
 
 /// Every shortcut, by section.
-pub(super) fn list(cx: &App) -> Vec<(&'static str, Vec<Row>)> {
+fn catalog<'a>(
+    cx: &App,
+    scripts: &'a std::collections::BTreeMap<String, String>,
+) -> Vec<(&'static str, Vec<Row<'a>>)> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let mut sections: Vec<_> = SECTIONS.map(|name| (name, Vec::new())).into();
-    for shortcut in table(cx.platform_info().os == OperatingSystem::Linux) {
+    let mut entries = table(cx.platform_info().os == OperatingSystem::Linux);
+    if !scripts.is_empty() {
+        sections.push(("Project actions", Vec::new()));
+        entries.extend(scripts.iter().filter_map(|(id, title)| {
+            let mut entry = script_entry(id)?;
+            entry.what = title;
+            Some(entry)
+        }));
+    }
+    for shortcut in entries {
         let bindings = keymap.bindings_for_action(shortcut.action.as_ref()).rev();
         let mut keys: Vec<String> = Vec::new();
         for key in bindings.filter_map(format) {
@@ -329,10 +763,14 @@ pub(super) fn list(cx: &App) -> Vec<(&'static str, Vec<Row>)> {
                 keys.push(key);
             }
         }
-        let place = SECTIONS.iter().position(|name| *name == shortcut.section);
-        sections[place.unwrap_or_default()]
-            .1
-            .push((shortcut.what, keys));
+        let place = sections
+            .iter()
+            .position(|(name, _)| *name == shortcut.section);
+        sections[place.unwrap_or_default()].1.push(Row {
+            command: Some(shortcut.command),
+            what: shortcut.what,
+            keys,
+        });
     }
     // The composer reads these itself, while it is empty.
     let composer = [
@@ -344,13 +782,36 @@ pub(super) fn list(cx: &App) -> Vec<(&'static str, Vec<Row>)> {
             key: key.into(),
             ..Keystroke::default()
         };
-        (what, vec![Kbd::format(&key)])
+        Row {
+            command: None,
+            what,
+            keys: vec![Kbd::format(&key)],
+        }
     }));
-    let spaces = [0, 8].map(|index| space_label(index, cx)).join(" to ");
-    sections[1]
-        .1
-        .push(("Go to one of the first nine", vec![spaces]));
+    if !scripts.is_empty() {
+        sections.rotate_right(1);
+    }
     sections
+}
+
+#[cfg(test)]
+type BoundRow = (&'static str, Vec<String>);
+
+#[cfg(test)]
+pub(super) fn list(cx: &App) -> Vec<(&'static str, Vec<BoundRow>)> {
+    static EMPTY: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    catalog(cx, &EMPTY)
+        .into_iter()
+        .map(|(name, rows)| {
+            (
+                name,
+                rows.into_iter()
+                    .filter(|r| !r.keys.is_empty())
+                    .map(|r| (r.what, r.keys))
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// Whether `key` is the shortcut for `action`.
@@ -363,11 +824,32 @@ pub(super) fn is(key: &Keystroke, action: &dyn Action, cx: &App) -> bool {
         .any(|binding| binding.match_keystrokes(typed) == Some(false))
 }
 
-/// The shortcut for the space at `index`, which the shell reads from the number keys.
+#[cfg(target_os = "macos")]
+pub(super) fn key_matches(action: &dyn Action, released: &str, cx: &App) -> bool {
+    cx.key_bindings()
+        .borrow()
+        .bindings_for_action(action)
+        .any(|binding| {
+            binding
+                .keystrokes()
+                .first()
+                .is_some_and(|key| key.key().eq_ignore_ascii_case(released))
+        })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn modifiers_match(action: &dyn Action, pressed: &Modifiers, cx: &App) -> bool {
+    cx.key_bindings()
+        .borrow()
+        .bindings_for_action(action)
+        .any(|binding| {
+            binding
+                .keystrokes()
+                .first()
+                .is_some_and(|key| key.modifiers() == pressed)
+        })
+}
+
 pub(super) fn space_label(index: usize, cx: &App) -> String {
-    Kbd::format(&Keystroke {
-        modifiers: Modifiers::secondary_key(cx),
-        key: (index + 1).to_string(),
-        key_char: None,
-    })
+    label(&ProjectSlot(index), cx)
 }

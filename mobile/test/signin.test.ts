@@ -196,3 +196,15 @@ test('forgetting the computer ends a pairing that is under way', async () => {
   await r.client.unpair();
   assert.equal((await result)?.code, 'cancelled');
 });
+
+test('a reply to another kind of request cannot complete sign-in or grant optional features', () => {
+  const r = rig();
+  r.client.openList();
+  r.client.start();
+  const socket = r.socket();
+  socket.receive({ ...HELLO, features: ['board', 'organize', 'changes'] });
+  socket.reply('sign_in', { kind: 'thread_started', thread: 'thread-1' });
+  assert.equal(socket.closed, true);
+  assert.deepEqual(socket.sent.map((message) => message.op), ['sign_in']);
+  assert.deepEqual(r.client.getState().computers[0]?.features, []);
+});

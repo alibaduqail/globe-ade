@@ -1,15 +1,21 @@
 use super::{
-    Area, Change, Changes, Disk, IndexEntry, Lines, Outside, Preview, Seen, Stop, Target,
-    Workspace,
-    command::{error, git, lines, run, run_hooked, succeeded, tail, text},
+    Area, Change, Changes, Comparison, Disk, IndexEntry, Lines, Outside, Preview, Seen, Stop,
+    Target, Workspace,
+    command::{
+        LIMIT, capture_to, error, git, lines, run, run_hooked, run_to, saved, stoppable, succeeded,
+        tail, text,
+    },
+    guard,
     hooks::{self, Hooks, Started},
+    keep::PATIENCE,
     since::{Since, in_project},
-    validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
         refuse_unfinished, tip,
     },
 };
+use crate::process::Limit;
+use rustix::fs::OFlags;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
@@ -21,15 +27,52 @@ use std::{
     sync::Arc,
 };
 
+mod preview;
 #[cfg(test)]
 mod tests;
 
-const DIFF: [&str; 4] = [
-    "--no-ext-diff",
-    "--no-textconv",
-    "--ignore-submodules=none",
-    "--no-color",
-];
+pub use preview::{Shown, preview};
+
+const DIFF: [&str; 4] = diff_options("--ignore-submodules=none");
+
+const fn diff_options(modules: &'static str) -> [&'static str; 4] {
+    ["--no-ext-diff", "--no-textconv", modules, "--no-color"]
+}
+
+#[derive(Clone, Copy)]
+struct Inspection<'a> {
+    root: &'a Path,
+    selected: bool,
+}
+
+impl<'a> Inspection<'a> {
+    fn new(root: &'a Path, workspace: &Workspace) -> Self {
+        Self {
+            root,
+            selected: matches!(workspace, Workspace::Repository(_)),
+        }
+    }
+
+    fn modules(self) -> &'static str {
+        if self.selected {
+            "--ignore-submodules=dirty"
+        } else {
+            "--ignore-submodules=none"
+        }
+    }
+
+    fn run(self, args: &[&OsStr]) -> Result<Output, String> {
+        if self.selected && guard::left().is_none() {
+            super::repositories::inspect(self.root, args)
+        } else {
+            run(self.root, args)
+        }
+    }
+
+    fn git(self, args: &[&OsStr]) -> Result<Vec<u8>, String> {
+        succeeded(self.run(args)?, args)
+    }
+}
 
 /// What `git status` says about a checkout at one moment.
 pub(super) struct Status {
@@ -65,17 +108,28 @@ fn with_paths<'a>(args: &[&'a str], only: &[&'a Path]) -> Vec<&'a OsStr> {
 }
 
 pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
+    status_for(
+        Inspection {
+            root,
+            selected: false,
+        },
+        only,
+    )
+}
+
+fn status_for(read: Inspection<'_>, only: &[&Path]) -> Result<Status, String> {
+    let root = read.root;
     let args = [
         "status",
         "--porcelain=v2",
         "--branch",
         "-z",
         "--find-renames",
-        "--ignore-submodules=none",
+        read.modules(),
         "--untracked-files=all",
         "--",
     ];
-    let output = git(root, &with_paths(&args, only))?;
+    let output = read.git(&with_paths(&args, only))?;
     let invalid = || "Invalid Git status record.".to_owned();
     let (mut head, mut branch) = (String::new(), None);
     let (mut files, mut deleted) = (Vec::new(), HashMap::new());
@@ -88,6 +142,7 @@ pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
             area,
             kind: char::from(kind),
             lines: None,
+            binary: false,
             seen,
         };
         let working = |kind: u8, path: &[u8], module, index| {
@@ -156,7 +211,7 @@ pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
             _ => return Err(invalid()),
         }
     }
-    join_moved(root, &mut files, &deleted);
+    join_moved(read, &mut files, &deleted);
     sort(&mut files);
     Ok(Status {
         head,
@@ -177,13 +232,19 @@ fn sort(files: &mut [Change]) {
 
 /// Git sees a file that was moved and not staged yet as one that is gone and a
 /// new one. This makes one change of the two if the content is the same.
-fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, IndexEntry>) {
+fn join_moved(
+    read: Inspection<'_>,
+    files: &mut Vec<Change>,
+    deleted: &HashMap<&OsStr, IndexEntry>,
+) {
     if deleted.is_empty() {
         return;
     }
     let new = files.iter().filter(|file| {
         // Every empty file has the same content.
-        file.kind == '?' && matches!(file.seen, Seen::Working(Disk::File { size: 1.., .. }, _))
+        file.kind == '?'
+            // hash-object would follow a link out of this checkout.
+            && matches!(file.seen, Seen::Working(Disk::File { size: 1.., mode, .. }, _) if mode & 0o170000 == 0o100000)
     });
     let new: Vec<_> = new.map(|file| file.path.clone()).collect();
     if new.is_empty() || new.len() > FEW {
@@ -191,7 +252,7 @@ fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, In
     }
     let paths: Vec<_> = new.iter().map(PathBuf::as_path).collect();
     // A link or a file that can't be read stays apart.
-    let Ok(found) = git(root, &with_paths(&["hash-object", "--"], &paths)) else {
+    let Ok(found) = read.git(&with_paths(&["hash-object", "--"], &paths)) else {
         return;
     };
     let found = String::from_utf8_lossy(&found);
@@ -225,8 +286,9 @@ fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, In
 }
 
 /// Reads `--numstat -z`: added, removed and path, with tabs between them. For a
-/// rename the path is empty, and the old and the new one follow.
-fn numstat(output: &[u8]) -> HashMap<&Path, Lines> {
+/// rename the path is empty, and the old and the new one follow. A binary file
+/// has no lines.
+fn numstat(output: &[u8]) -> HashMap<&Path, Option<Lines>> {
     let mut counts = HashMap::new();
     let mut fields = output.split(|&b| b == 0);
     while let Some(field) = fields.next() {
@@ -237,47 +299,78 @@ fn numstat(output: &[u8]) -> HashMap<&Path, Lines> {
             Some(b"") => fields.nth(1),
             path => path,
         };
-        // A binary file has dashes for numbers.
-        if let (Some(added), Some(removed), Some(path)) = (added, removed, path) {
-            counts.insert(Path::new(OsStr::from_bytes(path)), Lines { added, removed });
+        if let Some(path) = path {
+            // A binary file has dashes for numbers.
+            let lines = added.zip(removed);
+            let lines = lines.map(|(added, removed)| Lines { added, removed });
+            counts.insert(Path::new(OsStr::from_bytes(path)), lines);
         }
     }
     counts
 }
 
 /// Counts the lines of what isn't committed.
-fn count(root: &Path, files: &mut [Change], only: &[&Path]) -> Result<(), String> {
+fn count(read: Inspection<'_>, files: &mut [Change], only: &[&Path]) -> Result<(), String> {
     for (area, cached) in [(Area::Working, None), (Area::Staged, Some("--cached"))] {
         let counted = |f: &Change| f.area == area && !matches!(f.kind, '?' | 'U');
         if !files.iter().any(counted) {
             continue;
         }
         let args = ["--numstat", "-z", "--find-renames"];
-        let args = [&["diff"], &DIFF[..], &args, cached.as_slice(), &["--"]].concat();
-        let output = git(root, &with_paths(&args, only))?;
+        let options = diff_options(read.modules());
+        let args = [&["diff"], &options[..], &args, cached.as_slice(), &["--"]].concat();
+        let output = read.git(&with_paths(&args, only))?;
         let counts = numstat(&output);
         for file in files.iter_mut().filter(|f| counted(f)) {
-            file.lines = match (area, file.kind) {
-                (Area::Working, 'R') => Some(Lines::default()),
-                _ => counts.get(file.path.as_path()).copied(),
-            };
+            match (area, file.kind) {
+                (Area::Working, 'R') => file.lines = Some(Lines::default()),
+                _ => file.count(counts.get(file.path.as_path())),
+            }
         }
     }
     // Git doesn't count these. Reading a few thousand files would take too long.
+    let mut room = match guard::left() {
+        Some(_) => Room {
+            file: FAR_FILE,
+            all: FAR_FILES,
+        },
+        None => Room {
+            file: DIFF_PREVIEW_BYTES as u64,
+            all: u64::MAX,
+        },
+    };
     for file in files.iter_mut().filter(|f| f.kind == '?').take(1000) {
-        file.lines = new_lines(&root.join(&file.path));
+        let lines = new_lines(&read.root.join(&file.path), &mut room);
+        file.count(lines.as_ref());
     }
     Ok(())
 }
 
-fn new_lines(file: &Path) -> Option<Lines> {
-    let meta = file.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > PREVIEW as u64 {
+/// How much of the new files may be read to count their lines.
+struct Room {
+    file: u64,
+    all: u64,
+}
+
+/// What that is for another device.
+const FAR_FILE: u64 = 1024 * 1024;
+const FAR_FILES: u64 = 16 * 1024 * 1024;
+
+/// Nothing for what isn't counted, and no lines for a binary file.
+fn new_lines(file: &Path, room: &mut Room) -> Option<Option<Lines>> {
+    // It may be something else by now than what Git listed.
+    let file = guard::open(file, OFlags::NOFOLLOW)?;
+    let size = file.metadata().ok()?.len();
+    if size > room.file.min(room.all) {
         return None;
     }
-    let text = fs::read(file).ok()?;
+    let mut text = Vec::new();
+    file.take(room.file.min(room.all))
+        .read_to_end(&mut text)
+        .ok()?;
+    room.all -= text.len() as u64;
     let added = text.split_inclusive(|&b| b == b'\n').count();
-    (!text.contains(&0)).then_some(Lines { added, removed: 0 })
+    Some((!text.contains(&0)).then_some(Lines { added, removed: 0 }))
 }
 
 fn on_disk(root: &Path, path: &Path, module: bool) -> Disk {
@@ -403,9 +496,38 @@ fn only_caught_up(root: &Path) -> bool {
     })
 }
 
-fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, String> {
-    let output = git(root, &list_between(from, to))?;
-    let commits = Arc::new((from.to_owned(), to.to_owned()));
+/// Use the original local objects for the list and for every later preview.
+pub(super) fn local_git(root: &Path, args: &[&OsStr], stop: &Stop) -> Result<Vec<u8>, String> {
+    if guard::left().is_some() {
+        return git(root, args);
+    }
+    let mut cmd = saved(root, args, None);
+    // Grafts can rewrite parents even with replacement objects disabled.
+    cmd.env("GIT_GRAFT_FILE", "/dev/null");
+    succeeded(stoppable(&mut cmd, "Git", PATIENCE, stop)?, args)
+}
+
+pub(super) fn committed_files(
+    root: &Path,
+    from: &str,
+    to: &str,
+    stop: &Stop,
+) -> Result<Vec<Change>, String> {
+    let read = |range: &[&str]| local_git(root, &list_between(range, from, to), stop);
+    let output = read(&LISTED).or_else(|why| {
+        // A partial clone can lack blobs. A phone can still list their names
+        // without asking the repository to fetch them.
+        if guard::left().is_some() {
+            read(&["--raw", "-z", "--no-renames"])
+        } else {
+            Err(why)
+        }
+    })?;
+    let commits = Arc::new(Comparison {
+        root: root.to_owned(),
+        from: from.to_owned(),
+        to: to.to_owned(),
+    });
     listed(&output, Area::Committed, &Seen::Commits(commits)).map(|(files, _)| files)
 }
 
@@ -417,15 +539,25 @@ pub(super) fn between(
 ) -> Result<(Vec<Change>, usize), String> {
     // Detect renames across the whole copy. A pathspec here would present
     // a move from a private path outside the project as an ordinary addition.
-    let args = list_between(&since.then, &since.now);
+    let args = list_between(&LISTED, &since.then, &since.now);
     let output = since.git(root, &args, stop)?;
     listed(&output, Area::Since, &Seen::Since(since.clone()))
 }
 
-fn list_between<'a>(from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
-    let range = ["--raw", "--numstat", "-z", "--find-renames"];
+const LISTED: [&str; 4] = ["--raw", "--numstat", "-z", "--find-renames"];
+
+fn list_between<'a>(range: &[&'a str], from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
     let ends = ["--end-of-options", from, to, "--"];
-    with_paths(&[&["diff"], &DIFF[..], &range, &ends].concat(), &[])
+    with_paths(
+        &[
+            &["diff", "--submodule=short", "--no-relative"],
+            &DIFF[..],
+            range,
+            &ends,
+        ]
+        .concat(),
+        &[],
+    )
 }
 
 fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<(Vec<Change>, usize), String> {
@@ -452,7 +584,7 @@ fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<(Vec<Change>, usize)
             _ => (None, first),
         };
         if let Seen::Since(since) = seen
-            && let Some(target) = since.target()
+            && let Some(target) = since.saved_target()
         {
             let to = in_project(target, &path);
             let was = from.as_deref().map_or(to, |old| in_project(target, old));
@@ -474,12 +606,13 @@ fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<(Vec<Change>, usize)
             area,
             kind,
             lines: None,
+            binary: false,
             seen: seen.clone(),
         });
     }
     let counts = numstat(rest);
     for file in &mut files {
-        file.lines = counts.get(file.path.as_path()).copied();
+        file.count(counts.get(file.path.as_path()));
     }
     sort(&mut files);
     Ok((files, omitted))
@@ -490,6 +623,9 @@ const MARKERS: [&str; 2] = ["^<<<<<<< ", "^>>>>>>> "];
 /// The files that differ here and hold conflict markers. `diff` says what to
 /// compare, and `source` where the newer side is.
 fn marked(root: &Path, diff: &[&str], source: &str) -> Result<Vec<PathBuf>, String> {
+    if guard::left().is_some() {
+        return Ok(Vec::new());
+    }
     let touched = format!("-G{}|{}", MARKERS[0], MARKERS[1]);
     let find = ["--name-only", "-z", "--no-renames", &touched];
     let args = [&["diff"], &DIFF[..], &find, diff, &["--"]].concat();
@@ -530,12 +666,13 @@ fn push_origin(root: &Path) -> Option<super::RemoteOrigin> {
 pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
     let place = place.into();
     let root = &place.place()?.root;
+    let read = Inspection::new(root, &place);
     let Status {
         head,
         branch,
         mut files,
-    } = status(root, &[])?;
-    count(root, &mut files, &[])?;
+    } = status_for(read, &[])?;
+    count(read, &mut files, &[])?;
     let mut markers = staged_markers(root, &files)?;
     let (mut commits, mut merged) = (0, false);
     let (mut touched, mut newer) = (Vec::new(), 0);
@@ -553,13 +690,14 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
                 .map_err(|_| "Invalid Git commit count.")?;
             touched = files_in(root, &range)?;
             newer = newer_than_base(root, target, &from)?;
-            files.extend(committed_files(root, &from, &head)?);
+            files.extend(committed_files(root, &from, &head, &Stop::default())?);
             let committed = marked(root, &[&from, &head], &head)?;
             markers.extend(committed.into_iter().map(|path| (Area::Committed, path)));
         }
     }
-    let origin = push_origin(root);
+    let origin = guard::left().is_none().then(|| push_origin(root)).flatten();
     let mut changes = Changes {
+        workspace: place.clone(),
         head,
         branch,
         merged,
@@ -572,7 +710,9 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
         markers,
         runs: Started::default(),
     };
-    changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
+    if guard::left().is_none() {
+        changes.runs = Hooks::of(place.project())?.among(changes.unmerged());
+    }
     Ok(changes)
 }
 
@@ -787,14 +927,15 @@ pub fn recheck(
     });
     let paths: HashSet<_> = files.iter().chain(pairs).flat_map(Change::paths).collect();
     let only: Vec<_> = paths.iter().copied().collect();
-    if only.is_empty() || only.len() > FEW {
+    if before.workspace != place || only.is_empty() || only.len() > FEW {
         return changes(&place);
     }
-    let mut now = status(root, &only)?;
+    let read = Inspection::new(root, &place);
+    let mut now = status_for(read, &only)?;
     if now.head != before.head || now.branch != before.branch {
         return changes(&place);
     }
-    count(root, &mut now.files, &only)?;
+    count(read, &mut now.files, &only)?;
     // Git takes a path to mean everything below it as well.
     let looked = |file: &Change| {
         let mut above = file.paths().flat_map(Path::ancestors);
@@ -816,8 +957,8 @@ pub fn recheck(
 /// Finds the changes as they are now, and refuses what Git would do more with
 /// than the list says. An old selection can now name a directory or a different
 /// change, and Git takes a directory to mean everything in it.
-fn current(root: &Path, files: &[Change], area: Area) -> Result<Vec<Change>, String> {
-    let now = status(root, &only(files))?.files;
+fn current(read: Inspection<'_>, files: &[Change], area: Area) -> Result<Vec<Change>, String> {
+    let now = status_for(read, &only(files))?.files;
     let listed: HashSet<_> = files.iter().flat_map(Change::paths).collect();
     let inside_another = now.iter().find(|other| {
         other.area == area
@@ -838,7 +979,7 @@ fn current(root: &Path, files: &[Change], area: Area) -> Result<Vec<Change>, Str
             .filter(|now| file.area == area && now.from == file.from)
             .ok_or("This change is out of date. Refresh changes and try again.")?;
         if area == Area::Working {
-            supported(root, &now)?;
+            supported(read.root, &now)?;
         }
         fresh.push(now);
     }
@@ -899,53 +1040,87 @@ fn unchanged(files: &[Change], now: &[Change], what: &str) -> Result<(), String>
 /// Shows a change as it is now. Stage or discard the one that comes back.
 pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, String> {
     let place = place.into();
-    if let Seen::Since(since) = &change.seen {
-        since.check(&place, change)?;
-    }
     let root = &place.place()?.root;
-    let mut change = if matches!(change.area, Area::Committed | Area::Since) {
-        // Two commits never change, and neither do two moments.
-        change.clone()
-    } else {
-        current(root, std::slice::from_ref(change), change.area)?.remove(0)
-    };
-    let patch = patch(root, &mut change);
+    let read = Inspection::new(root, &place);
+    let mut change = now(read, &place, change)?;
+    let patch = patch(read, &mut change);
     Ok(Preview { change, patch })
 }
 
+fn now(read: Inspection<'_>, workspace: &Workspace, change: &Change) -> Result<Change, String> {
+    if let Seen::Commits(commits) = &change.seen
+        && read.root != commits.root
+    {
+        return Err("This comparison belongs to another checkout.".into());
+    }
+    if let Seen::Since(since) = &change.seen {
+        since.check(workspace, change)?;
+    }
+    if matches!(change.area, Area::Committed | Area::Since) {
+        return Ok(change.clone());
+    }
+    Ok(current(read, std::slice::from_ref(change), change.area)?.remove(0))
+}
+
 /// The most text that a diff shows.
-const PREVIEW: usize = 2 * 1024 * 1024;
+pub const DIFF_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const PREVIEW_LINES: usize = 50_000;
 
-fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
-    let untracked = change.kind == '?';
+fn patch(read: Inspection<'_>, change: &mut Change) -> Result<String, String> {
+    if let Some((lines, patch)) = without_git(read.root, change)? {
+        change.lines = Some(lines);
+        return Ok(patch);
+    }
+    let bytes = raw(read, change, Limit::Complete(LIMIT))?;
+    let (counts, patch) =
+        split(&bytes).ok_or("No patch is available. Refresh changes and try again.")?;
+    change.count(numstat(counts).values().next());
+    change.binary = is_binary(counts);
+    if change.binary || patch.contains(&0) {
+        return Err("This isn’t a text file, so there are no lines to show.".into());
+    }
+    if patch.len() > DIFF_PREVIEW_BYTES || patch.split(|&b| b == b'\n').count() > PREVIEW_LINES {
+        return Err("This change is too large to show here.".into());
+    }
+    let patch = std::str::from_utf8(without_note(change, patch)?)
+        .map_err(|_| "This text isn’t in UTF-8, so Globe can’t show it.")?;
+    Ok(patch.to_owned())
+}
+
+/// The diff of what Git isn't asked for.
+fn without_git(root: &Path, change: &Change) -> Result<Option<(Lines, String)>, String> {
     let file = root.join(&change.path);
-    if untracked && file.is_symlink() {
+    if change.kind == '?' && file.is_symlink() {
         // diff --no-index can follow a link out of the checkout.
         let to = fs::read_link(&file).map_err(|e| e.to_string())?;
         let to = to.to_str().ok_or("This link is not UTF-8 text.")?;
         let count = to.lines().count();
-        change.lines = Some(Lines {
-            added: count,
-            removed: 0,
-        });
         let lines = to.replace('\n', "\n+");
-        return Ok(format!(
+        let patch = format!(
             "new file mode 120000\n--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{count} @@\n+{lines}\n\\ No newline at end of file\n",
             change.path.display()
-        ));
+        );
+        let lines = Lines {
+            added: count,
+            removed: 0,
+        };
+        return Ok(Some((lines, patch)));
     }
-    if change.area == Area::Working && change.kind == 'R' {
-        // The content is the same, or these would be two changes.
-        change.lines = Some(Lines::default());
-        return Ok(String::new());
-    }
+    // The content is the same, or these would be two changes.
+    let moved = change.area == Area::Working && change.kind == 'R';
+    Ok(moved.then(|| (Lines::default(), String::new())))
+}
+
+/// What Git says about one change, for [`split`].
+fn raw(read: Inspection<'_>, change: &Change, limit: Limit) -> Result<Vec<u8>, String> {
+    let root = read.root;
+    let untracked = change.kind == '?';
     let mut args = vec!["diff"];
     if untracked {
         args.push("--no-index");
     }
-    args.extend(DIFF);
-    let saved = matches!(&change.seen, Seen::Since(since) if since.target().is_some());
+    args.extend(diff_options(read.modules()));
+    let saved = matches!(&change.seen, Seen::Since(since) if since.saved_target().is_some());
     // A deletion can leave a directory at the very same path. Limit the patch to
     // that deletion instead of also showing the new files under the directory.
     let filter = saved.then(|| format!("--diff-filter={}", change.kind));
@@ -957,11 +1132,22 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
     } else {
         "--find-renames"
     });
-    args.extend(["--numstat", "-z", "--patch"]);
+    args.extend(["--numstat", "-z", "--patch", "--full-index"]);
     match &change.seen {
         Seen::Index(..) => args.push("--cached"),
-        Seen::Commits(commits) => args.extend(["--end-of-options", &commits.0, &commits.1]),
-        Seen::Since(since) => args.extend(["--end-of-options", &since.then, &since.now]),
+        Seen::Commits(commits) => args.extend([
+            "--submodule=short",
+            "--end-of-options",
+            &commits.from,
+            &commits.to,
+        ]),
+        Seen::Since(since) => args.extend([
+            "--submodule=short",
+            "--no-relative",
+            "--end-of-options",
+            &since.then,
+            &since.now,
+        ]),
         // A plain diff against this side, with the markers as added lines.
         _ if change.kind == 'U' => args.push("--ours"),
         _ => {}
@@ -972,51 +1158,71 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
     if untracked {
         // A file named "-" otherwise means stdin to diff --no-index.
         args.extend(["/dev/null".as_ref(), relative.as_os_str()]);
+    } else if let Seen::Since(since) = &change.seen {
+        for path in change.paths() {
+            args.push(
+                path.strip_prefix(&since.prefix)
+                    .map_err(|_| "The repository changed.")?
+                    .as_os_str(),
+            );
+        }
     } else {
         args.extend(change.paths().map(Path::as_os_str));
     }
-    let bytes = if let Seen::Since(since) = &change.seen {
-        since.git(root, &args, &Stop::default())?
+    if let Seen::Since(since) = &change.seen {
+        let bytes = since.git(root, &args, &Stop::default())?;
+        if saved {
+            // With a smaller path set Git can pair renames differently.
+            let (counts, _) = split(&bytes).ok_or("Git couldn’t isolate this saved change.")?;
+            let names = counts.splitn(3, |&b| b == b'\t').nth(2).unwrap_or_default();
+            let names = names.strip_prefix(b"\0").unwrap_or(names);
+            let paths = names.split(|&b| b == 0).map(OsStr::from_bytes);
+            let expected = change
+                .paths()
+                .filter_map(|path| path.strip_prefix(&since.prefix).ok());
+            if !paths.eq(expected.map(Path::as_os_str)) {
+                return Err("Git couldn’t isolate this saved change.".into());
+            }
+        }
+        return Ok(bytes);
+    }
+    let output = if guard::left().is_some() {
+        run_to(root, &args, limit)?
+    } else if matches!(change.seen, Seen::Commits(_)) {
+        let mut cmd = super::command::saved(root, &args, None);
+        cmd.env("GIT_GRAFT_FILE", "/dev/null");
+        capture_to(&mut cmd, "Git", PATIENCE, &Stop::default(), limit)?
+    } else if read.selected {
+        read.run(&args)?
     } else {
-        let output = run(root, &args)?;
-        if !(output.status.success() || untracked && output.status.code() == Some(1)) {
-            return Err(error(&output));
-        }
-        output.stdout
+        run_to(root, &args, limit)?
     };
-    // --numstat -z marks binary files with two dashes. A double NUL
-    // separates that machine-readable prefix from the unified patch.
-    let separator = bytes
-        .windows(2)
-        .position(|pair| pair == b"\0\0")
-        .ok_or("No patch is available. Refresh changes and try again.")?;
-    let (counts, patch) = (&bytes[..separator], &bytes[separator + 2..]);
-    let binary = counts.split(|&b| b == 0).any(|r| r.starts_with(b"-\t-\t"));
-    change.lines = numstat(counts).into_values().next();
-    if binary || patch.contains(&0) {
-        return Err("This isn’t a text file, so there are no lines to show.".into());
+    // Git can't write on once enough of it is read.
+    let enough = matches!(limit, Limit::Prefix(most) if output.stdout.len() == most);
+    if !(enough || output.status.success() || untracked && output.status.code() == Some(1)) {
+        return Err(error(&output));
     }
-    if saved {
-        // Git can pair renames differently when asked about fewer paths. Check
-        // both names in the NUL-delimited numstat prefix before showing any text.
-        let names = counts.splitn(3, |&b| b == b'\t').nth(2).unwrap_or_default();
-        let names = names.strip_prefix(b"\0").unwrap_or(names);
-        let paths = names.split(|&b| b == 0).map(OsStr::from_bytes);
-        if !paths.eq(change.paths().map(Path::as_os_str)) {
-            return Err("Git couldn’t isolate this saved change.".into());
-        }
-    }
-    if patch.len() > PREVIEW || patch.split(|&b| b == b'\n').count() > PREVIEW_LINES {
-        return Err("This change is too large to show here.".into());
-    }
-    let patch = std::str::from_utf8(patch)
-        .map_err(|_| "This text isn’t in UTF-8, so Globe can’t show it.")?;
+    Ok(output.stdout)
+}
+
+/// The counts, and the unified patch after them.
+fn split(output: &[u8]) -> Option<(&[u8], &[u8])> {
+    // A double NUL separates the two.
+    let separator = output.windows(2).position(|pair| pair == b"\0\0")?;
+    Some((&output[..separator], &output[separator + 2..]))
+}
+
+fn is_binary(counts: &[u8]) -> bool {
+    counts.split(|&b| b == 0).any(|r| r.starts_with(b"-\t-\t"))
+}
+
+/// The patch without the line before it that says the file is in conflict.
+fn without_note<'a>(change: &Change, patch: &'a [u8]) -> Result<&'a [u8], String> {
     if change.kind != 'U' {
-        return Ok(patch.to_owned());
+        return Ok(patch);
     }
-    // Before the patch comes a line that says the file is in conflict.
-    match patch.split_once('\n') {
-        Some((_, patch)) if !patch.is_empty() => Ok(patch.to_owned()),
+    match patch.iter().position(|&b| b == b'\n') {
+        Some(end) if end + 1 < patch.len() => Ok(&patch[end + 1..]),
         _ => Err("One side deleted this file and the other changed it. Keep the file or delete it, then stage it.".into()),
     }
 }
@@ -1047,7 +1253,8 @@ pub fn stage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String
     let place = place.into();
     let _alone = place.alone()?;
     let root = &place.place()?.root;
-    let now = current(root, files, Area::Working)?;
+    let read = Inspection::new(root, &place);
+    let now = current(read, files, Area::Working)?;
     unchanged(files, &now, "staging it")?;
     for file in files {
         if file.kind == 'U' && still_marked(&root.join(&file.path))? {
@@ -1072,7 +1279,7 @@ pub fn stage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String
         }
         // A submodule stages the commit it is at, and nothing else in it.
         if module
-            && status(root, &[&file.path])?
+            && status_for(read, &[&file.path])?
                 .files
                 .iter()
                 .any(|left| left.area == Area::Working)
@@ -1103,7 +1310,7 @@ pub fn unstage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), Stri
     let place = place.into();
     let _alone = place.alone()?;
     let root = &place.place()?.root;
-    let now = current(root, files, Area::Staged)?;
+    let now = current(Inspection::new(root, &place), files, Area::Staged)?;
     unchanged(files, &now, "unstaging it")?;
     on_paths(root, &["restore", "--staged"], files)
 }
@@ -1118,7 +1325,7 @@ pub fn discard(place: impl Into<Workspace>, change: &Change) -> Result<(), Strin
     let _alone = place.alone()?;
     let root = &place.place()?.root;
     let change = std::slice::from_ref(change);
-    let now = current(root, change, Area::Working)?;
+    let now = current(Inspection::new(root, &place), change, Area::Working)?;
     unchanged(change, &now, "discarding it")?;
     let [change] = change else { unreachable!() };
     if matches!(change.seen, Seen::Working(Disk::Module(_), _)) {
@@ -1153,16 +1360,19 @@ pub fn commit(
     stop: &Stop,
 ) -> Result<(), String> {
     let place = place.into();
+    if place != reviewed.workspace {
+        return Err("The repository changed. Review the changes again before committing.".into());
+    }
     let _alone = place.alone()?;
-    if let Workspace::Project(project) = &place {
-        refuse_unfinished(project)?;
+    if !matches!(place, Workspace::Worktree(_)) {
+        refuse_unfinished(place.project())?;
     }
     let root = &place.place()?.root;
     if message.trim().is_empty() {
         return Err("Enter a commit message.".into());
     }
     // Look first, because a hook can change the index.
-    let now = status(root, &[])?;
+    let now = status_for(Inspection::new(root, &place), &[])?;
     let conflicts = now.conflicts();
     if !conflicts.is_empty() {
         return Err(format!(
@@ -1216,27 +1426,40 @@ pub fn commit(
     Err(reason)
 }
 
-/// Pushes the thread's branch to origin, if it is still what was reviewed.
-pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), String> {
-    let place = validate(target)?;
+/// Publishes a thread copy or explicitly selected repository to its reviewed origin.
+pub fn push(
+    workspace: impl Into<Workspace>,
+    reviewed: &Changes,
+    stop: &Stop,
+) -> Result<(), String> {
+    let workspace = workspace.into();
+    if workspace != reviewed.workspace || matches!(workspace, Workspace::Project(_)) {
+        return Err("Choose the repository and review its changes before pushing.".into());
+    }
+    let _alone = workspace.alone()?;
+    let place = workspace.place()?;
     let (root, name): (&Path, _) = (&place.root, place.on_branch()?);
     if place.head()? != reviewed.head || Some(name) != reviewed.branch.as_deref() {
         return Err("Thread commits changed. Review the updated diff before pushing.".into());
     }
-    let current = changes(target)?;
+    let current = changes(&workspace)?;
     if current.origin.is_none() || current.origin != reviewed.origin {
         return Err("The origin remote is missing, changed, or has several push URLs. Check origin before pushing.".into());
     }
     let mut starts = current.runs;
     // Nothing else of a copy's own runs there.
-    starts.files.clear();
+    let own = if let Workspace::Worktree(target) = &workspace {
+        starts.files.clear();
+        Some(hooks::folder_of(&target.project)?)
+    } else {
+        None
+    };
     if !starts.known(&reviewed.runs) {
         return Err(
             "A file that a hook of this project runs changed after it was shown. Review it, then push."
                 .into(),
         );
     }
-    let own = hooks::folder_of(&target.project)?;
     let result = run_hooked(
         root,
         &[
@@ -1250,7 +1473,7 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
         ]
         .map(OsStr::new),
         stop,
-        Some(&own),
+        own.as_deref(),
     )
     .map_err(|why| match stop.stopped() {
         true => "Stopped. If origin has the commits already, pushing again changes nothing.".into(),

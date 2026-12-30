@@ -78,7 +78,7 @@ fn feed(chat: &Entity<Chat>, w: &mut VisualTestContext, events: Vec<Event>) {
     w.run_until_parked();
 }
 
-fn asks() -> Vec<Event> {
+pub(super) fn asks() -> Vec<Event> {
     vec![
         Event::Sent(Command::Prompt("Another secret".into())),
         Event::TurnStarted {
@@ -242,7 +242,7 @@ fn a_direct_jump_opens_only_the_named_thread_in_another_space(cx: &mut TestAppCo
 
     w.simulate_keystrokes("secondary-b");
     assert_eq!(open(&shell, w), start);
-    w.simulate_keystrokes("secondary-shift-a");
+    w.simulate_keystrokes("secondary-alt-a");
     assert_eq!(open(&shell, w), "Footer");
     assert!(!footer.read_with(w, |chat, _| chat.summary().unread));
 }
@@ -339,7 +339,7 @@ fn one_key_goes_through_every_thread_that_needs_the_user(cx: &mut TestAppContext
     w.update(|window, cx| shell.update(cx, |s, cx| s.switch(0, window, cx)));
     click(w, "thread-0");
     let next = |w: &mut VisualTestContext| {
-        w.simulate_keystrokes("secondary-shift-a");
+        w.simulate_keystrokes("secondary-alt-a");
         w.run_until_parked();
         open(&shell, w)
     };

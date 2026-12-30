@@ -1,7 +1,7 @@
 //! The one line above a thread: its name, which opens a menu with everything
 //! that is seldom needed, and the few things that are needed often.
 
-use super::{Chat, Picker, tools::Tool};
+use super::{Chat, Picker, organization, tools::Tool};
 use crate::{
     environment::Note,
     glyph::{self, Glyph},
@@ -44,12 +44,20 @@ impl Chat {
             act,
         };
         let idle = self.thread.preparing().is_none();
-        let (is_open, pinned, can_settle) = self
-            .thread
-            .read(|thread| (thread.open(), thread.record().pinned, thread.can_settle()));
+        let summary = self.summary();
         let mut name = Vec::new();
-        if is_open && idle {
-            let title = if pinned { "Unpin" } else { "Pin" };
+        if summary.open() && crate::shell::popouts_enabled(cx) {
+            let title = if self.detached {
+                "Return to main window"
+            } else {
+                "Pop out into window"
+            };
+            name.push(line("popout-thread", title, |_, _, cx| {
+                cx.emit(super::MoveWindow)
+            }));
+        }
+        if summary.open() && idle {
+            let title = if summary.pinned { "Unpin" } else { "Pin" };
             name.push(line("pin", title, |chat, _, cx| chat.toggle_pin(cx)));
         }
         if idle {
@@ -65,6 +73,12 @@ impl Chat {
                 chat.open_tool(Tool::GitHub, w, cx)
             }));
         }
+        tools.push(line("thread-issues", "Issues…", |_, w, cx| {
+            w.dispatch_action(Box::new(crate::shell::OpenIssues), cx);
+        }));
+        tools.push(line("thread-links", "Linked items", |chat, w, cx| {
+            chat.open_tool(Tool::Links, w, cx)
+        }));
         tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
             chat.hand_over(open::Task::Show, cx)
         }));
@@ -76,7 +90,10 @@ impl Chat {
             }));
         }
         let mut end = Vec::new();
-        if can_settle {
+        for choice in organization::choices(self, &summary, cx) {
+            end.push(line(choice.id, choice.title, choice.act));
+        }
+        if summary.can_settle {
             let title = if self.thread.settled() {
                 "Reopen"
             } else {
@@ -171,7 +188,7 @@ impl Chat {
             .border_color(ui::BORDER)
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(if self.narrow { px(2.) } else { px(4.) })
             .pl(px(12.))
             .pr(px(10.))
             .text_size(px(13.));
@@ -206,6 +223,7 @@ impl Chat {
                 w.zoom_window()
             }
         })
+        .when(tools, |bar| bar.children(self.breadcrumb(cx)))
         .child(
             div()
                 .debug_selector(|| "thread-title".into())
@@ -249,13 +267,37 @@ impl Chat {
                 Tool::Terminal,
                 cx,
             ))
+            .child(self.tool_icon(
+                "links",
+                "Linked items",
+                "Linked pull requests and issues".into(),
+                glyph::LINK,
+                Tool::Links,
+                cx,
+            ))
+            .child(self.details_button(cx))
+            .child(
+                button("panel-toggle", "Show right panel")
+                    .icon(glyph::SIDEBAR)
+                    .quiet()
+                    .text_color(ui::MUTED)
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.panel_action(&super::PanelAction::Toggle, w, cx)
+                    })),
+            )
         })
     }
 
     fn name_button(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let title = self
-            .thread
-            .read(|thread| thread.record().heading().into_owned());
+        let title = self.with_summary(|summary| {
+            let mut title = summary.title.into_owned();
+            if let Some(group) = &summary.group {
+                title.push_str(" · #");
+                title.push_str(&globe_core::readable::visible(&group.name));
+            }
+            title
+        });
         let menu = match &self.picker {
             Some(Picker::Thread(menu)) => Some(menu.clone()),
             _ => None,
@@ -325,14 +367,14 @@ impl Chat {
         })
     }
 
-    fn tool_icon(
+    pub(super) fn tool_icon(
         &self,
         id: &'static str,
         title: &'static str,
         tip: String,
         icon: Glyph,
         tool: Tool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Button {
         button(id, title)
             .icon(icon)

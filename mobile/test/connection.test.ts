@@ -353,3 +353,33 @@ test('a screen that opens on hearing of the connection gets one watch', () => {
     ['sign_in', 'watch_threads', 'watch_thread'],
   );
 });
+
+test('the current signed-in hello gates changes, pinning, queue and board writes', async () => {
+  const r = rig();
+  r.client.start();
+  const socket = r.socket();
+  socket.receive({ ...HELLO, features: ['organize', 'board', 'board_actions', 'changes'] });
+  assert.deepEqual(r.client.getState().computers[0]?.features, []);
+  socket.reply('sign_in');
+  const pin = () => r.client.organize('thread-1', { op: 'set_pinned', pinned: true });
+  const sent = pin();
+  assert.equal(socket.last('set_pinned').thread, 'thread-1');
+  socket.reply('set_pinned');
+  assert.equal((await sent).kind, 'result');
+
+  failAndWait(r);
+  assert.deepEqual(r.client.getState().computers[0]?.features, []);
+  const older = r.socket();
+  // Standalone names used by other branches grant no Connect operations.
+  older.receive({ ...HELLO, features: ['set_pinned', 'mark_unread', 'board_actions'] });
+  older.reply('sign_in');
+  assert.equal((await pin()).kind, 'not_sent');
+  assert.equal((await r.client.takeBack('thread-1', 'entry-1', 'draft')).kind, 'not_sent');
+  assert.equal((await r.client.listChanges('thread-1')).kind, 'not_sent');
+  assert.equal((await r.client.readChange('thread-1', 'file')).kind, 'not_sent');
+  assert.equal((await r.client.choose('space-1', 1, 0))?.kind, 'not_sent');
+  assert.equal((await r.client.markPost('space-1', { op: 'remove_post', post: 1 })).kind, 'not_sent');
+  assert.equal(r.client.sendPost('space-1', undefined, 'A post'), null);
+  assert.deepEqual(r.client.getState().outbox, []);
+  assert.deepEqual(older.sent.map((m) => m.op), ['sign_in']);
+});

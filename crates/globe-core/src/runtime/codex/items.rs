@@ -30,7 +30,7 @@ impl Items {
         self.tools.get(id)
     }
 
-    fn next(&mut self) -> BlockId {
+    pub(super) fn next(&mut self) -> BlockId {
         let block = BlockId::new(self.next_block);
         self.next_block += 1;
         block

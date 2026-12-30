@@ -1,13 +1,20 @@
-//! What is pasted, dropped or chosen for the composer. A picture goes along with
-//! the prompt, and any other file goes in as its path.
-use super::Chat;
+//! Pasted, dropped and chosen files are copied before the draft can leave.
+//! Only an explicit path paste inserts the source of an external document.
+use super::{Catalog, Chat, Model};
 use crate::{
+    accounts::Provider,
     files,
-    pictures::{self, MOST, Origin},
+    pictures::{self, Origin},
     ui,
 };
-use globe_core::session::Picture;
-use globe_engine::thread::{Action, Message, Thread};
+use globe_core::{
+    runtime::{InteractionMode, Own, Permissions},
+    session::{
+        Picture,
+        attachments::{Budget, MAX_FILES},
+    },
+};
+use globe_engine::thread::{Action, Message, Thread, WorkspaceChoice};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -19,14 +26,40 @@ fn too_long(text: &str) -> bool {
     text.len() > LONG.1 || text.lines().count() > LONG.0
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Documents {
+    Copy,
+    Mention,
+}
+
+struct PendingSend {
+    send: fn(Message) -> Action,
+    draft: Message,
+    settings: SendSettings,
+}
+
+#[derive(PartialEq)]
+struct SendSettings {
+    model: Model,
+    effort: Option<String>,
+    permissions: Permissions,
+    interaction: InteractionMode,
+    workspace: WorkspaceChoice,
+    instructions: Option<bool>,
+    own: Own,
+}
+
 /// The pictures in the composer.
 #[derive(Default)]
 pub(super) struct Pictures {
     pub list: Vec<Picture>,
     /// How many are still being made ready.
     adding: usize,
-    /// What the user pressed meanwhile. It happens once all of them are here.
-    then: Option<fn(Message) -> Action>,
+    waiting: Vec<Origin>,
+    /// The in-flight size check can still need files removed from the draft.
+    discard_after_check: Vec<Picture>,
+    /// Only the draft the user submitted can leave when the files arrive.
+    then: Option<Box<PendingSend>>,
     /// How many long texts are on their way into a file.
     texts: usize,
     /// The user pressed Enter to answer a request with one of them.
@@ -36,8 +69,16 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
-    pub(super) fn pending(&self) -> bool {
-        self.adding != 0
+    pub(super) fn adding(&self) -> bool {
+        self.adding > 0
+    }
+
+    pub(super) fn sending(&self) -> bool {
+        self.then.is_some()
+    }
+
+    pub(super) fn check_draft(&mut self, draft: &Message) {
+        self.then.take_if(|pending| pending.draft != *draft);
     }
 
     #[cfg(test)]
@@ -50,6 +91,13 @@ impl Pictures {
         self.list.clear();
         self.note = None;
     }
+}
+
+fn file_paths(item: &ClipboardItem) -> Option<&[PathBuf]> {
+    item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+        _ => None,
+    })
 }
 
 /// A copied picture, unless there is text to paste with it.
@@ -76,34 +124,107 @@ pub(super) fn feel(drag: &DragMoveEvent<ExternalPaths>, window: &mut Window, cx:
 }
 
 impl Chat {
-    /// Adds each file. One in the project goes by its place there, also when it
-    /// is a picture, because the agent may have to work on the file itself.
+    pub(crate) fn draft_focused(&self, window: &Window, cx: &App) -> bool {
+        self.draft_field()
+            .is_some_and(|field| field.focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn stash_draft(&self, cx: &App) -> Result<Message, &'static str> {
+        if self.asked.is_some() || self.thread.request_id().is_some() {
+            return Err("Finish answering the agent before using the prompt stash.");
+        }
+        if self.pictures.adding != 0 {
+            return Err("Wait for the attachments to finish before using the prompt stash.");
+        }
+        let draft = self.draft_message(cx);
+        if self.outgoing.is_some()
+            || self.rewriting.is_some()
+            || self.thread.read(|t| t.record().draft_message() != draft)
+        {
+            return Err("Wait for the current draft to finish updating.");
+        }
+        Ok(draft)
+    }
+
+    pub(crate) fn replace_stash_draft(
+        &mut self,
+        message: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recalled = None;
+        self.pictures.note = None;
+        self.set_draft(message, window, cx);
+        self.reply_to = None;
+        self.save(cx);
+    }
+
+    pub(crate) fn stash_note(&mut self, why: impl Into<String>, cx: &mut Context<Self>) {
+        self.pictures.note = Some(why.into());
+        cx.notify();
+    }
+
+    pub(super) fn paste_file_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(paths) = file_paths(&item)
+        {
+            self.add_paths(paths, Documents::Mention, window, cx);
+            return;
+        }
+        self.pictures.note = Some("Copy files first to paste their paths.".into());
+        cx.notify();
+    }
+
     pub(super) fn attach(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_paths(paths, Documents::Copy, window, cx);
+    }
+
+    fn add_paths(
+        &mut self,
+        paths: &[PathBuf],
+        documents: Documents,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
+        self.pictures.then = None;
+        if paths.len() > MAX_FILES {
+            self.pictures.note = Some(pictures::LIMIT.into());
+            cx.notify();
+            return;
+        }
+        self.pictures.note = None;
         let folder = self.working_directory();
         let mut found = Vec::new();
-        let mentions = paths.iter().filter_map(|path| {
-            let inside = path.strip_prefix(&folder).ok();
-            let inside = inside.filter(|path| !path.as_os_str().is_empty());
-            if pictures::named(path) {
+        let mut mentions = Vec::new();
+        for path in paths {
+            let inside = path
+                .strip_prefix(&folder)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty());
+            let image = pictures::named(path);
+            if image || documents == Documents::Copy {
                 found.push(Origin::File(path.clone()));
-                return inside.map(files::mention);
             }
-            Some(files::mention(inside.unwrap_or(path)))
-        });
-        let mentions: Vec<_> = mentions.collect();
+            // A workspace image keeps its editable mention alongside the preview.
+            if image {
+                mentions.extend(inside.map(files::mention));
+            } else if documents == Documents::Mention {
+                mentions.push(files::mention(inside.unwrap_or(path)));
+            }
+        }
+        if !found.is_empty() && !self.add_pictures(found, window, cx) {
+            return;
+        }
         if !mentions.is_empty() {
             self.append_draft(&mentions.join(" "), window, cx);
-        }
-        if !found.is_empty() {
-            self.add_pictures(found, window, cx);
         }
         self.focus_draft(window, cx);
         cx.notify();
@@ -118,11 +239,9 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> bool {
         // A copied file also offers its name as text, so it comes first.
-        for entry in item.entries() {
-            if let ClipboardEntry::ExternalPaths(paths) = entry {
-                self.attach(paths.paths(), window, cx);
-                return true;
-            }
+        if let Some(paths) = file_paths(item) {
+            self.attach(paths, window, cx);
+            return true;
         }
         if let Some(text) = item.text().filter(|text| too_long(text)) {
             self.add_long(text, window, cx);
@@ -137,8 +256,8 @@ impl Chat {
 
     /// The field of a waiting message takes words alone, and not too many. It says so.
     pub(super) fn refuse_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let why = if copied(item).is_some() {
-            "A waiting message can’t take another picture. Remove it, then write it again."
+        let why = if copied(item).is_some() || file_paths(item).is_some() {
+            "A queued message can’t take another attachment. Remove it, then write it again."
         } else if item.text().is_some_and(|text| too_long(&text)) {
             "That is too long for a waiting message. Remove it, then write it again."
         } else {
@@ -151,6 +270,7 @@ impl Chat {
 
     /// Saves a long text beside the thread, and names the file in the message.
     fn add_long(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pictures.then = None;
         self.pictures.note = None;
         self.pictures.adding += 1;
         self.pictures.texts += 1;
@@ -167,7 +287,15 @@ impl Chat {
                 chat.pictures.texts -= 1;
                 match saved {
                     Ok((path, lines)) => {
+                        // Only this paste's own mention can change the submitted text.
+                        let draft = chat.draft(window, cx);
+                        chat.pictures
+                            .then
+                            .take_if(|pending| pending.draft.text != draft.read(cx).value());
                         chat.append_draft(&files::mention(&path), window, cx);
+                        if let Some(pending) = &mut chat.pictures.then {
+                            pending.draft.text = draft.read(cx).value().into();
+                        }
                         chat.pictures.note = Some(match lines {
                             1 => "What you pasted is a file now, because it is so long.".into(),
                             _ => format!(
@@ -205,7 +333,7 @@ impl Chat {
             let _ = this.update_in(cx, |chat, window, cx| match chosen {
                 Ok(Ok(Some(paths))) => chat.attach(&paths, window, cx),
                 Ok(Err(_)) => {
-                    let why = "Couldn’t open the file picker. Paste or drop the picture instead.";
+                    let why = "Couldn’t open the file picker. Paste or drop the file instead.";
                     chat.pictures.note = Some(why.into());
                     cx.notify();
                 }
@@ -215,38 +343,72 @@ impl Chat {
         .detach();
     }
 
-    fn add_pictures(
+    pub(crate) fn add_pictures(
         &mut self,
-        mut found: Vec<Origin>,
+        found: Vec<Origin>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        cx.notify();
-        let room = MOST.saturating_sub(self.pictures.list.len() + self.pictures.adding);
-        self.pictures.note = (found.len() > room)
-            .then(|| format!("A message can have {MOST} pictures. The rest were left out."));
-        found.truncate(room);
+    ) -> bool {
         if found.is_empty() {
-            return;
+            return false;
         }
-        if self.thread.read(Thread::pictures_folder).is_none() {
+        self.pictures.then = None;
+        self.prepare_pictures(found, window, cx)
+    }
+
+    fn prepare_pictures(
+        &mut self,
+        found: Vec<Origin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        cx.notify();
+        let pending = self.pictures.adding - self.pictures.texts;
+        if found.len() > MAX_FILES.saturating_sub(self.pictures.list.len() + pending) {
+            self.pictures.note = Some(pictures::LIMIT.into());
+            self.pictures.then = None;
+            return false;
+        }
+        let Some(folder) = self.thread.read(Thread::pictures_folder) else {
             self.pictures.note = Some("Globe can’t save files here, so it can’t add one.".into());
-            return;
-        }
+            self.pictures.then = None;
+            return false;
+        };
+        self.pictures.note = None;
         self.pictures.adding += found.len();
+        if pending > 0 {
+            self.pictures.waiting.extend(found);
+            return true;
+        }
+        let existing = self.pictures.list.clone();
         let thread = self.thread.clone();
         let ready = cx.background_spawn(async move {
-            // One after another, because each may take a lot of memory.
-            let ready = found
+            let mut budget = Budget::stored(&existing, &folder);
+            found
                 .into_iter()
-                .map(|origin| pictures::add(origin, |file, data| thread.save_picture(file, data)));
-            ready.collect::<Vec<_>>()
+                .map(|origin| {
+                    let budget = budget
+                        .as_mut()
+                        .ok_or("Remove the missing or oversized attachment first.")?;
+                    let pictures::Prepared { picture, data, .. } = pictures::prepare(origin)?;
+                    if !budget.add(picture.document.is_none(), data.len()) {
+                        return Err(pictures::LIMIT.into());
+                    }
+                    if picture.document.is_some() {
+                        thread.save_document(&picture, &data)?;
+                    } else {
+                        thread.save_picture(&picture.file, data)?;
+                    }
+                    Ok(picture)
+                })
+                .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
             let ready = ready.await;
             let _ = this.update_in(cx, |chat, window, cx| chat.added(ready, window, cx));
         })
         .detach();
+        true
     }
 
     fn added(
@@ -258,7 +420,12 @@ impl Chat {
         self.pictures.adding -= ready.len();
         for picture in ready {
             match picture {
-                Ok(picture) => self.pictures.list.push(picture),
+                Ok(picture) => {
+                    if let Some(pending) = &mut self.pictures.then {
+                        pending.draft.pictures.push(picture.clone());
+                    }
+                    self.pictures.list.push(picture);
+                }
                 Err(why) => {
                     self.pictures.note = Some(why);
                     // The words may be about this one.
@@ -266,17 +433,32 @@ impl Chat {
                 }
             }
         }
+        let waiting = std::mem::take(&mut self.pictures.waiting);
+        if !waiting.is_empty() {
+            self.pictures.adding -= waiting.len();
+            let note = self.pictures.note.take();
+            self.prepare_pictures(waiting, window, cx);
+            self.pictures.note = self.pictures.note.take().or(note);
+        }
         self.all_here(window, cx);
     }
 
     /// Sends what the user wanted to send, once nothing is on its way into it.
     fn all_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_draft(cx);
-        if self.pictures.adding == 0
-            && let Some(send) = self.pictures.then.take()
+        if self.pictures.adding() {
+            return;
+        }
+        for gone in self.pictures.discard_after_check.drain(..) {
+            let _ = self.thread.desk(Action::Discard(gone));
+        }
+        if let Some(pending) = self.pictures.then.take()
+            && pending.settings == self.send_settings(cx)
         {
             self.hold();
-            let _ = self.send_draft(window, cx, send);
+            if !self.local_command(window, cx) {
+                let _ = self.send_draft(window, cx, pending.send);
+            }
         }
         cx.notify();
     }
@@ -287,12 +469,43 @@ impl Chat {
         self.pictures.submits
     }
 
+    fn send_settings(&self, cx: &App) -> SendSettings {
+        self.thread.read(|thread| {
+            let record = thread.record();
+            SendSettings {
+                model: thread.choice().clone(),
+                effort: record.effort.clone(),
+                permissions: record.permissions,
+                interaction: record.interaction,
+                workspace: thread.workspace_choice(),
+                instructions: thread.instructions(),
+                own: match thread.choice().provider {
+                    Provider::Claude => cx.global::<Catalog>().own(),
+                    Provider::Codex | Provider::Acp => Own::default(),
+                },
+            }
+        })
+    }
+
+    pub(super) fn check_send_settings(&mut self, cx: &App) {
+        if let Some(pending) = &self.pictures.then
+            && pending.settings != self.send_settings(cx)
+        {
+            self.pictures.then = None;
+        }
+    }
+
     /// A prompt sent right after a paste goes out with the picture, as soon as
     /// that is ready.
-    pub(super) fn waits_for_pictures(&mut self, send: fn(Message) -> Action) -> bool {
-        let waits = self.pictures.adding > 0;
-        self.pictures.then = waits.then_some(send);
-        waits
+    pub(super) fn waits_for_pictures(&mut self, send: fn(Message) -> Action, cx: &App) -> bool {
+        self.pictures.then = self.pictures.adding().then(|| {
+            Box::new(PendingSend {
+                send,
+                draft: self.draft_message(cx),
+                settings: self.send_settings(cx),
+            })
+        });
+        self.pictures.sending()
     }
 
     fn remove_picture(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,7 +514,11 @@ impl Chat {
             let gone = self.pictures.list.remove(at);
             self.pictures.note = None;
             self.keep_draft(cx);
-            let _ = self.thread.desk(Action::Discard(gone));
+            if self.pictures.adding > self.pictures.texts {
+                self.pictures.discard_after_check.push(gone);
+            } else {
+                let _ = self.thread.desk(Action::Discard(gone));
+            }
             self.focus_draft(window, cx);
             cx.notify();
         }
@@ -340,9 +557,11 @@ impl Chat {
                         div()
                             .id("pictures")
                             .role(Role::List)
-                            .aria_label("Pictures for the next message")
+                            .aria_label("Attachments for the next message")
                             .flex()
                             .flex_wrap()
+                            .max_h(px(145.))
+                            .overflow_y_scroll()
                             // The buttons stick out of the corners.
                             .pt(px(7.))
                             .gap(px(12.))
@@ -361,7 +580,7 @@ impl Chat {
                 .children(note.clone().map(|note| line(note.into(), ui::WARNING)))
                 .when(answers, |bar| {
                     let says =
-                        "An answer has no room for pictures. They stay for your next message.";
+                        "These attachments stay with your next message. Use the question’s attachment button to add files to an answer.";
                     bar.child(line(says.into(), ui::MUTED))
                 }),
         )

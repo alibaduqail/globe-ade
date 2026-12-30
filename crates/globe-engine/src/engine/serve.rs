@@ -9,13 +9,16 @@
 )]
 
 use super::link::{self, Down, Has, Hold, LinkError, Noted, Sent, Up, Update, Wire};
-use super::{By, Engine, Heard, Inner, Notice, ThreadHandle, lock};
+use super::{By, Engine, Heard, Inner, Notice, Space, ThreadHandle, lock};
 use crate::{
     history::Record,
     models::{Group, Model, State},
     store,
     thread::{Acted, Action, Done, Live, Message, Refusal},
 };
+use async_io::{Timer, block_on};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use futures_lite::future::FutureExt;
 use globe_core::{
     login_shell,
     session::{Event, Status},
@@ -25,14 +28,16 @@ use rustix::{
     io::retry_on_intr,
 };
 use std::{
-    collections::HashSet,
-    io::BufReader,
+    collections::{HashMap, HashSet},
+    io::{self, BufReader},
     os::unix::net::UnixStream,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
+
+type Checkouts = Arc<Mutex<HashMap<u64, globe_core::git::Stop>>>;
 
 /// The lines a window may fall behind by before it is dropped, a few seconds of
 /// ten agents streaming.
@@ -52,6 +57,8 @@ const SENT: usize = 8;
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Left {
+    /// One command completed, independently of the window.
+    Command,
     /// Without a word, as a window that crashed does, or one that fell behind.
     Lost,
     /// The window closed.
@@ -71,6 +78,15 @@ pub fn end(mut stream: UnixStream, now: bool) -> Result<(), LinkError> {
     let _ = std::io::Read::read(&mut stream, &mut [0]);
     Ok(())
 }
+
+/// Sends only the build. Wait for the host's reply before sending any options.
+pub fn request_service(mut stream: UnixStream, build: String) -> io::Result<BufReader<UnixStream>> {
+    stream.set_write_timeout(Some(GREETING))?;
+    link::write(&mut stream, &Up::Service { build })?;
+    Ok(BufReader::new(stream))
+}
+
+pub(super) type Service = dyn Fn(&Engine, BufReader<UnixStream>) + Send + Sync;
 
 /// The engine's way to write to its window.
 pub(super) type Port = Wire<Down>;
@@ -94,8 +110,7 @@ pub(super) struct Told {
     actions: u64,
     /// The window changed something, so its copy may differ.
     again: bool,
-    /// The session was changed by hand.
-    #[cfg(feature = "test-support")]
+    /// The transcript was replaced outside the incremental event stream.
     pub(super) edited: bool,
 }
 
@@ -103,7 +118,6 @@ impl Told {
     /// Whether the window needs the transcript now, in place of these events.
     /// From then on it gets each event.
     fn needs_all(&mut self, record: &Record, events: &[Event]) -> bool {
-        #[cfg(feature = "test-support")]
         if std::mem::take(&mut self.edited) {
             self.sure = false;
         }
@@ -126,7 +140,7 @@ impl Told {
 /// Whether the window is still at the other end. One that got no answer in time
 /// cuts the link and tells the user that nothing happened, so nothing may. Its
 /// lines can still be here to read.
-fn there(stream: &UnixStream) -> bool {
+pub(super) fn there(stream: &UnixStream) -> bool {
     let mut end = [PollFd::new(stream, PollFlags::IN)];
     let looked = retry_on_intr(|| poll(&mut end, Some(&Timespec::default())));
     looked.is_ok() && !end.iter().any(|end| end.revents().contains(PollFlags::HUP))
@@ -145,6 +159,22 @@ impl Engine {
         stream.set_write_timeout(Some(STOPPED))?;
         let mut input = BufReader::new(stream.try_clone()?);
         let theirs = match link::greeting::<Up>(&mut input)? {
+            Some(Up::Service { build: client }) => {
+                if client != build {
+                    return Err(LinkError::Build {
+                        engine: build.into(),
+                    });
+                }
+                let service = lock(&self.0.service).clone();
+                if let Some(service) = service {
+                    service(self, input);
+                }
+                return Ok(Left::Command);
+            }
+            Some(Up::Command { build: client }) => {
+                self.serve_command(input, client == build)?;
+                return Ok(Left::Command);
+            }
             Some(Up::Hello { build }) => build,
             Some(Up::End { now }) => return Ok(Left::End { now }),
             _ => return Err(LinkError::Broken("no greeting".into())),
@@ -180,11 +210,15 @@ impl Engine {
         }
         // A bug in what a line leads to must still let go of the window, or no
         // other one could link.
+        let checkouts = Checkouts::default();
         let ended = catch_unwind(AssertUnwindSafe(|| {
             stream.set_read_timeout(None)?;
-            self.listen(&mut input, &port)
+            self.listen(&mut input, &port, &checkouts)
         }))
         .unwrap_or_else(|_| Err(LinkError::Broken("Globe hit a bug".into())));
+        for stop in lock(&checkouts).values() {
+            stop.now();
+        }
         self.release(&port);
         port.end();
         let _ = writer.join();
@@ -195,13 +229,17 @@ impl Engine {
         &self,
         input: &mut BufReader<UnixStream>,
         port: &Arc<Port>,
+        checkouts: &Checkouts,
     ) -> Result<Left, LinkError> {
         // The projects of which this window closed threads.
         let mut closed: HashSet<PathBuf> = HashSet::new();
         while let Some(line) = link::read::<Up>(input)? {
             port.catch_up(BEHIND);
             match line {
-                Up::Hello { .. } => return Err(LinkError::Broken("a second greeting".into())),
+                Up::Hello { .. } | Up::Command { .. } | Up::Service { .. } => {
+                    return Err(LinkError::Broken("a second greeting".into()));
+                }
+                Up::DesktopReply { id, result } => self.0.tools.answered(&id, result),
                 Up::Host(value) => {
                     let asks = lock(&self.0.asks).clone();
                     if let Some(asks) = asks {
@@ -210,12 +248,15 @@ impl Engine {
                 }
                 Up::Bye => return Ok(Left::Bye),
                 Up::End { now } => return Ok(Left::End { now }),
+                Up::ThreadGroups(enabled) => self.set_thread_groups_enabled(enabled),
                 Up::Models(catalog) => {
                     // The user installed a CLI since this process asked their
                     // shell where to look.
                     let here = login_shell::variables().is_some();
                     let lacks = |group: &Group| {
-                        group.state == State::Ready && group.provider.program().is_none()
+                        group.provider != crate::accounts::Provider::Acp
+                            && group.state == State::Ready
+                            && group.provider.program().is_none()
                     };
                     if here && catalog.groups().iter().any(lacks) {
                         login_shell::learn();
@@ -223,15 +264,38 @@ impl Engine {
                     self.set_models(catalog);
                 }
                 Up::Spaces(spaces) => {
-                    self.set_spaces(spaces.clone());
-                    for space in spaces {
-                        if !lock(&self.0.lists).loaded.contains(&space.root) {
-                            // A project that can't be read stays unloaded,
-                            // which makes other clients wait.
-                            let _ = self.load(&space.root, space.model);
-                        }
+                    let owner = lock(&self.0.served);
+                    if !owner.as_ref().is_some_and(|now| Arc::ptr_eq(now, port)) {
+                        return Ok(Left::Lost);
                     }
+                    self.publish_spaces(spaces.clone());
+                    drop(owner);
+                    self.load_spaces(spaces);
                 }
+                Up::SaveSpaces {
+                    ask,
+                    snapshot,
+                    spaces,
+                    registration,
+                } => {
+                    let save = self.prepare_spaces_save();
+                    let port = port.clone();
+                    std::thread::spawn(move || {
+                        let result = BASE64_STANDARD
+                            .decode(snapshot)
+                            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+                            .and_then(|bytes| {
+                                save.commit_for(Some(&port), bytes, spaces, registration.as_deref())
+                            })
+                            .map(|()| Done::Yes)
+                            .map_err(|error| Refusal::Failed(error.to_string()));
+                        port.push(Down::Acted {
+                            ask,
+                            acted: Some(result),
+                        });
+                    });
+                }
+                Up::RepositoriesChanged(root) => self.repositories_changed(&root),
                 Up::Hold(hold) => self.hold(port, *hold),
                 Up::Loaded(project) => {
                     // A space that was removed and is back. The window reads the
@@ -249,30 +313,77 @@ impl Engine {
                 } => {
                     let wanted = || ask.is_none() || there(input.get_ref());
                     let acted = match self.thread(&thread) {
-                        Some(handle) => handle.window_desk(port, action, heard, wanted),
+                        Some(handle) => handle.with_side_chats(action, |action| {
+                            handle.window_desk(port, action, heard, wanted)
+                        }),
                         None => Some(Err(gone())),
                     };
                     if let Some(ask) = ask {
                         port.push(Down::Acted { ask, acted });
                     }
                 }
-                Up::Picture {
-                    thread,
-                    ask,
-                    file,
-                    data,
-                } => {
-                    // The disk can take a while, and the window's next action
-                    // waits for no picture.
+                Up::CopyThread { project, ask, copy } => {
+                    let (owner, port) = (self.clone(), port.clone());
+                    std::thread::spawn(move || {
+                        let space = owner
+                            .spaces()
+                            .into_iter()
+                            .find(|space| space.id() == project);
+                        let acted = Some(match space {
+                            None => Err(Refusal::NotOpen),
+                            Some(space) => match owner.import_copy(&space, copy).recv_blocking() {
+                                Ok(Ok(super::Accepted::ThreadStarted(id))) => Ok(Done::Copied(id)),
+                                _ => Err(Refusal::Unsaved),
+                            },
+                        });
+                        port.push(Down::Acted { ask, acted });
+                    });
+                }
+                Up::CancelRepository { ask } => {
+                    if let Some(stop) = lock(checkouts).get(&ask) {
+                        stop.now();
+                    }
+                }
+                Up::Save { thread, ask, what } => {
+                    let checkouts = checkouts.clone();
+                    let stop = if matches!(&what, link::Save::AddRepository(_)) {
+                        let mut running = lock(&checkouts);
+                        if running.contains_key(&ask) {
+                            return Err(LinkError::Broken("duplicate checkout request".into()));
+                        }
+                        Some(running.entry(ask).or_default().clone())
+                    } else {
+                        None
+                    };
+                    // The window's next action doesn't wait for the disk.
                     let (handle, port) = (self.thread(&thread), port.clone());
                     std::thread::spawn(move || {
                         let acted = Some(match handle {
-                            Some(handle) => handle
-                                .save_picture(&file, data)
-                                .map(|()| Done::Yes)
-                                .map_err(Refusal::Failed),
+                            Some(handle) => match what {
+                                link::Save::Picture { file, data } => {
+                                    handle.save_picture(&file, data)
+                                }
+                                link::Save::Draft(expected) => handle.save_draft(expected),
+                                link::Save::AddRepository(request) => stop
+                                    .as_ref()
+                                    .ok_or_else(|| "Missing checkout request.".to_owned())
+                                    .and_then(|stop| handle.create_repository(&request, stop)),
+                                link::Save::ForkTopic { before } => {
+                                    handle.inherit_fork_topic(before);
+                                    Ok(())
+                                }
+                                link::Save::Rewind(request) => handle.rewind(*request),
+                                link::Save::DiscardSideChat(expected) => {
+                                    handle.discard_unused_side_chat(expected)
+                                }
+                            }
+                            .map(|()| Done::Yes)
+                            .map_err(Refusal::Failed),
                             None => Err(gone()),
                         });
+                        if stop.is_some() {
+                            lock(&checkouts).remove(&ask);
+                        }
                         port.push(Down::Acted { ask, acted });
                     });
                 }
@@ -291,8 +402,25 @@ impl Engine {
         Ok(Left::Lost)
     }
 
+    pub(super) fn load_spaces(&self, spaces: Vec<Space>) {
+        for space in spaces {
+            if !lock(&self.0.lists).loaded.contains(&space.root) {
+                // A project that can't be read stays unloaded, which makes other clients wait.
+                let _ = self.load(&space.root, space.model);
+            }
+        }
+    }
+
     /// Takes up a thread the window holds, and brings its copy up to date.
     fn hold(&self, port: &Arc<Port>, mut hold: Hold) {
+        if self
+            .0
+            .archive
+            .as_ref()
+            .is_some_and(|archive| archive.deleted(&hold.project, &hold.id))
+        {
+            return;
+        }
         let handle = match (self.thread(&hold.id), hold.record.take()) {
             (Some(handle), _) => handle,
             // A new thread of the window's, or one that an earlier engine
@@ -310,6 +438,9 @@ impl Engine {
                 let handle = self.adopt(record, hold.default_model.clone());
                 // No file has it, and taking it up is no change that saves it.
                 let mut inner = handle.lock();
+                if inner.deleted {
+                    return;
+                }
                 if !inner.thread.vacant() {
                     inner.thread.save();
                 }
@@ -351,6 +482,77 @@ impl Engine {
         }
     }
 
+    /// Hands a verified service connection to the host before reserving a window.
+    pub fn on_service(
+        &self,
+        service: impl Fn(&Engine, BufReader<UnixStream>) + Send + Sync + 'static,
+    ) {
+        *lock(&self.0.service) = Some(Arc::new(service));
+    }
+
+    pub fn needs_spaces(&self) -> bool {
+        !lock(&self.0.lists).initialized
+    }
+
+    /// A remote command must see all of this project's saved receipts.
+    pub fn service_ready(&self, project: &str) -> bool {
+        let lists = lock(&self.0.lists);
+        !lists.closed
+            && lists.spaces.iter().any(|space| {
+                space.id() == project
+                    && lists.loaded.contains(&space.root)
+                    && !lists.damaged.contains(&space.root)
+            })
+    }
+
+    /// Read the selected project once while the controller holds the startup
+    /// claim. Adopting a queue with a deadline would run it or mark it missed.
+    pub fn seed_service(
+        &self,
+        space: super::Space,
+        controller: &UnixStream,
+    ) -> Result<(), &'static str> {
+        const FAILED: &str =
+            "Could not read this project's complete history. Check it in Globe ADE.";
+        let archive = self.0.archive.as_ref().ok_or(FAILED)?;
+        let records = archive.load(space.root.clone(), None);
+        let listing = block_on(async {
+            let read = async { records.recv().await.ok()?.ok() };
+            read.or(async {
+                Timer::after(STOPPED).await;
+                None
+            })
+            .await
+        })
+        .ok_or(FAILED)?;
+        if listing.unreadable != 0 {
+            return Err(FAILED);
+        }
+        if listing
+            .records
+            .iter()
+            .any(|record| record.goes_on_ms.is_some())
+        {
+            return Err("Open this project in Globe ADE first. It has scheduled work.");
+        }
+        // A controller that went away during the read may have let a window in.
+        let window = lock(&self.0.served);
+        if window.is_some()
+            || !self.needs_spaces()
+            || lock(&self.0.lists).closed
+            || !there(controller)
+        {
+            return Err("The host changed during startup. Try again.");
+        }
+        self.set_spaces(vec![space.clone()]);
+        drop(window);
+        for record in listing.records {
+            self.adopt(record, space.model.clone());
+        }
+        self.loaded(&space.root);
+        Ok(())
+    }
+
     /// Carries out what a window asks of the process that holds this engine.
     pub fn on_window_ask(&self, asks: impl Fn(serde_json::Value) + Send + Sync + 'static) {
         *lock(&self.0.asks) = Some(Arc::new(asks));
@@ -377,7 +579,12 @@ impl Engine {
     /// Lets go of what only a window can hold. Agents, queues and open requests
     /// stay.
     fn release(&self, port: &Arc<Port>) {
-        lock(&self.0.served).take_if(|served| Arc::ptr_eq(served, port));
+        if lock(&self.0.served)
+            .take_if(|served| Arc::ptr_eq(served, port))
+            .is_some()
+        {
+            self.0.tools.disconnect();
+        }
         // Letting a held prompt go would start an agent in an engine that is
         // quitting.
         let quitting = lock(&self.0.lists).closed;
@@ -461,7 +668,6 @@ impl ThreadHandle {
             actions: 0,
             // Everything goes over once.
             again: true,
-            #[cfg(feature = "test-support")]
             edited: false,
         }));
         self.carry_out(&mut inner, By::Engine);
@@ -488,7 +694,7 @@ impl ThreadHandle {
         told.again = true;
         told.wants |= action == Action::OpenTranscript;
         let wait = heard.is_some_and(|heard| heard < told.notices);
-        let acted = (!wait).then(|| inner.thread.perform(&self.engine.catalog(), action));
+        let acted = (!wait).then(|| self.perform_local(&mut inner.thread, action));
         self.carry_out(&mut inner, By::Desk);
         acted
     }

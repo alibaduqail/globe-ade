@@ -10,7 +10,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+globe-client = { path = "../globe-client" }
+async-io = "2"
+futures-lite = "2"
+globe-protocol = { path = "../globe-protocol" }
+globe-connect = { path = "../globe-connect" }
+accesskit = "=0.24.1"
+base64 = "0.23"
+url = "2"
 gpui.workspace = true
+markdown = "=1.0.0"
+t3-client = { path = "../t3-client" }
 gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
 # GPUI builds it already, to check the names in web addresses.
@@ -26,13 +36,26 @@ dirs = "6"
 euclid = "0.22"
 ignore = "0.4"
 memchr = "2"
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+jiff = { version = "0.2", default-features = false, features = [
+  "std",
+  "tz-system",
+  "tzdb-zoneinfo",
+] }
+image = { version = "0.25", default-features = false, features = [
+  "bmp",
+  "gif",
+  "jpeg",
+  "png",
+  "tiff",
+  "webp",
+] }
 notify = "9"
 # The pairing code on screen. Only its squares are used, which Globe draws.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 regex = "1"
-rustix = { version = "1", features = ["process", "fs", "system", "termios"] }
+rustix = { version = "1", features = ["process", "fs", "system", "termios", "event"] }
+semver = "1"
+sha2 = "0.11"
 serde.workspace = true
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 serde_json.workspace = true
@@ -43,12 +66,26 @@ tempfile = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace", "NSAccessibility", "NSApplication", "NSDockTile", "NSImage", "NSImageView", "NSView", "NSControl", "NSResponder"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "NSWorkspace",
+  "NSGraphics",
+  "NSAccessibility",
+  "NSApplication",
+  "NSDockTile",
+  "NSImage",
+  "NSImageView",
+  "NSView",
+  "NSControl",
+  "NSResponder",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
+t3-client = { path = "../t3-client", features = ["test-support"] }
+# Exercise the connected GPUI controls against the loopback Rust service.
+t3-host = { path = "../t3-host" }
 # A test acts as a phone, and another reads the code on screen back.
 async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }
 globe-remote = { path = "../globe-remote", features = ["test-support"] }

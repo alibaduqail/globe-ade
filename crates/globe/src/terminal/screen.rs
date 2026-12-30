@@ -2,11 +2,13 @@
 // module there reaches the parts of `Terminal` that have no accessor, so Globe
 // needs no changed copy of the crate for them.
 use super::*;
+use crate::terminal::find::{Direction as Step, Matches};
+use crate::terminal::menu::Selected;
 use rio_vt::{
     corcovado::channel::{Receiver, channel},
-    crosswords::grid::Dimensions,
+    crosswords::{grid::Dimensions, square::LineLength},
     performer::handler::Processor,
-    teletypewriter::{ProcessReadWrite, Pty, create_pty_with_spawn},
+    teletypewriter::{ChildTerminator, ProcessReadWrite, Pty, create_pty_with_spawn},
 };
 use rustix::process::Pid;
 use std::{
@@ -43,10 +45,13 @@ impl Program {
             width,
             height,
         } = size;
-        let (folder, variables) = (Some(folder), Some(variables));
+        let folder = Some(folder);
+        let mut args = self.args;
+        let program = globe_core::credentials::terminal(&self.path, &mut args, &mut variables);
+        let variables = Some(variables);
         let pty = create_pty_with_spawn(
-            Some(&self.path),
-            self.args,
+            Some(program),
+            args,
             &folder,
             variables,
             cols,
@@ -63,6 +68,15 @@ impl Program {
 pub(crate) struct Shell {
     tty: OwnedFd,
     pid: Pid,
+    terminator: ChildTerminator,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // GPUI may retain the last rendered frame. Start shutdown immediately,
+        // leaving escalation and reaping to the PTY worker.
+        let _ = self.terminator.hangup();
+    }
 }
 
 impl Shell {
@@ -166,6 +180,27 @@ impl Feed {
             address: source.address.clone(),
         };
         (feed, source)
+    }
+
+    /// A remote PTY can paint the grid but cannot request anything from this host.
+    pub(crate) fn remote_output(&mut self, text: &str) {
+        let mut grid = self.grid.lock();
+        for bytes in text.as_bytes().chunks(8192) {
+            self.parser.advance(&mut *grid, bytes);
+            while self.asked.try_recv().is_ok() {}
+        }
+        drop(grid);
+        let _ = self.changed.try_send(());
+    }
+
+    pub(crate) fn remote_clear(&mut self) {
+        // Match T3's clearOutput. The live shell still expects its input modes.
+        self.parser = Processor::default();
+        self.remote_output("\x1b[H\x1b[2J\x1b[3J");
+    }
+
+    pub(crate) fn user_message(&self) -> Option<Msg> {
+        self.typed.try_recv().ok()
     }
 
     pub fn start(&mut self, program: Program) -> io::Result<(Pty, Pid)> {
@@ -311,7 +346,7 @@ impl Terminal {
         style: TerminalStyle,
         cx: &mut App,
     ) -> anyhow::Result<(Entity<Self>, Shell)> {
-        let (grid, listener, asked) = grid(10_000);
+        let (grid, listener, asked) = grid(5_000);
         let size = WindowSize {
             rows: 24,
             cols: 80,
@@ -321,6 +356,7 @@ impl Terminal {
         let shell = Shell {
             tty: pty.reader().try_clone()?.into(),
             pid,
+            terminator: pty.child.terminator(),
         };
         let machine = Machine::new(grid.clone(), pty, listener.clone(), WindowId::from(0), 0)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -368,6 +404,35 @@ impl Terminal {
 
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    pub(crate) fn clear_prompt(&mut self, cx: &mut Context<Self>) {
+        self.input("\x0c", false, cx);
+    }
+
+    pub(crate) fn prompt_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        let command = cx.platform_info().is_mac() && key.modifiers == Modifiers::command();
+        let option = key.modifiers == Modifiers::alt();
+        let input = match key.key.as_str() {
+            "left" if option => "\x1bb",
+            "right" if option => "\x1bf",
+            "left" if command => "\x01",
+            "right" if command => "\x05",
+            "backspace" if command => "\x15",
+            _ => return,
+        };
+        // In an editor or pager, modified arrows are the application's own keys.
+        if self.grid.lock().mode().contains(Mode::ALT_SCREEN) {
+            return;
+        }
+        self.input(input, false, cx);
+        cx.stop_propagation();
     }
 
     pub(crate) fn text(&self) -> String {
@@ -456,8 +521,80 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn select_all_output(&mut self, cx: &mut Context<Self>) {
+        let mut grid = self.grid.lock();
+        let first = Pos::new(Line(-(grid.history_size() as i32)), Column(0));
+        let last = Pos::new(grid.bottommost_line(), grid.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, first, Side::Left);
+        selection.update(last, Side::Right);
+        grid.selection = Some(selection);
+        cx.notify();
+    }
+
+    pub(crate) fn select_at(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus(window, cx);
+        let kind = if event.click_count == 2 {
+            SelectionType::Semantic
+        } else {
+            SelectionType::Lines
+        };
+        let pos = self.position(event.position);
+        self.grid.lock().selection = Some(Selection::new(kind, pos, Side::Left));
+        self.selecting = true;
+        cx.notify();
+    }
+
+    pub(in crate::terminal) fn selected_output(&self) -> Option<Selected> {
+        let grid = self.grid.lock();
+        let range = grid.selection.as_ref()?.to_range(&*grid)?;
+        let text = grid
+            .selection_to_string()
+            .filter(|s| !s.trim().is_empty())?;
+        // The copied text joins soft wraps. Count the selected screen rows for
+        // the label, excluding empty rows before and after the actual text.
+        let mut rows = (range.start.row.0..=range.end.row.0).filter(|&row| {
+            let first = if row == range.start.row.0 {
+                range.start.col.0
+            } else {
+                0
+            };
+            let last = if row == range.end.row.0 {
+                range.end.col.0
+            } else {
+                grid.last_column().0
+            };
+            (first..=last).any(|col| !matches!(grid.grid[Line(row)][Column(col)].c(), '\0' | ' '))
+        });
+        let number = |row| (grid.history_size() as i32 + row + 1) as usize;
+        let start = number(rows.next()?);
+        let end = rows.next_back().map(number).unwrap_or(start);
+        Some(Selected { text, start, end })
+    }
+
+    pub(crate) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.is_alive()
+            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+        {
+            self.input(&text, true, cx);
+        }
+    }
+
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.grid.lock().selection = None;
+        cx.notify();
+    }
+
     pub(crate) fn go_to_end(&mut self, cx: &mut Context<Self>) {
-        self.grid.lock().scroll_display(Scroll::Bottom);
+        self.scroll_output(Scroll::Bottom, cx);
+    }
+
+    pub(crate) fn scroll_output(&mut self, direction: Scroll, cx: &mut Context<Self>) {
+        self.grid.lock().scroll_display(direction);
         cx.notify();
     }
 
@@ -482,13 +619,22 @@ impl Terminal {
         self.bounds.origin + point(middle.width, middle.height)
     }
 
-    /// The web address that is written at `point`.
-    pub(crate) fn link_at(&self, point: Point<Pixels>) -> Option<String> {
+    /// An OSC 8 destination can differ from the words shown at the pointer.
+    pub(in crate::terminal) fn link_at(&self, point: Point<Pixels>) -> Option<(String, bool)> {
         if !self.bounds.contains(&point) {
             return None;
         }
         let pos = self.position(point);
         let grid = self.grid.lock();
+        if pos.row < grid.topmost_line()
+            || pos.row > grid.bottommost_line()
+            || pos.col > grid.last_column()
+        {
+            return None;
+        }
+        if let Some(link) = grid.cell_hyperlink(pos.row, pos.col) {
+            return Some((link.uri().to_owned(), true));
+        }
         // Text to the left would count as pressed otherwise, because the grid
         // leaves out blanks at the end of a line.
         if matches!(grid.grid[pos].c(), ' ' | '\0') {
@@ -507,6 +653,7 @@ impl Terminal {
         let from = Pos::new(from, Column(0));
         let before = grid.bounds_to_string(from, pos).len();
         link_around(&grid.bounds_to_string(from, Pos::new(to, last)), before)
+            .map(|text| (text, false))
     }
 
     /// Gives the wheel to a full-screen program, which has no lines above it to
@@ -541,6 +688,8 @@ impl Terminal {
         true
     }
 }
+
+include!("search.rs");
 
 fn luminance(color: ColorRgb) -> f32 {
     let part = |part: u8| {
@@ -600,7 +749,8 @@ fn readable(text: ColorRgb, ground: ColorRgb) -> Option<ColorRgb> {
 /// Web addresses in `text`, without the punctuation that ends a sentence.
 fn links(text: &str) -> impl Iterator<Item = (usize, &str)> {
     static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"https?://[^\s\p{Cc}\p{Cf}<>"'`{}|\\^]+"#).expect("a valid pattern")
+        regex::Regex::new(r#"(?i:https?)://[^\s\p{Cc}\p{Cf}<>"'`{}|\\^]+"#)
+            .expect("a valid pattern")
     });
     LINK.find_iter(text).map(|found| {
         let mut link = found.as_str();
@@ -625,6 +775,7 @@ fn link_around(text: &str, end: usize) -> Option<String> {
     links(text)
         .find(|(start, link)| *start < end && end <= start + link.len())
         .map(|(_, link)| link.to_owned())
+        .or_else(|| crate::terminal::links::file_around(text, end))
 }
 
 /// The first address in `text` that can only lead to this computer.

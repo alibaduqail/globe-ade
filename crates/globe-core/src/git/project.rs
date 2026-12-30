@@ -1,10 +1,10 @@
 //! The folder a user chose: whether Git can keep it, and what it has that isn't
 //! committed.
 use super::{
-    Area, Change, Changes, Merged, Stop, Target, changes,
+    Area, Change, Changes, Merged, Stop, Target, Workspace, changes,
     changes::status,
     command::{STAND_IN, git, run, text},
-    commit, stage, validate,
+    commit, stage,
     worktree::{Checkout, in_the_way, merge_beside, name_files, would_overwrite},
 };
 use std::{
@@ -76,6 +76,9 @@ impl Standing {
     /// Why the work of a thread can't come into this folder now, in words for
     /// someone who doesn't use Git. Whatever is in the folder stays as it is.
     pub fn refuses(&self, target: &Target, work: &Changes) -> Option<String> {
+        if let Err(why) = target.tree.require_full_checkout() {
+            return Some(why);
+        }
         let Some(base) = &target.tree.base else {
             return Some("This thread didn’t start from a branch, so Globe can’t tell where its changes belong.".into());
         };
@@ -152,8 +155,12 @@ pub fn bring_home(
     if let Some(why) = standing(&target.project)?.refuses(target, reviewed) {
         return Err(why);
     }
-    let place = validate(target)?;
-    if place.branch != reviewed.branch || place.head()? != reviewed.head {
+    let workspace = Workspace::from(target);
+    let place = workspace.place()?;
+    if workspace != reviewed.workspace
+        || place.branch != reviewed.branch
+        || place.head()? != reviewed.head
+    {
         return Err(
             "The thread’s branch or commits changed. Review the changes again first.".into(),
         );

@@ -12,8 +12,11 @@ pub(crate) const NEAR: u8 = 75;
 const CLOSE: u8 = 90;
 
 /// The limits of the user's plans, as last heard.
+#[derive(Clone, Default)]
 pub(crate) struct Plans {
     known: HashMap<Provider, Limits>,
+    pub(crate) checked: HashMap<Provider, Timestamp>,
+    pub(crate) full_check: Option<Provider>,
 }
 
 impl Global for Plans {}
@@ -41,23 +44,24 @@ pub(crate) fn locate(cx: &mut App) {
 /// A provider listed every limit of the user's plan. What isn't there is gone, as
 /// after another account signed in.
 pub(crate) fn listed(provider: Provider, limits: Limits, cx: &mut App) {
-    change(provider, |known| *known = limits, cx);
+    change(provider, true, |known| *known = limits, cx);
 }
 
 /// A provider said how much is used during a turn, which can leave out the limits
 /// that are as they were.
 pub(crate) fn heard(provider: Provider, limits: Limits, cx: &mut App) {
-    change(provider, |known| known.merge(limits), cx);
+    change(provider, false, |known| known.merge(limits), cx);
 }
 
-fn change(provider: Provider, change: impl FnOnce(&mut Limits), cx: &mut App) {
-    let plans = cx.try_global::<Plans>();
-    let mut known = plans.map_or_else(HashMap::new, |plans| plans.known.clone());
-    let before = known.get(&provider).cloned();
-    change(known.entry(provider).or_default());
+fn change(provider: Provider, full: bool, change: impl FnOnce(&mut Limits), cx: &mut App) {
+    let mut plans = cx.try_global::<Plans>().cloned().unwrap_or_default();
+    let before = plans.known.get(&provider).cloned();
+    change(plans.known.entry(provider).or_default());
     // Most replies change nothing, and then nothing has to be drawn.
-    if before.as_ref() != known.get(&provider) {
-        cx.set_global(Plans { known });
+    if full || before.as_ref() != plans.known.get(&provider) {
+        plans.full_check = full.then_some(provider);
+        plans.checked.insert(provider, now());
+        cx.set_global(plans);
         await_reset(cx);
     }
     locate(cx);
@@ -97,8 +101,9 @@ fn await_reset(cx: &mut App) {
         }
         cx.update(|cx| {
             // Who follows the limits hears of it, although none was reported.
-            let known = cx.global::<Plans>().known.clone();
-            cx.set_global(Plans { known });
+            let mut plans = cx.global::<Plans>().clone();
+            plans.full_check = None;
+            cx.set_global(plans);
             await_reset(cx);
         });
     });

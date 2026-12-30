@@ -66,6 +66,7 @@ impl Awake {
                 return;
             }
             let quiet = |mut command: Command| {
+                globe_core::credentials::strip(&mut command);
                 command
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -105,11 +106,13 @@ fn holds(process: u32) -> Option<Command> {
     if !on_power(std::path::Path::new("/sys/class/power_supply")) {
         return None;
     }
-    let mut command = Command::new("systemd-inhibit");
+    let mut command = Command::new(globe_core::login_shell::find("systemd-inhibit")?);
+    let tail = globe_core::login_shell::find("tail")?;
     command
         .args(["--what=idle:sleep", "--mode=block", "--who=Globe"])
         .arg("--why=Agents are at work")
-        .args(["tail", "-f", "/dev/null"])
+        .arg(tail)
+        .args(["-f", "/dev/null"])
         .arg(format!("--pid={process}"));
     Some(command)
 }

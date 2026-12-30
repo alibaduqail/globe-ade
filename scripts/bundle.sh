@@ -19,7 +19,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Globe.icns"
 cp "$target/$folder/globe" "$app/Contents/MacOS/globe"
-cp assets/providers/LICENSE "$app/Contents/Resources/LICENSE-provider-artwork"
+scripts/build-browser.sh "$app/Contents/Helpers/Globe Browser.app"
+scripts/build-voice.sh "$app/Contents/MacOS/globe-voice"
+scripts/build-snapshots.sh "$app/Contents/MacOS/globe-snapshots"
 version=$(cargo pkgid --locked -p globe | sed 's/.*[#@]//')
 # GPUI needs `NSProcessInfoPowerStateDidChangeNotification`, which macOS 12 added. An older
 # macOS reads the minimum here and says so. Without it, Globe would crash as it starts.
@@ -30,6 +32,23 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key><string>globe</string>
     <key>CFBundleName</key><string>Globe ADE</string>
     <key>CFBundleIdentifier</key><string>app.globe-ade.globe</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>app.globe-ade.prompt</string>
+        <key>CFBundleURLSchemes</key><array><string>globe</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>app.globe-ade.browser.web</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+    </dict></array>
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>HTML document</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>LSItemContentTypes</key><array><string>public.html</string><string>public.xhtml</string></array>
+        <key>CFBundleTypeExtensions</key><array><string>html</string><string>htm</string><string>xhtml</string><string>xhtm</string></array>
+    </dict></array>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
@@ -37,12 +56,21 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>CFBundleIconFile</key><string>Globe.icns</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSScreenCaptureUsageDescription</key><string>Attach a window you choose to your current draft.</string>
+    <key>NSAccessibilityUsageDescription</key><string>Include text from the selected window only when you turn on Include app text.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Dictate a prompt into the current thread.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Turn your speech into editable text on this Mac.</string>
 </dict>
 </plist>
 PLIST
 # The licenses go in before the signature, which covers every file. `package.sh` sets this.
+cp LICENSE "$app/Contents/Resources/LICENSE"
+cp LICENSE-T3 "$app/Contents/Resources/LICENSE-T3"
+cp crates/globe/src/collaboration/icons/LICENSE-LUCIDE "$app/Contents/Resources/"
+cp assets/providers/LICENSE "$app/Contents/Resources/LICENSE-provider-artwork"
+cp assets/fonts/NotoSans-OFL.txt "$app/Contents/Resources/"
 if [ -n "${LICENSES:-}" ]; then
-    cp LICENSE "$LICENSES" "$app/Contents/Resources/"
+    cp "$LICENSES" "$app/Contents/Resources/"
 fi
 codesign --force --sign - "$app"
 echo "$app"

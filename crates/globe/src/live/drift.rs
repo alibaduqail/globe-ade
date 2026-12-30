@@ -7,7 +7,8 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, LayoutId, ListOffset, Pixels, Rgba, Window, fill, point, px, size,
+    InspectorElementId, LayoutId, ListOffset, ListState, Pixels, Rgba, Window, fill, point, px,
+    size,
 };
 use std::{
     cell::RefCell,
@@ -32,6 +33,8 @@ pub(super) struct Frame {
 #[derive(Default)]
 pub(super) struct Drift {
     flow: Flow,
+    /// How far the list starts above the viewport in this frame.
+    above: f32,
     /// Every row, on screen or not. The heights are guesses until a row has been laid out.
     bands: Vec<Band>,
     /// The first band whose place is out of date.
@@ -52,6 +55,33 @@ pub(super) struct Drift {
 const SHORTEST_FRAME: Duration = Duration::from_millis(4);
 
 impl Drift {
+    pub fn above(&self) -> f32 {
+        self.above
+    }
+
+    /// A stationary tail needs no extra rows above the viewport. Restore them
+    /// for motion without changing which text lies at the top. Use our map for
+    /// the conversion since a click can target rows GPUI has never measured.
+    pub fn prepare(&mut self, list: &ListState, jumping: bool, streaming: bool) -> f32 {
+        // Keep the anchor stable across deltas even if a reply arrives between
+        // the user's first wheel event and the next frame.
+        let pinned = list.is_following_tail() && !jumping;
+        let at_rest = pinned && !streaming && !self.moving;
+        let above = if at_rest { 0. } else { OVERSCAN };
+        if above != self.above {
+            let offset = self.offset_of(list.logical_scroll_top());
+            self.above = above;
+            if !self.bands.is_empty() {
+                if !pinned {
+                    list.scroll_to(self.list_offset(offset));
+                }
+                // The first row's padding matches the top of the list.
+                list.remeasure_items(0..1);
+            }
+        }
+        above
+    }
+
     pub fn viewport(&self) -> Bounds<Pixels> {
         self.viewport
     }
@@ -143,7 +173,7 @@ impl Drift {
                 break;
             };
             let size = f32::from(window.layout_bounds(layout).size.height);
-            let lead = lead(i, band);
+            let lead = lead(self.above, i, band);
             if (band.height - (size - lead)).abs() > 0.1 {
                 band.height = size - lead;
                 self.stale = self.stale.min(i);
@@ -237,12 +267,12 @@ impl Drift {
 
     /// The place in the list that puts `offset` at the top of the viewport.
     pub fn list_offset(&self, offset: f32) -> ListOffset {
-        let y = offset - OVERSCAN;
+        let y = offset - self.above;
         let item_ix = self.bands.partition_point(|band| band.bottom() <= y);
         let top = self
             .bands
             .get(item_ix)
-            .map_or(y, |band| band.top - lead(item_ix, band));
+            .map_or(y, |band| band.top - lead(self.above, item_ix, band));
         ListOffset {
             item_ix,
             offset_in_item: px(y - top),
@@ -252,8 +282,10 @@ impl Drift {
     /// How far the conversation is scrolled with `place` at the top of the viewport.
     pub fn offset_of(&self, place: ListOffset) -> f32 {
         let row = self.bands.get(place.item_ix);
-        let top = row.map_or(self.total(), |band| band.top - lead(place.item_ix, band));
-        top + f32::from(place.offset_in_item) + OVERSCAN
+        let top = row.map_or(self.total(), |band| {
+            band.top - lead(self.above, place.item_ix, band)
+        });
+        top + f32::from(place.offset_in_item) + self.above
     }
 
     /// Where a row starts, with the space above it.
@@ -289,8 +321,8 @@ impl Drift {
 }
 
 /// Space above the text of a row. The first row also makes up for the overscan.
-fn lead(index: usize, band: &Band) -> f32 {
-    band.gap + if index == 0 { OVERSCAN } else { 0. }
+fn lead(above: f32, index: usize, band: &Band) -> f32 {
+    band.gap + if index == 0 { above } else { 0. }
 }
 
 /// A row of the list, drawn where the motion has it.
@@ -405,7 +437,8 @@ impl Element for Page {
             let top = {
                 let drift = self.drift.borrow();
                 let band = &drift.bands[*index];
-                px(band.top - lead(*index, band) - drift.offset()) + drift.viewport.top()
+                px(band.top - lead(drift.above, *index, band) - drift.offset())
+                    + drift.viewport.top()
             };
             let width = AvailableSpace::Definite(bounds.size.width);
             row.layout_as_root(gpui::size(width, AvailableSpace::MinContent), window, cx);

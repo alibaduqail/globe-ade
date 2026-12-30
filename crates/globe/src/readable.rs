@@ -84,8 +84,35 @@ impl Side {
         let odd = odd.iter().map(|range| (range.clone(), odd_style));
         // The text of an odd character is on a light ground, so it goes last.
         let marks = combine_highlights(combine_highlights(code, words), odd);
-        StyledText::new(text).with_highlights(combine_highlights(marks, highlights(found)))
+        StyledText::new(text).with_highlights(with_search(marks, found))
     }
+}
+
+/// GPUI splits runs at every style boundary, but doesn't guarantee the
+/// precedence of overlapping backgrounds. A match inside an edited word
+/// must still be distinguishable from the rest of that word.
+fn with_search(
+    marks: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    found: &[Found],
+) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
+    let mut at = 0;
+    combine_highlights(marks, highlights(found)).map(move |(range, mut style)| {
+        while found
+            .get(at)
+            .is_some_and(|(span, _)| span.end <= range.start)
+        {
+            at += 1;
+        }
+        if let Some((span, here)) = found.get(at)
+            && span.contains(&range.start)
+        {
+            style.background_color = Some(found_ground(*here).into());
+            if *here {
+                style.color = Some(ui::STRONG.into());
+            }
+        }
+        (range, style)
+    })
 }
 
 /// A place that a search found, and whether it is the one the user is at.
@@ -157,6 +184,15 @@ pub(crate) fn with_words(blocks: Vec<Block>) -> Vec<(Block, Vec<Range<usize>>)> 
     blocks.into_iter().zip(words).collect()
 }
 
+/// Where a display cut falls in a tool input. Only a new field ends a search passage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PieceStart {
+    Field,
+    Line,
+    /// The sign of a diff line is on the previous piece.
+    Continuation,
+}
+
 /// One block, or the part of a long one that fits a transcript row.
 pub(crate) struct Piece {
     pub tone: Tone,
@@ -165,20 +201,25 @@ pub(crate) struct Piece {
     /// Without the signs that lines of a diff start with.
     pub text: SharedString,
     words: Vec<Range<usize>>,
-    /// It starts in the middle of a line, whose sign is on the piece before.
-    pub goes_on: bool,
+    pub start: PieceStart,
     /// The text is this line of a plan.
     pub plan: Option<plan::Line>,
 }
 
 impl Piece {
-    pub fn of_plan(line: plan::Line) -> Self {
+    pub fn of_plan(index: usize, line: plan::Line) -> Self {
         Self {
             tone: Tone::Field,
             name: None,
             text: line.source.clone(),
             words: Vec::new(),
-            goes_on: line.goes_on,
+            start: if index == 0 {
+                PieceStart::Field
+            } else if line.goes_on {
+                PieceStart::Continuation
+            } else {
+                PieceStart::Line
+            },
             plan: Some(line),
         }
     }
@@ -190,7 +231,13 @@ impl Piece {
         place: Range<usize>,
         name: Option<SharedString>,
     ) -> Self {
-        let goes_on = place.start > 0 && !block.text[..place.start].ends_with('\n');
+        let start = if place.start == 0 {
+            PieceStart::Field
+        } else if block.text[..place.start].ends_with('\n') {
+            PieceStart::Line
+        } else {
+            PieceStart::Continuation
+        };
         let part = &block.text[place.clone()];
         let part = part.strip_suffix('\n').unwrap_or(part);
         let mut words = inside(words, place.start..place.start + part.len());
@@ -199,7 +246,8 @@ impl Piece {
             text.clear();
             for (i, line) in part.split('\n').enumerate() {
                 // The range of lines that Codex says has no sign.
-                let signed = (i > 0 || !goes_on) && line.starts_with(['+', '-', ' ']);
+                let signed = (i > 0 || start != PieceStart::Continuation)
+                    && line.starts_with(['+', '-', ' ']);
                 if i > 0 {
                     text.push('\n');
                 }
@@ -218,7 +266,7 @@ impl Piece {
             name,
             text: text.into(),
             words,
-            goes_on,
+            start,
             plan: None,
         }
     }
@@ -241,7 +289,11 @@ impl Piece {
         let row = div().flex().flex_shrink_0().w_full();
         if let Some(side) = Side::of(self.tone) {
             let text = side.text(self.text.clone(), &self.words, &[], Vec::new(), found);
-            let signs = signs(side, text.layout().clone(), self.goes_on);
+            let signs = signs(
+                side,
+                text.layout().clone(),
+                self.start == PieceStart::Continuation,
+            );
             return row
                 .relative()
                 .bg(side.ground())
@@ -365,10 +417,35 @@ pub(crate) fn with_more_below(
 
 #[cfg(test)]
 mod tests {
-    use super::{Piece, with_words};
+    use super::{Piece, ui, with_search, with_words};
     use globe_core::readable::blocks;
+    use gpui::HighlightStyle;
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn search_highlights_stay_visible_on_edited_words() {
+        let edited = HighlightStyle {
+            background_color: Some(ui::ADDED_WORDS.into()),
+            color: Some(ui::CODE_TEXT.into()),
+            ..Default::default()
+        };
+        let marks = [(1..6, edited), (6..12, edited)];
+        let found = [(0..2, false), (4..8, true)];
+        let runs: Vec<_> = with_search(marks, &found).collect();
+        for byte in 0..12 {
+            let (_, style) = runs.iter().find(|(r, _)| r.contains(&byte)).unwrap();
+            let expected = match byte {
+                0..2 => ui::FOUND,
+                4..8 => ui::FOUND_HERE,
+                _ => ui::ADDED_WORDS,
+            };
+            assert_eq!(style.background_color, Some(expected.into()));
+            if (4..8).contains(&byte) {
+                assert_eq!(style.color, Some(ui::STRONG.into()));
+            }
+        }
+    }
 
     /// The text of each piece with brackets around the words that changed.
     fn shown(old: &str, new: &str, cut: usize) -> Vec<String> {

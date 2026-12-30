@@ -1,13 +1,16 @@
 //! Where a window and its host meet, and the checks on who is there.
 
+use rustix::net::{RecvFlags, recv};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, Permissions},
-    io,
+    io::{self, BufRead, BufReader, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -20,14 +23,18 @@ pub(crate) const OWNER_ONLY: u32 = 0o700;
 /// owner can enter. A folder too deep for a socket gets one under `/tmp`, at a
 /// path that any process can work out from the folder alone.
 pub fn socket_path(data: &Path) -> io::Result<PathBuf> {
+    locate(data, private)
+}
+
+fn locate(data: &Path, directory: impl Fn(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     let data = data.canonicalize()?;
     let near = data.join("host").join("globe.sock");
     if near.as_os_str().len() <= LONGEST {
-        private(&data.join("host"))?;
+        directory(&data.join("host"))?;
         return Ok(near);
     }
     let folder = PathBuf::from(format!("/tmp/globe-{}", user()));
-    private(&folder)?;
+    directory(&folder)?;
     let name = Uuid::new_v5(&Uuid::NAMESPACE_URL, data.as_os_str().as_encoded_bytes());
     Ok(folder.join(format!("{}.sock", name.simple())))
 }
@@ -66,7 +73,87 @@ pub(crate) fn same_user(stream: &UnixStream) -> io::Result<()> {
 
 /// Connects to the host of this data folder, if one answers there.
 pub fn connect(data: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket_path(data)?)?;
+    connect_to(socket_path(data)?)
+}
+
+/// Observing an existing service must never create directories or change their permissions.
+pub(crate) fn query(data: &Path) -> io::Result<UnixStream> {
+    let check = |folder: &Path| {
+        let found = fs::symlink_metadata(folder)?;
+        if !found.is_dir() || found.uid() != user() || found.mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    };
+    check(data)?;
+    connect_to(locate(data, check)?)
+}
+
+fn connect_to(path: PathBuf) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(path)?;
     same_user(&stream)?;
     Ok(stream)
+}
+
+/// Peek before dispatch. A length-prefixed bridge starts with zero, a
+/// server command with an array and a desktop link with a JSON object.
+pub(crate) fn first_byte(stream: &UnixStream) -> Option<u8> {
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut first = [0];
+    let (_, count) =
+        rustix::io::retry_on_intr(|| recv(stream, &mut first, RecvFlags::PEEK)).ok()?;
+    let [byte] = first;
+    (count == 1).then_some(byte)
+}
+
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(5);
+const LIMIT: usize = 64 << 10;
+
+/// Wait indefinitely between frames. Bound both the size and duration of a partial frame.
+pub(crate) fn next<T: DeserializeOwned>(input: &mut BufReader<UnixStream>) -> io::Result<T> {
+    input.get_ref().set_read_timeout(None)?;
+    if input.fill_buf()?.is_empty() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    read(input, HANDSHAKE)
+}
+
+pub(crate) fn write(mut out: &UnixStream, value: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    if line.len() >= LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    line.push(b'\n');
+    out.write_all(&line)
+}
+
+pub(crate) fn read<T: DeserializeOwned>(
+    input: &mut BufReader<UnixStream>,
+    timeout: Duration,
+) -> io::Result<T> {
+    let until = Instant::now() + timeout;
+    let mut line = Vec::new();
+    loop {
+        let left = until
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        input.get_ref().set_read_timeout(Some(left))?;
+        let bytes = match input.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let end = bytes.iter().position(|b| *b == b'\n');
+        let take = end.map_or(bytes.len(), |i| i + 1);
+        if line.len() + take > LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        line.extend_from_slice(bytes.get(..take).unwrap_or(bytes));
+        input.consume(take);
+        if end.is_some() {
+            return serde_json::from_slice(&line).map_err(|_| io::ErrorKind::InvalidData.into());
+        }
+    }
 }

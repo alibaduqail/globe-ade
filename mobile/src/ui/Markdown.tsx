@@ -20,9 +20,25 @@ export function confirmLink(href: string) {
   ]);
 }
 
-function inline(tokens: Token[] | undefined): ReactNode[] {
+type Names = ReadonlyMap<string, string>;
+
+function namesIn(text: string, names?: Names): ReactNode {
+  if (!names?.size) return text;
+  let at = 0;
+  const parts: ReactNode[] = [];
+  for (const match of text.matchAll(/(?<![a-z0-9_@-])@[a-z0-9_-]+/gi)) {
+    const name = names.get(match[0].toLowerCase());
+    if (name === undefined) continue;
+    parts.push(text.slice(at, match.index));
+    parts.push(<Text key={match.index} style={styles.mention}>@{name}</Text>);
+    at = match.index + match[0].length;
+  }
+  return parts.length ? [...parts, text.slice(at)] : text;
+}
+
+function inline(tokens: Token[] | undefined, names?: Names): ReactNode[] {
   return (tokens ?? []).map((token, index) => {
-    const nested = () => inline((token as Tokens.Generic).tokens);
+    const nested = () => inline((token as Tokens.Generic).tokens, names);
     switch (token.type) {
       case 'strong':
         return (
@@ -61,7 +77,7 @@ function inline(tokens: Token[] | undefined): ReactNode[] {
           >
             {token.type === 'image'
               ? `Image: ${decodeEntities(token.text || 'no description')}`
-              : nested()}
+              : inline(token.tokens)}
           </Text>
         );
       case 'checkbox':
@@ -71,7 +87,7 @@ function inline(tokens: Token[] | undefined): ReactNode[] {
       default:
         return (token as Tokens.Generic).tokens
           ? nested()
-          : decodeEntities((token as Tokens.Text).text ?? token.raw);
+          : namesIn(decodeEntities((token as Tokens.Text).text ?? token.raw), names);
     }
   });
 }
@@ -101,7 +117,7 @@ export function CodeBlock({ code, label }: { code: string; label: string }) {
   );
 }
 
-function Table({ table }: { table: Tokens.Table }) {
+function Table({ table, names }: { table: Tokens.Table; names?: Names }) {
   // A column is as wide as its longest cell, within limits.
   const widths = table.header.map((head, column) => {
     const longest = Math.max(
@@ -118,7 +134,7 @@ function Table({ table }: { table: Tokens.Table }) {
             {row.map((cell, column) => (
               <Text
                 key={column}
-                selectable
+                selectable={!names}
                 style={[
                   type.body,
                   styles.cell,
@@ -126,7 +142,7 @@ function Table({ table }: { table: Tokens.Table }) {
                   { width: widths[column], textAlign: table.align[column] ?? 'left' },
                 ]}
               >
-                {inline(cell.tokens)}
+                {inline(cell.tokens, names)}
               </Text>
             ))}
           </View>
@@ -136,7 +152,8 @@ function Table({ table }: { table: Tokens.Table }) {
   );
 }
 
-function block(token: Token, index: number): ReactNode {
+/** A post, which has `names`, is copied from its menu. A long press opens that. */
+function block(token: Token, index: number, names?: Names): ReactNode {
   switch (token.type) {
     case 'space':
     case 'def':
@@ -146,22 +163,22 @@ function block(token: Token, index: number): ReactNode {
         <Text
           key={index}
           accessibilityRole="header"
-          selectable
+          selectable={!names}
           style={[type.title, styles.block, { fontSize: token.depth < 3 ? 19 : 17 }]}
         >
-          {inline(token.tokens)}
+          {inline(token.tokens, names)}
         </Text>
       );
     case 'code':
       return <CodeBlock key={index} code={token.text} label={token.lang || 'Code'} />;
     case 'table':
-      return <Table key={index} table={token as Tokens.Table} />;
+      return <Table key={index} table={token as Tokens.Table} names={names} />;
     case 'hr':
       return <View key={index} style={styles.rule} />;
     case 'blockquote':
       return (
         <View key={index} style={styles.quote}>
-          {(token as Tokens.Blockquote).tokens.map((child, i) => block(child, i))}
+          {(token as Tokens.Blockquote).tokens.map((child, i) => block(child, i, names))}
         </View>
       );
     case 'list': {
@@ -180,7 +197,7 @@ function block(token: Token, index: number): ReactNode {
                     : '•'}
               </Text>
               <View style={styles.listBody}>
-                {item.tokens.map((child, n) => block(child, n))}
+                {item.tokens.map((child, n) => block(child, n, names))}
               </View>
             </View>
           ))}
@@ -189,7 +206,7 @@ function block(token: Token, index: number): ReactNode {
     }
     case 'html':
       return (
-        <Text key={index} selectable style={[type.code, styles.block]}>
+        <Text key={index} selectable={!names} style={[type.code, styles.block]}>
           {token.raw.trimEnd()}
         </Text>
       );
@@ -198,19 +215,20 @@ function block(token: Token, index: number): ReactNode {
     default: {
       const { tokens, text, raw } = token as Tokens.Generic;
       return (
-        <Text key={index} selectable style={[type.body, styles.block]}>
-          {tokens ? inline(tokens) : decodeEntities(text ?? raw)}
+        <Text key={index} selectable={!names} style={[type.body, styles.block]}>
+          {tokens ? inline(tokens, names) : namesIn(decodeEntities(text ?? raw), names)}
         </Text>
       );
     }
   }
 }
 
-export const MarkdownBlock = memo(function MarkdownBlock({ raw }: { raw: string }) {
-  return <>{lex(raw).map((token, index) => block(token, index))}</>;
+export const MarkdownBlock = memo(function MarkdownBlock({ raw, names }: { raw: string; names?: Names }) {
+  return <>{lex(raw).map((token, index) => block(token, index, names))}</>;
 });
 
 const styles = StyleSheet.create({
+  mention: { color: '#bccdff', backgroundColor: '#30416a', fontWeight: '500' },
   block: { marginVertical: 4 },
   strong: { fontWeight: '700' },
   em: { fontStyle: 'italic' },

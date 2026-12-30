@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#164842">
+  <meta name="format-detection" content="telephone=no">
+  <title>Globe ADE</title>
+  <link rel="icon" href="/assets/globe-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/globe.css">
+  <script type="module" src="/assets/app.mjs"></script>
+</head>
+<body>
+  <section id="gate" aria-labelledby="gate-title">
+    <div class="gate-content">
+      <div class="brand"><span class="mark"></span>globe</div>
+      <h1 id="gate-title">Connecting to Globe…</h1>
+      <p id="gate-message" role="status"></p>
+      <noscript>Turn on JavaScript to connect to this Globe server.</noscript>
+      <form id="pair" autocomplete="off" hidden>
+        <label for="code">One-time link or code</label>
+        <div class="pair-controls">
+          <input type="password" id="code" placeholder="Paste your pairing link" required autocomplete="off"
+                 autocapitalize="none" spellcheck="false" maxlength="4096">
+          <button class="primary">Pair</button>
+        </div>
+      </form>
+      <button id="retry" hidden>Reconnect now</button>
+      <p class="address"><svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#host"/></svg><bdi id="origin"></bdi></p>
+    </div>
+  </section>
+
+  <div id="workspace" hidden>
+    <nav id="sidebar" aria-label="Threads">
+      <div class="brand"><span class="mark"></span>globe</div>
+      <h2 id="project" dir="auto"></h2>
+      <div class="rail-controls">
+        <button id="new-thread" hidden><svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#plus"/></svg>New thread</button>
+        <label class="search">
+          <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#search"/></svg>
+          <input type="search" id="search" aria-label="Find a thread" placeholder="Find a thread" autocomplete="off" spellcheck="false">
+          <kbd id="find-key"></kbd>
+        </label>
+      </div>
+      <div id="threads"></div>
+      <div class="session">
+        <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#host"/></svg>
+        <div><strong id="access"></strong><span id="expiry"></span></div>
+      </div>
+    </nav>
+
+    <main aria-labelledby="title">
+      <header class="toolbar">
+        <button id="back" class="icon-button" aria-label="Show threads" title="Show threads">
+          <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#sidebar"/></svg>
+        </button>
+        <div class="heading">
+          <h1 id="title" tabindex="-1" dir="auto"></h1>
+          <p id="context" dir="auto"></p>
+        </div>
+        <button id="skip" class="primary" hidden>Skip to message</button>
+        <span id="run" role="status"></span>
+        <button id="stop" hidden><svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#stop"/></svg>Stop</button>
+      </header>
+      <div class="reading">
+        <div id="conversation" role="region" aria-label="Conversation" tabindex="0">
+          <div class="column">
+            <div id="history" hidden>
+              <button id="earlier">Load earlier messages</button>
+              <p id="history-error" role="status"></p>
+            </div>
+            <div id="empty">
+              <span class="mark"></span>
+              <h2 id="empty-title"></h2>
+              <p id="empty-text"></p>
+              <label id="models" hidden>Model
+                <select id="model"></select>
+              </label>
+              <button id="refresh-models" hidden>Check models again</button>
+              <button id="reload" hidden>Reload thread</button>
+            </div>
+            <div id="items"></div>
+            <div id="request" tabindex="-1"></div>
+            <div id="progress" role="status"></div>
+          </div>
+        </div>
+        <button id="latest" hidden>
+          <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#down"/></svg>
+          <span>Jump to latest</span>
+        </button>
+      </div>
+
+      <footer class="column">
+        <div id="problem" hidden><span role="alert"></span><button>Dismiss</button></div>
+        <p id="readonly" hidden></p>
+        <form id="compose" hidden>
+          <textarea id="draft" aria-label="Message" rows="2" placeholder="Ask the agent…" autocomplete="off" dir="auto"></textarea>
+          <div class="send-row">
+            <select id="workspace-choice" aria-label="Where the agent works" hidden>
+              <option value="worktree">Separate copy</option>
+              <option value="root">Project folder</option>
+            </select>
+            <span id="hint"></span>
+            <button id="send" type="submit" class="primary">
+              <span>Send</span>
+              <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#send"/></svg>
+            </button>
+          </div>
+        </form>
+      </footer>
+    </main>
+  </div>
+  <div id="announcement" role="status"></div>
+</body>
+</html>

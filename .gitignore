@@ -8,3 +8,8 @@ mobile/android/
 mobile/ios/
 mobile/dist/
 mobile/expo-env.d.ts
+relay/dist/
+relay/.wrangler/
+relay/.dev.vars
+relay/.env
+relay/.env.*

@@ -27,6 +27,10 @@ enum Reply {
 }
 
 impl Requests {
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
     pub fn open(
         &mut self,
         wire_id: &Value,
@@ -326,6 +330,8 @@ mod tests {
         for invalid in [
             json!({}),
             json!({"isOther":false}),
+            json!({"allowCustomAnswer":true}),
+            json!({"isOther":true,"allowCustomAnswer":null}),
             json!({"isOther":"true"}),
             json!({"isOther":true,"allowCustomAnswer":false}),
             json!({"isOther":true,"options":{}}),
@@ -338,5 +344,48 @@ mod tests {
                 .extend(invalid.as_object().unwrap().clone());
             assert!(form(&q).is_none(), "{q}");
         }
+    }
+
+    #[test]
+    fn question_answers_reach_only_their_codex_ids_and_secrets_stay_closed() {
+        let mut requests = Requests::default();
+        let mut params = json!({
+            "itemId":"call", "turnId":"turn",
+            "questions":[
+                {"id":"choice", "question":"Which?", "isOther":false, "options":[{"label":"One"}]},
+                {"id":"evidence", "question":"Example?", "isOther":true, "isSecret":false}
+            ]
+        });
+        let open = |requests: &mut Requests, params: &Value| {
+            requests
+                .open(
+                    &json!(1),
+                    "item/tool/requestUserInput",
+                    params,
+                    &Items::new(0),
+                )
+                .unwrap()
+        };
+        let Some(Event::RequestOpened {
+            request,
+            ask: Ask::Question { questions, .. },
+            ..
+        }) = open(&mut requests, &params)
+        else {
+            panic!("expected live questions")
+        };
+        assert!(!questions[0].allow_custom_answer);
+        assert!(questions[1].allow_custom_answer);
+        let answer = "See the file\n\nAttached file \"log.txt\": \"/fixture/sample.txt\"";
+        let decision = Decision::Allow {
+            input: json!({"answers":{"Which?":"One", "Example?":answer}}),
+        };
+        assert_eq!(
+            requests.answer(&request, &decision).unwrap()["result"]["answers"],
+            json!({"choice":{"answers":["One"]}, "evidence":{"answers":[answer]}})
+        );
+        assert!(requests.answer(&request, &decision).is_none());
+        params["questions"][1]["isSecret"] = json!(true);
+        assert!(open(&mut requests, &params).is_none());
     }
 }

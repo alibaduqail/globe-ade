@@ -1,17 +1,24 @@
-mod chunks;
+mod activity;
+#[cfg(target_os = "macos")]
+mod aloud;
+pub(crate) mod chunks;
 mod colours;
+mod connected;
+pub(crate) use connected::ConnectedTranscript;
 mod drift;
 mod find;
 mod globe;
-mod links;
+pub(crate) mod links;
 mod output;
 mod paging;
 mod reveal;
-mod shown;
+pub(crate) mod shown;
 mod steps;
 
+#[cfg(target_os = "macos")]
+use crate::shell::voice::read_aloud;
 use crate::{
-    accounts::Provider,
+    chat::activity::{Preferences, ToolCalls},
     flow::{Band, MAP_INSET},
     graph::Graph,
     history::Source,
@@ -77,7 +84,10 @@ pub(crate) struct Live {
     /// While the map is dragged, how far below the top of the viewport it was grabbed.
     scrub: Option<f32>,
     selection: Option<Selection>,
+    #[cfg(target_os = "macos")]
+    reading_visible: Option<WeakEntity<read_aloud::Visible>>,
     sections: Vec<Section>,
+    calls: ToolCalls,
     /// Where the agent works, to name the files of its calls from.
     folders: Vec<PathBuf>,
     /// The thread's folder. Paths in a reply are in it, or they lead nowhere.
@@ -116,11 +126,20 @@ pub(crate) struct Live {
     /// The last key went down a page, maybe to the end.
     paged: bool,
     find: Option<Find>,
-    /// Adds what the chat offers for the prompt of a turn to its menu.
-    pub(crate) prompt_menu: Option<PromptMenu>,
+    /// Adds conversation actions only when the user opens a message menu.
+    pub(crate) message_menu: Option<MessageMenu>,
 }
 
-type PromptMenu = Rc<dyn Fn(usize, PopupMenu, &App) -> PopupMenu>;
+pub(crate) enum Message {
+    Prompt(usize),
+    Reply(BlockId, Option<String>),
+}
+
+type MessageMenu = Rc<dyn Fn(Message, PopupMenu, &App) -> PopupMenu>;
+
+/// A public reply or a selection, captured at the time its menu was opened.
+pub(crate) struct Cite(pub String);
+impl EventEmitter<Cite> for Live {}
 
 /// What a chat shows, for [`Live::sync`].
 pub(crate) struct Update<'a> {
@@ -141,6 +160,7 @@ struct Ended {
     state: TurnState,
     reason: Option<String>,
     items: usize,
+    followups: usize,
 }
 
 impl Ended {
@@ -149,12 +169,16 @@ impl Ended {
             state: turn.state.clone(),
             reason: turn.reason.clone(),
             items: turn.items.len(),
+            followups: turn.followups.len(),
         }
     }
 
     fn is(&self, turn: &Turn) -> bool {
         let items = self.items == turn.items.len();
-        items && self.state == turn.state && self.reason == turn.reason
+        items
+            && self.followups == turn.followups.len()
+            && self.state == turn.state
+            && self.reason == turn.reason
     }
 }
 
@@ -173,16 +197,21 @@ impl Selection {
     }
 }
 
+/// The original prompt, or a follow-up within that same turn.
+type PromptKey = (usize, Option<usize>);
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Key {
     /// What the prompt shows, above its words.
-    Pictures(usize),
-    Prompt(usize),
+    Pictures(PromptKey),
+    Prompt(PromptKey),
     Author(usize),
     /// The steps from this one on, up to the next text.
     Steps(BlockId),
     Item(BlockId),
+    Answer(usize, u64),
     Notice(usize),
+    ToolError(BlockId),
     /// The room for the globe while the agent works.
     Wait,
 }
@@ -341,7 +370,7 @@ impl Section {
             Key::Pictures(_) => 0.,
             Key::Prompt(_) => 2.,
             Key::Author(_) => 20.,
-            Key::Notice(_) => 12.,
+            Key::Notice(_) | Key::ToolError(_) | Key::Answer(..) => 12.,
             Key::Wait => 0.,
             Key::Item(_) if self.details.is_none() => self.body.row(part).gap.into(),
             Key::Steps(_) => 6.,
@@ -362,7 +391,8 @@ impl Section {
             (Key::Prompt(_), _) => (text(&self.body, part, 24.) + 24., 0xcbabff, 1.),
             (Key::Pictures(_), _) => (pictures::HEIGHT, 0xcbabff, 0.6),
             (Key::Author(_), _) => (24., 0xffab80, 0.3),
-            (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
+            (Key::Notice(_) | Key::ToolError(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
+            (Key::Answer(..), _) => (text(&self.body, part, 24.), 0xcbabff, 0.6),
             (Key::Wait, _) => (ROOM, 0, 0.),
             (Key::Steps(_), _) => {
                 let color = self.steps.as_ref().map_or(0, Steps::color);
@@ -560,7 +590,8 @@ fn plan_pieces(blocks: Vec<Block>) -> Vec<Piece> {
         // Only the plan itself has no name.
         None => plan::lines(&block.text)
             .into_iter()
-            .map(Piece::of_plan)
+            .enumerate()
+            .map(|(index, line)| Piece::of_plan(index, line))
             .collect(),
         Some(_) => pieces(vec![block]),
     });
@@ -587,7 +618,9 @@ pub(crate) fn pieces(blocks: Vec<Block>) -> Vec<Piece> {
 
 impl Live {
     pub(crate) fn new(graph: Entity<Graph>, cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(90.));
+        // Keep the first wheel step measured even when the top margin is
+        // restored for motion. GPUI reuses these sizes across idle frames.
+        let list = ListState::new(0, ListAlignment::Top, px(90. + OVERSCAN));
         list.set_follow_mode(FollowMode::Tail);
         Self {
             focus: cx.focus_handle(),
@@ -596,7 +629,10 @@ impl Live {
             drift: Rc::default(),
             scrub: None,
             selection: None,
+            #[cfg(target_os = "macos")]
+            reading_visible: None,
             sections: Vec::new(),
+            calls: ToolCalls::default(),
             folders: Vec::new(),
             pictures: PathBuf::new(),
             folder: Path::new("").into(),
@@ -618,7 +654,7 @@ impl Live {
             jump: None,
             paged: false,
             find: None,
-            prompt_menu: None,
+            message_menu: None,
         }
     }
 
@@ -652,6 +688,28 @@ impl Live {
         }
         self.sections[index].start = self.sections[..index].last().map_or(0, Section::end);
         &mut self.sections[index]
+    }
+
+    fn user_message(
+        &mut self,
+        next: &mut usize,
+        key: PromptKey,
+        prompt: &str,
+        pictures: &[Picture],
+    ) {
+        if !pictures.is_empty() {
+            let section = self.section(next, Key::Pictures(key));
+            if section.pictures.is_empty() {
+                section.pictures.extend_from_slice(pictures);
+            }
+        }
+        if pictures.is_empty() || !prompt.trim().is_empty() {
+            let section = self.section(next, Key::Prompt(key));
+            if section.body.len() == 0 {
+                section.body = Body::plain(prompt.trim_end());
+                section.pictures.extend_from_slice(pictures);
+            }
+        }
     }
 
     /// Puts the rows up to `end` in the map, in place of the `old` ones. The first frame maps every
@@ -703,7 +761,17 @@ impl Live {
             self.folder = folder.into();
         }
         self.asking = session.asking().cloned().collect();
-        self.start_over_if_wrong(session);
+        let calls = self.visibility(cx);
+        let anchor = if self.calls != calls {
+            let anchor = self.reading_position();
+            self.calls = calls;
+            self.reveal.clear(now);
+            self.reset_transcript();
+            anchor
+        } else {
+            self.start_over_if_wrong(session);
+            None
+        };
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
@@ -714,20 +782,7 @@ impl Live {
         });
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
-                if !turn.pictures.is_empty() {
-                    let section = self.section(&mut next, Key::Pictures(i));
-                    if section.pictures.is_empty() {
-                        section.pictures.clone_from(&turn.pictures);
-                    }
-                }
-                if turn.pictures.is_empty() || !prompt.trim().is_empty() {
-                    let section = self.section(&mut next, Key::Prompt(i));
-                    if section.body.len() == 0 {
-                        // Comments on lines end with an empty one, to write below.
-                        section.body = Body::plain(prompt.trim_end());
-                        section.pictures.clone_from(&turn.pictures);
-                    }
-                }
+                self.user_message(&mut next, (i, None), prompt, &turn.pictures);
             }
             let running = !matches!(turn.state, TurnState::Finished(_));
             if running || !turn.items.is_empty() {
@@ -742,7 +797,40 @@ impl Live {
             let last = i + 1 == session.turns().len();
             // Where the steps at hand start, and whether one of them changed.
             let mut steps = None;
-            for (n, item) in turn.items.iter().enumerate() {
+            let filter = activity::Filter::new(session, turn, calls);
+            for (n, followups, item) in turn.entries() {
+                let next_followup = followups.end;
+                if !followups.is_empty()
+                    && let Some((at, touched)) = steps.take()
+                    && self.sum_up(at, next, false, touched)
+                {
+                    first_changed_row = first_changed_row.min(self.sections[at].start);
+                }
+                for index in followups {
+                    let message = &turn.followups[index];
+                    self.user_message(
+                        &mut next,
+                        (i, Some(index)),
+                        &message.text,
+                        &message.pictures,
+                    );
+                }
+                let Some(item) = item else { break };
+                if !filter.shows(item) {
+                    if let Some(previous) = self.sections.get(next)
+                        && matches!(previous.key, Key::Steps(id) | Key::Item(id) if id == item.block)
+                    {
+                        first_changed_row = first_changed_row.min(previous.start);
+                    }
+                    if let Some(reason) = activity::failure(item) {
+                        let section = self.section(&mut next, Key::ToolError(item.block));
+                        if section.body.len() == 0 {
+                            section.body = Body::plain(&reason);
+                            first_changed_row = first_changed_row.min(section.start);
+                        }
+                    }
+                    continue;
+                }
                 if speaks(item) {
                     if let Some((at, touched)) = steps.take()
                         && self.sum_up(at, next, false, touched)
@@ -750,8 +838,16 @@ impl Live {
                         first_changed_row = first_changed_row.min(self.sections[at].start);
                     }
                 } else if steps.is_none() && is_step(item) {
-                    let run = turn.items[n..].iter().take_while(|item| !speaks(item));
-                    let count = run.filter(|item| is_step(item)).count();
+                    let end = turn
+                        .followups
+                        .get(next_followup)
+                        .map_or(turn.items.len(), |message| {
+                            message.after_items.min(turn.items.len())
+                        });
+                    let run = turn.items[n..end].iter().take_while(|item| !speaks(item));
+                    let count = run
+                        .filter(|item| is_step(item) && filter.shows(item))
+                        .count();
                     let at = next;
                     let first = self.sections.get(at + 1);
                     let first = first.and_then(|section| section.details.as_ref());
@@ -801,6 +897,13 @@ impl Live {
             {
                 first_changed_row = first_changed_row.min(self.sections[at].start);
             }
+            for answer in find::unlisted_answers(turn) {
+                let section = self.section(&mut next, Key::Answer(i, answer.opened_at));
+                if section.body.len() == 0 {
+                    section.body = Body::plain(&find::answer_files(answer));
+                    first_changed_row = first_changed_row.min(section.start);
+                }
+            }
             if matches!(turn.state, TurnState::Finished(_)) {
                 if let Some(text) = find::notice(turn) {
                     self.section(&mut next, Key::Notice(i)).body = Body::plain(&visible(&text));
@@ -814,10 +917,11 @@ impl Live {
             }
         }
         if let Some(turn) = session.turns().last() {
-            let writes = turn.items.last().is_some_and(|item| {
-                let text = matches!(&item.content, ItemContent::Text(text) if !text.is_empty());
-                text && item.state == BlockState::Streaming
-            });
+            let writes = calls != ToolCalls::Zen
+                && turn.items.last().is_some_and(|item| {
+                    let text = matches!(&item.content, ItemContent::Text(text) if !text.is_empty());
+                    text && item.state == BlockState::Streaming
+                });
             let works = session.status() == Status::Working;
             let number = session.turns().len();
             if !works {
@@ -825,8 +929,11 @@ impl Live {
             } else if self.working.is_none_or(|(turn, _)| turn != number) {
                 self.working = Some((number, arrived.map(|_| now)));
             }
-            self.reveal
-                .wait(works && !writes, turn.items.is_empty(), now);
+            self.reveal.wait(
+                works && !writes,
+                calls.hidden() || turn.items.is_empty(),
+                now,
+            );
         }
         if self.reveal.room(now).is_some() {
             self.section(&mut next, Key::Wait);
@@ -840,9 +947,22 @@ impl Live {
         if first_changed_row < common {
             self.list.remeasure_items(first_changed_row..common);
         }
-        self.map_rows(first_changed_row.min(common)..old, count);
+        if count != old || first_changed_row < common {
+            self.map_rows(first_changed_row.min(common)..old, count);
+        }
+        if let Some(anchor) = anchor {
+            self.restore_reading_position(anchor);
+        }
         self.look_again(session, cx);
         cx.notify();
+    }
+
+    fn visibility(&self, cx: &App) -> ToolCalls {
+        Preferences::get(cx).calls.for_display(self.finding())
+    }
+
+    pub(crate) fn visibility_changed(&self, cx: &App) -> bool {
+        self.calls != self.visibility(cx)
     }
 
     /// A window shows what is on disk before its engine answers. There, a reply
@@ -855,12 +975,16 @@ impl Live {
         if now.is_some_and(|turn| ended.is(turn)) {
             return;
         }
+        self.reset_transcript();
+    }
+
+    fn reset_transcript(&mut self) {
         self.sections.clear();
         (self.finished_turns, self.finished_sections) = (0, 0);
         self.ended = None;
         self.selection = None;
         self.tail = None;
-        self.jump = None;
+        self.jump = self.jump.filter(|jump| matches!(jump, Jump::Turn(_)));
         self.list.reset(0);
         self.drift.borrow_mut().replace_all(Vec::new());
     }
@@ -879,6 +1003,14 @@ impl Live {
         };
         let item = session.turns().last().and_then(|turn| turn.items.last());
         let item = item.filter(|item| item.block == block && item.state == BlockState::Streaming);
+        if self.calls.hidden()
+            && item.is_some_and(|item| {
+                is_step(item)
+                    || self.calls == ToolCalls::Zen && matches!(item.content, ItemContent::Text(_))
+            })
+        {
+            return true;
+        }
         let text = match item.map(|item| &item.content) {
             Some(ItemContent::Text(text)) => text,
             Some(ItemContent::Thinking(text)) => return self.keep(text, grows),
@@ -1001,6 +1133,9 @@ impl Live {
 
     /// What the agent is at, in words, for people who can't see the globe turn.
     fn status(&self, cx: &App) -> String {
+        if self.calls.hidden() {
+            return "Thinking".into();
+        }
         match self.worked(cx).map(|time| time.as_secs()) {
             None | Some(0) => "Working".into(),
             Some(time @ 1..60) => format!("Working · {time} s"),
@@ -1092,8 +1227,10 @@ impl Live {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
-        let plain = matches!(section.key, Key::Prompt(_) | Key::Notice(_))
-            || (section.details.is_some() && part > 0);
+        let plain = matches!(
+            section.key,
+            Key::Prompt(_) | Key::Notice(_) | Key::ToolError(_) | Key::Answer(..)
+        ) || (section.details.is_some() && part > 0);
         let found = self.marks(section, part);
         let row = div()
             .when(plain, |row| {
@@ -1111,27 +1248,35 @@ impl Live {
             .line_height(ui::pt(24.))
             .when(section.nested, |row| row.pl(ui::pt(23.)))
             .text_color(rgb(0xe8e6f0));
+        #[cfg(target_os = "macos")]
+        let mut reading = None;
         let content = match section.key {
             Key::Pictures(_) => row
                 .items_end()
                 .child(pictures::shown(&section.pictures, &self.pictures)),
-            Key::Prompt(_) => row.items_end().child(
-                div()
-                    .debug_selector(|| "live-prompt".into())
-                    .max_w(relative(0.9))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .rounded(px(17.))
-                    .rounded_br(px(5.))
-                    .bg(ui::BUBBLE)
-                    .text_color(ui::STRONG)
-                    .child(
-                        SelectableText::new(("prompt", index), section.body.part(part))
-                            .highlights(highlights(&found)),
-                    ),
-            ),
+            Key::Prompt((turn, followup)) => row
+                .when(followup.is_none(), |row| {
+                    row.debug_selector(move || format!("live-turn-{}", turn + 1))
+                })
+                .items_end()
+                .child(
+                    div()
+                        .debug_selector(|| "live-prompt".into())
+                        .max_w(relative(0.9))
+                        .px(px(18.))
+                        .py(px(12.))
+                        .rounded(px(17.))
+                        .rounded_br(px(5.))
+                        .bg(ui::BUBBLE)
+                        .text_color(ui::STRONG)
+                        .child(
+                            SelectableText::new(("prompt", index), section.body.part(part))
+                                .highlights(highlights(&found)),
+                        ),
+                ),
             Key::Author(_) => {
-                let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
+                let source = section.author.as_ref().or(section.next.as_ref());
+                let (provider, label) = match source {
                     Some(source) if let Some(label) = &source.external_author => {
                         (None, label.clone())
                     }
@@ -1140,7 +1285,7 @@ impl Live {
                         cx.global::<Catalog>()
                             .author(&source.model, &source.resolved),
                     ),
-                    None => (Some(Provider::Claude), Provider::Claude.name().into()),
+                    None => (None, "Assistant".into()),
                 };
                 row.flex_row()
                     .items_center()
@@ -1150,10 +1295,29 @@ impl Live {
                     .children(provider.map(|p| logo::mark(p, ui::pt(17.))))
                     .child(div().min_w_0().truncate().child(label))
             }
-            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(ui::DANGER).child(
-                SelectableText::new(("notice", index), section.body.part(part))
-                    .highlights(highlights(&found)),
-            ),
+            Key::Answer(..) => row
+                .items_end()
+                .text_size(ui::pt(13.))
+                .text_color(ui::MUTED)
+                .debug_selector(|| "live-answer-files".into())
+                .child(
+                    SelectableText::new(("answer-files", index), section.body.part(part))
+                        .highlights(highlights(&found)),
+                ),
+            Key::Notice(_) | Key::ToolError(_) => {
+                let name = if matches!(section.key, Key::Notice(_)) {
+                    "live-turn-notice"
+                } else {
+                    "live-tool-error"
+                };
+                row.debug_selector(move || name.into())
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::DANGER)
+                    .child(
+                        SelectableText::new(("notice", index), section.body.part(part))
+                            .highlights(highlights(&found)),
+                    )
+            }
             Key::Wait => {
                 let room = self.room.clone();
                 let height = self.reveal.room(cx.background_executor().now());
@@ -1166,6 +1330,9 @@ impl Live {
                     .child({
                         let (name, color, text) = match self.retry.clone() {
                             Some(why) => ("retry", ui::WARNING, why),
+                            None if self.calls.hidden() => {
+                                ("thinking", ui::MUTED, "Thinking".into())
+                            }
                             None => ("working", ui::MUTED, self.status(cx).into()),
                         };
                         div()
@@ -1252,11 +1419,32 @@ impl Live {
                         TextViewState::markdown(&shown.text, cx)
                     });
                     let watched = self.reveal.watches(block);
+                    #[cfg(target_os = "macos")]
+                    let (found, hit_test) = {
+                        reading = section.readable().map(|id| {
+                            read_aloud::Row::new(
+                                read_aloud::Reply::Local(cx.weak_entity(), id),
+                                &state,
+                                text.clone(),
+                                Some(self.folder.clone()),
+                                section.body.source_range(part),
+                                &self.reading_visible,
+                                cx,
+                            )
+                        });
+                        let mut found = found;
+                        if let Some(word) = reading.as_ref().and_then(|row| row.mark.clone()) {
+                            found.push((word, true));
+                        }
+                        (found, watched || reading.as_ref().is_some_and(|r| r.active))
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let hit_test = watched;
                     let old = window.use_keyed_state(("live-found", index), cx, |_, _| Vec::new());
                     let changed = *old.read(cx) != found;
                     state.update(cx, |state, cx| {
                         state.set_text(&shown.text, cx);
-                        state.set_hit_testable(watched, cx);
+                        state.set_hit_testable(hit_test, cx);
                         if changed {
                             mark(state, &shown, &found, cx);
                         }
@@ -1312,6 +1500,13 @@ impl Live {
                         })
                         .w_full();
                     let row = row.debug_selector(|| "live-answer".into());
+                    #[cfg(target_os = "macos")]
+                    let view = match &reading {
+                        Some(r) if r.active => {
+                            r.decorate(div().w_full().child(view)).into_any_element()
+                        }
+                        _ => view.into_any_element(),
+                    };
                     match shape.table {
                         true => {
                             let tables = self.tables.clone();
@@ -1328,6 +1523,25 @@ impl Live {
                 }
             },
         };
+        #[cfg(target_os = "macos")]
+        let content = if let Some(r) = &reading
+            && index + 1 == section.end()
+        {
+            content.relative().child(
+                r.button()
+                    .icon(if r.active {
+                        crate::glyph::BOX
+                    } else {
+                        crate::glyph::SPEAKER
+                    })
+                    .absolute()
+                    .left(px(-33.))
+                    .bottom_0()
+                    .size(px(26.)),
+            )
+        } else {
+            content
+        };
         let floor = match section.key {
             Key::Item(block) if index + 1 == section.end() => {
                 let above = self.drift.borrow().span(section.start..index);
@@ -1342,7 +1556,7 @@ impl Live {
             .flex()
             .justify_center()
             .w_full()
-            .when(index == 0, |row| row.pt(px(OVERSCAN)))
+            .when(index == 0, |row| row.pt(px(self.drift.borrow().above())))
             .pl(px(if narrow { 38. } else { GUTTER }))
             .pr(px(GUTTER))
             .min_h(px(floor))
@@ -1352,7 +1566,13 @@ impl Live {
                 .id("waiting")
                 .debug_selector(|| "waiting".into())
                 .role(Role::Status)
-                .aria_label(self.retry.clone().unwrap_or_else(|| "Working".into()))
+                .aria_label(self.retry.clone().unwrap_or_else(|| {
+                    if self.calls.hidden() {
+                        "Thinking".into()
+                    } else {
+                        "Working".into()
+                    }
+                }))
                 .into_any_element();
         }
         if matches!(section.key, Key::Prompt(_) | Key::Notice(_) | Key::Item(_))
@@ -1368,16 +1588,59 @@ impl Live {
                     let selected = TextSelection::selected_text(window, cx);
                     let mut menu = menu;
                     if !selected.is_empty() {
-                        menu = menu.item(copy_item("Copy selection", selected));
+                        menu = menu.item(copy_item("Copy selection", selected.clone()));
                     }
                     if let Some(view) = live.upgrade() {
                         let view = view.read(cx);
                         if let Some(section) =
                             view.sections.get(section_ix).filter(|s| s.key == key)
                         {
-                            menu = menu.item(copy_item("Copy message", section.body.source_text()));
-                            if let (Key::Prompt(turn), Some(more)) = (key, &view.prompt_menu) {
-                                menu = more(turn, menu, cx);
+                            let message = section.body.source_text();
+                            menu = menu.item(copy_item("Copy message", message.clone()));
+                            let mut selection = None;
+                            if matches!(key, Key::Item(_)) && !message.trim().is_empty() {
+                                let here = view
+                                    .selection
+                                    .is_some_and(|span| (span.first..=span.last).contains(&index));
+                                let (label, quote) = if here && !selected.trim().is_empty() {
+                                    selection = Some(selected.clone());
+                                    ("Cite selection", selected)
+                                } else {
+                                    ("Cite reply", message)
+                                };
+                                let source = live.clone();
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    move |_, _, cx| {
+                                        let _ =
+                                            source.update(cx, |_, cx| cx.emit(Cite(quote.clone())));
+                                    },
+                                ));
+                            }
+                            #[cfg(target_os = "macos")]
+                            let has_selection = selection.is_some();
+                            #[cfg(target_os = "macos")]
+                            if let Some(r) = &reading
+                                && has_selection
+                            {
+                                menu = r.menu(menu, selection.as_deref(), cx);
+                            }
+                            if let Some(more) = &view.message_menu {
+                                menu = match key {
+                                    Key::Prompt((turn, None)) => {
+                                        more(Message::Prompt(turn), menu, cx)
+                                    }
+                                    Key::Item(block) => {
+                                        more(Message::Reply(block, selection), menu, cx)
+                                    }
+                                    _ => menu,
+                                };
+                            }
+                            // Keep Copy, Cite, Fork together when acting on the entire reply.
+                            #[cfg(target_os = "macos")]
+                            if let Some(r) = &reading
+                                && !has_selection
+                            {
+                                menu = r.menu(menu, None, cx);
                             }
                         }
                     }
@@ -1487,6 +1750,8 @@ impl Live {
     }
 
     fn grab_map(&mut self, mouse: Point<Pixels>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        read_aloud::scroll_away(cx.entity_id(), cx);
         let distance = self.map_position(mouse) - self.drift.borrow().offset();
         let height = f32::from(self.drift.borrow().viewport().size.height);
         // Outside the part on screen, the click jumps there.
@@ -1618,8 +1883,21 @@ fn copy_item(label: &'static str, text: String) -> PopupMenuItem {
 
 impl Render for Live {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        {
+            self.reading_visible = Some(read_aloud::Visible::mount(
+                ("read-aloud", cx.entity_id()),
+                window,
+                cx,
+            ));
+        }
         self.tail = None;
         self.advance(window, cx);
+        let above = self.drift.borrow_mut().prepare(
+            &self.list,
+            self.jump.is_some(),
+            self.working.is_some(),
+        );
         let page = Page {
             list: list(self.list.clone(), {
                 let (view, drift) = (cx.entity(), self.drift.clone());
@@ -1640,7 +1918,7 @@ impl Render for Live {
             }),
             drift: self.drift.clone(),
         };
-        div()
+        let transcript = div()
             .debug_selector(|| "live-transcript".into())
             .track_focus(&self.focus)
             .relative()
@@ -1653,7 +1931,7 @@ impl Render for Live {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(-OVERSCAN))
+                    .top(px(-above))
                     .bottom(px(-OVERSCAN))
                     .child(page),
             )
@@ -1712,7 +1990,23 @@ impl Render for Live {
                             ),
                         ),
                 )
-            })
+            });
+        #[cfg(target_os = "macos")]
+        if let Some(player) = read_aloud::player(cx.entity_id(), cx) {
+            let owner = cx.entity_id();
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_h_0()
+                .child(
+                    transcript
+                        .flex_1()
+                        .on_scroll(move |_, _, cx| read_aloud::scroll_away(owner, cx)),
+                )
+                .child(player);
+        }
+        transcript
     }
 }
 

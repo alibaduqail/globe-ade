@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SETTINGS, STATUS, fixture, openWithSnapshot, rig, type FakeSocket } from './support.ts';
+import { HELLO, SETTINGS, STATUS, fixture, openWithSnapshot, rig, type FakeSocket } from './support.ts';
 
 const list = fixture('thread-list').find(({ message }) => message.type === 'list')!.message;
 
@@ -140,4 +140,58 @@ test('a refusal from a closed screen cannot erase the reopened chat', () => {
   const restarted = rig({ data: r.data });
   restarted.client.openThread('thread-1');
   assert.equal(restarted.client.getState().open['thread-1']?.status?.state, 'done');
+});
+
+test('chats, posts and both lists share 16 slots and recover in order', () => {
+  const r = rig();
+  r.client.start();
+  const socket = r.socket();
+  socket.receive({ ...HELLO, features: ['board'] });
+  socket.reply('sign_in');
+  r.client.openList();
+  const active = new Map<string, string>();
+  let consumed = 0;
+  function check() {
+    for (const message of socket.sent.slice(consumed)) {
+      if (message.op === 'unwatch') assert.ok(active.delete(message.watch));
+      if (message.op.startsWith('watch_')) {
+        active.set(message.id, message.thread ?? message.op);
+        assert.ok(active.size <= 16);
+      }
+    }
+    consumed = socket.sent.length;
+    assert.equal(active.size, 16);
+    assert.ok([...active.values()].includes('watch_threads'));
+    assert.ok([...active.values()].includes('watch_boards'));
+  }
+  for (let i = 0; i < 15; ++i) r.client.openThread('chat-' + i);
+  check();
+  const close = r.client.openPlace('space-1', 2);
+  check();
+  assert.equal(socket.last('watch_posts').task, 2);
+  assert.ok(![...active.values()].includes('chat-1'));
+  close();
+  check();
+  assert.equal(socket.last('watch_thread').thread, 'chat-1');
+  assert.ok([...active.values()].includes('chat-14'));
+});
+
+test('busy boards and posts retry on a heartbeat, then stop after the screen closes', () => {
+  const r = rig();
+  r.client.start();
+  const socket = r.socket();
+  socket.receive({ ...HELLO, features: ['board'] });
+  socket.reply('sign_in');
+  const closeList = r.client.openList();
+  const closePage = r.client.openPlace('space-1');
+  const streams = () => socket.sent.filter((m) => ['watch_boards', 'watch_posts'].includes(m.op));
+  socket.refuse('watch_boards', 'busy');
+  socket.refuse('watch_posts', 'busy');
+  assert.equal(streams().length, 2);
+  r.live(5_000);
+  assert.equal(streams().length, 4);
+  closePage();
+  closeList();
+  r.live(15_000);
+  assert.equal(streams().length, 4);
 });

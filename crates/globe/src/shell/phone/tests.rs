@@ -281,6 +281,38 @@ fn a_code_does_not_outlive_the_part_that_shows_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn folding_tailscale_in_connect_retires_only_the_pairing_code(cx: &mut TestAppContext) {
+    use globe_host::connect::{State, Status};
+
+    let computer = Computer::new();
+    let (shell, cx) = computer.open(cx);
+    let configured = Status {
+        state: State::SignedOut,
+        ..Default::default()
+    };
+    cx.update(|_, cx| {
+        shell.update(cx, |shell, cx| shell.hear_connect(configured, cx));
+    });
+    show_page(cx);
+    click(cx, "connect-tailscale");
+    click(cx, "phone-switch");
+    assert!(ready(&shell, cx));
+    let listener = port(&shell, cx).unwrap();
+    click(cx, "pair-phone");
+    assert!(live_code(&shell, cx).is_some());
+    click(cx, "connect-tailscale");
+    assert_eq!(live_code(&shell, cx), None);
+    assert!(cx.debug_bounds("phone-access").is_none());
+    assert_eq!(port(&shell, cx), Some(listener));
+    assert!(cx.debug_bounds("connect-sign-in").is_some());
+    click(cx, "connect-tailscale");
+    assert!(cx.debug_bounds("pair-phone").is_some());
+    assert!(cx.debug_bounds("pair-qr").is_none());
+    click(cx, "phone-switch");
+    assert_eq!(computer.served(), None);
+}
+
+#[gpui::test]
 fn each_thing_in_the_way_has_its_own_next_step(cx: &mut TestAppContext) {
     let computer = Computer::new();
     let (shell, cx) = computer.open(cx);

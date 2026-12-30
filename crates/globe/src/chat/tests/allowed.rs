@@ -60,8 +60,8 @@ fn ask(chat: &Entity<Chat>, cx: &mut VisualTestContext, prompt: &str) {
     cx.simulate_input(prompt);
     cx.simulate_keystrokes("enter");
     wait(chat, cx, |chat| chat.thread.request_id().is_some());
-    // The window hears of it a moment after the thread has it.
-    wait_for(cx, "the card", |cx| cx.debug_bounds("allow").is_some());
+    // A narrow card can hide Allow until the user has read the request.
+    wait_for(cx, "the card", |cx| cx.debug_bounds("request").is_some());
 }
 
 fn answered(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
@@ -291,31 +291,37 @@ fn a_plan_has_buttons_that_say_what_they_begin(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn only_claude_code_offers_to_plan_first(cx: &mut TestAppContext) {
+fn planning_and_permissions_are_independent_across_providers(cx: &mut TestAppContext) {
+    use globe_core::runtime::InteractionMode;
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
     w.simulate_resize(size(px(1000.), px(800.)));
-    click(w, "choose-permissions");
+    let settings = |w: &VisualTestContext| {
+        chat.read_with(w, |chat, _| {
+            let record = chat.thread.record();
+            (record.permissions, record.interaction)
+        })
+    };
+    click(w, "toggle-plan");
     w.run_until_parked();
-    click(w, "permissions-plan");
-    w.run_until_parked();
-    let permissions =
-        |w: &VisualTestContext| chat.read_with(w, |chat, _| chat.thread.record().permissions);
-    assert_eq!(permissions(w), Permissions::Plan);
-    // Codex can't, so the thread doesn't say that it does.
+    assert_eq!(settings(w), (Permissions::Manual, InteractionMode::Plan));
     let codex = w.update(|_, cx| cx.global::<Catalog>().groups()[1].model("gpt-6.2-sol"));
     chat.read_with(w, |chat, _| {
         chat.thread.desk(Action::SetModel(codex)).unwrap()
     });
     w.run_until_parked();
-    assert_eq!(permissions(w), Permissions::Manual);
     click(w, "choose-permissions");
     w.run_until_parked();
-    assert!(w.debug_bounds("permissions-auto").is_some());
     assert!(w.debug_bounds("permissions-plan").is_none());
+    click(w, "permissions-edits");
+    w.run_until_parked();
+    assert_eq!(settings(w), (Permissions::Edits, InteractionMode::Plan));
+    click(w, "toggle-plan");
+    w.run_until_parked();
+    assert_eq!(settings(w), (Permissions::Edits, InteractionMode::Default));
 }
 
 /// Enter comes before the file is written, and the answer names it all the same.

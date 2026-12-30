@@ -1,9 +1,9 @@
-// The list: what needs the user, what runs, the rest, and the settled ones.
+// Threads from all computers, grouped by what needs attention first.
 
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -13,11 +13,11 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { computerOf } from '../client.ts';
 import { editStart, finishStart } from '../drafts.ts';
 import {
   STATE_COLORS,
   ago,
-  newThreadRows,
   nextStep,
   sections,
   visible,
@@ -26,9 +26,10 @@ import {
   type Section,
   type ThreadFilter,
 } from '../present.ts';
+import { computerNames, listLine, startingRows } from '../present-connect.ts';
 import type { Space, Thread } from '../protocol.ts';
 import { isRunning, stateLabel } from '../threads.ts';
-import { Button, ChipFace, ConnectionStrip, FindField, SpaceBadge } from '../ui/common.tsx';
+import { Button, ChipFace, ConnectionStrip, FindField, SpaceBadge, useSearchBack } from '../ui/common.tsx';
 import { headerActions, pageTitle } from '../ui/header.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Menu } from '../ui/Menu.tsx';
@@ -43,11 +44,19 @@ type Props = CompositeScreenProps<
 >;
 
 const FOLDED: ReadonlySet<string> = new Set(['Settled']);
-const FILTERS: ThreadFilter[] = ['All threads', 'Unread', 'Pinned'];
+const EMPTY: Record<ThreadFilter, string> = {
+  'All threads': 'No threads yet',
+  'Needs you': 'No threads need you',
+  Running: 'No threads are running',
+  Unread: 'No unread threads',
+  Pinned: 'No pinned threads',
+};
+const FILTERS: ThreadFilter[] = ['All threads', 'Needs you', 'Running', 'Unread', 'Pinned'];
 
 export function ThreadsScreen({ navigation, route }: Props) {
   const state = useClient();
-  const { connection, spaces, threads, listLive, outbox } = state;
+  const { connection, computers, spaces, threads, listLive } = state;
+  const names = computerNames(computers);
   const spaceId = route.params?.space;
   /** What to look for, or null while the field isn't there. */
   const [find, setFind] = useState<string | null>(null);
@@ -56,9 +65,15 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const [folded, setFolded] = useState(FOLDED);
   const [foldedResults, setFoldedResults] = useState<ReadonlySet<string>>(new Set());
   const now = useMinute();
-  useEffect(() => client.openList(), []);
 
-  const refused = connection.phase === 'refused';
+  const search = useCallback((value: string | null) => {
+    setFind(value);
+    setFoldedResults(new Set());
+  }, []);
+  const closeSearch = useCallback(() => search(null), [search]);
+  // Another computer may still have threads to show.
+  const refused = computers.length < 2 && connection.phase === 'refused';
+  useSearchBack(find !== null && !refused, closeSearch);
   useLayoutEffect(() => {
     navigation.setOptions({
       ...pageTitle('Globe'),
@@ -79,7 +94,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
     });
   }, [navigation, refused]);
 
-  if (connection.phase === 'refused') {
+  if (refused && connection.phase === 'refused') {
     const { refusal } = connection;
     return (
       <View style={[styles.screen, styles.middle]}>
@@ -102,16 +117,11 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const query = find?.trim() ?? '';
   const filtering = !!query || filter !== 'All threads';
   const groups = sections(threads, chosen, query, filter);
-  const starting = newThreadRows(outbox, connection.phase === 'connected');
+  const starting = startingRows(state);
   const nothingYet = !listLive && spaces.length === 0;
   // Show every match without losing the folds of the unfiltered list.
   const isFolded = (section: { title: string }) =>
     (filtering ? foldedResults : folded).has(section.title);
-
-  function search(value: string | null) {
-    setFind(value);
-    setFoldedResults(new Set());
-  }
 
   function fold(title: string) {
     const update = filtering ? setFoldedResults : setFolded;
@@ -146,13 +156,17 @@ export function ThreadsScreen({ navigation, route }: Props) {
       ItemSeparatorComponent={Separator}
       ListHeaderComponent={
         <View style={styles.top}>
-          <ConnectionStrip state={state} live={listLive} retry={client.retry} />
+          <ConnectionStrip
+            line={listLine(state, now)}
+            retry={client.retry}
+            account={() => navigation.navigate('Account')}
+          />
           {find === null ? null : (
             <FindField
               label="Find a thread"
               text={find}
               write={search}
-              close={() => search(null)}
+              close={closeSearch}
             />
           )}
           {spaces.length > 0 || threads.length > 0 ? (
@@ -160,6 +174,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
               {spaces.length > 1 ? (
                 <SpaceFilter
                   spaces={spaces}
+                  names={names}
                   chosen={chosen}
                   choose={(id) => {
                     navigation.setParams({ space: id });
@@ -169,7 +184,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
               ) : null}
               <Menu
                 label={`Showing ${filter}`}
-                hint="Filter by unread or pinned threads"
+                hint="Choose which threads to show"
                 items={FILTERS.map((label) => ({
                   label,
                   on: label === filter,
@@ -207,6 +222,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
         <Row
           thread={item}
           space={space.get(item.space)}
+          computer={names.get(computerOf(item.id))}
           when={ago(item.active_ms, now)}
           open={() => navigation.navigate('Thread', { id: item.id })}
         />
@@ -223,7 +239,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
         ) : filtering ? (
           <View style={styles.empty}>
             <Text style={[type.title, styles.center]}>
-              {query ? 'No matching threads' : `No ${filter.toLowerCase()} threads`}
+              {query ? 'No matching threads' : EMPTY[filter]}
             </Text>
             {query ? (
               <Text style={[type.small, styles.center]}>
@@ -260,10 +276,13 @@ const Separator = () => <View style={styles.separator} />;
 
 function SpaceFilter({
   spaces,
+  names,
   chosen,
   choose,
 }: {
   spaces: Space[];
+  /** Of the computers, if there are several. */
+  names: Map<string, string>;
   chosen: string | null;
   choose: (space: string | undefined) => void;
 }) {
@@ -278,6 +297,7 @@ function SpaceFilter({
         { label: 'All spaces', on: !space, onPress: () => choose(undefined) },
         ...spaces.map((s) => ({
           label: visible(s.name),
+          detail: names.get(computerOf(s.id)),
           on: s.id === chosen,
           mark: <SpaceBadge space={s} />,
           onPress: () => choose(s.id),
@@ -327,11 +347,14 @@ function GroupHeading({
 const Row = memo(function Row({
   thread,
   space,
+  computer,
   when,
   open,
 }: {
   thread: Thread;
   space: Space | undefined;
+  /** Its name, if there are several. */
+  computer: string | undefined;
   /** When something last happened in it. */
   when: string;
   open: () => void;
@@ -346,6 +369,7 @@ const Row = memo(function Row({
   const bright = thread.unread || thread.needs_attention;
   const spoken = [
     title,
+    computer && `on ${computer}`,
     spaceName,
     word,
     thread.needs_attention && 'needs you',
@@ -393,7 +417,7 @@ const Row = memo(function Row({
         </View>
         <View style={styles.line}>
           <Text numberOfLines={1} ellipsizeMode="middle" style={[type.small, styles.grow]}>
-            {[spaceName, branch].filter(Boolean).join(' · ')}
+            {[computer, spaceName, branch].filter(Boolean).join(' · ')}
           </Text>
           {thread.pinned ? <Icon name="pin" size={13} /> : null}
         </View>

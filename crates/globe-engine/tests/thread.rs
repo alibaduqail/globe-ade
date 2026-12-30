@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
 mod common;
+#[path = "thread/goals.rs"]
+mod goals;
 
 use async_channel::Receiver;
 use common::{RESULT, replay};
@@ -18,7 +20,7 @@ use globe_engine::{
     accounts::Provider,
     archive::Worker,
     history::{History, Record, Source},
-    models::{Catalog, Model},
+    models::{Catalog, LocalAgent, Model},
     thread::{Effect, Message, Refusal, Reply, State, Thread},
 };
 use std::{
@@ -206,6 +208,22 @@ fn a_prompt_gets_a_finished_reply_and_is_saved() {
 }
 
 #[test]
+fn submitting_to_a_listed_thread_waits_for_the_transcript_before_launching() {
+    let mut owner = Owner::new(&replay(TEXT, &[]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|t| !t.busy());
+    owner.restart();
+    assert!(!owner.thread.record().opened());
+    owner.thread.submit(&owner.catalog, "And now?").unwrap();
+    assert_eq!(owner.thread.preparing(), Some("Opening…"));
+    assert!(owner.thread.agent().is_none());
+    owner.carry_out();
+    owner.run_until(|t| !t.busy());
+    assert_eq!(owner.sent, ["What is a git worktree?", "And now?"]);
+    assert_eq!(owner.thread.record().session.turns().len(), 2);
+}
+
+#[test]
 fn a_queued_prompt_goes_out_when_the_reply_ends() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
     let mut owner = Owner::new(&replay(two, &[RESULT]));
@@ -366,6 +384,7 @@ fn a_picture_goes_with_its_prompt_and_its_file_stays_while_a_message_shows_it() 
         Message {
             text: text.into(),
             pictures: vec![Picture {
+                document: None,
                 file: file.into(),
                 width: 2,
                 height: 1,
@@ -415,6 +434,7 @@ fn a_removed_picture_stays_until_the_draft_without_it_is_saved() {
         fs::create_dir_all(&folder).unwrap();
         let picture = Picture {
             file: "a.png".into(),
+            document: None,
             width: 2,
             height: 1,
         };
@@ -461,6 +481,7 @@ fn retrying_a_queue_removal_keeps_a_picture_reused_in_the_draft() {
         text: "Second".into(),
         pictures: vec![Picture {
             file: "second.png".into(),
+            document: None,
             width: 2,
             height: 1,
         }],
@@ -673,6 +694,224 @@ fn a_request_is_allowed_or_denied() {
 }
 
 #[test]
+fn abandoned_and_tampered_question_files_never_reach_the_agent() {
+    use globe_core::session::attachments::{AnswerFile, Media};
+    use std::os::unix::fs::symlink;
+    const ASK: &str = include_str!("../../../fixtures/claude-code/ask-question.jsonl");
+    let mut owner = Owner::new(&replay(ASK, &[]));
+    owner.submit("Choose");
+    owner.run_until(|thread| thread.request_id().is_some());
+    let request = owner.thread.request_id().unwrap();
+    let target = owner.thread.answer_target().unwrap();
+    let folder = owner
+        .thread
+        .pictures_folder()
+        .unwrap()
+        .with_file_name("answers");
+    let mut file =
+        AnswerFile::new(1, "answer.txt".into(), Media::File, b"private".to_vec()).unwrap();
+    assert!(target.stage(std::slice::from_ref(&file)).is_err());
+    file.info.question = 0;
+    let elsewhere = owner.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    symlink(&elsewhere, &folder).unwrap();
+    assert!(target.stage(std::slice::from_ref(&file)).is_err());
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    fs::remove_file(&folder).unwrap();
+    let abandoned = target.stage(std::slice::from_ref(&file)).unwrap();
+    let reply = Reply::WithFiles {
+        choices: vec![vec![]],
+        batch: abandoned.batch(),
+    };
+    drop(abandoned);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert!(
+        owner
+            .thread
+            .answer(&owner.catalog, &request, reply)
+            .is_err()
+    );
+    let staged = target.stage(std::slice::from_ref(&file)).unwrap();
+    let staged_file = fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join(format!("{}.txt", file.info.id));
+    let outside = elsewhere.join("secret.txt");
+    fs::write(&outside, b"foreign").unwrap();
+    fs::remove_file(&staged_file).unwrap();
+    symlink(&outside, &staged_file).unwrap();
+    let reply = Reply::WithFiles {
+        choices: vec![vec![]],
+        batch: staged.batch(),
+    };
+    assert!(
+        owner
+            .thread
+            .answer(&owner.catalog, &request, reply)
+            .is_err()
+    );
+    drop(staged);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(fs::read(&outside).unwrap(), b"foreign");
+    owner
+        .thread
+        .answer(&owner.catalog, &request, Reply::Deny { reason: None })
+        .unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| !thread.busy());
+    assert!(matches!(
+        owner.received().last(),
+        Some(Command::Answer {
+            decision: Decision::Deny { .. },
+            ..
+        })
+    ));
+    assert!(
+        owner.thread.record().session.turns()[0]
+            .question_answers
+            .is_empty()
+    );
+}
+
+#[test]
+fn question_files_reach_only_the_requested_answer_and_survive_reopening() {
+    use globe_core::session::attachments::{AnswerFile, Media};
+    use std::os::unix::fs::PermissionsExt;
+    const QUESTIONS: &str = include_str!("../../../fixtures/claude-code/ask-question.jsonl");
+    let mut owner = Owner::new(&replay(QUESTIONS, &[]));
+    owner.submit("Choose");
+    owner.run_until(|t| t.request_id().is_some());
+    let request = owner.thread.request_id().unwrap();
+    let target = owner.thread.answer_target().unwrap();
+    let call = owner.thread.record().session.requests()[0].call.clone();
+    let file =
+        AnswerFile::new(0, "tab \"width\".txt".into(), Media::File, b"four".to_vec()).unwrap();
+    let staged = target.stage(std::slice::from_ref(&file)).unwrap();
+    let reply = Reply::WithFiles {
+        choices: vec![vec![]],
+        batch: staged.batch(),
+    };
+    owner
+        .thread
+        .answer(&owner.catalog, &request, reply.clone())
+        .unwrap();
+    assert!(
+        owner
+            .thread
+            .answer(&owner.catalog, &request, reply.clone())
+            .is_err()
+    );
+    drop(staged);
+    owner.carry_out();
+    owner.run_until(|thread| !thread.busy());
+    let Command::Answer {
+        decision: Decision::Allow { input },
+        ..
+    } = owner.received().pop().unwrap()
+    else {
+        panic!("no answer")
+    };
+    let text = input["answers"]["Do you prefer tabs or spaces?"]
+        .as_str()
+        .unwrap();
+    let path = text
+        .strip_prefix(r#"Attached file "tab \"width\".txt": "#)
+        .unwrap();
+    let path = serde_json::from_str::<std::path::PathBuf>(path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"four");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    let folder = fs::metadata(path.parent().unwrap()).unwrap();
+    assert_eq!(folder.permissions().mode() & 0o077, 0);
+    assert!(owner.thread.queue().is_empty());
+    owner.thread.receive(
+        &owner.catalog,
+        [Update::Event(Event::ToolFinished {
+            call,
+            output: format!("Your questions have been answered: {text}. Continue."),
+            is_error: false,
+        })],
+    );
+    owner.carry_out();
+    owner.restart();
+    owner.open();
+    assert_eq!(fs::read(&path).unwrap(), b"four");
+    let history = &owner.thread.record().session.turns()[0].question_answers;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].files, [file.info]);
+    let saved = serde_json::to_string(&owner.thread.record().session).unwrap();
+    assert!(saved.contains("Your questions have been answered: Attached file. Continue."));
+    assert!(!saved.contains(path.to_str().unwrap()));
+    assert!(
+        owner
+            .thread
+            .answer(&owner.catalog, &request, reply)
+            .is_err()
+    );
+}
+
+#[test]
+fn acp_answers_validate_labels_before_sending_and_preserve_optional_fields() {
+    let mut owner = Owner::new(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r init
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
+IFS= read -r new
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}'
+IFS= read -r prompt
+echo '{"jsonrpc":"2.0","id":"ask","method":"elicitation/create","params":{"mode":"form","sessionId":"s","message":"Choose destinations","requestedSchema":{"type":"object","properties":{"cities":{"type":"array","items":{"anyOf":[{"const":"de","title":"Berlin, Germany"},{"const":"at","title":"Vienna"}]}},"note":{"type":"string"}},"required":["cities"]}}}'
+IFS= read -r answer
+printf '%s\n' "$answer" > received
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+"#,
+    );
+    let agent = LocalAgent::new(
+        "Trip planner".into(),
+        owner.dir.path().join("replay"),
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let model = Model {
+        provider: Provider::Acp,
+        backend: Some(agent.id()),
+        id: None,
+    };
+    owner.catalog.set_local_agents(vec![agent]);
+    owner.thread.set_model(&owner.catalog, model);
+    owner.submit("Plan a trip");
+    owner.run_until(|thread| thread.request_id().is_some());
+    let request = owner.thread.request_id().unwrap();
+    for choices in [vec![], vec![vec!["de".into()], vec!["note".into()]]] {
+        assert_eq!(
+            owner
+                .thread
+                .answer(&owner.catalog, &request, Reply::Allow { choices }),
+            Err(Refusal::Unanswered)
+        );
+        assert_eq!(owner.thread.request_id().as_ref(), Some(&request));
+    }
+    let choices = vec![vec!["Berlin, Germany".into(), "Vienna".into()]];
+    owner
+        .thread
+        .answer(&owner.catalog, &request, Reply::Allow { choices })
+        .unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| !thread.busy());
+    let received = fs::read(owner.dir.path().join("received")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&received).unwrap(),
+        serde_json::json!({"jsonrpc":"2.0","id":"ask","result":{
+            "action":"accept","content":{"cities":["de","at"]}
+        }})
+    );
+}
+
+#[test]
 fn stop_interrupts_the_reply() {
     let interrupt = include_str!("../../../fixtures/claude-code/permission-interrupt.jsonl");
     let mut owner = Owner::new(&replay(interrupt, &[]));
@@ -810,7 +1049,14 @@ fn a_prompt_goes_out_while_something_runs_in_the_background() {
     assert!(owner.thread.set_instructions(None));
     owner.submit("And now?");
     owner.run_until(|thread| turns(thread) == 2);
-    assert_eq!(owner.received().len(), 2);
+    // The thread sees its second turn when it writes to the pipe. The
+    // replay logs that prompt before it acknowledges the finished build.
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| !thread.at_work());
+    assert!(matches!(
+        owner.received().as_slice(),
+        [Command::Prompt(_), Command::Prompt(text)] if text == "And now?"
+    ));
 }
 
 #[test]
@@ -862,6 +1108,142 @@ fn shutdown_during_a_reply_keeps_what_the_agent_said() {
         saved[0].session.turns()[0].state,
         TurnState::Finished(Outcome::Completed)
     ));
+}
+
+#[test]
+fn portable_provider_switch_forwards_prior_turns_to_acp_and_preserves_the_prompt() {
+    for enabled in [false, true] {
+        let mut owner = Owner::new(&replay(TEXT, &[]));
+        owner.submit("Original request");
+        owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+        assert!(!owner.thread.shares_history());
+        if enabled {
+            owner.thread.set_history(0, true).unwrap();
+            owner.carry_out();
+        }
+        let previous = owner.reply();
+        assert!(!previous.is_empty());
+        let executable = owner.dir.path().join("acp");
+        globe_testing::script(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+IFS= read -r init
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
+IFS= read -r new
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"new"}}'
+IFS= read -r prompt
+printf '%s\n' "$prompt" > prompt
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+"#,
+        );
+        let agent = LocalAgent::new("Other".into(), executable, vec![], vec![]).unwrap();
+        let model = Model {
+            provider: Provider::Acp,
+            backend: Some(agent.id()),
+            id: None,
+        };
+        owner.catalog.set_local_agents(vec![agent]);
+        owner.thread.set_model(&owner.catalog, model);
+        owner.submit("New request");
+        owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+        let wire: serde_json::Value =
+            serde_json::from_slice(&fs::read(owner.dir.path().join("prompt")).unwrap()).unwrap();
+        let sent = wire["params"]["prompt"][0]["text"].as_str().unwrap();
+        if enabled {
+            assert!(sent.contains("Original request") && sent.contains("Claude"));
+        } else {
+            assert!(!sent.contains("Original request"));
+            assert!(!sent.contains(&previous));
+        }
+        assert!(sent.ends_with("New request"));
+        assert_eq!(owner.sent, ["Original request", "New request"]);
+    }
+}
+
+#[test]
+fn portable_recovery_checks_the_live_window_and_waits_for_background_work() {
+    let mut owner = Owner::new(&common::on_prompt(TEXT, "echo \"$@\" >> launches"));
+    owner.submit("First instruction");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    owner.thread.set_history(0, true).unwrap();
+    owner.carry_out();
+    let model = owner.thread.record().session.info().unwrap().model.clone();
+    let tasks =
+        serde_json::from_value(serde_json::json!([{"id":"job","description":"Build"}])).unwrap();
+    let _ = owner.thread.receive(
+        &owner.catalog,
+        [
+            Update::Event(Event::ContextUsed {
+                model,
+                used: 31_990,
+                window: Some(32_000),
+            }),
+            Update::Event(Event::Background { tasks }),
+        ],
+    );
+    let message = "Keep changes from the build.";
+    owner.thread.keep_draft(message);
+    let refused = owner.thread.submit(&owner.catalog, message);
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("background")));
+    assert!(owner.thread.at_work());
+    let _ = owner.thread.receive(
+        &owner.catalog,
+        [Update::Event(Event::Background { tasks: Vec::new() })],
+    );
+    let huge = "界".repeat(12_000);
+    owner.thread.keep_draft(huge.clone());
+    let refused = owner.thread.submit(&owner.catalog, huge.clone());
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("larger")));
+    assert_eq!(owner.thread.record().draft, huge);
+    owner.thread.keep_draft(message);
+    owner.submit(message);
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    let launch = fs::read_to_string(owner.dir.path().join("launches")).unwrap();
+    assert_eq!(launch.lines().count(), 2);
+    assert!(!launch.contains("--resume"));
+    let wire = owner.received();
+    let Command::Prompt(recovered) = &wire[1] else {
+        panic!()
+    };
+    assert!(recovered.contains("First instruction"));
+    assert!(recovered.ends_with(message));
+    assert_eq!(owner.sent, ["First instruction", message]);
+}
+
+#[test]
+fn portable_restart_sends_history_once_without_storing_it_as_the_new_request() {
+    let mut owner = Owner::new(&replay(TEXT, &[]));
+    owner.submit("Keep the old interface.");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    owner.thread.set_history(0, true).unwrap();
+    owner.carry_out();
+    let previous = owner.reply();
+    owner.thread.start_fresh(0).unwrap();
+    owner.thread.keep_draft("Separate unsent draft");
+    owner.submit("What changed?");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    owner.submit("Continue.");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    let wire = owner.received();
+    let Command::Prompt(switched) = &wire[1] else {
+        panic!()
+    };
+    assert!(switched.contains("Keep the old interface."));
+    assert!(switched.contains(&previous));
+    assert!(!switched.contains("Separate unsent draft"));
+    assert!(switched.ends_with("What changed?"));
+    assert_eq!(wire[2], Command::Prompt("Continue.".into()));
+    assert_eq!(
+        owner.sent,
+        ["Keep the old interface.", "What changed?", "Continue."]
+    );
+    owner.restart();
+    owner.open();
+    assert_eq!(
+        owner.thread.record().session.turns()[1].prompt.as_deref(),
+        Some("What changed?")
+    );
 }
 
 #[test]

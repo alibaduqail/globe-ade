@@ -18,6 +18,11 @@ impl Thread {
         &mut self,
         id: &RequestId,
     ) -> Result<(), Refusal> {
+        if self.record.board_agent().is_some() {
+            return Err(Refusal::Failed(
+                "Board tools require approval for each request.".into(),
+            ));
+        }
         self.answerable(id)?;
         let asked = self.record.session.request(id).map(|request| &request.ask);
         let Some(Ask::Permission { input, grants, .. }) = asked else {

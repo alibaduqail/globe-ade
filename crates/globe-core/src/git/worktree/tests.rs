@@ -1,5 +1,6 @@
 use super::{Start, Stop, Target, Unusable, Worktree, comparison_pin, discover, recreate, text};
 use crate::git::{Merged, Workspace, changes, has_commit};
+use crate::runtime::repositories::actions::HandoffSetup;
 use std::{
     ffi::OsStr,
     fs,
@@ -61,6 +62,802 @@ fn start(project: &Path, name: &str) -> Target {
         root,
         tree,
     }
+}
+
+#[test]
+fn worktree_setup_uses_only_matching_personal_approvals_and_rechecks_before_launch() {
+    use crate::runtime::repositories::actions::{Approval, Script, setup};
+    use serde_json::json;
+    let temp = tempdir().unwrap();
+    let root = project(&temp);
+    let target = start(&root, "topic");
+    let store = root.with_file_name("settings");
+    fs::create_dir(&store).unwrap();
+    let script: Script = serde_json::from_value(json!({
+        "name": "Build",
+        "command": "printf '%s' \"$T3_PROJECT_ROOT $T3_WORKTREE_BRANCH $VALUE\" > done",
+        "runOnWorktreeCreate": true, "async": false
+    }))
+    .unwrap();
+    let approval = Approval::new(&root, &script).unwrap();
+    let mut config = json!({"projects":[{"root":root,"profile":{"environment":{
+        "variables":"VALUE=ok\nT3_PROJECT_ROOT=wrong",
+        "actions":[script], "automatic":[approval]
+    }}}]});
+    let stop = Stop::default();
+    let ran = target.root.join("done");
+    fs::write(root.join("t3.json"), config.to_string()).unwrap();
+    setup(&store, &target, &stop).unwrap();
+    assert!(!ran.exists());
+    let profile = store.join("spaces.json");
+    fs::write(&profile, config.to_string()).unwrap();
+    globe_testing::make_private(&profile);
+    let cancelled = Stop::default();
+    cancelled.now();
+    assert!(setup(&store, &target, &cancelled).is_err());
+    assert!(!ran.exists());
+    setup(&store, &target, &stop).unwrap();
+    assert_eq!(
+        fs::read_to_string(ran).unwrap(),
+        format!("{} topic ok", root.display())
+    );
+    assert!(!root.join("done").exists());
+    config["projects"][0]["profile"]["environment"]["actions"][0]["command"] =
+        json!("touch different");
+    fs::write(&profile, config.to_string()).unwrap();
+    assert!(approval.prepare(&store, &target).is_err());
+    setup(&store, &target, &stop).unwrap();
+    assert!(!target.root.join("different").exists());
+
+    let mut revocable = script;
+    revocable.command = "printf '{}' > \"$PROFILE\"; sleep 3".into();
+    let grant = Approval::new(&root, &revocable).unwrap();
+    config["projects"][0]["profile"]["environment"] = json!({
+        "variables":format!("PROFILE={}", profile.display()),
+        "actions":[revocable], "automatic":[grant]
+    });
+    fs::write(&profile, config.to_string()).unwrap();
+    assert!(
+        setup(&store, &target, &stop)
+            .unwrap_err()
+            .contains("revoked")
+    );
+}
+
+#[test]
+fn worktree_setup_accepts_a_profile_alias_but_rejects_links_inside_the_profile() {
+    use crate::runtime::repositories::actions::{Approval, Script, setup};
+    use serde_json::json;
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let data = project.with_file_name("data");
+    let alias = project.with_file_name("alias");
+    fs::create_dir(&data).unwrap();
+    symlink(&data, &alias).unwrap();
+    let store = alias.join("profile");
+    let root = store.join("worktrees/topic");
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    let tree = create(&project, &root, "topic", None).unwrap();
+    let mut target = Target {
+        project,
+        root,
+        tree,
+    };
+    let script: Script = serde_json::from_value(json!({
+        "name":"Build","command":"touch ready","runOnWorktreeCreate":true,"async":false
+    }))
+    .unwrap();
+    let approval = Approval::new(&target.project, &script).unwrap();
+    let config = json!({"projects":[{"root":target.project,"profile":{"environment":{
+        "actions":[script],"automatic":[approval]
+    }}}]});
+    let profile = store.join("spaces.json");
+    fs::write(&profile, config.to_string()).unwrap();
+    globe_testing::make_private(profile);
+    setup(&store, &target, &Stop::default()).unwrap();
+    let ran = target.root.join("ready");
+    assert!(ran.exists());
+    fs::remove_file(&ran).unwrap();
+    symlink(store.join("worktrees"), store.join("redirect")).unwrap();
+    target.root = store.join("redirect/topic");
+    assert!(setup(&store, &target, &Stop::default()).is_err());
+    assert!(!ran.exists());
+}
+
+#[test]
+fn handoff_setup_keeps_review_order_and_runs_only_blocking_actions() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let target = start(&project, "topic");
+    let store = project.with_file_name("settings");
+    save_handoff_setup(
+        &store,
+        &project,
+        &[
+            ("Watch", "touch unexpected", true),
+            ("Install", "printf a >> progress", false),
+            ("Serve", "touch unexpected", true),
+            ("Build", "printf b >> progress", false),
+        ],
+        "VALUE=private",
+    );
+    let plan = HandoffSetup::read(&store, &project).unwrap();
+    assert_eq!(
+        plan.scripts().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["Watch", "Install", "Serve", "Build"]
+    );
+    plan.run(&store, &target, &Stop::default(), || Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(target.root.join("progress")).unwrap(), b"ab");
+    assert!(!target.root.join("unexpected").exists());
+    assert_eq!(
+        plan.background()
+            .map(|a| a.script().name.as_str())
+            .collect::<Vec<_>>(),
+        ["Watch", "Serve"]
+    );
+}
+
+fn save_handoff_setup(
+    store: &Path,
+    project: &Path,
+    scripts: &[(&str, &str, bool)],
+    variables: &str,
+) {
+    use crate::runtime::repositories::actions::{Approval, Script};
+    use serde_json::json;
+    let actions: Vec<Script> = scripts
+        .iter()
+        .map(|(name, command, background)| {
+            serde_json::from_value(json!({
+                "name":name, "command":command, "runOnWorktreeCreate":true, "async":background
+            }))
+            .unwrap()
+        })
+        .collect();
+    let automatic: Vec<_> = actions
+        .iter()
+        .rev()
+        .map(|script| Approval::new(project, script).unwrap())
+        .collect();
+    let config = json!({"projects":[{"root":project,"profile":{"environment":{
+        "actions":actions,"automatic":automatic,"variables":variables
+    }}}]});
+    fs::create_dir_all(store).unwrap();
+    let profile = store.join("spaces.json");
+    fs::write(&profile, config.to_string()).unwrap();
+    globe_testing::make_private(profile);
+}
+
+#[test]
+fn handoff_setup_allows_background_only_without_launching_on_the_host() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let target = start(&project, "topic");
+    let store = project.with_file_name("settings");
+    let scripts = [("Watch", "touch unexpected", true)];
+    save_handoff_setup(&store, &project, &scripts, "VALUE=private");
+    let plan = HandoffSetup::read(&store, &project).unwrap();
+    plan.run(&store, &target, &Stop::default(), || {
+        panic!("unexpected host launch")
+    })
+    .unwrap();
+    let desktop = HandoffSetup::read(&store, &project).unwrap();
+    let stamp = desktop.stamp();
+    assert_eq!(stamp, plan.stamp());
+    assert_eq!(stamp.len(), 64);
+    assert!(stamp.bytes().all(|b| b.is_ascii_hexdigit()));
+    let watch = desktop.background().next().unwrap();
+    let prepared = desktop.prepare_background(&store, &target, watch).unwrap();
+    assert_eq!(prepared.folder.path(), target.root);
+    assert!(
+        prepared
+            .variables
+            .contains(&("VALUE".into(), "private".into()))
+    );
+    assert!(!target.root.join("unexpected").exists());
+}
+
+#[test]
+fn handoff_setup_rejects_a_changed_plan_or_environment_while_queued() {
+    use crate::runtime::repositories::actions::Approval;
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let target = start(&project, "topic");
+    let store = project.with_file_name("settings");
+    let install = ("Install", "touch installed", false);
+    let watch = ("Watch", "touch unexpected", true);
+    let scripts = [install, watch];
+    let saved = |scripts: &[(&str, &str, bool)], variables: &str| {
+        save_handoff_setup(&store, &project, scripts, variables);
+        HandoffSetup::read(&store, &project).unwrap()
+    };
+    let plan = saved(&scripts, "VALUE=private");
+    let queued = plan.background().next().unwrap();
+    let prepare = || plan.prepare_background(&store, &target, queued);
+    let blocking = Approval::new(&project, plan.scripts().next().unwrap()).unwrap();
+    assert!(plan.prepare_background(&store, &target, &blocking).is_err());
+    assert!(prepare().is_ok());
+    for (changed, variables) in [
+        ([watch, install], "VALUE=private"),
+        (
+            [("Install", "touch changed", false), watch],
+            "VALUE=private",
+        ),
+        (scripts, "VALUE=changed"),
+    ] {
+        let other = saved(&changed, variables);
+        assert_ne!(plan.stamp(), other.stamp());
+        assert!(prepare().is_err());
+    }
+    saved(&scripts, "VALUE=private");
+    assert!(prepare().is_ok());
+    let profile = store.join("spaces.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    config["projects"][0]["profile"]["environment"]["automatic"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    fs::write(profile, config.to_string()).unwrap();
+    assert!(prepare().is_err());
+}
+
+#[test]
+fn handoff_setup_rejects_a_replaced_worktree_or_a_changed_branch_or_commit() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let target = start(&project, "topic");
+    let store = project.with_file_name("settings");
+    save_handoff_setup(&store, &project, &[("Watch", "touch unexpected", true)], "");
+    let plan = HandoffSetup::read(&store, &project).unwrap();
+    plan.pin_checkout(&target).unwrap();
+    let queued = plan.background().next().unwrap();
+    let prepare = || plan.prepare_background(&store, &target, queued);
+    let root = &target.root;
+    let old = root.with_file_name("old");
+    fs::rename(root, &old).unwrap();
+    fs::create_dir(root).unwrap();
+    fs::copy(old.join(".git"), root.join(".git")).unwrap();
+    assert!(prepare().is_err());
+    fs::remove_file(root.join(".git")).unwrap();
+    fs::remove_dir(root).unwrap();
+    fs::rename(&old, root).unwrap();
+    assert!(prepare().is_ok());
+    git(root, &["switch", "-c", "another"]);
+    assert!(prepare().is_err());
+    git(root, &["switch", "topic"]);
+    commit(root, "src/file", "new commit");
+    assert!(prepare().is_err());
+}
+
+#[test]
+fn nested_worktrees_use_the_reviewed_local_base_without_overwriting_anything() {
+    use crate::git::NestedWorktree;
+    let temp = tempdir().unwrap();
+    let root = project(&temp);
+    let child = root.join("packages/api");
+    fs::create_dir_all(&child).unwrap();
+    git(&child, &["init", "-b", "main"]);
+    git(&child, &["config", "user.name", "Globe"]);
+    git(&child, &["config", "user.email", "test@example.invalid"]);
+    git(&child, &["config", "commit.gpgsign", "false"]);
+    commit(&child, ".gitattributes", "service filter=project\n");
+    commit(&child, "service", "base");
+    git(&child, &["switch", "-c", "mine"]);
+    commit(&child, "service", "mine");
+    fs::write(child.join("service"), "local edits").unwrap();
+    git(
+        &child,
+        &["config", "filter.project.smudge", "touch ran; cat"],
+    );
+    let parent = start(&root, "topic");
+    let nested = parent.root.join("packages/api");
+    let plan = NestedWorktree::plan(&parent, &child).unwrap();
+    assert_eq!(plan.target().tree.base.as_deref(), Some("main"));
+    let cancelled = Stop::default();
+    cancelled.now();
+    assert!(plan.create(&cancelled).is_err());
+    assert!(!nested.exists());
+    plan.create(&Stop::default()).unwrap();
+    let found = NestedWorktree::open(&parent, &nested).unwrap();
+    assert!(
+        matches!(found, Workspace::Repository(_)),
+        "nested reviews must stay scoped to their repository"
+    );
+    assert_eq!(found.check().unwrap().branch(), Some("topic"));
+    assert!(!nested.join("ran").exists());
+    assert!(!child.join("ran").exists());
+    assert_eq!(fs::read_to_string(nested.join("service")).unwrap(), "base");
+    fs::write(nested.join("service"), "new edits").unwrap();
+    assert!(plan.create(&Stop::default()).is_err());
+    assert_eq!(
+        fs::read_to_string(nested.join("service")).unwrap(),
+        "new edits"
+    );
+    assert_eq!(
+        fs::read_to_string(child.join("service")).unwrap(),
+        "local edits"
+    );
+    let other = start(&root, "second");
+    let other_plan = NestedWorktree::plan(&other, &child).unwrap();
+    let outside = root.with_file_name("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, other.root.join("packages")).unwrap();
+    assert!(other_plan.create(&Stop::default()).is_err());
+    assert!(!outside.join("api").exists());
+    assert!(NestedWorktree::open(&other, &nested).is_err());
+    assert!(NestedWorktree::plan(&parent, &root).is_err());
+
+    let third = start(&root, "third");
+    let reviewed = NestedWorktree::plan(&third, &child).unwrap();
+    let packages = third.root.join("packages");
+    fs::create_dir(&packages).unwrap();
+    git(&packages, &["init", "--template=", "-b", "main"]);
+    assert!(reviewed.create(&Stop::default()).is_err());
+    assert!(!packages.join("api").exists());
+    assert!(git(&child, &["branch", "--list", "third"]).is_empty());
+}
+
+#[test]
+fn independent_worktree_requires_its_saved_attachment_and_preserves_the_source() {
+    use crate::git::NestedWorktree;
+
+    let temp = tempdir().unwrap();
+    let main = project(&temp);
+    let folder = main.join("src");
+    let root = main.with_file_name("thread");
+    let parent = Target {
+        tree: create(&folder, &root, "topic", None).unwrap(),
+        project: folder,
+        root,
+    };
+    let other = tempdir().unwrap();
+    let source = project(&other);
+    fs::write(source.join("src/file"), "unpublished").unwrap();
+    let old = serde_json::to_string(&parent.tree).unwrap();
+    assert!(!old.contains("companions"));
+    assert_eq!(serde_json::from_str::<Worktree>(&old).unwrap(), parent.tree);
+
+    let plan = NestedWorktree::plan_independent(&parent, &source).unwrap();
+    let path = parent.root.join("src/repos/original project");
+    assert_eq!(plan.target().root, path);
+    assert_eq!(plan.target().tree.branch, "topic");
+    let stop = Stop::default();
+    assert!(plan.create(&stop).is_err());
+    let cancelled = Stop::default();
+    cancelled.now();
+    assert!(plan.create_independent(&cancelled).is_err());
+    assert!(!path.exists());
+    let pin = plan.create_independent(&stop).unwrap();
+    assert_eq!(pin.project(), source);
+    assert_eq!(pin.relative(), Path::new("repos/original project"));
+    assert!(NestedWorktree::open(&parent, &path).is_err());
+    assert!(start(&main, "other").with_companion(pin.clone()).is_err());
+    let mut attached = parent.with_companion(pin.clone()).unwrap();
+    assert!(attached.with_companion(pin).is_err());
+    let saved = serde_json::to_vec(&attached.tree).unwrap();
+    attached.tree = serde_json::from_slice(&saved).unwrap();
+    assert!(NestedWorktree::plan_independent(&attached, &source).is_err());
+    let scope = NestedWorktree::open(&attached, &path).unwrap();
+    assert_eq!(scope.check().unwrap().branch(), Some("topic"));
+    assert_eq!(
+        fs::read_to_string(path.join("src/file")).unwrap(),
+        "initial"
+    );
+    assert_eq!(
+        fs::read_to_string(source.join("src/file")).unwrap(),
+        "unpublished"
+    );
+    assert_eq!(git(&source, &["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn independent_worktree_rechecks_both_repositories_and_destination_before_creation() {
+    use crate::git::NestedWorktree;
+
+    let temp = tempdir().unwrap();
+    let parent = start(&project(&temp), "topic");
+    let other = tempdir().unwrap();
+    let source = project(&other);
+    let plan = || NestedWorktree::plan_independent(&parent, &source);
+    let reviewed = plan().unwrap();
+    let stop = Stop::default();
+    commit(&source, "src/file", "source moved");
+    assert!(reviewed.create_independent(&stop).is_err());
+    let reviewed = plan().unwrap();
+    commit(&parent.root, "src/file", "thread moved");
+    assert!(reviewed.create_independent(&stop).is_err());
+    let reviewed = plan().unwrap();
+    let repos = parent.root.join("repos");
+    let outside = source.with_file_name("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &repos).unwrap();
+    assert!(reviewed.create_independent(&stop).is_err());
+    assert!(!outside.join("original project").exists());
+    fs::remove_file(&repos).unwrap();
+    let path = &reviewed.target().root;
+    fs::create_dir_all(path).unwrap();
+    assert!(plan().is_err());
+    commit(&parent.root, "repos/original project/file", "tracked");
+    git(&parent.root, &["rm", "-r", "repos"]);
+    assert!(plan().is_err());
+    assert!(git(&source, &["branch", "--list", "topic"]).is_empty());
+}
+
+#[test]
+fn independent_worktree_rejects_nested_linked_and_unsafe_sources() {
+    use crate::git::NestedWorktree;
+
+    let temp = tempdir().unwrap();
+    let parent = start(&project(&temp), "topic");
+    let other = tempdir().unwrap();
+    let source = project(&other);
+    let linked = start(&source, "linked");
+    let alias = source.with_file_name("alias");
+    symlink(&source, &alias).unwrap();
+    for path in [&parent.project, &parent.root, &linked.root, &alias] {
+        assert!(NestedWorktree::plan_independent(&parent, path).is_err());
+    }
+    let nested = parent.project.join("tools");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-b", "main"]);
+    git(
+        &nested,
+        &[
+            "-c",
+            "user.name=Globe",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "nested",
+        ],
+    );
+    let ordinary = NestedWorktree::plan(&parent, &nested).unwrap();
+    assert!(ordinary.create_independent(&Stop::default()).is_err());
+    assert!(NestedWorktree::plan_independent(&parent, &nested).is_err());
+    for name in [".hidden", "-flag", "trailing ", "unsafe\nname", "path*"] {
+        let path = source.with_file_name(name);
+        fs::rename(&source, &path).unwrap();
+        assert!(NestedWorktree::plan_independent(&parent, &path).is_err());
+        fs::rename(&path, &source).unwrap();
+    }
+}
+
+#[test]
+fn independent_worktree_rejects_replaced_source_checkout_and_registration_after_restart() {
+    use crate::git::NestedWorktree;
+
+    let temp = tempdir().unwrap();
+    let parent = start(&project(&temp), "topic");
+    let other = tempdir().unwrap();
+    let source = project(&other);
+    let plan = NestedWorktree::plan_independent(&parent, &source).unwrap();
+    let root = &plan.target().root;
+    let pin = plan.create_independent(&Stop::default()).unwrap();
+    let parent = parent.with_companion(pin).unwrap();
+    let scope = NestedWorktree::open(&parent, root).unwrap();
+    let admin = PathBuf::from(git(root, &["rev-parse", "--absolute-git-dir"]));
+    let rejected = || {
+        assert!(NestedWorktree::open(&parent, root).is_err());
+        assert!(scope.check().is_err());
+    };
+    let marker = root.join(".git");
+    let saved = fs::read(&marker).unwrap();
+    fs::write(
+        &marker,
+        format!("gitdir: {}\n", parent.project.join(".git").display()),
+    )
+    .unwrap();
+    rejected();
+    fs::write(&marker, saved).unwrap();
+    let backlink = admin.join("gitdir");
+    let saved = fs::read(&backlink).unwrap();
+    fs::write(&backlink, "elsewhere\n").unwrap();
+    rejected();
+    fs::write(&backlink, saved).unwrap();
+    for path in [&source, &source.join(".git"), root, &admin] {
+        // Preserve all Git files and paths. Only the enclosing directory changes.
+        let original = path.with_file_name("saved-folder");
+        fs::rename(path, &original).unwrap();
+        fs::create_dir(path).unwrap();
+        let move_entries = |from: &Path, to: &Path| {
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        move_entries(&original, path);
+        rejected();
+        move_entries(path, &original);
+        fs::remove_dir(path).unwrap();
+        fs::rename(&original, path).unwrap();
+        assert!(scope.check().is_ok());
+    }
+}
+
+#[test]
+fn listing_repositories_does_not_launch_a_clean_filter() {
+    let temp = tempdir().unwrap();
+    let root = project(&temp);
+    fs::write(root.join(".gitattributes"), "src/file filter=project\n").unwrap();
+    git(&root, &["config", "filter.project.clean", "touch ran; cat"]);
+    fs::write(root.join("src/file"), "updated").unwrap();
+    fs::File::open(root.join("src/file"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let workspace = Workspace::repository(&root).unwrap();
+    let repo = crate::git::RepositoryStatus::read(&workspace).unwrap();
+    assert_eq!(repo.modified, 1);
+    assert_eq!(repo.untracked, 1);
+    assert!(
+        !root.join("ran").exists(),
+        "a scan ran the project's filter"
+    );
+    let review = changes(&workspace).unwrap();
+    let file = review
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("src/file"))
+        .unwrap();
+    let patch = crate::git::diff(&workspace, file).unwrap().patch.unwrap();
+    assert!(patch.contains("+updated"));
+    assert!(
+        !root.join("ran").exists(),
+        "opening a review ran a project filter"
+    );
+}
+
+#[test]
+fn a_submodule_is_reviewed_separately_and_its_parent_only_shows_the_pin() {
+    use crate::git::RepositoryStatus;
+    let source_dir = tempdir().unwrap();
+    let source = project(&source_dir);
+    let dir = tempdir().unwrap();
+    let parent = project(&dir);
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--",
+            source.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(&parent, &["commit", "-m", "pin module"]);
+    let child = parent.join("lib");
+    let thread = start(&parent, "topic");
+    assert!(crate::git::NestedWorktree::plan_independent(&thread, &child).is_err());
+    let nested = crate::git::NestedWorktree::plan(&thread, &child).unwrap();
+    nested.create(&Stop::default()).unwrap();
+    assert_eq!(
+        git(&thread.root.join("lib"), &["branch", "--show-current"]),
+        "topic"
+    );
+    let scope = Workspace::repository(&child).unwrap();
+    let owner = Workspace::repository(&parent).unwrap();
+    fs::write(child.join("src/file"), "edited").unwrap();
+    assert_eq!(RepositoryStatus::read(&scope).unwrap().modified, 1);
+    assert_eq!(RepositoryStatus::read(&owner).unwrap().modified, 0);
+    assert!(changes(&owner).unwrap().files.is_empty());
+    assert_eq!(
+        changes(&scope).unwrap().files[0].path,
+        Path::new("src/file")
+    );
+    git(&child, &["add", "src/file"]);
+    git(
+        &child,
+        &[
+            "-c",
+            "user.name=Globe",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "change module",
+        ],
+    );
+    assert_eq!(changes(&owner).unwrap().files[0].path, Path::new("lib"));
+    let redirect = parent.join("fake");
+    fs::create_dir(&redirect).unwrap();
+    fs::copy(child.join(".git"), redirect.join(".git")).unwrap();
+    assert!(Workspace::repository(&redirect).is_err());
+
+    // A directory can contain submodules without being one itself.
+    let impostor = parent.join("folder");
+    git(
+        &parent,
+        &[
+            "init",
+            "--template=",
+            "--separate-git-dir",
+            parent.join(".git/modules/other").to_str().unwrap(),
+            "folder",
+        ],
+    );
+    let pin = git(&parent, &["rev-parse", "HEAD"]);
+    git(
+        &parent,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pin},folder/nested"),
+        ],
+    );
+    assert!(Workspace::repository(&impostor).is_err());
+}
+
+#[test]
+fn switching_a_selected_branch_checks_the_reviewed_head_and_checkout() {
+    use crate::git::RepositoryStatus;
+    let temp = tempdir().unwrap();
+    let root = project(&temp);
+    let copy = start(&root, "issue");
+    let scope = Workspace::repository(&root).unwrap();
+    let status = RepositoryStatus::read(&scope).unwrap();
+    for name in ["-f", "HEAD", "@{-1}", "a..b", "ab:cd", "ab cd"] {
+        assert!(status.switch_branch(name, true).is_err(), "{name}");
+    }
+    fs::write(root.join("src/file"), "pending edit").unwrap();
+    status.switch_branch("my/work", true).unwrap();
+    assert_eq!(git(&root, &["branch", "--show-current"]), "my/work");
+    assert_eq!(
+        fs::read_to_string(root.join("src/file")).unwrap(),
+        "pending edit"
+    );
+    assert!(status.switch_branch("stale", true).is_err());
+    let before_commit = RepositoryStatus::read(&scope).unwrap();
+    assert!(before_commit.switch_branch("main", false).is_err());
+    commit(&root, "src/file", "new commit");
+    assert!(before_commit.switch_branch("main", false).is_err());
+    let latest = RepositoryStatus::read(&scope).unwrap();
+    assert!(
+        latest
+            .local_branches()
+            .unwrap()
+            .iter()
+            .any(|branch| branch == "main")
+    );
+    latest.switch_branch("main", false).unwrap();
+    assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        git(&copy.root, &["branch", "--show-current"]),
+        copy.tree.branch
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/file")).unwrap(),
+        "initial"
+    );
+    git(&root, &["switch", "--detach"]);
+    let detached = RepositoryStatus::read(&scope).unwrap();
+    assert!(detached.switch_branch("main", false).is_err());
+    detached.switch_branch("save-detached", true).unwrap();
+    assert_eq!(git(&root, &["branch", "--show-current"]), "save-detached");
+}
+
+#[test]
+fn commit_is_limited_to_the_staged_files_of_the_selected_branch() {
+    let temp = tempdir().unwrap();
+    let root = project(&temp);
+    let scope = Workspace::repository(&root).unwrap();
+    fs::write(root.join("new"), "review me").unwrap();
+    let before = changes(&scope).unwrap();
+    crate::git::stage(&scope, &before.files).unwrap();
+    let staged = changes(&scope).unwrap();
+    let stop = Stop::default();
+    git(&root, &["switch", "-c", "other"]);
+    assert!(crate::git::commit(&scope, "selected", &staged, &stop).is_err());
+    git(&root, &["switch", "main"]);
+    let implicit = Workspace::Project(root.clone());
+    assert!(crate::git::commit(&scope, "selected", &changes(&implicit).unwrap(), &stop).is_err());
+    crate::git::commit(&scope, "selected", &staged, &stop).unwrap();
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%s", "main"]),
+        "selected"
+    );
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%s", "other"]),
+        "initial"
+    );
+}
+
+#[test]
+fn selected_repository_never_falls_back_to_its_parent_or_a_replacement() {
+    let temp = tempdir().unwrap();
+    let parent = project(&temp);
+    let child = parent.join("api");
+    fs::create_dir(&child).unwrap();
+    git(&child, &["init", "-b", "feature"]);
+    fs::write(child.join("request"), "new").unwrap();
+    let scope = Workspace::repository(&child).unwrap();
+    assert_eq!(scope.check().unwrap().into_path(), child);
+    let listing = changes(&scope).unwrap();
+    assert_eq!(listing.branch.as_deref(), Some("feature"));
+    assert_eq!(listing.files.len(), 1);
+    assert_eq!(listing.files[0].path, Path::new("request"));
+    fs::rename(child.join(".git"), temp.path().join("saved")).unwrap();
+    assert!(changes(&scope).is_err(), "the parent must not be reviewed");
+    assert!(scope.check().is_err(), "a command must not start here");
+    git(&child, &["init", "-b", "feature"]);
+    assert!(crate::git::stage(&scope, &listing.files).is_err());
+    assert!(git(&child, &["ls-files"]).is_empty());
+    fs::rename(&child, parent.join("moved")).unwrap();
+    symlink(&parent, &child).unwrap();
+    assert!(scope.check().is_err());
+}
+
+#[test]
+fn external_worktrees_only_offer_live_siblings_and_recheck_the_reviewed_checkout() {
+    let temp = tempdir().unwrap();
+    let root = project(&temp);
+    let profile = root.with_file_name("Globe profile");
+    let managed = profile.join("worktrees/thread");
+    let other = root.with_file_name("another \"checkout\"");
+    let detached = root.with_file_name("detached");
+    let missing = root.with_file_name("missing");
+    for (path, branch) in [
+        (&managed, "mine"),
+        (&other, "feature/review"),
+        (&missing, "gone"),
+    ] {
+        git(
+            &root,
+            &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+        );
+    }
+    git(
+        &root,
+        &["worktree", "add", "--detach", detached.to_str().unwrap()],
+    );
+    fs::rename(&missing, root.with_file_name("moved")).unwrap();
+    fs::write(other.join("src/file"), "unfinished work").unwrap();
+    let before = git(&root, &["worktree", "list", "--porcelain", "-z"]);
+    let list = |source: &Path| super::external::list(source, Some(&profile)).unwrap();
+    let choices = list(&root);
+    assert_eq!(choices.len(), 2);
+    let branch = choices.iter().find(|w| w.root == other).unwrap();
+    assert_eq!(branch.branch.as_deref(), Some("feature/review"));
+    branch.recheck(&root).unwrap();
+    let pin = choices.iter().find(|w| w.root == detached).unwrap();
+    assert!(pin.branch.is_none());
+    pin.recheck(&root).unwrap();
+    let siblings = list(&other);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].root, detached);
+    assert_eq!(
+        git(&root, &["worktree", "list", "--porcelain", "-z"]),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(other.join("src/file")).unwrap(),
+        "unfinished work"
+    );
+
+    git(&other, &["branch", "-m", "renamed"]);
+    assert!(branch.recheck(&root).is_err());
+    let relocated = root.with_file_name("previous");
+    fs::rename(&other, &relocated).unwrap();
+    symlink(&relocated, &other).unwrap();
+    assert!(
+        list(&root)
+            .iter()
+            .all(|w| w.root != other && w.root != relocated)
+    );
+    assert_eq!(
+        fs::read_to_string(other.join("src/file")).unwrap(),
+        "unfinished work"
+    );
 }
 
 #[test]
@@ -167,6 +964,34 @@ fn comparison_copies_keep_the_reviewed_commit_and_subfolder_when_the_branch_move
 }
 
 #[test]
+fn a_comparison_cannot_start_with_an_edit_hidden_from_git_status() {
+    let temp = tempdir().unwrap();
+    let original = project(&temp);
+    let pin = comparison_pin(&original).unwrap();
+    let target = start(&original, "attempt");
+    let workspace = Workspace::from(&target);
+    assert_eq!(
+        pin.check(&workspace).unwrap().head(),
+        Some(pin.commit.as_str())
+    );
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        git(
+            &target.root,
+            &["update-index", &format!("--{flag}"), "src/file"],
+        );
+        fs::write(target.root.join("src/file"), "not reviewed").unwrap();
+        assert_eq!(git(&target.root, &["status", "--porcelain"]), "");
+        assert!(pin.check(&workspace).is_err());
+        fs::write(target.root.join("src/file"), "initial").unwrap();
+        git(
+            &target.root,
+            &["update-index", &format!("--no-{flag}"), "src/file"],
+        );
+        pin.check(&workspace).unwrap();
+    }
+}
+
+#[test]
 fn comparison_refuses_a_replaced_repository_and_damaged_commit_before_creating_a_copy() {
     let temp = tempdir().expect("temp");
     let original = project(&temp);
@@ -206,6 +1031,335 @@ fn comparison_refuses_a_replaced_repository_and_damaged_commit_before_creating_a
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), pin.commit);
     assert!(attempt(&pin).is_err());
     assert!(!root.exists());
+}
+
+#[test]
+fn worktree_handoff_uses_the_exact_local_base_and_refuses_replacements() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    let start = git(&project, &["rev-parse", "HEAD"]);
+    git(&project, &["branch", "base"]);
+    git(&project, &["branch", "globe"]);
+    commit(&project, "src/file", "later");
+    let original = super::checkout_identity(&project).unwrap().unwrap();
+    assert!(
+        original
+            .create_handoff(&project, &root, "globe/topic", None, None, None)
+            .is_err()
+    );
+    assert!(!root.exists());
+    assert!(super::tip(&project, "globe-topic").unwrap().is_none());
+    git(&project, &["switch", "--detach"]);
+    assert!(
+        original
+            .create_handoff(&project, &root, "topic", None, None, None)
+            .is_err()
+    );
+    let detached = super::checkout_identity(&project).unwrap().unwrap();
+    assert!(
+        detached
+            .create_handoff(&project, &root, "topic", None, None, None)
+            .is_err()
+    );
+    let tree = detached
+        .create_handoff(&project, &root, "topic", Some("base"), None, None)
+        .unwrap()
+        .target
+        .tree;
+    assert_eq!(tree.start, start);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), start);
+    assert_eq!(git(&root, &["branch", "--show-current"]), "topic");
+    assert_eq!(fs::read(root.join("src/file")).unwrap(), b"initial");
+    assert_eq!(fs::read(project.join("src/file")).unwrap(), b"later");
+    let previous = project.with_file_name("previous");
+    let admin = project.join(".git");
+    fs::rename(&admin, &previous).unwrap();
+    fs::create_dir(&admin).unwrap();
+    for entry in fs::read_dir(&previous).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), admin.join(entry.file_name())).unwrap();
+    }
+    assert!(
+        super::checkout_identity(&project)
+            .unwrap()
+            .unwrap()
+            .create_handoff(&project, &root, "topic", Some("base"), None, None)
+            .is_err()
+    );
+    assert!(
+        detached
+            .create_handoff(
+                &project,
+                &project.with_file_name("swapped"),
+                "other",
+                Some("main"),
+                None,
+                None,
+            )
+            .is_err()
+    );
+    assert!(super::tip(&project, "other").unwrap().is_none());
+}
+
+#[test]
+fn worktree_handoff_uses_the_reviewed_tracking_tip_and_keeps_remote_claims_distinct() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    let reference = "refs/remotes/upstream/release";
+    git(&project, &["remote", "add", "upstream", "."]);
+    let args = [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "upstream",
+        "main:refs/remotes/upstream/release",
+    ]
+    .map(OsStr::new);
+    let mut fetch = crate::git::command::saved(&project, &args, None);
+    fetch
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file");
+    let output =
+        crate::git::command::bounded(&mut fetch, "Git", std::time::Duration::from_secs(10))
+            .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let fetched = git(&project, &["rev-parse", "HEAD"]);
+    git(
+        &project,
+        &["branch", "--set-upstream-to=upstream/release", "main"],
+    );
+    commit(&project, "src/file", "only local");
+    git(&project, &["branch", "upstream/release"]);
+    git(&project, &["tag", "upstream/release"]);
+    let original = super::checkout_identity(&project).unwrap().unwrap();
+    let read = || original.remote_handoff("topic", None).unwrap();
+    let reviewed = read();
+    assert_eq!(reviewed.source.reference, reference);
+    assert_eq!(reviewed.commit, fetched);
+    let create = |remote: Option<&super::RemoteHandoff>| {
+        original.create_handoff(&project, &root, "topic", None, remote, None)
+    };
+    git(&project, &["update-ref", reference, "HEAD"]);
+    assert!(create(Some(&reviewed)).is_err());
+    assert!(!root.exists());
+    assert!(super::tip(&project, "topic").unwrap().is_none());
+    git(&project, &["update-ref", reference, &fetched]);
+    let pending = create(Some(&reviewed)).unwrap();
+    assert_eq!(pending.target.tree.base.as_deref(), Some("main"));
+    assert_eq!(pending.target.tree.start, fetched);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), fetched);
+    assert_eq!(fs::read(root.join("src/file")).unwrap(), b"initial");
+    assert_eq!(fs::read(project.join("src/file")).unwrap(), b"only local");
+    assert_eq!(
+        git(
+            &root,
+            &["for-each-ref", "--format=%(upstream)", "refs/heads/topic"]
+        ),
+        ""
+    );
+    assert_eq!(create(Some(&read())).unwrap().target, pending.target);
+    git(&project, &["remote", "set-url", "upstream", "other"]);
+    assert!(create(Some(&read())).is_err());
+    git(&project, &["remote", "set-url", "upstream", "."]);
+    git(&project, &["update-ref", reference, "HEAD"]);
+    assert!(create(Some(&read())).is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), fetched);
+}
+
+#[test]
+fn worktree_handoff_can_fetch_an_uncached_upstream_and_binds_recovery_to_that_choice() {
+    let temp = tempdir().unwrap();
+    let source = project(&temp);
+    let remote_dir = tempdir().unwrap();
+    let remote = project(&remote_dir);
+    commit(&remote, "src/file", "published version");
+    git(&remote, &["branch", "release"]);
+    let selected = git(&remote, &["rev-parse", "refs/heads/release"]);
+    git(
+        &source,
+        &["remote", "add", "upstream", remote.to_str().unwrap()],
+    );
+    git(&source, &["config", "branch.main.remote", "upstream"]);
+    git(
+        &source,
+        &["config", "branch.main.merge", "refs/heads/release"],
+    );
+    let checkout = super::checkout_identity(&source).unwrap().unwrap();
+    let root = source.with_file_name("handoff");
+    let fetch = || {
+        let branch = checkout.handoff_branch("topic", None).unwrap();
+        assert_eq!(branch.reference, "refs/remotes/upstream/release");
+        let tip = branch.fetch(&source, || false).unwrap();
+        assert_eq!(tip.commit(), selected);
+        tip.check_remote_tip(&source, || false).unwrap();
+        tip.import_fetched(&source, || false).unwrap();
+        tip
+    };
+    assert!(checkout.remote_handoff("topic", None).is_err());
+    let first = fetch();
+    let pending = checkout
+        .create_handoff(&source, &root, "topic", None, Some(&first), None)
+        .unwrap();
+    assert_eq!(pending.target.tree.start, selected);
+    assert_eq!(pending.target.tree.base.as_deref(), Some("main"));
+    assert_eq!(
+        fs::read(root.join("src/file")).unwrap(),
+        b"published version"
+    );
+    assert_eq!(git(&source, &["for-each-ref", "refs/remotes/"]), "");
+    assert!(!source.join(".git/FETCH_HEAD").exists());
+    let claim = fs::read_to_string(&pending.marker).unwrap();
+    assert!(!claim.contains(remote.to_str().unwrap()));
+    assert_eq!(
+        checkout
+            .create_handoff(&source, &root, "topic", None, Some(&fetch()), None)
+            .unwrap()
+            .target,
+        pending.target
+    );
+    git(
+        &source,
+        &["update-ref", "refs/remotes/upstream/release", &selected],
+    );
+    let cached = checkout.remote_handoff("topic", None).unwrap();
+    assert!(
+        checkout
+            .create_handoff(&source, &root, "topic", None, Some(&cached), None)
+            .is_err()
+    );
+}
+
+#[test]
+fn worktree_handoff_needs_a_real_tracking_branch_and_never_replays_it_as_local() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    let original = super::checkout_identity(&project).unwrap().unwrap();
+    let review = |base| original.remote_handoff("topic", base);
+    git(&project, &["remote", "add", "origin", "/missing/fixture"]);
+    git(&project, &["tag", "origin/main"]);
+    git(&project, &["branch", "origin/main"]);
+    assert!(review(None).is_err());
+    git(
+        &project,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    for alias in ["HEAD", "alias"] {
+        let reference = format!("refs/remotes/origin/{alias}");
+        git(
+            &project,
+            &["symbolic-ref", &reference, "refs/remotes/origin/main"],
+        );
+    }
+    for name in [
+        "origin/HEAD",
+        "origin/alias",
+        "origin/main~1",
+        "refs/remotes/origin/main",
+        "origin/\u{202e}bad",
+    ] {
+        assert!(review(Some(name)).is_err(), "{name}");
+    }
+    let remote = review(None).unwrap();
+    assert_eq!(remote.source.reference, "refs/remotes/origin/main");
+    git(
+        &project,
+        &["update-ref", "refs/remotes/origin/release", "HEAD"],
+    );
+    assert!(original.remote_handoff("release", Some("release")).is_err());
+    assert!(super::tip(&project, "release").unwrap().is_none());
+    let pending = original
+        .create_handoff(&project, &root, "topic", None, Some(&remote), None)
+        .unwrap();
+    assert!(
+        original
+            .create_handoff(&project, &root, "topic", None, None, None)
+            .is_err()
+    );
+    assert!(
+        original
+            .create_handoff(&project, &root, "topic", Some("main"), Some(&remote), None)
+            .is_err()
+    );
+    assert_eq!(
+        git(&root, &["rev-parse", "HEAD"]),
+        pending.target.tree.start
+    );
+}
+
+#[test]
+fn worktree_handoff_recovery_preserves_user_changes_and_rejects_changed_refs() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    git(&project, &["branch", "base"]);
+    let retry = |base: Option<&str>| {
+        super::checkout_identity(&project)
+            .unwrap()
+            .unwrap()
+            .create_handoff(&project, &root, "topic", base, None, None)
+    };
+    let pending = retry(Some("base")).unwrap();
+    assert!(retry(Some("main")).is_err());
+    fs::write(root.join("extra"), "keep").unwrap();
+    assert!(retry(Some("base")).is_err());
+    assert_eq!(fs::read(root.join("extra")).unwrap(), b"keep");
+    fs::remove_file(root.join("extra")).unwrap();
+    git(&root, &["update-index", "--assume-unchanged", "src/file"]);
+    fs::write(root.join("src/file"), "edit").unwrap();
+    assert!(retry(Some("base")).is_err());
+    assert_eq!(fs::read(root.join("src/file")).unwrap(), b"edit");
+    git(
+        &root,
+        &["update-index", "--no-assume-unchanged", "src/file"],
+    );
+    git(&root, &["add", "src/file"]);
+    assert!(retry(Some("base")).is_err());
+    assert_eq!(git(&root, &["show", ":src/file"]), "edit");
+    git(&root, &["restore", "--staged", "--worktree", "src/file"]);
+    git(&root, &["switch", "-c", "different"]);
+    assert!(retry(Some("base")).is_err());
+    assert_eq!(git(&root, &["branch", "--show-current"]), "different");
+    git(&root, &["switch", "topic"]);
+    assert_eq!(retry(Some("base")).unwrap().target, pending.target);
+    commit(&root, "src/file", "new work");
+    assert!(retry(Some("base")).is_err());
+    assert_eq!(git(&root, &["show", "HEAD:src/file"]), "new work");
+}
+
+#[test]
+fn worktree_handoff_never_adopts_a_replaced_checkout() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    let original = super::checkout_identity(&project).unwrap().unwrap();
+    let retry = || original.create_handoff(&project, &root, "topic", None, None, None);
+    let pending = retry().unwrap();
+    let second = tempdir().unwrap();
+    let other = self::project(&second);
+    assert!(
+        super::checkout_identity(&other)
+            .unwrap()
+            .unwrap()
+            .create_handoff(&other, &root, "topic", None, None, None)
+            .is_err()
+    );
+    let previous = root.with_file_name("previous");
+    fs::rename(&root, &previous).unwrap();
+    fs::create_dir(&root).unwrap();
+    for entry in previous.read_dir().unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), root.join(entry.file_name())).unwrap();
+    }
+    assert!(retry().is_err());
+    assert_eq!(
+        git(&root, &["rev-parse", "HEAD"]),
+        pending.target.tree.start
+    );
+    assert_eq!(fs::read(root.join("src/file")).unwrap(), b"initial");
 }
 
 #[test]
@@ -249,6 +1403,43 @@ fn a_failed_worktree_says_why_and_can_be_tried_again() {
     );
     fs::remove_file(&blocker).expect("repair");
     start(&original, "task");
+}
+
+#[test]
+fn a_worktree_waits_for_one_that_is_being_made() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    start(&original, "first");
+    // What Git leaves for a moment, between creating this file and filling it.
+    let common = original.join(".git/worktrees/first/commondir");
+    let filled = fs::read(&common).expect("commondir");
+    fs::write(&common, "").expect("half made");
+    let list = ["worktree", "list"].map(OsStr::new);
+    let why = crate::git::command::run_to(&original, &list, crate::process::Limit::Complete(9999));
+    let why = String::from_utf8(why.expect("Git").stderr).expect("text");
+    assert!(why.contains("commondir"), "Git takes this now: {why}");
+    let other = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(100));
+        fs::write(common, filled).expect("made");
+    });
+    let second = start(&original, "second");
+    other.join().expect("the other one");
+    validate(&second).expect("usable");
+}
+
+#[test]
+fn one_that_stays_half_made_is_said_and_no_branch_is_left() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    start(&original, "first");
+    let common = original.join(".git/worktrees/first/commondir");
+    fs::write(&common, "").expect("half made");
+    let root = original.with_file_name("threads").join("second");
+    let why = create(&original, &root, "second", None).expect_err("half made");
+    assert!(why.contains("commondir"), "{why}");
+    assert!(!root.exists());
+    let branches = git(&original, &["for-each-ref", "--format=%(refname:short)"]);
+    assert_eq!(branches.lines().collect::<Vec<_>>(), ["first", "main"]);
 }
 
 #[test]
@@ -588,6 +1779,27 @@ fn whatever_an_agent_does_to_its_branch_the_folder_stays_usable() {
     git(&task.root, &["switch", "--orphan", "empty"]);
     assert_eq!(branch_at_launch(&task).as_deref(), Some("empty"));
     assert_eq!(changes(&task).expect("changes").commits, 0);
+}
+
+#[test]
+fn a_review_cannot_be_used_to_merge_into_another_base() {
+    let temp = tempdir().unwrap();
+    let original = project(&temp);
+    let task = start(&original, "task");
+    commit(&task.root, "added", "reviewed");
+    let reviewed = changes(&task).unwrap();
+    git(&original, &["switch", "-c", "other"]);
+    let mut redirected = task.clone();
+    redirected.tree.base = Some("other".into());
+    assert!(super::merge(&redirected, &reviewed, None, &Stop::default()).is_err());
+    assert!(!original.join("added").exists());
+    assert_eq!(git(&original, &["rev-parse", "other"]), task.tree.start);
+    git(&original, &["switch", "main"]);
+    super::merge(&task, &reviewed, None, &Stop::default()).unwrap();
+    assert_eq!(
+        fs::read_to_string(original.join("added")).unwrap(),
+        "reviewed"
+    );
 }
 
 #[test]
@@ -942,7 +2154,10 @@ fn a_checkout_that_was_killed_is_cleared_for_the_next_try() {
     assert!(root.read_dir().expect("half a checkout").next().is_some());
     let tree = create(&original, &root, "globe/new", None).expect("second try");
     assert_eq!(
-        git(&original, &["branch", "--format=%(refname:short)"]),
+        git(
+            &original,
+            &["branch", "--sort=refname", "--format=%(refname:short)"]
+        ),
         "globe/new\nmain"
     );
 
@@ -957,4 +2172,102 @@ fn a_checkout_that_was_killed_is_cleared_for_the_next_try() {
     git(&root, &["commit", "-am", "work"]);
     assert!(create(&original, &root, "globe/newest", None).is_err());
     assert_eq!(tree.base.as_deref(), Some("main"));
+}
+
+#[test]
+fn sparse_handoff_recovers_only_the_reviewed_selection_and_refuses_unsafe_merges() {
+    use crate::git::{SparseCheckout, bring_home};
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    git(&project, &["config", "extensions.worktreeConfig", "true"]);
+    fs::create_dir(project.join("other")).unwrap();
+    commit(&project, "other/file", "excluded");
+    let head = git(&project, &["rev-parse", "HEAD"]);
+    let root = project.with_file_name("handoff");
+    let source = super::checkout_identity(&project).unwrap().unwrap();
+    let src = SparseCheckout::try_from(vec!["src".into()]).unwrap();
+    let other = SparseCheckout::try_from(vec!["other".into()]).unwrap();
+    let handoff = |sparse| source.create_handoff(&project, &root, "topic", None, None, sparse);
+    let retry = || handoff(Some((&src, head.as_str())));
+    let pending = retry().unwrap();
+    assert!(pending.fresh);
+    assert_eq!(git(&root, &["sparse-checkout", "list"]), "/src/");
+    assert_eq!(git(&root, &["ls-files", "-v"]), "S other/file\nH src/file");
+    assert!(!root.join("other").exists());
+    assert!(handoff(None).is_err());
+    assert!(handoff(Some((&other, head.as_str()))).is_err());
+    assert!(!retry().unwrap().fresh);
+    let full = project.with_file_name("full");
+    let dense = source
+        .create_handoff(&project, &full, "full", None, None, None)
+        .unwrap();
+    assert_eq!(fs::read(full.join("other/file")).unwrap(), b"excluded");
+    assert_eq!(git(&full, &["ls-files", "-v"]), "H other/file\nH src/file");
+    dense.finish_handoff();
+    let target = pending.target;
+    let rules = root.join(git(
+        &root,
+        &["rev-parse", "--git-path", "info/sparse-checkout"],
+    ));
+    fs::write(&rules, "/other/\n").unwrap();
+    assert!(retry().is_err());
+    assert!(validate(&target).is_err());
+    assert!(!root.join("other").exists());
+    fs::write(&rules, "/src/\n").unwrap();
+    git(&root, &["update-index", "--assume-unchanged", "src/file"]);
+    assert!(retry().is_err());
+    git(
+        &root,
+        &["update-index", "--no-assume-unchanged", "src/file"],
+    );
+    assert!(retry().is_ok());
+    fs::write(root.join("src/file"), "dirty").unwrap();
+    assert!(retry().is_err());
+    assert_eq!(fs::read(root.join("src/file")).unwrap(), b"dirty");
+    let work = changes(&target).unwrap();
+    assert!(bring_home(&target, &work, "partial", &Stop::default()).is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "");
+    commit(&root, "src/file", "committed");
+    assert!(merge(&target).is_err());
+    assert_eq!(git(&project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(project.join("other/file")).unwrap(), b"excluded");
+    fs::rename(&root, root.with_file_name("kept")).unwrap();
+    assert!(recreate(&target, None, &Stop::default()).is_err());
+    assert!(!root.exists());
+}
+
+#[test]
+fn sparse_handoff_refuses_unversioned_paths_changed_bases_and_inherited_configuration() {
+    use crate::git::SparseCheckout;
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    let source = super::checkout_identity(&project).unwrap().unwrap();
+    let head = git(&project, &["rev-parse", "HEAD"]);
+    let config = project.join(".git/config");
+    let original = fs::read(&config).unwrap();
+    let handoff = |name: &str, tip: &str| {
+        let dirs = SparseCheckout::try_from(vec![name.to_owned()]).unwrap();
+        source.create_handoff(&project, &root, "topic", None, None, Some((&dirs, tip)))
+    };
+    assert!(handoff("src", &head).is_err());
+    assert_eq!(fs::read(&config).unwrap(), original);
+    git(&project, &["config", "extensions.worktreeConfig", "true"]);
+    fs::create_dir(project.join("local")).unwrap();
+    symlink("src", project.join("linked")).unwrap();
+    for name in ["src/file", "linked", "local", "missing", "SRC"] {
+        assert!(handoff(name, &head).is_err(), "{name}");
+    }
+    assert!(handoff("src", &"0".repeat(40)).is_err());
+    git(
+        &project,
+        &["config", "--worktree", "local.private", "parent only"],
+    );
+    let private = project.join(".git/config.worktree");
+    let before = fs::read(&private).unwrap();
+    assert!(handoff("src", &head).is_err());
+    assert_eq!(fs::read(private).unwrap(), before);
+    assert!(!root.exists());
+    assert!(super::tip(&project, "topic").unwrap().is_none());
 }

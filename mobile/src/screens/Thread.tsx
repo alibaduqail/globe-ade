@@ -21,6 +21,7 @@ import {
   ActivityIndicator,
   Keyboard,
   KeyboardAvoidingView,
+  Alert,
   Pressable,
   ScrollView,
   type ScrollViewInstance,
@@ -54,12 +55,21 @@ import {
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
+import { allowAlerts } from '../android.ts';
 import type { ActReply } from '../acts.ts';
 import { createThreadDraft } from '../drafts.ts';
-import type { Answer, Item, Settings, Turn } from '../protocol.ts';
-import { createRows, replyText, type Row } from '../rows.ts';
-import { stateLabel } from '../threads.ts';
-import { Button, ConnectionStrip, IconButton, Notice } from '../ui/common.tsx';
+import { computerFor, computerNames, connectionLine, isConnected } from '../present-connect.ts';
+import {
+  offers,
+  organizeNotice,
+  pausedText,
+  queueRows,
+  threadActs,
+} from '../present-organize.ts';
+import type { Answer, Item, Organize, Settings, Turn } from '../protocol.ts';
+import { createRows, matchingRows, matchExcerpt, replyText, type Row } from '../rows.ts';
+import { isRunning, stateLabel } from '../threads.ts';
+import { Button, ConnectionStrip, FindField, IconButton, JumpButton, Notice, useSearchBack } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
 import { headerActions } from '../ui/header.tsx';
 import { Icon, type IconName } from '../ui/Icon.tsx';
@@ -82,7 +92,8 @@ const NO_TURNS: Turn[] = [];
 export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Routes, 'Thread'>) {
   const { id } = route.params;
   const state = useClient();
-  const connected = state.connection.phase === 'connected';
+  const computer = computerFor(state, id);
+  const connected = isConnected(computer);
   const view = state.open[id];
   const thread = state.threads.find((t) => t.id === id);
   const space = state.spaces.find((s) => s.id === thread?.space);
@@ -144,6 +155,42 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     });
   }, []);
 
+  // ----- find in thread -----
+
+  const [find, setFind] = useState<string | null>(null);
+  const [selected, select] = useState<string | null>(null);
+  const search = useCallback((value: string | null) => {
+    setFind(value);
+    select(null);
+  }, []);
+  const closeSearch = useCallback(() => search(null), [search]);
+  useSearchBack(find !== null, closeSearch);
+  const matches = useMemo(() => matchingRows(rows, find ?? ''), [rows, find]);
+  // Keep the same row selected when older turns arrive above it.
+  const position = Math.max(0, matches.findIndex((i) => rows[i]?.key === selected));
+  const index = matches[position];
+  const match = index === undefined ? undefined : rows[index];
+
+  const key = match?.key;
+  const folded = match?.type === 'fold';
+  const listState = useMemo(() => ({ opened, key }), [opened, key]);
+  useEffect(() => {
+    if (index === undefined || !key) return;
+    if (selected !== key) {
+      select(key);
+      return;
+    }
+    if (folded) setOpened((old) => (old.has(key) ? old : new Set(old).add(key)));
+    following.current = false;
+    void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0 });
+  }, [index, key, folded, selected]);
+
+  function step(delta: number) {
+    if (matches.length < 2) return;
+    const next = matches[(position + delta + matches.length) % matches.length];
+    if (next !== undefined) select(rows[next]!.key);
+  }
+
   /** Reads the text at the press, so that a row holds no more than it draws. */
   const copy = useCallback(
     (turn: string, what: 'prompt' | 'reply') => {
@@ -184,9 +231,15 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   }
 
   // The computer counts the thread as read once its end has been on screen.
+  const active = useAppActive();
+  useEffect(() => {
+    if (!focused || !active) return;
+    client.viewingThread(id);
+    return () => client.viewingThread(null);
+  }, [active, focused, id]);
   const saw = sawEnd({
     focused,
-    active: useAppActive(),
+    active,
     atEnd,
     live,
     unread: status?.unread ?? false,
@@ -201,7 +254,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const draft = useSyncExternalStore(field.subscribe, field.read);
   const { chosen } = route.params;
   const [notice, setNotice] = useState<{ text: string; good?: boolean } | null>(null);
-  const { groups, refresh } = useModels();
+  const { groups, refresh } = useModels(computer?.key);
   // Model and effort are the user's choice. Permissions are the thread's.
   const settings: Settings | null =
     status && chosen
@@ -215,7 +268,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const reason = request ? denyText(draft, replyTo.current, request.id) : undefined;
 
   const running = runningTurn(turns);
-  const acts = state.acts.filter((act) => act.message.thread === id);
+  const acts = state.acts.filter(({ message }) => 'thread' in message && message.thread === id);
   const lost = acts.find((act) => act.lost);
   const answering = acts.flatMap(({ message }) =>
     message.op === 'answer' && message.request === request?.id ? [message.answer.kind] : [],
@@ -248,7 +301,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
 
   async function answer(requestId: string, value: Answer) {
     // It may have closed since the screen was drawn.
-    if (!client.getState().open[id]?.status?.requests.some((r) => r.id === requestId)) {
+    const latest = client.getState().open[id];
+    if (!latest?.statusLive || latest.status?.requests[0]?.id !== requestId) {
       setNotice({
         text: 'Your answer didn’t count. The request was already answered or withdrawn.',
       });
@@ -286,8 +340,69 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       if (!status || !settings) return;
       return void client.sendAgain(row.id, { settings, seen: status.settings });
     }
-    field.write([field.read(), row.text].filter(Boolean).join('\n'));
+    addToDraft(row.text);
     client.discard(row.id);
+  }
+
+  // ----- organizing, if the computer has that part -----
+
+  const organizes = offers(computer, 'organize');
+  const reads = offers(computer, 'changes');
+  /** The waiting prompt that an answer is still due for. */
+  const [acting, setActing] = useState<string | null>(null);
+
+  /** Behind what is typed. Written as a prompt, so it never answers a request. */
+  function addToDraft(text: string) {
+    field.write([field.read(), text].filter(Boolean).join('\n'));
+    replyTo.current = null;
+  }
+
+  // A prompt can come back long after it was asked for, also after a restart.
+  useEffect(() => {
+    for (const back of client.returned(id)) {
+      addToDraft(back.text);
+      client.received(id, back.id);
+    }
+  }, [state, id]);
+
+  const organize = useCallback(
+    async (what: Organize) => {
+      setNotice(null);
+      const text = organizeNotice(await client.organize(id, what), what.op);
+      setNotice(text === null ? null : { text });
+    },
+    [id],
+  );
+
+  async function actOnQueue(action: PromptAction, { id: entry }: PromptRow) {
+    // The row shows hidden characters written out. This is the text itself.
+    const queue = client.getState().open[id]?.status?.queue.prompts;
+    const text = queue?.find((prompt) => prompt.entry === entry)?.text;
+    if (text === undefined) return;
+    setActing(entry);
+    if (action === 'edit') {
+      setNotice(null);
+      try {
+        const message = organizeNotice(await client.takeBack(id, entry, text), 'take_back');
+        setNotice(message === null ? null : { text: message });
+      } catch {
+        setNotice({ text: 'This phone couldn’t save the prompt, so it stays in the queue.' });
+      }
+    } else {
+      await organize({ op: 'remove_queued', entry });
+    }
+    setActing(null);
+  }
+
+  function startFresh(turn: string) {
+    Alert.alert(
+      'Start fresh?',
+      'The agent won’t remember this conversation. You can still read it here.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Start fresh', onPress: () => void organize({ op: 'start_fresh', turn }) },
+      ],
+    );
   }
 
   // ----- drawing -----
@@ -296,25 +411,47 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight() > 0;
   const { fontScale } = useWindowDimensions();
-  const pending = promptRows(state.outbox, id, view, connected);
-  const queued = otherQueued(state.outbox, view);
+  const queue = organizes ? queueRows(view, connected, acting) : [];
+  const inQueue = new Set(queue.length ? status?.queue.prompts.map((prompt) => prompt.id) : []);
+  const pending = promptRows(state.outbox, id, view, connected).filter(
+    (row) => !inQueue.has(row.id),
+  );
+  const queued = organizes ? [] : otherQueued(state.outbox, view);
+  const next = status?.queue.paused ? queue[0] : undefined;
   const gone = view?.error ?? null;
   const archived = thread?.archived || gone?.code === 'archived';
   const permissions = permissionNotes(status);
   const title = visible(thread?.title ?? 'Thread');
   const spaceName = visible(space?.name ?? '');
   const branch = visible(thread?.branch ?? '');
-  const where = [spaceName, thread && title].filter(Boolean).join(' · ');
+  /** Which computer, once there are several. */
+  const on = computerNames(state.computers).get(computer?.key ?? '') ?? '';
+  const home = [on, spaceName].filter(Boolean).join(' · ');
+  const where = [home, thread && title].filter(Boolean).join(' · ');
   /** On its way to being up to date, which the heading says. */
-  const coming = live || gone ? null : comingLabel(state.connection.phase);
+  const coming = live || gone ? null : comingLabel(computer?.connection.phase ?? 'stopped');
   const word = thread ? stateLabel(status ?? thread) : '';
   const color = coming ? colors.link : thread && STATE_COLORS[status?.state ?? thread.state];
   const asks =
     status && (permissions.map((note) => note.text).join(', ') || PERMISSIONS.manual.label);
+  const threadState = status?.state ?? thread?.state;
+  const organizeActs = useMemo(
+    () => (organizes && computer?.live && thread && threadState ? threadActs(thread, threadState) : []),
+    [organizes, computer?.live, thread, threadState],
+  );
+
+  const local = computer?.localAlerts;
+  const replies = local?.replies.includes(id) ?? false;
+  const toggleReplies = useCallback(async () => {
+    if (!computer || !local || (!replies && !(await allowAlerts()))) return;
+    if (!client.setLocalAlerts(computer.key, local.id, !replies, id)) {
+      setNotice({ text: 'This phone couldn’t save the notification setting.' });
+    }
+  }, [computer?.key, local, replies, id]);
 
   useLayoutEffect(() => {
     const heading = (
-      <Heading title={title} space={spaceName} word={coming ?? word} color={color} />
+      <Heading title={title} space={home} word={coming ?? word} color={color} />
     );
     navigation.setOptions({
       title: Platform.OS === 'ios' ? '' : title,
@@ -325,9 +462,27 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       ],
       ...headerActions([
         {
-          label: 'About this thread',
+          label: 'Thread options',
           icon: ['ellipsis', 'ellipsis-horizontal'],
           menu: [
+            { label: 'Find in thread', onPress: () => search('') },
+            ...(local && (replies || (thread && !thread.settled && !archived))
+              ? [{
+                  label: replies ? 'Turn off reply alerts' : 'Notify when reply finishes',
+                  onPress: toggleReplies,
+                }]
+              : []),
+            ...organizeActs.map(({ label, what, busy }) => ({
+              label,
+              detail: busy ? 'Stop the agent first' : undefined,
+              onPress:
+                busy || !connected
+                  ? undefined
+                  : () => (what ? void organize(what) : navigation.navigate('Rename', { id })),
+            })),
+            ...(reads
+              ? [{ label: 'Changes', onPress: () => navigation.navigate('Changes', { id }) }]
+              : []),
             ...(branch
               ? [
                   {
@@ -340,6 +495,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             { label: 'State', detail: word },
             ...(asks ? [{ label: 'Permissions', detail: asks }] : []),
             ...(spaceName ? [{ label: 'Space', detail: spaceName }] : []),
+            ...(on ? [{ label: 'Computer', detail: on }] : []),
           ],
         },
         {
@@ -349,16 +505,53 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         },
       ]),
     });
-  }, [navigation, title, spaceName, branch, word, color, asks, coming, space?.id]);
+  }, [navigation, title, spaceName, on, branch, word, color, asks, coming, space?.id, organizeActs, connected, organize, reads, id, search, local, replies, toggleReplies, thread, archived]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
+      {find !== null ? (
+        <View style={styles.search}>
+          <FindField label="Find in thread" text={find} write={search} close={closeSearch} />
+          <View style={styles.results}>
+            <Text accessibilityLiveRegion="polite" style={[type.small, styles.resultCount]}>
+              {match ? `${position + 1} of ${matches.length}` : find.trim() ? (
+                view?.earlier ? 'No matches in loaded messages' : 'No matches'
+              ) : 'Search messages'}
+            </Text>
+            {view?.earlier ? (
+              <Button
+                label={loading ? 'Loading…' : 'Load earlier'}
+                tone="quiet"
+                disabled={loading || !connected}
+                onPress={loadEarlier}
+              />
+            ) : null}
+            <IconButton
+              label="Previous match"
+              icon="chevron-up"
+              disabled={matches.length < 2}
+              onPress={() => step(-1)}
+            />
+            <IconButton
+              label="Next match"
+              icon="chevron-down"
+              disabled={matches.length < 2}
+              onPress={() => step(1)}
+            />
+          </View>
+          {match ? (
+            <Text selectable numberOfLines={2} style={[type.small, { color: colors.link }]}>
+              {visible(matchExcerpt(match, find))}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
       <View style={styles.notices}>
         <ConnectionStrip
-          state={state}
-          live={live || !!gone}
+          line={live || gone ? null : connectionLine(computer, state.connect, Date.now())}
           patient={!!coming}
-          retry={client.retry}
+          retry={() => client.retry(computer?.key)}
+          account={() => navigation.navigate('Account')}
         />
         {status?.error ? <Notice text={visible(status.error)} tone="warning" /> : null}
         {gone && !archived ? (
@@ -374,18 +567,19 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       </View>
 
       {/* An open request and the keyboard leave no room worth keeping for the list. */}
-      <View style={[styles.list, keyboard && request && styles.squeezed]}>
+      <View style={[styles.list, keyboard && request && find === null && styles.squeezed]}>
         {rows.length ? (
           <FlashList
             ref={list}
             data={rows}
             keyExtractor={(row) => row.key}
             getItemType={(row) => row.type}
-            extraData={opened}
+            extraData={listState}
             renderItem={({ item }) => (
               <RowView
                 row={item}
                 open={opened.has(item.key)}
+                matched={item.key === match?.key}
                 waiting={item.type === 'end' && status?.state === 'waiting'}
                 toggle={toggle}
                 copy={copy}
@@ -404,15 +598,16 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             onScrollEndDrag={released}
             onContentSizeChange={(_, content) => resized({ content })}
             onLayout={({ nativeEvent }) => resized({ height: nativeEvent.layout.height })}
-            onStartReached={loadEarlier}
+            onStartReached={find === null ? loadEarlier : undefined}
             onStartReachedThreshold={0.5}
             // A tap on the status bar animates to the top. If earlier turns
             // arrive on the way, FlashList loses its place and draws nothing.
             scrollsToTop={!view?.earlier}
+            keyboardShouldPersistTaps="handled"
             keyboardDismissMode="interactive"
             contentContainerStyle={styles.listContent}
             ListHeaderComponent={
-              view?.earlier ? (
+              view?.earlier && find === null ? (
                 loading ? (
                   <ActivityIndicator color={colors.muted} style={styles.earlier} />
                 ) : (
@@ -440,18 +635,11 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           </View>
         )}
         {atEnd || !rows.length ? null : (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Jump to the end"
-            onPress={follow}
-            style={styles.jump}
-          >
-            <Icon name="chevron-down" size={20} color={colors.text} />
-          </Pressable>
+          <JumpButton label="Jump to the end" press={follow} />
         )}
       </View>
 
-      <View style={[styles.bottom, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
+      <View style={[styles.bottom, find !== null && styles.hidden, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
         {lost ? <Notice text={lostNotice(lost)} tone="warning" /> : null}
         {notice ? (
           <Notice text={notice.text} tone={notice.good ? 'plain' : 'warning'}>
@@ -472,11 +660,25 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           />
         ) : null}
         {/* Typing under an open request, there is no room for both. */}
-        {(pending.length || queued.length) && !(keyboard && request) ? (
+        {next && !(keyboard && request) ? (
+          <Notice text={pausedText(queue.length)}>
+            <Button
+              label="Resume"
+              tone="quiet"
+              disabled={!connected || !live || acting !== null || isRunning(status!.state)}
+              onPress={() => void organize({ op: 'resume_queue', entry: next.id })}
+              style={styles.inNotice}
+            />
+          </Notice>
+        ) : null}
+        {(pending.length || queued.length || queue.length) && !(keyboard && request) ? (
           // The newest is at the bottom, so that is what shows.
           <ScrollView
             ref={waiting}
-            onContentSizeChange={() => waiting.current?.scrollToEnd({ animated: false })}
+            // Of a paused queue the first counts, because Resume starts it.
+            onContentSizeChange={() => {
+              if (!next) waiting.current?.scrollToEnd({ animated: false });
+            }}
             style={{ maxHeight: 150 * Math.min(fontScale, 1.6), flexGrow: 0 }}
           >
             <View style={styles.pending}>
@@ -495,11 +697,26 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                   ) : null}
                 </View>
               ))}
+              {queue.map((row) => (
+                <PromptCard key={row.id} row={row} act={(what) => void actOnQueue(what, row)} />
+              ))}
               {pending.map((row) => (
                 <PromptCard key={row.id} row={row} act={act} />
               ))}
             </View>
           </ScrollView>
+        ) : null}
+
+        {organizes && status?.lost_session !== undefined && !archived ? (
+          <Notice text="The agent can’t go on from this conversation.">
+            <Button
+              label="Start fresh"
+              tone="quiet"
+              disabled={!connected || !live}
+              onPress={() => startFresh(status.lost_session!)}
+              style={styles.inNotice}
+            />
+          </Notice>
         ) : null}
 
         {archived ? (
@@ -532,9 +749,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
               groups={groups}
               settings={settings}
               changeModel={() => {
-                if (!settings) return;
+                if (!settings || !computer) return;
                 refresh();
-                navigation.navigate('Model', { from: route.key, settings });
+                navigation.navigate('Model', { from: route.key, settings, computer: computer.key });
               }}
               send={{
                 label: running ? 'Queue' : 'Send',
@@ -614,12 +831,14 @@ const ENDS = {
 const RowView = memo(function RowView({
   row,
   open,
+  matched,
   waiting,
   toggle,
   copy,
 }: {
   row: Row;
   open: boolean;
+  matched: boolean;
   /** The running turn has stopped to ask. */
   waiting: boolean;
   toggle: (key: string) => void;
@@ -636,20 +855,24 @@ const RowView = memo(function RowView({
           accessibilityActions={[{ name: 'copy', label: 'Copy' }]}
           onAccessibilityAction={() => copy(row.turn, 'prompt')}
           onLongPress={() => copy(row.turn, 'prompt')}
-          style={styles.prompt}
+          style={[styles.prompt, matched && styles.match]}
         >
-          {row.text ? <Text style={type.body}>{row.text}</Text> : null}
+          {row.text ? <Text selectable style={type.body}>{row.text}</Text> : null}
           {row.pictures ? <Text style={type.small}>{picturesNote(row.pictures)}</Text> : null}
         </Pressable>
       );
     case 'block':
       return (
-        <View style={styles.row}>
+        <View style={[styles.row, matched && styles.match]}>
           <MarkdownBlock raw={row.raw} />
         </View>
       );
     case 'fold':
-      return <Fold item={row.item} open={open} toggle={() => toggle(row.key)} />;
+      return (
+        <View style={matched && styles.match}>
+          <Fold item={row.item} open={open} toggle={() => toggle(row.key)} />
+        </View>
+      );
     case 'end': {
       const [label, color] =
         waiting && row.state === 'running'
@@ -657,7 +880,7 @@ const RowView = memo(function RowView({
           : ENDS[row.state];
       const busy = row.state === 'running' || row.state === 'stopping';
       return (
-        <View style={styles.row}>
+        <View style={[styles.row, matched && styles.match]}>
           <View style={[styles.end, row.state === 'completed' && styles.iconOnly]}>
             {busy ? <ActivityIndicator size="small" color={color} style={styles.busy} /> : null}
             {/* A reply that ended well needs no word. */}
@@ -772,6 +995,11 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   title: { fontSize: 17, lineHeight: 21, fontWeight: '700', color: colors.text },
   subtitle: { fontSize: 12, lineHeight: 16, color: colors.muted },
+  hidden: { display: 'none' },
+  search: { paddingHorizontal: 12, paddingBottom: 4 },
+  results: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44 },
+  resultCount: { flex: 1 },
+  match: { backgroundColor: colors.chosen, borderLeftWidth: 3, borderLeftColor: colors.link },
   notices: { gap: 8, paddingHorizontal: 12 },
   list: { flex: 1, flexShrink: 1, minHeight: 60 },
   squeezed: { minHeight: 0 },
@@ -779,19 +1007,6 @@ const styles = StyleSheet.create({
   earlier: { minHeight: 44 },
   middle: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   center: { textAlign: 'center' },
-  jump: {
-    position: 'absolute',
-    alignSelf: 'center',
-    bottom: 10,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.floating,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#ffffff2e',
-  },
   row: { paddingHorizontal: 18 },
   prompt: {
     alignSelf: 'flex-end',
@@ -822,6 +1037,7 @@ const styles = StyleSheet.create({
   },
   bottom: { flexShrink: 1, gap: 8, paddingHorizontal: 12, paddingTop: 6 },
   pending: { gap: 8 },
+  inNotice: { marginVertical: -8, marginRight: -8, paddingHorizontal: 10 },
   queued: { borderRadius: 18, padding: 14, gap: 4, backgroundColor: colors.raised },
   bold: { fontWeight: '600' },
   permissions: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, rowGap: 2, paddingHorizontal: 14 },

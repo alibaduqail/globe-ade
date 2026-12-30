@@ -8,12 +8,20 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod claude;
+pub mod collab;
+pub mod credentials;
 pub mod git;
+pub mod goals;
 pub mod instructions;
 pub mod login_shell;
+pub mod policy;
+pub mod portable;
 pub mod process;
 pub mod reach;
 pub mod readable;
 pub mod runtime;
 pub mod session;
+mod strict_json;
+pub mod thread_group;
 pub mod usage;
+pub mod workspace_files;

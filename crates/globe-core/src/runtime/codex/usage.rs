@@ -104,7 +104,7 @@ impl Meter {
 }
 
 /// Codex counts what it read from the cache, or put there, as input too.
-fn tokens(count: &Value) -> Option<Tokens> {
+pub(super) fn tokens(count: &Value) -> Option<Tokens> {
     let of = |key: &str| count[key].as_u64().unwrap_or_default();
     let (cache_read, cache_write) = (of("cachedInputTokens"), of("cacheWriteInputTokens"));
     Some(Tokens {

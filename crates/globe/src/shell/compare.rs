@@ -14,7 +14,9 @@ impl Shell {
     ) {
         let space = &self.spaces[self.active];
         if space.page != Page::Chat
+            || self.overlaid()
             || self.panel.is_some()
+            || self.chat_in_front(window, cx).as_ref() != Some(source)
             || space.threads[space.selected] != *source
             || !pair.current(source.read(cx), &space.project.root, cx)
         {

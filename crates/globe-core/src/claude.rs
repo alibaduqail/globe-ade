@@ -6,6 +6,8 @@
 //! [`list_models`], [`model_effort`] and [`plan_limits`] ask a process what it
 //! offers and what is left of the user's plan.
 
+mod goals;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
@@ -17,7 +19,7 @@ use serde_json::{Value, json};
 use crate::runtime::{ACCOUNTS, Own, Permissions};
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
-    Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
+    Question, RequestId, Retry, Session, SessionId, Task, TaskId, TaskWait, ToolCallId, Why,
 };
 use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 
@@ -42,15 +44,42 @@ use crate::usage::{FIVE_HOURS, Limit, Limits, Spent, Tokens};
 /// It asks before it reads a file outside of its folder. What the user pasted into the
 /// prompt can be such a file, and those in `pasted` need no question.
 pub fn args(own: Own, permissions: Permissions, pasted: Option<&Path>) -> Vec<String> {
-    let mut args = vec!["--print", "--setting-sources", "user"];
-    // Hooks and MCP servers both start programs, for every thread.
+    args_with_skills(own, permissions, pasted, None, false)
+}
+
+pub(crate) fn args_with_skills(
+    own: Own,
+    permissions: Permissions,
+    pasted: Option<&Path>,
+    disabled: Option<&std::collections::BTreeSet<String>>,
+    board: bool,
+) -> Vec<String> {
+    // Safe mode also turns off our bridge. A board reads no settings files and
+    // gets only the server supplied by the host.
+    let mut args = vec![
+        "--print",
+        "--setting-sources",
+        if board { "" } else { "user" },
+    ];
     match own {
+        _ if board => args.extend([
+            "--strict-mcp-config",
+            "--allowedTools=mcp__globe",
+            "--disallowedTools=Task,Agent,SendMessage,ListAgents",
+        ]),
         Own::Nothing => args.extend(["--safe-mode", "--strict-mcp-config"]),
         Own::Skills => args.push("--strict-mcp-config"),
         Own::All => {}
     }
     let mut settings = serde_json::Map::new();
-    if own == Own::Skills {
+    if let Some(hidden) = disabled.filter(|names| !names.is_empty()) {
+        let switches = hidden
+            .iter()
+            .map(|name| (name.clone(), json!("off")))
+            .collect();
+        settings.insert("skillOverrides".into(), Value::Object(switches));
+    }
+    if board || own == Own::Skills {
         settings.insert("disableAllHooks".into(), true.into());
     }
     if permissions != Permissions::Auto {
@@ -119,12 +148,28 @@ enum Parsed {
 }
 
 impl Incoming {
+    pub(crate) fn suggestion(&self) -> Option<(&str, &str)> {
+        match &self.0 {
+            Parsed::Known(Wire::PromptSuggestion {
+                session_id,
+                suggestion,
+                parent_tool_use_id: None,
+            }) => Some((session_id, suggestion)),
+            _ => None,
+        }
+    }
+
     /// The id of the host's own request that this line answers.
     pub(crate) fn answers(&self) -> Option<&str> {
         match &self.0 {
             Parsed::Known(Wire::ControlResponse { response }) => Some(&response.request_id),
             _ => None,
         }
+    }
+
+    pub(crate) fn accepted(&self) -> bool {
+        matches!(&self.0, Parsed::Known(Wire::ControlResponse { response })
+            if response.subtype.as_deref() == Some("success"))
     }
 
     /// Whether this says no to [`instruct`].
@@ -251,6 +296,7 @@ fn kind_of(value: &Value) -> String {
 #[derive(Debug, Default)]
 pub struct Decoder {
     next_block: u64,
+    goals: goals::Goals,
     /// What runs in the background, as the CLI last listed it.
     tasks: Vec<Task>,
     /// Blocks that streamed, by the API message they belong to, in the order
@@ -316,8 +362,13 @@ impl Decoder {
         let next_block = session.next_block_number();
         Self {
             next_block,
+            goals: goals::Goals::continuing(session),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        self.goals.interrupt();
     }
 
     pub fn decode(&mut self, incoming: Incoming) -> Vec<Event> {
@@ -325,6 +376,18 @@ impl Decoder {
             Parsed::Known(wire) => wire,
             Parsed::Unknown { kind, .. } => return vec![Event::Unrecognized { kind }],
         };
+        match self.goals.observe(&wire) {
+            Some(goals::Change::Only(event)) => vec![event],
+            Some(goals::Change::Also(event)) => {
+                let mut events = self.events(wire);
+                events.insert(0, event);
+                events
+            }
+            None => self.events(wire),
+        }
+    }
+
+    fn events(&mut self, wire: Wire) -> Vec<Event> {
         match wire {
             Wire::System(System::Init {
                 session_id,
@@ -370,10 +433,17 @@ impl Decoder {
             // The list comes first and doesn't say which call started what.
             Wire::System(System::TaskStarted {
                 task_id,
-                tool_use_id: Some(call),
+                task_type,
+                tool_use_id,
             }) => match self.tasks.iter_mut().find(|t| t.id.as_str() == task_id) {
                 Some(task) => {
-                    task.call = Some(ToolCallId::new(call));
+                    if let Some(kind) = task_type {
+                        task.workflow = kind == "local_workflow";
+                        task.wait = shell_wait(&kind);
+                    }
+                    if let Some(call) = tool_use_id {
+                        task.call = Some(ToolCallId::new(call));
+                    }
                     vec![self.background()]
                 }
                 None => Vec::new(),
@@ -421,6 +491,7 @@ impl Decoder {
             }
             Wire::System(System::Informational {
                 prompt_submit_outcome: Some(outcome),
+                ..
             }) if outcome.kind == "blocked_by_hook" => {
                 let block = BlockId::new(self.next_block);
                 self.next_block += 1;
@@ -438,9 +509,9 @@ impl Decoder {
             }
             Wire::System(
                 System::Informational { .. }
+                | System::Notification { .. }
                 | System::ThinkingTokens
                 | System::UiInvalidate
-                | System::TaskStarted { .. }
                 | System::TaskNotification { .. }
                 | System::HookStarted
                 | System::HookResponse
@@ -495,6 +566,7 @@ impl Decoder {
                 message,
                 parent_tool_use_id,
                 tool_use_result,
+                ..
             } => message
                 .content
                 .into_iter()
@@ -555,7 +627,9 @@ impl Decoder {
                 request: RequestId::new(request_id),
             }],
             // See `Incoming::limits`, which reads the second.
-            Wire::ControlResponse { .. } | Wire::RateLimitEvent { .. } => Vec::new(),
+            Wire::ControlResponse { .. }
+            | Wire::RateLimitEvent { .. }
+            | Wire::PromptSuggestion { .. } => Vec::new(),
             Wire::Result(result) => {
                 // The session is gone, or the place in it that a new one goes on from.
                 let lost = matches!(
@@ -852,6 +926,8 @@ fn ask(
 /// `pictures` are what a prompt shows.
 pub fn encode(command: &Command, pictures: Vec<Image>, interrupt_id: &str) -> String {
     let line = match command {
+        // The runtime rejects a native steer before it can reach this encoder.
+        Command::Steer { .. } => return String::new(),
         Command::Prompt(text) => HostWire::User {
             message: Prompt {
                 role: Role::User,
@@ -901,11 +977,18 @@ const INSTRUCT: &str = "globe-instructions";
 
 /// The line that gives the agent a project's instructions, before its first prompt.
 /// It goes over stdin, because every user of the computer can read a command line.
-pub(crate) fn instruct(text: String) -> String {
+pub(crate) fn instruct(text: Option<String>, prompt_suggestions: bool) -> String {
     let line = HostWire::ControlRequest {
-        request_id: INSTRUCT.to_owned(),
+        // A CLI can refuse optional predictions without refusing any project instructions.
+        request_id: if text.is_some() {
+            INSTRUCT
+        } else {
+            "globe-predictions"
+        }
+        .to_owned(),
         request: HostRequest::Initialize {
-            append_system_prompt: Some(text),
+            append_system_prompt: text,
+            prompt_suggestions,
         },
     };
     serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
@@ -1073,6 +1156,7 @@ pub fn list_models(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Resul
         "models",
         HostRequest::Initialize {
             append_system_prompt: None,
+            prompt_suggestions: false,
         },
     )?;
     let mut commands = offered.commands;
@@ -1286,6 +1370,11 @@ where
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Wire {
     System(System),
+    PromptSuggestion {
+        session_id: String,
+        suggestion: String,
+        parent_tool_use_id: Option<String>,
+    },
     StreamEvent {
         api_message_id: String,
         event: StreamEvent,
@@ -1306,6 +1395,8 @@ enum Wire {
     User {
         message: UserMessage,
         parent_tool_use_id: Option<String>,
+        #[serde(default, rename = "isSynthetic")]
+        is_synthetic: bool,
         #[serde(default)]
         tool_use_result: Value,
     },
@@ -1357,8 +1448,12 @@ enum System {
     },
     /// Words for the user of a terminal.
     Informational {
+        content: Option<String>,
         #[serde(default)]
         prompt_submit_outcome: Option<Submitted>,
+    },
+    Notification {
+        key: String,
     },
     ThinkingTokens,
     UiInvalidate,
@@ -1374,6 +1469,7 @@ enum System {
     },
     TaskStarted {
         task_id: String,
+        task_type: Option<String>,
         tool_use_id: Option<String>,
     },
     /// The user's own hooks, which only run if the user lets them.
@@ -1404,8 +1500,16 @@ struct Compacted {
 #[derive(Debug, Deserialize)]
 struct ListedTask {
     task_id: String,
+    task_type: Option<String>,
     #[serde(default)]
     description: String,
+}
+
+fn shell_wait(kind: &str) -> TaskWait {
+    match kind {
+        "local_bash" | "local_monitor" => TaskWait::Detached,
+        _ => TaskWait::Unavailable,
+    }
 }
 
 impl ListedTask {
@@ -1413,6 +1517,14 @@ impl ListedTask {
     fn with_call(self, known: &[Task]) -> Task {
         let known = known.iter().find(|task| task.id.as_str() == self.task_id);
         Task {
+            wait: self.task_type.as_deref().map_or_else(
+                || known.map_or(TaskWait::Unavailable, |task| task.wait),
+                shell_wait,
+            ),
+            workflow: self.task_type.as_deref().map_or_else(
+                || known.is_some_and(|task| task.workflow),
+                |kind| kind == "local_workflow",
+            ),
             call: known.and_then(|task| task.call.clone()),
             id: TaskId::new(self.task_id),
             description: self.description,
@@ -1573,6 +1685,7 @@ enum Delta {
 #[derive(Debug, Deserialize)]
 struct AssistantMessage {
     id: String,
+    model: Option<String>,
     content: Vec<ContentBlock>,
 }
 
@@ -1615,6 +1728,9 @@ struct UserMessage {
 
 fn blocks<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Vec<UserBlock>, D::Error> {
     match Value::deserialize(data)? {
+        Value::String(text) if text.starts_with("Stop hook feedback:\n") => {
+            Ok(vec![UserBlock::Text { text }])
+        }
         Value::String(_) => Ok(Vec::new()),
         list => serde_json::from_value(list).map_err(serde::de::Error::custom),
     }
@@ -1691,9 +1807,11 @@ struct QuestionsInput {
 struct WireQuestion {
     question: String,
     header: Option<String>,
+    #[serde(default)]
     options: Vec<WireChoice>,
     #[serde(default)]
     multi_select: bool,
+    allow_custom_answer: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1716,7 +1834,8 @@ impl From<WireQuestion> for Question {
                 })
                 .collect(),
             multi_select: q.multi_select,
-            allow_custom_answer: false,
+            // Claude offers a written answer unless the question rules it out.
+            allow_custom_answer: q.allow_custom_answer != Some(false),
         }
     }
 }
@@ -1911,6 +2030,12 @@ enum HostRequest {
             skip_serializing_if = "Option::is_none"
         )]
         append_system_prompt: Option<String>,
+        #[serde(
+            rename = "promptSuggestions",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        prompt_suggestions: bool,
     },
     GetSettings,
     GetUsage {

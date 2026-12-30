@@ -63,6 +63,22 @@ impl Chat {
         let root = div()
             .debug_selector(|| "composer".into())
             .key_context("Conversation")
+            // PressEnter submits the draft. Consume the keystroke too, or
+            // GPUI inserts a newline. An open request has its own choice keys.
+            .when(
+                self.thread.request_id().is_none()
+                    || !self.run_models.is_empty()
+                    || self.goal_draft(cx),
+                |composer| {
+                    composer.on_action(|key: &gpui_component::input::Enter, _, cx| {
+                        if key.shift || key.secondary {
+                            cx.propagate();
+                        } else {
+                            cx.stop_propagation();
+                        }
+                    })
+                },
+            )
             .group_drag_over::<ExternalPaths>(CHAT, |s| s.border_color(ui::ACCENT))
             // All of the box is the place to write. The buttons in it keep their
             // presses, and the pane around it would take the focus.
@@ -82,6 +98,7 @@ impl Chat {
             .gap(px(9.))
             .children(self.queue_bar(cx))
             .children(self.pictures_bar(cx));
+        let root = self.with_goals(root, window, cx);
         let root = self.with_recall(root, cx);
         let root = self.with_comparison_keys(root, cx);
         let chat = cx.entity().downgrade();
@@ -98,6 +115,7 @@ impl Chat {
                     .w_full()
                     .text_size(ui::pt(15.)),
             )
+            .children(self.runs_summary(cx))
             .child(self.composer_row(cx))
     }
 }
@@ -107,14 +125,19 @@ impl Render for Chat {
         self.forget_card();
         self.draft(window, cx);
         let page = self.page(window, cx);
-        page.relative().child(self.measure(cx))
+        page.relative()
+            .when(
+                self.tools.active.is_some() && matches!(self.page, Page::Chat),
+                |page| page.key_context("RightPanelOpen"),
+            )
+            .on_action(cx.listener(Self::panel_action))
+            .child(self.measure(cx))
     }
 }
 
 impl Chat {
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         match &self.page {
-            Page::Review(view) => return div().size_full().child(view.clone()),
             Page::TurnMap(map) => return map.view(self.narrow, cx),
             Page::Setup(form) => return self.setup_view(form, cx),
             Page::Loading(focus) => {
@@ -135,7 +158,7 @@ impl Chat {
             }
             Page::Chat => {}
         }
-        if let Some(tool) = self.tool_view() {
+        if let Some(tool) = self.tool_view(cx) {
             let pane = div()
                 .size_full()
                 .flex()
@@ -167,9 +190,13 @@ impl Chat {
         cx: &mut Context<Self>,
         show_tools: bool,
     ) -> Div {
+        let board = self.on_board();
         let empty = self.unsent();
-        if self.needs_sync && !empty && self.thread.opened_here() {
-            let live = self.live(window, cx);
+        let live = self.live(window, cx);
+        if !empty
+            && self.thread.opened_here()
+            && (self.needs_sync || live.read(cx).visibility_changed(cx))
+        {
             let (model, session, sources) = self.thread.read(|thread| {
                 let record = thread.record();
                 let model = thread.active_choice().clone();
@@ -197,7 +224,6 @@ impl Chat {
             px(30.)
         };
         // The transcript runs to the edge of the pane, where its map is.
-        let live = self.live(window, cx);
         let mut body = div()
             .flex()
             .flex_col()
@@ -217,6 +243,7 @@ impl Chat {
                     let outgoing = outgoing.flex_1().min_h_0().overflow_hidden();
                     outgoing.pt(px(26.)).into_any_element()
                 }
+                None if board => div().flex_1().into_any_element(),
                 None => self.welcome(cx).into_any_element(),
             });
         } else {
@@ -267,7 +294,7 @@ impl Chat {
             body = body.child(self.watch_card(request, window, cx));
         }
         body = body.children(self.allowed_bar(window, cx));
-        if self.thread.settled() && !self.thread.busy() {
+        if !board && self.thread.settled() && !self.thread.busy() {
             body = body.child(
                 div()
                     .debug_selector(|| "settled-note".into())
@@ -280,15 +307,25 @@ impl Chat {
                     }),
             );
         }
+        if !empty && !sending && window.viewport_size().height >= px(580.) {
+            body = body.children(self.turn_summary(cx));
+        }
+        if !empty && self.thread.opened_here() {
+            body = body.children(self.visuals_bar(cx));
+        }
         body = body
             .children(self.background_bar(cx))
             .children(self.bring_bar(window, cx))
             .children(self.instructions_bar(cx))
-            .children(self.begun_bar(cx))
-            .children(self.handoff_bar(cx))
-            .children(self.again_bar(cx))
-            .children(self.turn_map_button(cx))
-            .child(self.composer(window, cx));
+            .children(self.begun_bar(cx));
+        body = if board {
+            body.child(self.board_row(cx))
+        } else {
+            body.children(self.handoff_bar(cx))
+                .children(self.again_bar(cx))
+                .children(self.turn_map_button(cx))
+                .child(self.composer(window, cx))
+        };
         let (place, marks) = (self.checkout_line(cx), self.usage_marks(cx));
         if place.is_some() || marks.is_some() {
             // As wide as a branch needs to be told apart, or a line of its own.
@@ -307,7 +344,7 @@ impl Chat {
                     .children(marks),
             );
         }
-        if empty && !sending {
+        if empty && !sending && !board {
             body = body.child(Self::below(window, cx));
         }
         div()
@@ -316,24 +353,39 @@ impl Chat {
             .flex_col()
             .relative()
             .group(CHAT)
-            .on_key_down(cx.listener(Self::type_from_anywhere))
-            .on_drag_move(super::attach::feel)
-            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                this.attach(dropped.paths(), window, cx);
-            }))
+            .when(!board, |view| {
+                view.on_key_down(cx.listener(Self::type_from_anywhere))
+                    .on_drag_move(super::attach::feel)
+                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                        this.attach(dropped.paths(), window, cx);
+                    }))
+            })
             .child(self.header(show_tools, window, cx))
-            .child(ui::reading(
+            .children(self.side_chat_bar(cx))
+            .child(
                 div()
+                    .relative()
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.))
                     .flex_1()
                     .min_h_0()
-                    .when(!empty, |el| {
-                        el.child(div().w_full().flex_1().min_h_0().child(live))
-                    })
-                    .child(body),
-            ))
+                    .min_w_0()
+                    .child(ui::reading(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(10.))
+                            .flex_1()
+                            .min_h_0()
+                            .when(!empty, |el| {
+                                el.child(div().w_full().flex_1().min_h_0().child(live))
+                            })
+                            .child(body),
+                    ))
+                    .when(show_tools && self.details_visible(), |row| {
+                        row.child(self.details_card(cx))
+                    }),
+            )
     }
 }

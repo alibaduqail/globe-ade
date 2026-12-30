@@ -1,8 +1,10 @@
 //! What puts a thread in the sidebar, and what takes it out again.
+mod side_chat;
+
 use super::{click, drag, finish_slide, pick, setup};
 use crate::{
     chat::{Chat, State, Summary},
-    history::{History, Record, millis},
+    history::{History, Record, Visibility, millis},
     shell::{Shell, startup::Startup},
     spaces::{Project, Settings},
     theme::Theme,
@@ -463,8 +465,8 @@ fn a_right_click_settles_a_thread_without_opening_it(cx: &mut TestAppContext) {
         w.simulate_keystrokes(keys);
         w.run_until_parked();
     };
-    // Open beside, Pin, Rename, Settle.
-    menu(w, "down down down down enter");
+    // Settle stays at the end, below the other organization actions.
+    menu(w, "up enter");
     assert_eq!(titles(&shell, w, |chat| chat.settled).len(), 1);
     assert_eq!(selected(&shell, w), open);
     click(w, "settled");
@@ -528,6 +530,7 @@ fn a_week_without_activity_settles_a_thread(cx: &mut TestAppContext) {
 
     // Leaving it settles that one as well.
     click(w, "new-thread");
+    click(w, "finder-1");
     assert_eq!(
         titles(&shell, w, |chat| chat.settled),
         ["Old", "Older", "On screen"]
@@ -668,6 +671,7 @@ fn leaving_right_after_clearing_a_draft_forgets_it(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     saved.open(&shell, w);
     click(w, "new-thread");
+    click(w, "finder-1");
     w.simulate_input("Never mind");
     w.executor().advance_clock(Duration::from_secs(1));
     w.simulate_keystrokes(CLEAR);
@@ -675,6 +679,50 @@ fn leaving_right_after_clearing_a_draft_forgets_it(cx: &mut TestAppContext) {
     assert_eq!(thread_count(&shell, w), 1);
     saved.reopen(&shell, w);
     assert_eq!(titles(&shell, w, |_| true), ["Real"]);
+}
+
+#[gpui::test]
+fn a_saved_snooze_stays_folded_on_launch_and_a_failure_wakes_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut snoozed = saved.record("Later", 8 * DAY);
+    snoozed.visibility = Visibility::Snoozed {
+        until_ms: Some(millis(SystemTime::now()) + DAY),
+    };
+    let mut archived = saved.record("Out of sight", 0);
+    archived.visibility = Visibility::Archived;
+    let active = saved.record("Here", 1_000);
+    for record in [&snoozed, &archived, &active] {
+        saved.history().save(record).unwrap();
+    }
+    let (shell, w) = window(cx);
+    saved.open_on(Some(&snoozed), &shell, w);
+    assert_eq!(
+        selected(&shell, w).read_with(w, |chat, _| chat.summary().title),
+        "Here"
+    );
+    assert!(w.debug_bounds("snoozed").is_some());
+    assert!(w.debug_bounds("settled").is_none());
+    assert!(w.debug_bounds("thread-0").is_none());
+    assert!(w.debug_bounds("thread-2").is_none());
+    click(w, "snoozed");
+    click(w, "thread-2");
+    let later = selected(&shell, w);
+    super::safety::wait_for(w, "live-prompt");
+    w.update(|window, cx| {
+        later.update(cx, |chat, cx| {
+            chat.receive(
+                std::iter::once(globe_core::runtime::Update::Error(
+                    "Provider unavailable".into(),
+                )),
+                window,
+                cx,
+            )
+        });
+    });
+    w.run_until_parked();
+    assert!(later.read_with(w, |chat, _| chat.summary().open()));
+    assert!(w.debug_bounds("snoozed").is_none());
 }
 
 #[gpui::test]
@@ -817,6 +865,121 @@ fn a_thread_another_client_starts_appears_in_the_sidebar(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn citing_a_reply_appends_to_the_draft_and_does_not_start_a_turn(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut record = saved.record("Fix the login", DAY);
+    record.session.import_exchange(
+        "What changed?".into(),
+        "The login works.\nTests passed.".into(),
+    );
+    saved.history().save(&record).unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    super::safety::wait_for(w, "live-answer");
+    w.simulate_input("Please explain");
+    let pos = w.debug_bounds("live-answer").unwrap().center();
+    w.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+    w.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+    w.run_until_parked();
+    w.simulate_keystrokes("down down enter");
+    w.run_until_parked();
+    selected(&shell, w).read_with(w, |chat, cx| {
+        assert_eq!(
+            chat.draft_text(cx).unwrap().as_str(),
+            "Please explain\n\n> The login works.\n> Tests passed.\n"
+        );
+        assert!(!chat.summary().at_work);
+    });
+}
+
+#[gpui::test]
+fn a_fork_from_the_reply_menu_keeps_the_reply_and_the_parents_draft(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut record = saved.record("Fix the login", DAY);
+    record
+        .session
+        .import_exchange("What changed?".into(), "The login works.".into());
+    for event in exchange("Later prompt") {
+        record.session.apply(event);
+    }
+    saved.history().save(&record).unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    super::safety::wait_for(w, "live-answer");
+    let parent = selected(&shell, w);
+    w.simulate_input("Keep this draft");
+    let pos = w.debug_bounds("live-answer").unwrap().center();
+    w.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+    w.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+    w.run_until_parked();
+    // Copy, Cite, Fork.
+    w.simulate_keystrokes("down down down enter");
+    super::safety::wait_for(w, "begun-bar");
+    let fork = selected(&shell, w);
+    assert_ne!(parent, fork);
+    fork.read_with(w, |chat, cx| {
+        assert_eq!(chat.turns().len(), 2);
+        assert_eq!(chat.typed(cx), "");
+        assert_eq!(chat.parent_id().as_deref(), Some(record.id.as_str()));
+    });
+    click(w, "open-parent");
+    w.run_until_parked();
+    assert_eq!(selected(&shell, w), parent);
+    parent.read_with(w, |chat, cx| {
+        assert_eq!(chat.turns().len(), 3);
+        assert_eq!(chat.typed(cx), "Keep this draft");
+    });
+}
+
+#[gpui::test]
+fn fork_command_and_palette_open_distinct_threads_without_sending(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    let mut record = saved.record("Original", DAY);
+    record
+        .session
+        .import_exchange("Check the servers".into(), "Ready.".into());
+    saved.history().save(&record).unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    shell.read_with(w, |s, _| s.engine.set_thread_groups_enabled(true));
+    super::safety::wait_for(w, "live-answer");
+    let parent = selected(&shell, w);
+    w.simulate_input("/fork");
+    w.simulate_keystrokes("escape enter");
+    super::safety::wait_for(w, "begun-bar");
+    let first = selected(&shell, w);
+    assert_ne!(parent, first);
+    first.read_with(w, |chat, cx| {
+        assert_eq!(chat.turns().len(), 2);
+        assert_eq!(chat.typed(cx), "");
+    });
+    click(w, "open-parent");
+    w.run_until_parked();
+    assert_eq!(selected(&shell, w), parent);
+    w.simulate_keystrokes(COMMANDS);
+    w.simulate_input("Fork from last reply");
+    w.simulate_keystrokes("enter");
+    super::safety::wait_for(w, "begun-bar");
+    let second = selected(&shell, w);
+    assert_ne!(first, second);
+    assert_ne!(parent, second);
+    assert_eq!(thread_count(&shell, w), 3);
+    let topic = parent.read_with(w, |chat, _| chat.summary().group.unwrap());
+    assert_eq!(topic.name, "Original");
+    for chat in [parent, first, second] {
+        chat.read_with(w, |chat, cx| {
+            assert_eq!(chat.summary().group.as_ref(), Some(&topic));
+            assert_eq!(chat.turns().len(), 2);
+            assert!(!chat.summary().at_work);
+            assert_eq!(chat.typed(cx), "");
+        });
+    }
+}
+
+#[gpui::test]
 fn the_menu_of_a_prompt_writes_it_again_or_begins_a_new_thread_there(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let saved = Saved::new();
@@ -883,4 +1046,52 @@ fn the_menu_of_a_prompt_writes_it_again_or_begins_a_new_thread_there(cx: &mut Te
     click(w, "undo");
     w.run_until_parked();
     assert!(!new.read_with(w, |chat, _| chat.summary().settled));
+}
+
+#[gpui::test]
+fn the_same_terminal_and_unsent_prompt_follow_a_popout(cx: &mut TestAppContext) {
+    use crate::{chat::tests::wait_for, shell::PopOutThread};
+    let profile = tempfile::tempdir().unwrap();
+    let (shell, main) = super::first_run::open(cx, profile.path(), "Only here");
+    let path = profile.path().join("Only here");
+    shell.update(main, |shell, _| shell.popouts.enabled = true);
+    main.simulate_input("draft");
+    click(main, "terminal");
+    wait_for(main, "shell tab", |w| {
+        w.debug_bounds("terminal-tab-1").is_some()
+    });
+    let enter = |w: &mut VisualTestContext, text: &str| {
+        w.simulate_input(text);
+        w.simulate_keystrokes("enter");
+    };
+    enter(main, "marker=before; printf %s $marker > started");
+    wait_for(main, "shell running", |_| path.join("started").is_file());
+    main.dispatch_action(PopOutThread);
+    main.run_until_parked();
+    let here = main.update(|w, _| w.window_handle());
+    let other = main.cx.windows().into_iter().find(|w| *w != here).unwrap();
+    let mut popout = VisualTestContext::from_window(other, &main.cx);
+    assert!(popout.debug_bounds("terminal-tab-1").is_some());
+    enter(
+        &mut popout,
+        "marker=$marker-during; printf %s $marker > moved",
+    );
+    wait_for(&mut popout, "detached shell", |_| {
+        path.join("moved").is_file()
+    });
+    click(main, "bring-thread-back");
+    main.run_until_parked();
+    // Redirection creates the file before printf writes to it.
+    enter(main, "printf %s $marker-after > result && : > finished");
+    wait_for(main, "returned shell", |_| path.join("finished").is_file());
+    assert_eq!(
+        std::fs::read_to_string(path.join("result")).unwrap(),
+        "before-during-after"
+    );
+    click(main, "tool-back");
+    main.run_until_parked();
+    assert_eq!(
+        super::safety::selected(&shell, main).read_with(main, |chat, cx| chat.typed(cx)),
+        "draft"
+    );
 }

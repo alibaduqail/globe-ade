@@ -22,7 +22,8 @@ pub fn replay(fixture: &str, holds: &[(&str, &str)]) -> String {
     playback(fixture, holds, "")
 }
 
-/// Even a failing provider must read the prompt before it changes files or exits.
+/// A provider can change files or exit with an error only after reading the
+/// corresponding prompt. A process that exits first tests an unsent draft.
 pub fn on_prompt(fixture: &str, work: &str) -> String {
     playback(fixture, &[], work)
 }
@@ -35,7 +36,14 @@ fn playback(fixture: &str, mut holds: &[(&str, &str)], work: &str) -> String {
         match step["dir"].as_str() {
             Some("in") => {
                 script.push_str("IFS= read -r line\n");
-                if message["type"] == "user" && !work.is_empty() {
+                if message["type"] == "user" {
+                    // A fork can send instructions before the prompt in the recording.
+                    script.push_str(
+                        r#"case "$line" in
+  *'"subtype":"initialize"'*) printf '%s\n' "$line" >> received; IFS= read -r line ;;
+esac
+"#,
+                    );
                     script.push_str(work);
                     script.push('\n');
                 }

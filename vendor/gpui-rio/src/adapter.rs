@@ -252,7 +252,7 @@ macro_rules! __bind_gpui {
 
                 fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
                     let key = &event.keystroke;
-                    let clipboard = if cfg!(target_os = "macos") {
+                    let clipboard = if cx.platform_info().is_mac() {
                         key.modifiers.platform
                     } else {
                         key.modifiers.control && key.modifiers.shift

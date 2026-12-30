@@ -1,13 +1,15 @@
-//! Pictures that go with a prompt: made ready for an agent, saved beside the
-//! thread, and drawn small.
+//! Files in the composer and transcript. Documents keep their original bytes.
 //!
 //! A picture can come from anywhere, so it counts as hostile. Nothing here
 //! trusts its name or what it says about its size, and all of it runs in the
 //! background. What is saved is drawn anew from the pixels, so the place and the
 //! camera in a photo stay on this computer.
-use crate::{glyph, ui};
-use globe_core::session::Picture;
-use globe_engine::thread::counted;
+use crate::{files, glyph, open, ui};
+use globe_core::session::{
+    Picture,
+    attachments::{self, AnswerAttachment, MAX_BYTES, Media},
+};
+pub(crate) use globe_engine::thread::attachment_count as label;
 use gpui::{prelude::*, *};
 use image::{
     DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, ImageResult, Limits, Rgba,
@@ -16,9 +18,10 @@ use image::{
     error::{ImageError, LimitError, LimitErrorKind},
     imageops::{self, FilterType},
 };
+use rustix::fs::{Mode, OFlags};
 use std::{
-    fs,
-    io::Cursor,
+    fs::{self, File},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -26,7 +29,13 @@ use uuid::Uuid;
 
 /// Every picture goes to the model again with each later prompt, so a message
 /// holds no more than someone can point out in it.
-pub(crate) const MOST: usize = 10;
+pub(crate) const MOST: usize = attachments::MAX_IMAGES;
+
+pub(crate) fn room_for_image(files: &[Picture]) -> bool {
+    files.len() < attachments::MAX_FILES
+        && files.iter().filter(|p| p.document.is_none()).count() < MOST
+}
+
 /// The largest file that is read.
 const LARGEST_FILE: u64 = 64 << 20;
 /// How much memory a picture may take while it is unpacked.
@@ -35,7 +44,7 @@ const MEMORY: u64 = 512 << 20;
 /// <https://platform.claude.com/docs/en/build-with-claude/vision>
 const LONGEST_SIDE: u32 = 2576;
 /// Some services take 5 MB for a picture, in base64, which adds a third.
-const LARGEST_SENT: usize = 3_700_000;
+pub(crate) const LARGEST_SENT: usize = attachments::MAX_IMAGE_BYTES;
 /// The longest side of what is drawn, on a display with two pixels for each point.
 const SMALL_SIDE: u32 = 640;
 
@@ -53,7 +62,7 @@ fn known(format: ImageFormat) -> bool {
     matches!(format, Bmp | Gif | Jpeg | Png | Tiff | WebP)
 }
 
-/// Whether the file calls itself a picture. [`add`] looks inside.
+/// Whether the file calls itself a picture. [`prepare`] looks inside.
 pub(crate) fn named(path: &Path) -> bool {
     ImageFormat::from_path(path).is_ok_and(known)
 }
@@ -86,34 +95,87 @@ pub(crate) fn drawn(picture: DynamicImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 
-/// Makes a picture ready for an agent, and has `save` keep the file under the
-/// name it gives. Slow for a large one. An error is for the user.
-pub(crate) fn add(
-    origin: Origin,
-    save: impl FnOnce(&str, Vec<u8>) -> Result<(), String>,
-) -> Result<Picture, String> {
-    let (name, data) = match origin {
-        Origin::Copied(data) => ("The copied picture".to_owned(), data),
-        Origin::File(path) => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let name = format!("“{name}”");
-            let read = || {
-                let file = fs::metadata(&path)?;
-                // Reading a pipe or a device could go on for ever.
-                (file.is_file() && file.len() <= LARGEST_FILE)
-                    .then(|| fs::read(&path))
-                    .transpose()
-            };
-            let data: std::io::Result<Option<Vec<u8>>> = read();
-            match data {
-                Ok(Some(data)) => (name, data),
-                Ok(None) => {
-                    return Err(format!("{name} is too large. Crop it, or save it smaller."));
-                }
-                Err(error) => return Err(format!("Couldn’t read {name}. {error}")),
-            }
+pub(crate) const LIMIT: &str =
+    "Choose up to 100 files, including 10 pictures, totaling at most 30 MiB.";
+const INVALID: &str = "Choose a readable, nonempty file with a short filename.";
+
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| INVALID)?;
+    let file = File::from(fd);
+    let metadata = file.metadata().map_err(|_| INVALID)?;
+    if !metadata.is_file() {
+        return Err("This file is too large or isn’t a regular file.".into());
+    }
+    if metadata.len() == 0 {
+        return Err(INVALID.into());
+    }
+    if metadata.len() > limit {
+        return Err(LIMIT.into());
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    file.take(metadata.len() + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| INVALID)?;
+    if data.len() as u64 != metadata.len() {
+        return Err("This file changed while Globe was reading it. Choose it again.".into());
+    }
+    Ok(data)
+}
+
+pub(crate) struct Prepared {
+    pub picture: Picture,
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+impl Prepared {
+    pub fn media(&self) -> Media {
+        if self.picture.document.is_some() {
+            Media::File
+        } else if self.picture.file.ends_with(".jpg") {
+            Media::Jpeg
+        } else {
+            Media::Png
         }
+    }
+}
+
+pub(crate) fn prepare(origin: Origin) -> Result<Prepared, String> {
+    prepare_with_limit(origin, LARGEST_FILE)
+}
+
+pub(crate) fn prepare_with_limit(origin: Origin, image_limit: u64) -> Result<Prepared, String> {
+    let (stem, name, data) = match origin {
+        Origin::File(path) => {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|name| AnswerAttachment::valid_name(name))
+                .ok_or(INVALID)?;
+            let image = named(&path);
+            let data = read(&path, if image { image_limit } else { MAX_BYTES as u64 })?;
+            if !image && image::guess_format(&data).is_err() {
+                let id = Uuid::new_v4().to_string();
+                let picture = Picture::document(&id, name.to_owned(), data.len()).ok_or(INVALID)?;
+                return Ok(Prepared {
+                    picture,
+                    name: name.to_owned(),
+                    data,
+                });
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Image");
+            (stem.to_owned(), format!("“{name}”"), data)
+        }
+        Origin::Copied(data) => ("Pasted image".into(), "The copied picture".to_owned(), data),
     };
+    if data.len() as u64 > image_limit {
+        return Err(LIMIT.into());
+    }
     let format = image::guess_format(&data).ok().filter(|kind| known(*kind));
     let Some(format) = format else {
         return Err(format!(
@@ -130,13 +192,34 @@ pub(crate) fn add(
     let (width, height) = (picture.width(), picture.height());
     let failed = |error: &dyn std::fmt::Display| format!("Couldn’t save {name}. {error}");
     let (data, kind) = pack(picture, format == ImageFormat::Jpeg).map_err(|e| failed(&e))?;
-    let file = format!("{}.{kind}", Uuid::new_v4());
-    save(&file, data).map_err(|e| failed(&e))?;
-    Ok(Picture {
-        file,
+    let name = format!("{stem}.{kind}");
+    if data.len() > LARGEST_SENT || !AnswerAttachment::valid_name(&name) {
+        return Err(LIMIT.into());
+    }
+    let picture = Picture {
+        document: None,
+        file: format!("{}.{kind}", Uuid::new_v4()),
         width,
         height,
+    };
+    Ok(Prepared {
+        picture,
+        name,
+        data,
     })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn add(
+    origin: Origin,
+    save: impl FnOnce(&str, Vec<u8>) -> Result<(), String>,
+) -> Result<Picture, String> {
+    let Prepared { picture, data, .. } = prepare(origin)?;
+    if picture.document.is_some() {
+        return Err(KINDS.into());
+    }
+    save(&picture.file, data)?;
+    Ok(picture)
 }
 
 /// A photo stays a JPEG. Anything else becomes a PNG, which keeps small text
@@ -197,6 +280,9 @@ impl Asset for Small {
 
 /// One of several pictures, by its place and size, for a screen reader.
 fn called(at: usize, of: usize, picture: &Picture) -> String {
+    if let Some(doc) = &picture.document {
+        return globe_core::readable::visible(&doc.name).into_owned();
+    }
     let Picture { width, height, .. } = picture;
     let place = match of {
         1 => "picture".to_owned(),
@@ -205,8 +291,53 @@ fn called(at: usize, of: usize, picture: &Picture) -> String {
     format!("{place}, {width} by {height} pixels")
 }
 
+pub(crate) fn document(name: &str, bytes: usize) -> Div {
+    let name = globe_core::readable::visible(name).into_owned();
+    div()
+        .debug_selector(|| "attachment-document".into())
+        .w(px(150.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(glyph::FILES.draw(px(16.), ui::MUTED))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(div().truncate().text_size(px(12.)).child(name))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(ui::MUTED)
+                        .child(format!("{} bytes", files::count(bytes))),
+                ),
+        )
+}
+
 /// The picture at this size, as a button that opens it in full.
 fn tile(at: usize, of: usize, picture: &Picture, folder: &Path, size: Size<Pixels>) -> ui::Button {
+    if let Some(doc) = &picture.document {
+        let name = called(at, of, picture);
+        let folder = folder.to_owned();
+        let file = picture.clone();
+        return ui::button(("document", at), name.clone())
+            .name(format!("{} · {name}", open::SHOW))
+            .tip(format!("{} · {name}", open::SHOW))
+            .quiet()
+            .h(px(52.))
+            .rounded(px(9.))
+            .bg(ui::SUNKEN)
+            .border_color(ui::BORDER)
+            .child(document(&name, doc.size_bytes))
+            .acts_on(picture.file.clone())
+            .on_click(move |_, _, cx| {
+                if let Some(path) = file.document_path(&folder) {
+                    let _ = open::start(open::Task::Show(path), cx);
+                }
+            });
+    }
     let gone = || {
         let note = div().size_full().flex().items_center().justify_center();
         let note = note.p(px(4.)).text_center().whitespace_normal();
@@ -271,7 +402,7 @@ pub(crate) fn shown(pictures: &[Picture], folder: &Path) -> Stateful<Div> {
         .id("prompt-pictures")
         .debug_selector(|| "prompt-pictures".into())
         .role(Role::Group)
-        .aria_label(counted(pictures.len()))
+        .aria_label(label(pictures))
         .max_w(relative(0.9))
         .flex()
         .flex_wrap()
@@ -297,7 +428,7 @@ pub(crate) fn waiting(
         .child(tile(at, of, picture, folder, size(px(72.), px(56.))))
         .child(
             div().absolute().top(px(-7.)).right(px(-7.)).child(
-                ui::button(("picture-remove", at), "Remove picture")
+                ui::button(("picture-remove", at), "Remove attachment")
                     .name(format!("Remove {}", called(at, of, picture)))
                     .icon(glyph::CLOSE)
                     .size(px(22.))

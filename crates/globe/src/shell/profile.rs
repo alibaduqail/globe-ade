@@ -1,14 +1,18 @@
-use super::{Panel, Project, Shell, Theme};
+use super::{
+    Panel, Project, Shell, Theme,
+    team::{Finish, Saved, TeamEditor},
+};
 use crate::{
     chat::permissions,
     glyph, logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
     press::{Fixed, Press},
-    spaces::starts_on,
+    spaces::{InheritedWorkspace, ThreadEnvMode, starts_on},
     ui::{self, Tip, button},
 };
 use globe_core::runtime::Permissions;
+use globe_engine::thread::WorkspaceChoice;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -27,8 +31,11 @@ const SYMBOLS: [(&str, &str); 10] = [
 
 pub(super) struct Editor {
     name: Entity<InputState>,
+    has_board: bool,
+    team: Option<Entity<TeamEditor>>,
     symbol: String,
     model: Model,
+    workspace: Option<ThreadEnvMode>,
     permissions: Permissions,
     instructions: Option<bool>,
     picker: Option<Entity<ModelPicker>>,
@@ -90,12 +97,12 @@ fn emblem(theme: Theme, symbol: String, edge: f32) -> Div {
 
 impl Shell {
     pub(super) fn open_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profile.is_some() {
+        if self.profile.is_some() || self.spaces[self.active].origin == super::Origin::Scratch {
             return;
         }
         let from_sidebar = self.panel.is_none();
         self.open_settings(window, cx);
-        self.panel = Some(Panel::Spaces);
+        self.select_panel(Panel::Spaces, window, cx);
         self.page_scroll = ScrollHandle::new();
         let project = &self.spaces[self.active].project;
         let name = cx.new(|cx| {
@@ -118,8 +125,11 @@ impl Shell {
         name.focus_handle(cx).focus(window, cx);
         self.profile = Some(Editor {
             name,
+            has_board: self.has_board(self.active),
+            team: None,
             symbol: project.profile.symbol.clone(),
             model: project.profile.model.clone(),
+            workspace: project.profile.workspace,
             permissions: project.profile.permissions,
             instructions: project.instructions,
             picker: None,
@@ -128,19 +138,91 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn open_team(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_board(self.active) {
+            return;
+        }
+        self.enable_board(self.active, cx);
+        self.open_profile(window, cx);
+        let Some(editor) = self.profile.as_mut() else {
+            return;
+        };
+        let space = &self.spaces[self.active];
+        let team = cx.new(|cx| {
+            TeamEditor::new(
+                space.board.clone(),
+                space.project.team(),
+                self.board_name.clone(),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe_in(&team, window, |this, team, finish: &Finish, w, cx| {
+            if this
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.team.as_ref())
+                == Some(team)
+            {
+                this.finish_profile(matches!(finish, Finish::Save), w, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &team,
+            window,
+            |this, _, _: &crate::chat::scratch::OpenAccounts, w, cx| {
+                this.select_panel(Panel::Subscriptions, w, cx);
+            },
+        )
+        .detach();
+        editor.team = Some(team);
+        self.page_scroll = ScrollHandle::new();
+        cx.notify();
+    }
+
     fn finish_profile(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.profile.take() else {
             return;
         };
         if save {
+            if let Some(team) = &editor.team {
+                let Saved::Team(chosen) = team.update(cx, |team, cx| team.save(cx)) else {
+                    self.profile = Some(editor);
+                    return;
+                };
+                let name = team.read(cx).username(cx);
+                if name != self.board_name {
+                    self.board_username(Some(name));
+                }
+                self.spaces[self.active].project.profile.board.team = Some(chosen);
+            }
             let profile = &mut self.spaces[self.active].project.profile;
             profile.name = editor.name.read(cx).value().trim().to_owned();
             profile.symbol = editor.symbol;
             let before = profile.starts_on();
+            let previous_workspace = profile.starting_workspace();
+            profile.workspace = editor.workspace;
             profile.permissions = editor.permissions;
             // First, because the model decides what a thread can start on.
-            self.set_default(editor.model, cx);
+            self.apply_default(self.active, editor.model, cx);
+            self.save();
             let space = &self.spaces[self.active];
+            for chat in &space.threads {
+                chat.update(cx, |chat, cx| chat.label_project(&space.project, cx));
+            }
+            let workspace = space.project.profile.starting_workspace();
+            if workspace != previous_workspace {
+                let selected = &space.threads[space.selected];
+                if space
+                    .project
+                    .groups
+                    .members(selected.read(cx).id())
+                    .is_none()
+                {
+                    selected.update(cx, |chat, cx| chat.start_workspace(workspace, cx));
+                }
+            }
             let now = space.project.profile.starts_on();
             if now != before {
                 for chat in &space.threads {
@@ -159,6 +241,12 @@ impl Shell {
     }
 
     pub(super) fn escape_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.profile
+            && let Some(team) = &editor.team
+            && team.update(cx, |team, cx| team.close(window, cx))
+        {
+            return;
+        }
         if let Some(editor) = &mut self.profile
             && editor.picker.take().is_some()
         {
@@ -196,6 +284,27 @@ impl Shell {
 }
 
 impl Editor {
+    pub(super) fn update_model_if_unchanged(&mut self, before: &Model, after: &Model) {
+        if self.model == *before {
+            self.model.clone_from(after);
+        }
+    }
+
+    pub(super) fn rename_if_unchanged(
+        &self,
+        before: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.name.read(cx).value() == before {
+            self.name.update(cx, |field, cx| {
+                field.set_value(title, window, cx);
+                field.select_all(window, cx);
+            });
+        }
+    }
+
     /// Goes beside Cancel and Save, because the smallest window has no room for
     /// another line.
     fn instructions_switch(&self, cx: &mut Context<Shell>) -> Div {
@@ -231,22 +340,104 @@ impl Editor {
             )
     }
 
-    /// Bypass is left out, because each thread asks for it by itself.
-    fn permissions_choice(&self, cx: &mut Context<Shell>) -> Div {
-        let provider = self.model.provider;
-        let chosen = starts_on(self.permissions, provider);
-        let choices = permissions::choices(provider).iter().copied();
-        let choices = choices.filter(|choice| *choice != Permissions::Bypass);
+    fn workspace_choice(&self, source: InheritedWorkspace, cx: &mut Context<Shell>) -> Div {
+        let name = match source.choice() {
+            WorkspaceChoice::Project => "Local",
+            WorkspaceChoice::NewWorktree => "New worktree",
+        };
+        let (label, tip) = match source {
+            InheritedWorkspace::Environment(_) => (
+                format!("Environment · {name}"),
+                "Use the choice for this computer in Repositories → Worktree settings.".to_owned(),
+            ),
+            InheritedWorkspace::File(_) => (
+                format!("t3.json · {name}"),
+                "Inherit the project’s t3.json when opening it. This only affects new Git threads."
+                    .to_owned(),
+            ),
+            InheritedWorkspace::BuiltIn => (
+                format!("Globe · {name}"),
+                "Use Globe’s choice until the project declares defaultThreadEnvMode in t3.json."
+                    .to_owned(),
+            ),
+            InheritedWorkspace::Unavailable(reason) => (
+                format!("⚠ Globe · {name}"),
+                format!("{reason} Using Globe’s choice. Reopen the project after fixing the file."),
+            ),
+        };
+        let buttons = [
+            ("profile-workspace-inherit", None, label, tip),
+            (
+                "profile-workspace-local",
+                Some(ThreadEnvMode::Local),
+                "Local".into(),
+                "Always start in the project folder, including its uncommitted changes.".into(),
+            ),
+            (
+                "profile-workspace-worktree",
+                Some(ThreadEnvMode::Worktree),
+                "New worktree".into(),
+                "Always start new Git threads on a separate branch in a new folder.".into(),
+            ),
+        ];
         div()
             .flex()
             .flex_wrap()
-            // Four of them share a row with the model.
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .mr(px(4.))
+                    .child("Workspace"),
+            )
+            .children(buttons.into_iter().map(|(id, mode, label, tip)| {
+                button(id, label.clone())
+                    .small()
+                    .h(px(28.))
+                    .px(px(7.))
+                    .selected(self.workspace == mode)
+                    .tip(tip)
+                    .acts_on((self.name.entity_id(), label))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = &mut shell.profile {
+                            editor.workspace = mode;
+                            cx.notify();
+                        }
+                    }))
+            }))
+    }
+
+    /// Bypass is left out, because each thread asks for it by itself.
+    fn permissions_choice(&self, cx: &mut Context<Shell>) -> Div {
+        if self.model.provider == crate::accounts::Provider::Acp {
+            return div()
+                .text_color(ui::MUTED)
+                .child("The ACP agent manages its own access.");
+        }
+        let provider = self.model.provider;
+        let policy = globe_core::policy::current();
+        let chosen = starts_on(policy.runtime_default(Some(self.permissions)), provider);
+        if policy.default_locked() {
+            return div().text_color(ui::MUTED).child(format!(
+                "{} · Set by your organization",
+                permissions::name(chosen)
+            ));
+        }
+        let choices = permissions::choices(provider).iter().copied();
+        let choices = choices
+            .filter(|choice| *choice != Permissions::Bypass && policy.check_mode(*choice).is_ok());
+        div()
+            .flex()
+            .flex_wrap()
             .gap(px(4.))
             .children(choices.map(|choice| {
                 let name = permissions::name(choice);
                 button(SharedString::from(format!("profile-{choice:?}")), name)
                     .small()
-                    .h(px(30.))
+                    .h(px(28.))
+                    .px(px(7.))
                     .selected(chosen == choice)
                     .tip(permissions::detail(choice, provider))
                     .acts_on(name)
@@ -260,6 +451,13 @@ impl Editor {
     }
 
     pub(super) fn view(&self, project: &Project, cx: &mut Context<Shell>) -> Div {
+        if let Some(team) = &self.team {
+            return div()
+                .debug_selector(|| "profile-editor".into())
+                .w_full()
+                .max_w(px(480.))
+                .child(team.clone());
+        }
         let theme = project.theme;
         let name = self.name.read(cx).value();
         let name = match name.trim() {
@@ -278,7 +476,7 @@ impl Editor {
                 .text_size(px(13.))
                 .text_color(ui::TEXT)
                 .font_weight(FontWeight::MEDIUM)
-                .mb(px(7.))
+                .mb(px(4.))
                 .child(label)
         };
         let preview = div()
@@ -286,13 +484,14 @@ impl Editor {
             .items_center()
             .gap(px(14.))
             .rounded(px(14.))
-            .p(px(15.))
+            .px(px(13.))
+            .py(px(6.))
             .bg(linear_gradient(
                 130.,
                 linear_color_stop(rgb(theme.top.colors().0), 0.),
                 linear_color_stop(rgb(theme.bottom.colors().0), 1.),
             ))
-            .child(emblem(theme, symbol, 48.))
+            .child(emblem(theme, symbol, 36.))
             .child(
                 div()
                     .flex_1()
@@ -357,7 +556,7 @@ impl Editor {
             .max_w(px(480.))
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(8.))
             .child(
                 div().child(preview).child(
                     div()
@@ -369,31 +568,39 @@ impl Editor {
                         .child(path),
                 ),
             )
+            .when(self.has_board, |form| {
+                form.child(
+                    button("profile-board", "Message board settings")
+                        .w_full()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_team(w, cx))),
+                )
+            })
             .child(
-                div().child(caption("Space name")).child(
+                div().child(caption("Project name")).child(
                     div()
                         .debug_selector(|| "profile-name".into())
-                        .child(Input::new(&self.name).aria_label("Space name")),
+                        .child(Input::new(&self.name).aria_label("Project name")),
                 ),
             )
             .child(div().child(caption("Symbol")).child(symbols))
             .child(
-                // In one line, because the smallest window has no room for another.
                 div()
                     .flex()
-                    .gap(px(14.))
+                    .flex_col()
+                    .gap(px(8.))
                     .child(
                         // The open panel covers the caption, except where its corner is round.
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
                             .child(
                                 caption("Model for new threads")
                                     .when(self.picker.is_some(), |el| el.opacity(0.)),
                             )
                             .child(
                                 button("profile-model", "Choose the model for new threads")
-                                    .h(px(36.))
+                                    .w_full()
+                                    .h(px(32.))
                                     .children(self.picker.as_ref().map(popover))
                                     .child(logo::mark(self.model.provider, px(15.)).mr(px(8.)))
                                     .child(
@@ -410,10 +617,18 @@ impl Editor {
                                     })),
                             ),
                     )
+                    .when(
+                        super::Origin::of(&project.root, cx) == super::Origin::Project,
+                        |form| {
+                            form.child(
+                                self.workspace_choice(project.profile.workspace_source(), cx),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .child(caption("They start on"))
+                            .child(caption("Permissions"))
                             .child(self.permissions_choice(cx)),
                     ),
             )

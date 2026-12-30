@@ -11,6 +11,8 @@ where Homebrew adds its own. Upstream has no option for shell arguments.
 
 The adapter keeps the input method's UTF-16 selection with the marked text.
 Upstream always reports a caret at the end, even during conversion.
+Clipboard shortcuts follow GPUI's host OS so the terminal and Globe's keymap
+agree when exercising Linux keyboard conventions on a Mac.
 
 The crates.io archive has SHA-256
 `89022313abd7e93ffc3b3eaae605d91a84686fdbe115493f6319f46e551fca45`.

@@ -1,4 +1,4 @@
-use super::{Data, Exchange, Thread, query, query_json_lines, timestamp};
+use super::{Data, Exchange, Reply, Thread, query, query_json_lines, timestamp};
 use crate::{accounts::Provider, models::Model, spaces::Profile};
 use globe_core::session::Outcome;
 use serde::Deserialize;
@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod timeline;
+
 pub(super) fn read(home: &Path, roots: &[PathBuf], data: &mut Data) {
     let file = home.join(".t3/userdata/statev2.sqlite");
     if !matches!(file.try_exists(), Ok(false)) && load(&file, roots, data).is_err() {
@@ -15,14 +17,15 @@ pub(super) fn read(home: &Path, roots: &[PathBuf], data: &mut Data) {
     }
 }
 
-fn load(file: &Path, roots: &[PathBuf], data: &mut Data) -> Result<(), ()> {
+pub(super) fn load(file: &Path, roots: &[PathBuf], data: &mut Data) -> Result<(), ()> {
     let projects = query(
         file,
         "SELECT project_id, workspace_root,
         CASE WHEN has_custom_title THEN title END AS name,
         default_model_selection_json AS settings,
-        (SELECT count(*) = 5 FROM pragma_table_info('orchestration_v2_projection_turn_items')
-          WHERE name IN ('thread_id','run_id','ordinal','type','payload_json')) AS timeline
+        (SELECT CASE WHEN sum(name IN ('thread_id','run_id','ordinal','type','payload_json')) = 5
+          THEN max(name = 'status') END
+          FROM pragma_table_info('orchestration_v2_projection_turn_items')) AS timeline
         FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL",
     )?;
     let mut result = Ok(());
@@ -55,12 +58,13 @@ fn load(file: &Path, roots: &[PathBuf], data: &mut Data) -> Result<(), ()> {
             continue;
         };
         let id = id.replace('\'', "''");
-        let items = if project["timeline"] == 1 {
-            ITEMS
-        } else {
-            "json('[]')"
+        // Older projections have message anchors without tool statuses.
+        let items = match project["timeline"].as_i64() {
+            Some(1) => timeline::ITEMS.replace("$STATUS", "i.status"),
+            Some(0) => timeline::ITEMS.replace("$STATUS", "NULL"),
+            _ => "json('[]')".into(),
         };
-        let sql = THREADS.replace("$ITEMS", items);
+        let sql = THREADS.replace("$ITEMS", &items);
         let Ok(rows) = query_json_lines(file, &format!("{sql} AND t.project_id = '{id}'")) else {
             result = Err(());
             continue;
@@ -128,6 +132,7 @@ SELECT CASE WHEN json_valid(t.payload_json) THEN json_object(
             AND json_extract(m.payload_json, '$.delegatedCompletion') IS NULL
             AND json_extract(m.payload_json, '$.notification') IS NULL
             AND json_extract(m.payload_json, '$.idleCompaction') IS NULL
+            AND json_extract(m.payload_json, '$.workflowScript') IS NOT 1
             ELSE 1 END))
        )) ELSE 'null' END
 FROM orchestration_v2_projection_threads t
@@ -137,21 +142,6 @@ WHERE t.deleted_at IS NULL
     AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1
     AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL
   ELSE 1 END";
-
-// Only message anchors identify delivery. Never read tool inputs, outputs or reasoning.
-const ITEMS: &str = "
-(SELECT json_group_array(json_object(
-    'run', i.run_id, 'role', CASE i.type WHEN 'user_message' THEN 'user' ELSE 'assistant' END,
-    'message', json_extract(i.payload_json, '$.messageId'),
-    'queued', json_extract(i.payload_json, '$.inputIntent') IS 'queued_turn'
- ) ORDER BY i.ordinal)
- FROM orchestration_v2_projection_turn_items i
- WHERE i.thread_id = t.thread_id AND i.type IN ('user_message','assistant_message')
-   AND CASE WHEN json_valid(i.payload_json) THEN
-       coalesce(json_extract(i.payload_json, '$.threadId'), i.thread_id) = i.thread_id
-   AND coalesce(json_extract(i.payload_json, '$.runId'), i.run_id) = i.run_id
-   AND coalesce(json_extract(i.payload_json, '$.type'), i.type) = i.type
-   AND json_type(i.payload_json, '$.messageId') = 'text' END)";
 
 #[derive(Deserialize)]
 struct Reference {
@@ -189,46 +179,11 @@ impl Message {
     }
 }
 
-fn delivered(items: &Value, messages: &mut Vec<Message>) {
-    let Some(items) = items.as_array() else {
-        return;
-    };
-    let mut anchors = HashMap::new();
-    for (position, item) in items.iter().enumerate() {
-        if let (Some(id), Some(run), Some(role)) = (
-            item["message"].as_str(),
-            item["run"].as_str(),
-            item["role"].as_str(),
-        ) {
-            anchors
-                .entry((id, run, role))
-                .or_insert((position, item["queued"] == 1));
-        }
-    }
-    messages.retain_mut(|message| {
-        let Some(run) = message.run.as_deref() else {
-            return true;
-        };
-        let key = (message.id.as_str(), run, message.role.as_str());
-        let Some(&(position, queued)) = anchors.get(&key) else {
-            return true;
-        };
-        message.position = Some(position);
-        !(queued
-            && (message.status.as_deref() == Some("queued")
-                || (message.status.as_deref() == Some("cancelled") && message.started == 0)))
-    });
-    // Older or partial timelines only have reliable creation order.
-    if messages.iter().all(|message| message.position.is_some()) {
-        messages.sort_by_key(|message| message.position);
-    }
-}
-
 fn thread(mut row: Value, root: &Path) -> Result<Thread, ()> {
     let refs: Vec<Reference> = serde_json::from_value(row["providers"].take()).map_err(|_| ())?;
     let mut messages: Vec<Message> =
         serde_json::from_value(row["messages"].take()).map_err(|_| ())?;
-    delivered(&row["items"], &mut messages);
+    let mut timeline = timeline::Timeline::read(row["items"].take(), &mut messages);
     let mut thread = Thread {
         id: format!("t3:{}", row["thread_id"].as_str().ok_or(())?),
         root: root.to_owned(),
@@ -257,20 +212,22 @@ fn thread(mut row: Value, root: &Path) -> Result<Thread, ()> {
     let mut latest = HashMap::<Option<String>, usize>::new();
     for mut message in messages {
         if message.text.trim().is_empty() {
+            if message.attachments == 0 {
+                continue;
+            }
             message.text = match message.attachments {
-                0 => continue,
                 1 => "[Attachment not imported]".into(),
                 n => format!("[{n} attachments not imported]"),
             };
         }
-        if message.role == "assistant" {
-            if let Some(&index) = latest.get(&message.run) {
-                let reply = &mut thread.turns[index].reply;
-                if !reply.is_empty() {
-                    reply.push_str("\n\n");
-                }
-                reply.push_str(&message.text);
+        if let Some(&index) = latest.get(&message.run) {
+            let reply = &mut thread.turns[index].reply;
+            timeline.append(message.run.as_deref(), message.position, reply);
+            if message.role == "assistant" {
+                reply.append(&message.text);
             }
+        }
+        if message.role == "assistant" {
             continue;
         }
         // T3's v1 imports have no run rows. Their only provider is on the thread.
@@ -289,35 +246,47 @@ fn thread(mut row: Value, root: &Path) -> Result<Thread, ()> {
                         == row["active_provider_thread_id"].as_str(),
             )
         };
-        let (model, session, external_author) = if let Some(local) = driver.and_then(provider) {
-            let session = active
+        let mut session = None;
+        let mut external_author = None;
+        let model = if let Some(local) = driver.and_then(provider) {
+            session = active
                 .as_ref()
                 .filter(|(p, _)| resumable && *p == local)
                 .map(|(_, id)| id.clone());
-            (model(local, selection), session, None)
+            model(local, selection)
         } else {
+            // Preserve history from every upstream driver, including local ACP
+            // instances. The name is text only and cannot select a local CLI.
             let driver = driver.unwrap_or("T3 Code");
             let name =
                 selection.map_or_else(|| driver.to_owned(), |model| format!("{driver} · {model}"));
-            let label = globe_core::readable::visible(&name)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(160)
-                .collect();
-            (Model::default(), None, Some(label))
+            let label = globe_core::readable::visible(&name);
+            external_author = Some(
+                label
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(160)
+                    .collect(),
+            );
+            Model::default()
         };
         let outcome = message.outcome();
         latest.insert(message.run, thread.turns.len());
         thread.turns.push(Exchange {
-            prompt: message.text,
-            reply: String::new(),
-            outcome,
             external_author,
+            prompt: message.text,
+            reply: Reply::Timeline {
+                items: Vec::new(),
+                outcome,
+            },
             model,
             session,
         });
+    }
+    for (run, index) in latest {
+        timeline.append(run.as_deref(), None, &mut thread.turns[index].reply);
     }
     Ok(thread)
 }
@@ -345,8 +314,13 @@ fn model(provider: Provider, id: Option<&str>) -> Model {
 #[cfg(test)]
 mod tests {
     use super::{Data, Provider, read};
-    use crate::history::{History, Record};
-    use globe_core::session::{ItemContent, Outcome, TurnState};
+    use crate::{
+        history::{History, Record},
+        migration::from_t3,
+    };
+    use globe_core::session::{
+        BlockState, Item, ItemContent, Outcome, Status, ToolCall, ToolInput, TurnState,
+    };
     use std::{fs, process::Command};
 
     fn fixture(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -502,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_provider_keeps_its_history_and_never_resumes_as_a_local_agent() {
+    fn a_foreign_provider_stays_display_only_after_saving_and_reopening() {
         let chat = imported_chat(
             r#"
             UPDATE orchestration_v2_projection_runs SET provider='acpRegistry',
@@ -522,6 +496,285 @@ mod tests {
         );
         assert!(chat.model.is_none());
         assert!(chat.resume(&last.model).is_none());
+    }
+
+    #[test]
+    fn old_anchors_without_tool_status_match_the_run_and_role() {
+        let chat = imported_chat(
+            r#"
+            INSERT INTO orchestration_v2_projection_runs VALUES
+              ('mix','r3','b','codex','queued','{}');
+            INSERT INTO orchestration_v2_projection_messages VALUES
+              ('mix','9','r3',9,'user','{"createdBy":"user","text":"not delivered"}');
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,ordinal,type,payload_json);
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+              ('mix','r1',1,'user_message','{"messageId":"9"}'),
+              ('mix','r3',2,'assistant_message','{"messageId":"9"}'),
+              ('mix','r3',3,'user_message','{"messageId":"9","inputIntent":"queued_turn"}'),
+              ('mix','r1',4,'command_execution','{"input":"omitted"}');
+            "#,
+        );
+        let turns = chat.session.turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].items.len(), 1);
+        assert_eq!(
+            turns[0].items[0].content,
+            ItemContent::Text("progress\n\ndone".into())
+        );
+        assert_eq!(turns[1].prompt.as_deref(), Some("queued"));
+    }
+
+    fn tool(item: &Item) -> &ToolCall {
+        let ItemContent::ToolCall(tool) = &item.content else {
+            panic!("expected a tool, got {:?}", item.content);
+        };
+        tool
+    }
+
+    #[test]
+    fn reimport_after_project_deletion_keeps_one_writable_copy() {
+        use crate::{archive::Worker, migration};
+        use globe_engine::engine::space_id;
+
+        let (home, root) = fixture(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at=1 WHERE thread_id <> 'old';",
+        );
+        let source = home.path().join(".t3/userdata/statev2.sqlite");
+        let storage = tempfile::tempdir().unwrap();
+        let history = History::new(storage.path().into());
+        let roots = std::slice::from_ref(&root);
+        let import = || from_t3(&source, storage.path(), roots);
+        assert_eq!(import().imported, 1);
+        let ledger = storage
+            .path()
+            .join(format!(".deleted-threads-{}", space_id(&root)));
+        let mut deleted = Vec::new();
+        for _ in 0..2 {
+            let stale = history.load(&root).unwrap().remove(0);
+            deleted.push(stale.id.clone());
+            fs::remove_dir_all(history.list(&root).unwrap().folder).unwrap();
+            fs::write(&ledger, serde_json::to_vec(&deleted).unwrap()).unwrap();
+
+            let report = migration::run(
+                home.path(),
+                storage.path().into(),
+                roots,
+                Default::default(),
+                |_| {},
+            );
+            assert!(report.errors.is_empty());
+            assert_eq!(report.imported, 1);
+            let mut copy = history.load(&root).unwrap().remove(0);
+            assert!(!deleted.contains(&copy.id));
+            let worker = Worker::start(storage.path().into());
+            let save = |record| worker.archive.save(record, vec![]).recv_blocking().unwrap();
+            assert!(save(&stale).is_err());
+            copy.title = "My local edit".into();
+            save(&copy).unwrap();
+            drop(worker);
+
+            let repeat = import();
+            assert_eq!((repeat.imported, repeat.known), (0, 1));
+            let records = history.load(&root).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, copy.id);
+            assert_eq!(records[0].title, "My local edit");
+        }
+    }
+
+    #[test]
+    fn public_work_follows_its_run_and_survives_reopening_and_reimport() {
+        let (home, root) = fixture(
+            r#"
+            UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='mix';
+            UPDATE orchestration_v2_projection_messages SET payload_json=
+              '{"createdBy":"user","text":"","attachments":[{"path":"ATTACHMENT_PATH"}]}'
+              WHERE message_id='1';
+            UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id='r1';
+            UPDATE orchestration_v2_projection_runs SET status='failed' WHERE run_id='r2';
+            INSERT INTO orchestration_v2_projection_runs VALUES
+              ('mix','r3','b','codex','rolled_back','{}'),
+              ('mix','r4','b','codex','cancelled','{"startedAt":null}');
+            INSERT INTO orchestration_v2_projection_messages VALUES
+              ('mix','9','r3',9,'user','{"createdBy":"user","text":"ROLLED_BACK"}'),
+              ('mix','10','r4',10,'user','{"createdBy":"user","text":"undelivered"}');
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,ordinal,type,status,payload_json);
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+              ('mix','r2',7,'assistant_message','completed','{"messageId":"6"}'),
+              ('mix','r1',1,'user_message','completed','{"messageId":"1"}'),
+              ('mix','r2',2,'user_message','completed','{"messageId":"2","inputIntent":"queued_turn"}'),
+              ('mix','r1',6,'file_change','completed','{"fileName":"main.rs","additions":4,"deletions":2,"diffStr":"SECRET_DIFF"}'),
+              ('mix','r1',5,'assistant_message','completed','{"messageId":"3"}'),
+              ('mix','r1',3,'command_execution','completed','{"input":"cargo test","exitCode":0,"output":"HIDDEN_RESULT"}'),
+              ('mix','r2',4,'dynamic_tool','failed','{"toolName":"look_up","input":{"arg":"DYNAMIC_INPUT"},"output":"DYNAMIC_OUTPUT"}'),
+              ('mix','r1',8,'assistant_message','completed','{"messageId":"4"}'),
+              ('mix','r1',9,'command_execution','interrupted','{"input":"TOKEN=HIDDEN_VALUE run"}'),
+              ('mix','r2',10,'command_execution','completed','{"input":"git diff","exitCode":1}'),
+              ('mix','r1',11,'reasoning','completed','{"text":"PRIVATE_REASONING"}'),
+              ('mix','r1',12,'approval_request','waiting','{"prompt":"APPROVAL"}'),
+              ('mix','r1',13,'file_change','completed','broken'),
+              ('mix','r1',14,'file_change','completed','{"threadId":"unselected","fileName":"FOREIGN_WORK"}'),
+              ('unselected','r1',15,'file_change','completed','{"fileName":"FOREIGN_WORK"}'),
+              ('mix','r3',16,'command_execution','completed','{"input":"ROLLED_BACK"}'),
+              ('mix','r4',17,'user_message','cancelled','{"messageId":"10","inputIntent":"queued_turn"}');
+            "#,
+        );
+        let source = home.path().join(".t3/userdata/statev2.sqlite");
+        let before = fs::read(&source).unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let history = History::new(storage.path().into());
+        let import = || from_t3(&source, storage.path(), std::slice::from_ref(&root));
+        let first = import();
+        assert!(first.errors.is_empty());
+        assert_eq!(first.imported, 3);
+        let second = import();
+        assert_eq!((second.imported, second.known), (0, 3));
+        assert_eq!(fs::read(&source).unwrap(), before);
+        let records = history.load(&root).unwrap();
+        let chat = records.iter().find(|r| r.title == "Chat").unwrap();
+        assert_eq!(chat.session.status(), Status::Exited);
+        assert!(chat.session.requests().is_empty());
+        assert!(chat.session.background().is_empty());
+        assert_eq!(chat.session.diagnostics(), Default::default());
+        assert_eq!(chat.sources[&0].model.provider, Provider::Claude);
+        assert_eq!(chat.sources[&1].model.provider, Provider::Codex);
+        assert!(chat.sources.values().all(|s| s.session.is_none()));
+        let turns = chat.session.turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns[0].prompt.as_deref(),
+            Some("[Attachment not imported]")
+        );
+        assert!(turns[0].pictures.is_empty());
+        assert_eq!(turns[0].state, TurnState::Finished(Outcome::Interrupted));
+        let steps = &turns[0].items;
+        assert_eq!(steps.len(), 5);
+        let shell = tool(&steps[0]);
+        assert_eq!(shell.name, "Shell");
+        assert_eq!(
+            shell.input,
+            ToolInput::Complete(serde_json::json!({"command":"cargo test"}))
+        );
+        assert!(!shell.result.as_ref().unwrap().is_error);
+        assert_eq!(steps[1].content, ItemContent::Text("progress".into()));
+        let edit = tool(&steps[2]);
+        assert_eq!(edit.files(), ["main.rs"]);
+        assert_eq!(edit.result.as_ref().unwrap().output, "+4 −2");
+        assert_eq!(steps[3].content, ItemContent::Text("done".into()));
+        assert_eq!(steps[4].state, BlockState::Aborted);
+        assert!(tool(&steps[4]).result.is_none());
+        assert_ne!(shell.call, tool(&steps[4]).call);
+        assert_eq!(turns[1].prompt.as_deref(), Some("queued"));
+        assert!(matches!(
+            turns[1].state,
+            TurnState::Finished(Outcome::Failed { .. })
+        ));
+        let steps = &turns[1].items;
+        assert_eq!(steps.len(), 3);
+        assert!(tool(&steps[0]).result.as_ref().unwrap().is_error);
+        assert_eq!(steps[1].content, ItemContent::Text("answer".into()));
+        let failed = tool(&steps[2]).result.as_ref().unwrap();
+        assert!(failed.is_error);
+        assert_eq!(failed.output, "Exit code 1");
+        let saved = serde_json::to_string(&chat.session).unwrap();
+        for private in [
+            "HIDDEN_VALUE",
+            "HIDDEN_RESULT",
+            "ATTACHMENT_PATH",
+            "SECRET_DIFF",
+            "FOREIGN_WORK",
+            "PRIVATE_REASONING",
+            "DYNAMIC_INPUT",
+            "DYNAMIC_OUTPUT",
+            "ROLLED_BACK",
+            "APPROVAL",
+        ] {
+            assert!(!saved.contains(private), "{private}");
+        }
+    }
+
+    #[test]
+    fn a_steer_keeps_the_work_on_each_side_even_when_timestamps_disagree() {
+        let (home, root) = fixture(
+            r#"
+            UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='mix';
+            UPDATE orchestration_v2_projection_runs SET status='cancelled',
+                payload_json='{"startedAt":"2026-01-01T12:00:00Z"}' WHERE run_id='r2';
+            INSERT INTO orchestration_v2_projection_runs VALUES ('mix','r3','b','codex','waiting','{}');
+            INSERT INTO orchestration_v2_projection_messages VALUES
+              ('mix','9','r1',9,'user','{"createdBy":"user","text":"steer"}'),
+              ('mix','10','r3',10,'user','{"createdBy":"user","text":"pending"}');
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,ordinal,type,status,payload_json);
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+              ('mix','r1',1,'user_message','completed','{"messageId":"1"}'),
+              ('mix','r1',2,'file_search','completed','{"pattern":"main.rs"}'),
+              ('mix','r1',3,'assistant_message','completed','{"messageId":"3"}'),
+              ('mix','r1',4,'user_message','completed','{"messageId":"9","inputIntent":"steer"}'),
+              ('mix','r1',5,'web_search','completed','{"patterns":["sqlite"]}'),
+              ('mix','r1',6,'assistant_message','completed','{"messageId":"4"}'),
+              ('mix','r2',7,'user_message','completed','{"messageId":"2","inputIntent":"queued_turn"}'),
+              ('mix','r2',8,'assistant_message','completed','{"messageId":"6"}'),
+              ('mix','r3',9,'user_message','completed','{"messageId":"10"}'),
+              ('mix','r3',10,'command_execution','running','{"input":"cargo build"}');
+            "#,
+        );
+        let mut data = Data::default();
+        read(home.path(), &[root], &mut data);
+        assert!(data.errors.is_empty());
+        let chat = data
+            .threads
+            .into_iter()
+            .find(|t| t.id == "t3:mix")
+            .unwrap()
+            .into_record(Default::default(), &Default::default());
+        let turns = chat.session.turns();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].prompt.as_deref(), Some("first"));
+        assert_eq!(tool(&turns[0].items[0]).name, "Grep");
+        assert_eq!(
+            turns[0].items[1].content,
+            ItemContent::Text("progress".into())
+        );
+        assert_eq!(turns[1].prompt.as_deref(), Some("steer"));
+        assert_eq!(tool(&turns[1].items[0]).name, "Web search");
+        assert_eq!(turns[1].items[1].content, ItemContent::Text("done".into()));
+        assert_eq!(turns[2].prompt.as_deref(), Some("queued"));
+        assert_eq!(turns[2].state, TurnState::Finished(Outcome::Interrupted));
+        assert_eq!(turns[3].state, TurnState::Finished(Outcome::Abandoned));
+        assert!(tool(&turns[3].items[0]).result.is_none());
+        assert!(chat.resume(&chat.sources[&3].model).is_none());
+        assert_eq!(chat.session.status(), Status::Exited);
+    }
+
+    #[test]
+    fn a_foreign_provider_keeps_its_history_and_never_resumes_as_a_local_agent() {
+        let (home, root) = fixture(
+            r#"
+            UPDATE orchestration_v2_projection_runs SET provider='acpRegistry',
+            payload_json='{"modelSelection":{"model":"showcase"}}' WHERE run_id='r2';
+            UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='mix';
+        "#,
+        );
+        let file = home.path().join(".t3/userdata/statev2.sqlite");
+        let before = fs::read(&file).unwrap();
+        let mut data = Data::default();
+        read(home.path(), std::slice::from_ref(&root), &mut data);
+        let chat = data
+            .threads
+            .into_iter()
+            .find(|chat| chat.id == "t3:mix")
+            .unwrap();
+        assert_eq!(chat.turns.len(), 2);
+        assert_eq!(chat.turns[1].reply.text(), "answer");
+        let imported = chat.into_record(Default::default(), &Default::default());
+        let last = &imported.sources[&1];
+        assert_eq!(
+            last.external_author.as_deref(),
+            Some("acpRegistry · showcase")
+        );
+        assert!(imported.model.is_none());
+        assert!(imported.resume(&last.model).is_none());
+        assert_eq!(fs::read(file).unwrap(), before);
     }
 
     #[test]
@@ -594,13 +847,13 @@ mod tests {
         assert_eq!(mix.turns.len(), 2);
         let first = &mix.turns[0];
         assert_eq!(first.prompt, "first");
-        assert_eq!(first.reply, "progress\n\ndone");
+        assert_eq!(first.reply.text(), "progress\n\ndone");
         assert_eq!(first.model.provider, Provider::Claude);
         assert_eq!(first.model.id.as_deref(), Some("opus"));
         assert!(first.session.is_none());
         let last = &mix.turns[1];
         assert_eq!(last.prompt, "queued");
-        assert_eq!(last.reply, "answer");
+        assert_eq!(last.reply.text(), "answer");
         assert_eq!(last.model.provider, Provider::Codex);
         assert_eq!(last.session.as_deref(), Some("new"));
         let old = &chat("t3:old").turns[0];

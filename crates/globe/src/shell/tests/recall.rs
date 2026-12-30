@@ -4,7 +4,7 @@ use super::{
     safety::{selected, window},
 };
 use crate::{
-    history::{History, Record, millis},
+    history::{History, Record, Visibility, millis},
     shell::Shell,
 };
 use globe_core::session::{BlockContent, Command, Event, Outcome};
@@ -107,6 +107,22 @@ fn opened(shell: &Entity<Shell>, w: &VisualTestContext) -> usize {
         let read = |t: &&Entity<crate::chat::Chat>| t.read(cx).has_transcript();
         threads.filter(read).count()
     })
+}
+
+#[gpui::test]
+fn recall_finds_snoozed_messages_but_skips_archived_threads(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let (shell, w) = open(cx, storage.path(), |root| {
+        let mut snoozed = saved(root, "Later", 2_000, &[("Question", "Fennel seeds")]);
+        snoozed.visibility = Visibility::Snoozed { until_ms: None };
+        let mut archived = saved(root, "Fennel", 1_000, &[("Question", "Fennel seeds")]);
+        archived.visibility = Visibility::Archived;
+        vec![archived, snoozed]
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("fennel");
+    rest(w);
+    assert_eq!(rows(&shell, w), ["Later", "Agent: Fennel seeds"]);
 }
 
 #[gpui::test]

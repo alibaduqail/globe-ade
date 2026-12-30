@@ -1,9 +1,11 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
-use crate::accounts::{self, Provider};
+mod acp;
+use crate::accounts::Provider;
+pub use acp::LocalAgent;
 use globe_core::{
     claude::{self, ListedCommand},
-    login_shell,
+    login_shell, policy,
     process::stop_group,
     runtime::{CLAUDE_EFFORTS, Own, Permissions, codex},
     usage::Limits,
@@ -13,7 +15,8 @@ use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
-    process::{ChildStdin, ChildStdout, Stdio},
+    path::PathBuf,
+    process::Stdio,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -36,6 +39,14 @@ pub struct Model {
 
 impl Model {
     pub fn validate(&self) -> Result<(), String> {
+        if self.provider == Provider::Acp
+            && !self
+                .backend
+                .as_deref()
+                .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        {
+            return Err("Select a local ACP agent from the model picker.".into());
+        }
         if self.provider == Provider::Claude && self.backend.is_some() {
             return Err("Select a Claude model without a Codex provider.".into());
         }
@@ -123,7 +134,7 @@ impl Group {
     pub fn model(&self, id: &str) -> Model {
         Model {
             provider: self.provider,
-            id: Some(id.into()),
+            id: (self.provider != Provider::Acp || !id.is_empty()).then(|| id.into()),
             backend: self.backend.clone(),
         }
     }
@@ -142,12 +153,24 @@ impl Group {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     groups: Vec<Group>,
+    #[serde(default)]
+    local_agents: Vec<LocalAgent>,
     /// What the user lets Claude Code have of their own setup. It is here because
     /// every prompt is checked against the catalog, wherever it comes from.
     own: Own,
 }
 
 impl Catalog {
+    pub fn check_policy(&self, model: &Model) -> Result<(), String> {
+        if let Some(driver) = model.provider.driver() {
+            policy::current().driver(driver)
+        } else if let Some(agent) = self.command_for(model) {
+            agent.check_policy()
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn own(&self) -> Own {
         self.own
     }
@@ -157,7 +180,9 @@ impl Catalog {
     pub fn set_own(&mut self, own: Own) {
         if std::mem::replace(&mut self.own, own) != own {
             for group in &mut self.groups {
-                group.commands.retain(|command| command.builtin);
+                if group.provider == Provider::Claude {
+                    group.commands.retain(|command| command.builtin);
+                }
             }
         }
     }
@@ -169,6 +194,30 @@ impl Catalog {
 
     pub fn groups(&self) -> &[Group] {
         &self.groups
+    }
+
+    pub(crate) fn refresh_entries(&mut self, provider: Provider, mut entries: Vec<Entry>) {
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.provider == provider && g.backend.is_none())
+        {
+            // A model-only probe knows neither per-model Claude effort nor Codex's
+            // configured override. Keep a known level while the same model offers it.
+            for entry in &mut entries {
+                if let Some(old) = group
+                    .entries
+                    .iter()
+                    .find(|old| old.id == entry.id && old.resolved == entry.resolved)
+                    && let Some(level) = &old.level
+                    && entry.efforts.contains(level)
+                {
+                    entry.level = Some(level.clone());
+                }
+            }
+            group.entries = entries;
+            group.state = State::Ready;
+        }
     }
 
     fn group(&self, model: &Model) -> Option<&Group> {
@@ -211,6 +260,15 @@ impl Catalog {
             (Some(entry), _) => Some(entry.name.clone()),
             (None, id) => id,
         };
+        if model.provider == Provider::Acp {
+            let Some(group) = self.group(model) else {
+                return "Unavailable ACP agent".into();
+            };
+            return name.map_or_else(
+                || group.name.clone(),
+                |model| format!("{} · {model}", group.name),
+            );
+        }
         match (&model.backend, name) {
             (None, Some(name)) => name,
             (None, None) => model.provider.name().into(),
@@ -227,6 +285,9 @@ impl Catalog {
     /// Names the model that wrote a reply. An alias is no evidence of that once it has moved, so
     /// only the model the provider reported gets a versioned name.
     pub fn author(&self, model: &Model, resolved: &str) -> String {
+        if model.provider == Provider::Acp {
+            return self.name(model);
+        }
         let ran = match (resolved, &model.id) {
             ("", Some(id)) => id,
             ("", None) => return model.provider.name().into(),
@@ -242,6 +303,7 @@ impl Catalog {
     pub fn efforts(&self, model: &Model) -> Result<Vec<String>, String> {
         let listed = self.find(model).map(|entry| entry.efforts.clone());
         match (model.provider, listed) {
+            (Provider::Acp, _) => Ok(Vec::new()),
             (Provider::Claude, None) => Ok(CLAUDE_EFFORTS.iter().map(|v| v.to_string()).collect()),
             (Provider::Codex, None) => Err(format!(
                 "Codex hasn’t listed effort levels for {}.",
@@ -271,15 +333,28 @@ impl Catalog {
     /// Both providers, before either has answered.
     pub fn loading() -> Self {
         Self {
+            local_agents: Vec::new(),
             groups: [Provider::Claude, Provider::Codex]
+                .into_iter()
+                .filter(|provider| {
+                    provider
+                        .driver()
+                        .is_some_and(|driver| policy::current().driver(driver).is_ok())
+                })
                 .map(|provider| Group::new(provider, State::Loading))
-                .into(),
+                .collect(),
             own: Own::default(),
         }
     }
 
     /// A failed refresh keeps the list from the last one that worked.
     pub fn accept(&mut self, provider: Provider, loaded: Result<Vec<Group>, &'static str>) {
+        if let Some(driver) = provider.driver()
+            && policy::current().driver(driver).is_err()
+        {
+            self.groups.retain(|g| g.provider != provider);
+            return;
+        }
         match loaded {
             Ok(groups) => {
                 let at = self.groups.iter().position(|g| g.provider == provider);
@@ -319,45 +394,60 @@ pub fn load(
     known: Vec<Entry>,
     publish: &Answers,
 ) -> Result<(), &'static str> {
+    if provider == Provider::Acp {
+        return Ok(());
+    }
+    login_shell::wait();
+    let program = provider.program().ok_or(NOT_INSTALLED)?;
     let own = match own {
         Own::Nothing => Own::Nothing,
         Own::Skills | Own::All => Own::Skills,
     };
-    match provider {
-        Provider::Claude => ask(
-            provider,
-            &claude::args(own, Permissions::Manual, None)
-                .iter()
-                .map(String::as_str)
-                .chain(["--no-session-persistence"])
-                .collect::<Vec<_>>(),
-            publish,
-            move |stdin, stdout, publish| {
-                let _ = survey(stdin, stdout, &known, publish);
-            },
-        ),
-        Provider::Codex => ask(
-            provider,
-            &["app-server", "--listen", "stdio://"],
-            publish,
-            |stdin, stdout, publish| {
-                let _ = discover(stdin, stdout, publish);
-            },
-        ),
-    }
+    ask(provider, program, Probe::Desktop { own, known }, publish)
+}
+
+enum Probe {
+    Desktop { own: Own, known: Vec<Entry> },
+    Builtin,
+}
+
+pub(crate) fn builtin_entries(
+    provider: Provider,
+    program: PathBuf,
+) -> Result<Vec<Entry>, &'static str> {
+    let (publish, answers) = async_channel::bounded(1);
+    ask(provider, program, Probe::Builtin, &publish)?;
+    let Ok(Answer::Models(groups)) = answers.try_recv() else {
+        return Err(NOT_LOADED);
+    };
+    groups
+        .into_iter()
+        .find(|g| g.provider == provider && g.backend.is_none() && !g.entries.is_empty())
+        .map(|group| group.entries)
+        .ok_or(NOT_LOADED)
 }
 
 fn ask(
     provider: Provider,
-    args: &[&str],
+    program: PathBuf,
+    probe: Probe,
     publish: &Answers,
-    talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Answer)) + Send + 'static,
 ) -> Result<(), &'static str> {
-    login_shell::wait();
-    let program = provider.program().ok_or(NOT_INSTALLED)?;
     let failed = NOT_LOADED;
-    let mut child = accounts::command(program)
-        .args(args)
+    let mut command = provider.command(program).map_err(|_| failed)?;
+    let (own, timeout) = match &probe {
+        Probe::Desktop { own, .. } => (*own, LIST_TIMEOUT),
+        Probe::Builtin => (Own::Nothing, Duration::from_secs(4)),
+    };
+    let models_only = matches!(probe, Probe::Builtin);
+    match provider {
+        Provider::Claude => command
+            .args(claude::args(own, Permissions::Manual, None))
+            .arg("--no-session-persistence"),
+        Provider::Codex => command.args(["app-server", "--listen", "stdio://"]),
+        Provider::Acp => return Err(NOT_INSTALLED),
+    };
+    let mut child = command
         .process_group(0)
         .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
@@ -368,18 +458,36 @@ fn ask(
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        talk(stdin, BufReader::new(stdout), &|answer| {
+        let stdout = BufReader::new(stdout);
+        let send = |answer| {
             let _ = tx.send(answer);
-        });
+        };
+        match (provider, probe) {
+            (Provider::Claude, Probe::Desktop { known, .. }) => {
+                let _ = survey(stdin, stdout, &known, &send);
+            }
+            (Provider::Claude, Probe::Builtin) => {
+                if let Ok(list) = claude::list_models(stdin, stdout) {
+                    send(Answer::Models(vec![claude_group(list)]));
+                }
+            }
+            (Provider::Codex, probe) => {
+                let _ = discover(stdin, stdout, &probe, &send);
+            }
+            (Provider::Acp, _) => unreachable!(),
+        }
     });
     let mut result = Err(failed);
-    let mut deadline = Instant::now() + LIST_TIMEOUT;
+    let mut deadline = Instant::now() + timeout;
     while let Ok(answer) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         if result.is_err() {
             result = Ok(());
             deadline = Instant::now() + REST_TIMEOUT;
         }
         let _ = publish.try_send(answer);
+        if models_only {
+            break;
+        }
     }
     let _ = stop_group(&mut child);
     result
@@ -482,6 +590,7 @@ const INVALID_REQUEST: i64 = -32600;
 fn discover(
     mut stdin: impl Write,
     mut stdout: impl BufRead,
+    probe: &Probe,
     publish: &dyn Fn(Answer),
 ) -> Result<(), Failed> {
     let mut id = 0;
@@ -522,11 +631,16 @@ fn discover(
         "initialize",
         json!({"clientInfo":{"name":"globe","version":env!("CARGO_PKG_VERSION")}}),
     )?;
-    let config = rpc("config/read", json!({"includeLayers":false})).unwrap_or(Value::Null);
+    let (config, backends) = match probe {
+        Probe::Desktop { .. } => (
+            rpc("config/read", json!({"includeLayers":false})).unwrap_or(Value::Null),
+            rpc("modelProvider/list", json!({})).unwrap_or(Value::Null),
+        ),
+        Probe::Builtin => (Value::Null, Value::Null),
+    };
     let setting = |key: &str| config["config"][key].as_str().map(String::from);
     let configured = setting("model");
     let configured_effort = setting("model_reasoning_effort");
-    let backends = rpc("modelProvider/list", json!({})).unwrap_or(Value::Null);
     let default = backends["defaultProviderId"].as_str();
     let mut groups = vec![Group::new(Provider::Codex, State::Ready)];
     for p in backends["data"].as_array().into_iter().flatten() {
@@ -607,14 +721,61 @@ fn discover(
         // Codex applies the configured model to every backend.
         group.configure(configured.clone().or(recommended));
     }
-    publish(Answer::Models(groups));
+    if matches!(probe, Probe::Builtin) {
+        publish(Answer::Models(groups));
+        return Ok(());
+    }
+    publish(Answer::Models(groups.clone()));
     match rpc("account/rateLimits/read", Value::Null) {
         Ok(plan) => publish(Answer::Limits(codex_limits(&plan))),
         // The account has no plan. Any other error says nothing about it.
         Err(Failed::Refused(INVALID_REQUEST)) => publish(Answer::Limits(Limits::default())),
         Err(_) => {}
     }
+    // The discovery process runs outside the project. Only enabled skills
+    // the CLI exposes there are appropriate in a shared model catalog.
+    if let Ok(result) = rpc("skills/list", json!({"cwds":[]})) {
+        let commands = codex_skills(&result);
+        if !commands.is_empty() {
+            for group in &mut groups {
+                group.commands.clone_from(&commands);
+            }
+            publish(Answer::Models(groups));
+        }
+    }
     Ok(())
+}
+
+fn codex_skills(reply: &Value) -> Vec<ListedCommand> {
+    let mut seen = std::collections::HashSet::new();
+    reply["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["skills"].as_array().into_iter().flatten())
+        .filter_map(|skill| {
+            let name = skill["name"].as_str()?.trim();
+            if skill["enabled"] != true
+                || !matches!(skill["scope"].as_str(), Some("user" | "system" | "admin"))
+                || name.is_empty()
+                || name.len() > 160
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || "$/".contains(c))
+                || !seen.insert(name)
+            {
+                return None;
+            }
+            let description = skill["description"].as_str().unwrap_or("");
+            Some(ListedCommand {
+                name: name.into(),
+                description: one_line(&description.chars().take(DESCRIPTION).collect::<String>()),
+                hint: String::new(),
+                builtin: false,
+            })
+        })
+        .take(1024)
+        .collect()
 }
 
 /// Every limit of the plan. An older Codex names only the main one.

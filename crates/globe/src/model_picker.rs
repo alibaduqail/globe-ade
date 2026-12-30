@@ -34,6 +34,8 @@ const MARGIN: Pixels = px(8.);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Picked {
     Model(Model),
+    /// In launch order, with the composer's model first. Always at least two.
+    Models(Vec<Model>),
     Effort(String),
     /// An agent is missing, and the user wants to set it up.
     Accounts,
@@ -42,6 +44,14 @@ pub(crate) enum Picked {
 }
 
 impl EventEmitter<Picked> for ModelPicker {}
+
+#[derive(Clone, Copy, PartialEq, Action)]
+#[action(no_json)]
+pub(crate) enum PickerShortcut {
+    PreviousProvider,
+    NextProvider,
+    Jump(usize),
+}
 
 #[derive(Clone, Debug)]
 struct Version {
@@ -89,6 +99,9 @@ struct Dial {
 pub(crate) struct ModelPicker {
     search: Entity<InputState>,
     current: Model,
+    board: bool,
+    /// Only a new Git chat offers multiple runs. Empty means just `current`.
+    runs: Option<Vec<Model>>,
     dial: Option<Dial>,
     rows: Vec<Row>,
     /// Wide enough for the longest family name, so that the newest versions form a column.
@@ -123,6 +136,7 @@ fn place(provider: Provider, backend: Option<&str>) -> String {
     let provider = match provider {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
+        Provider::Acp => "acp",
     };
     match backend {
         Some(backend) => format!("{provider}-{backend}"),
@@ -207,11 +221,13 @@ fn canonical(catalog: &Catalog, model: &Model) -> Model {
     }
 }
 
-fn rows(catalog: &Catalog, current: &Model, query: &str) -> Vec<Row> {
+fn rows(catalog: &Catalog, current: &Model, query: &str, board: bool) -> Vec<Row> {
+    let allowed =
+        |group: &&Group| !board || (group.provider != Provider::Acp && group.backend.is_none());
     let current = canonical(catalog, current);
     let mut rows: Vec<Row> = Vec::new();
     let mut known = false;
-    for group in catalog.groups() {
+    for group in catalog.groups().iter().filter(allowed) {
         let found: Vec<&Entry> = group
             .entries
             .iter()
@@ -265,6 +281,7 @@ fn rows(catalog: &Catalog, current: &Model, query: &str) -> Vec<Row> {
         let typed = catalog
             .groups()
             .iter()
+            .filter(allowed)
             .filter(|group| group.model(query).validate().is_ok())
             .enumerate()
             .map(|(i, group)| Row {
@@ -301,6 +318,8 @@ impl ModelPicker {
         let mut picker = Self {
             search,
             current,
+            board: false,
+            runs: None,
             dial: None,
             rows: Vec::new(),
             names: Pixels::ZERO,
@@ -315,6 +334,13 @@ impl ModelPicker {
         picker
     }
 
+    pub fn for_board(mut self, cx: &mut Context<Self>) -> Self {
+        self.board = true;
+        self.arrange(cx);
+        self.start(cx);
+        self
+    }
+
     /// Adds the effort slider, starting from the level the chat's user chose, if any.
     pub fn with_effort(mut self, chosen: Option<String>) -> Self {
         self.dial = Some(Dial {
@@ -323,6 +349,11 @@ impl ModelPicker {
             dragging: None,
             fade: None,
         });
+        self
+    }
+
+    pub fn with_runs(mut self, runs: Vec<Model>) -> Self {
+        self.runs = Some(runs);
         self
     }
 
@@ -347,7 +378,12 @@ impl ModelPicker {
 
     fn arrange(&mut self, cx: &App) {
         let query = self.search.read(cx).value();
-        self.rows = rows(cx.global::<Catalog>(), &self.current, query.trim());
+        self.rows = rows(
+            cx.global::<Catalog>(),
+            &self.current,
+            query.trim(),
+            self.board,
+        );
         let longest = self
             .rows
             .iter()
@@ -470,6 +506,127 @@ impl ModelPicker {
         self.reveal(ScrollStrategy::Nearest);
     }
 
+    // The native picker shows all providers together. Number the highlighted
+    // provider's versions, or all matches in display order during a search.
+    fn numbered(&self, cx: &App) -> impl Iterator<Item = &Model> {
+        let provider = self
+            .browsing(cx)
+            .then_some(self.highlight.as_ref().unwrap_or(&self.current));
+        self.rows
+            .iter()
+            .filter_map(move |row| match &row.kind {
+                Kind::Family(family)
+                    if provider.is_none_or(|p| p.same_provider(&family.versions[0].model)) =>
+                {
+                    Some(family)
+                }
+                _ => None,
+            })
+            .flat_map(|family| family.versions.iter().map(|version| &version.model))
+            .take(9)
+    }
+
+    fn jump_hint(&self, cx: &App) -> Option<Stateful<Div>> {
+        if self.on_effort {
+            return None;
+        }
+        let target = self.target()?;
+        let slot = self.numbered(cx).position(|model| model == target)?;
+        let key = PickerShortcut::Jump(slot).label(cx);
+        if key.is_empty() {
+            return None;
+        }
+        let mut tip = format!("Choose {}  {key}", models::name(target, cx));
+        for (action, name) in [
+            (PickerShortcut::PreviousProvider, "Previous provider"),
+            (PickerShortcut::NextProvider, "Next provider"),
+        ] {
+            let shortcut = action.label(cx);
+            if !shortcut.is_empty() {
+                tip.push_str(&format!("\n{name}  {shortcut}"));
+            }
+        }
+        Some(
+            div()
+                .id("model-jump-hint")
+                .debug_selector(|| "model-jump-hint".into())
+                .aria_label(tip.clone())
+                .tooltip(ui::Tip::view(tip))
+                .max_w(px(98.))
+                .truncate()
+                .mr(px(12.))
+                .px(px(5.))
+                .rounded(px(5.))
+                .bg(ui::HOVER)
+                .text_color(ui::MUTED)
+                .text_size(px(11.))
+                .child(key),
+        )
+    }
+
+    fn navigate(&mut self, action: &PickerShortcut, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.search.read(cx).is_composing() {
+            return;
+        }
+        if let PickerShortcut::Jump(slot) = action {
+            let Some(model) = self.numbered(cx).nth(*slot).cloned() else {
+                return;
+            };
+            self.pick(model, cx);
+            if self.dial.is_none() {
+                cx.emit(Picked::Done);
+            } else {
+                self.focus_effort(cx);
+            }
+            return;
+        }
+        let from = self
+            .highlight
+            .clone()
+            .unwrap_or_else(|| self.current.clone());
+        if !self.search.read(cx).value().is_empty() {
+            self.search
+                .update(cx, |search, cx| search.set_value("", window, cx));
+            self.arrange(cx);
+        }
+        self.on_effort = false;
+        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let mut providers = Vec::<&Model>::new();
+        for row in &self.rows {
+            if let Kind::Family(family) = &row.kind {
+                let first = &family.versions[0].model;
+                if providers
+                    .last()
+                    .is_none_or(|last| !last.same_provider(first))
+                {
+                    providers.push(first);
+                }
+            }
+        }
+        if providers.is_empty() {
+            self.start(cx);
+            return;
+        }
+        let at = providers
+            .iter()
+            .position(|model| model.same_provider(&from));
+        let count = providers.len();
+        let next = if *action == PickerShortcut::NextProvider {
+            at.map_or(0, |at| (at + 1) % count)
+        } else {
+            (at.unwrap_or(0) + count - 1) % count
+        };
+        let selected = providers[next];
+        let model = if selected.same_provider(&current) && self.find(&current).is_some() {
+            current
+        } else {
+            selected.clone()
+        };
+        self.set_highlight(Some(model), cx);
+        self.reveal(ScrollStrategy::Center);
+    }
+
     /// Moves along a family's versions. The keys still move the caret in a search.
     fn step_version(&mut self, older: bool, cx: &mut Context<Self>) {
         if self.on_effort || !self.browsing(cx) {
@@ -498,6 +655,12 @@ impl ModelPicker {
         self.on_effort = !self.on_effort && matches!(self.gauge(cx), Some(Ok(_)));
     }
 
+    pub(crate) fn focus_effort(&mut self, cx: &mut Context<Self>) {
+        self.hovered = None;
+        self.on_effort = matches!(self.gauge(cx), Some(Ok(_)));
+        cx.notify();
+    }
+
     fn point_at(&mut self, model: &Model, cx: &mut Context<Self>) {
         if self.target() != Some(model) || self.on_effort {
             self.on_effort = false;
@@ -515,7 +678,15 @@ impl ModelPicker {
 
     fn gauge(&self, cx: &App) -> Option<Result<Gauge, String>> {
         let dial = self.dial.as_ref()?;
-        Some(Gauge::read(&self.aim(cx), dial.chosen.as_deref(), cx))
+        Some(
+            Gauge::read(&self.aim(cx), dial.chosen.as_deref(), cx).and_then(|gauge| {
+                if gauge.levels.is_empty() {
+                    Err("This agent manages its own effort.".into())
+                } else {
+                    Ok(gauge)
+                }
+            }),
+        )
     }
 
     fn steps(&self, cx: &App) -> Option<(usize, usize)> {
@@ -544,6 +715,9 @@ impl ModelPicker {
     fn pick(&mut self, model: Model, cx: &mut Context<Self>) {
         self.change(
             |this| {
+                if let Some(runs) = &mut this.runs {
+                    runs.clear();
+                }
                 this.current = model.clone();
                 this.highlight = Some(model.clone());
                 this.hovered = None;
@@ -554,12 +728,38 @@ impl ModelPicker {
         cx.emit(Picked::Model(model));
     }
 
+    fn toggle(&mut self, model: Model, cx: &mut Context<Self>) {
+        let Some(runs) = &mut self.runs else {
+            return;
+        };
+        if runs.is_empty() {
+            runs.push(canonical(cx.global::<Catalog>(), &self.current));
+        }
+        if let Some(at) = runs.iter().position(|m| *m == model) {
+            if runs.len() > 1 {
+                runs.remove(at);
+            }
+        } else {
+            runs.push(model.clone());
+        }
+        let first = runs[0].clone();
+        if runs.len() == 1 {
+            return self.pick(first, cx);
+        }
+        self.current = first;
+        cx.emit(Picked::Models(runs.clone()));
+        self.set_highlight(Some(model), cx);
+        self.reveal(ScrollStrategy::Nearest);
+    }
+
     /// Setting a level for a highlighted model chooses that model too.
     fn set_level(&mut self, level: &str, cx: &mut Context<Self>) {
         let Some(Ok(gauge)) = self.gauge(cx) else {
             return;
         };
-        if let Some(model) = self.other(cx) {
+        if self.runs.as_ref().is_none_or(Vec::is_empty)
+            && let Some(model) = self.other(cx)
+        {
             self.pick(model, cx);
         }
         if gauge.level.as_deref() == Some(level) {
@@ -604,8 +804,13 @@ impl ModelPicker {
 
     /// Tall enough for the whole list, whatever the search has filtered out of it.
     fn size(&self, cx: &App) -> Size<Pixels> {
-        let count = rows(cx.global::<Catalog>(), &self.current, "").len();
-        let list = SEARCH + INSET * 2. + (ROW + GAP) * count as f32;
+        let count = rows(cx.global::<Catalog>(), &self.current, "", self.board).len();
+        let hint = if self.runs.is_some() {
+            ROW
+        } else {
+            Pixels::ZERO
+        };
+        let list = SEARCH + hint + INSET * 2. + (ROW + GAP) * count as f32;
         let (width, least) = match self.dial {
             Some(_) => (LIST + EFFORT, SHORTEST),
             None => (LIST, Pixels::ZERO),
@@ -712,9 +917,15 @@ impl ModelPicker {
                 }
             })
             .acts_on(model.clone())
-            .on_click(move |model, _, cx| {
+            .on_click(move |model, window, cx| {
                 cx.stop_propagation();
-                pressed.update(cx, |this, cx| this.pick(model.clone(), cx));
+                pressed.update(cx, |this, cx| {
+                    if window.modifiers().shift && this.runs.is_some() {
+                        this.toggle(model.clone(), cx);
+                    } else {
+                        this.pick(model.clone(), cx);
+                    }
+                });
             })
     }
 
@@ -725,7 +936,11 @@ impl ModelPicker {
         let held = |version: &Version| self.target() == Some(&version.model);
         let row_held = family.versions.iter().any(held);
         let chip = |el: Stateful<Div>, version: &Version| {
-            let is_current = version.model == current;
+            let is_current = version.model == current
+                || self
+                    .runs
+                    .as_ref()
+                    .is_some_and(|runs| runs.contains(&version.model));
             let selector = selector(&version.model);
             el.debug_selector(move || selector)
                 .aria_label(format!("{}, {}", version.name, provider.name()))
@@ -948,6 +1163,7 @@ impl Render for ModelPicker {
         .size_full();
         div()
             .id("model-picker")
+            .key_context("ModelPicker")
             .debug_selector(|| "model-picker".into())
             .occlude()
             .size_full()
@@ -962,6 +1178,7 @@ impl Render for ModelPicker {
             .text_size(px(13.5))
             .line_height(px(18.))
             .font_weight(FontWeight::NORMAL)
+            .capture_action(cx.listener(Self::navigate))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
             .capture_action(cx.listener(|this, _: &MoveRight, _, cx| this.step_version(true, cx)))
@@ -972,8 +1189,19 @@ impl Render for ModelPicker {
                 cx.stop_propagation();
                 cx.emit(Picked::Done);
             }))
-            .capture_action(cx.listener(|this, _: &Enter, _, cx| {
+            .capture_action(cx.listener(|this, key: &Enter, _, cx| {
                 cx.stop_propagation();
+                if let Some(runs) = &this.runs {
+                    if key.shift {
+                        if let Some(model) = this.target().cloned() {
+                            this.toggle(model, cx);
+                        }
+                        return;
+                    }
+                    if !runs.is_empty() {
+                        return cx.emit(Picked::Done);
+                    }
+                }
                 // From the effort column, the chat's own model is left exactly as it was.
                 let model = if this.on_effort {
                     this.other(cx)
@@ -1019,7 +1247,8 @@ impl Render for ModelPicker {
                                         .text_size(px(14.))
                                         .aria_label("Search or type a model ID"),
                                 ),
-                            ),
+                            )
+                            .children(self.jump_hint(cx)),
                     )
                     .child(
                         div()
@@ -1030,7 +1259,34 @@ impl Render for ModelPicker {
                             .min_h_0()
                             .overflow_hidden()
                             .child(rows),
-                    ),
+                    )
+                    .when_some(self.runs.as_ref(), |column, runs| {
+                        let hint = if runs.is_empty() {
+                            "Shift-click or Shift+Enter to select several models".to_owned()
+                        } else {
+                            format!(
+                                "{} runs · Shift-click or Shift+Enter · Esc to finish",
+                                runs.len()
+                            )
+                        };
+                        column.child(
+                            div()
+                                .id("multi-model-hint")
+                                .debug_selector(|| "multi-model-hint".into())
+                                .role(Role::Label)
+                                .aria_label(hint.clone())
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .h(ROW)
+                                .px(BESIDE)
+                                .border_t_1()
+                                .border_color(ui::BORDER)
+                                .text_size(px(11.5))
+                                .text_color(ui::MUTED)
+                                .child(hint),
+                        )
+                    }),
             )
             .children(self.effort(cx))
     }

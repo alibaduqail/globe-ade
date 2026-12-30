@@ -8,7 +8,7 @@ mod common;
 use async_channel::Receiver;
 use common::{HALF, limited, offering, replay, talker};
 use globe_core::{
-    git::comparison_pin,
+    git::{self, Area, Workspace},
     runtime::{Permissions, Update},
     session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
     usage::{Limit, Limits, Spent, Tokens},
@@ -17,11 +17,12 @@ use globe_engine::{
     accounts::Provider,
     archive::Worker,
     engine::{
-        Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
+        Accepted, Engine, Feed, Left, LinkError, ListChange, Notice, Settings, Space, Status,
+        ThreadHandle, cli,
     },
-    history::{History, Record, millis},
+    history::{History, Record, Visibility, millis},
     models::{Catalog, Model},
-    thread::{Action, Done, Message, Refusal, Reply, State, Thread},
+    thread::{Action, Done, Message, Refusal, Reply, State, Thread, WorkspaceChoice},
 };
 use std::{
     fs,
@@ -46,7 +47,7 @@ struct Host {
 impl Host {
     /// Over a CLI that runs `script`, or one that talks when there is none.
     fn new(script: Option<&str>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         fs::create_dir(dir.path().join("project")).unwrap();
         let talk = talker(&Self::project_of(dir.path()));
         globe_testing::script(&dir.path().join("replay"), script.unwrap_or(&talk));
@@ -160,6 +161,95 @@ impl Window {
         let owner = host.engine.thread(copy.id()).unwrap();
         (copy, owner)
     }
+}
+
+#[test]
+fn a_handoff_draft_reaches_the_linked_window_without_starting_a_turn() {
+    use globe_core::portable::{Exchange, ThreadCopy};
+    let host = Host::new(None);
+    let mut window = Window::new(&host);
+    let space = Host::space(host.dir.path());
+    let copy = ThreadCopy::select(
+        "remote",
+        1,
+        [Exchange {
+            user: "Review this".into(),
+            assistant: "Reviewed".into(),
+        }]
+        .into_iter(),
+    )
+    .unwrap();
+    let draft = "Check the proposed changes.";
+    let (id, created) = host
+        .engine
+        .import_handoff(
+            &space,
+            copy,
+            r#"["peer","remote","move-2"]"#,
+            "Review",
+            Some(draft),
+        )
+        .unwrap();
+    assert!(created);
+    window.engine.sync();
+    let thread = window.engine.thread(&id).unwrap();
+    assert_eq!(thread.record().draft, draft);
+    assert!(thread.read(|t| t.agent().is_none() && t.queue().is_empty()));
+    window.cut();
+    window.engine.shutdown();
+    host.engine.shutdown();
+}
+
+#[test]
+fn an_incoming_copy_is_saved_once_by_the_linked_archive_owner() {
+    use globe_core::portable::{Exchange, ThreadCopy};
+    let host = Host::new(None);
+    let mut window = Window::new(&host);
+    let space = Host::space(host.dir.path());
+    let copy = ThreadCopy::select(
+        "remote",
+        1,
+        [Exchange {
+            user: "Review on this Mac".into(),
+            assistant: "This answer crosses the IPC frame limit. ".repeat(200),
+        }]
+        .into_iter(),
+    )
+    .unwrap();
+    let save = |window: &Window| {
+        window
+            .engine
+            .import_copy(&space, copy.clone())
+            .recv_blocking()
+            .unwrap()
+    };
+    let Accepted::ThreadStarted(id) = save(&window).unwrap() else {
+        panic!("missing copy")
+    };
+    assert!(window.engine.accepts_copy(&space));
+    assert_eq!(
+        window.engine.import_handoff(
+            &space,
+            copy.clone(),
+            r#"["peer","remote","move-1"]"#,
+            "Review",
+            Some("Continue here"),
+        ),
+        Err(globe_engine::engine::Rejection::SettingsChanged)
+    );
+    assert!(host.engine.thread(&id).is_some());
+    assert!(window.engine.thread(&id).is_some());
+    assert_eq!(save(&window), Ok(Accepted::ThreadStarted(id.clone())));
+    window.cut();
+    assert!(!window.engine.accepts_copy(&space));
+    assert!(save(&window).is_err());
+    assert_eq!(host.saved().len(), 1);
+    window.relink(&host);
+    assert_eq!(save(&window), Ok(Accepted::ThreadStarted(id)));
+    assert_eq!(host.saved().len(), 1);
+    window.cut();
+    window.engine.shutdown();
+    host.engine.shutdown();
 }
 
 /// Follows a thread until `done`. A thread that a window holds is followed by
@@ -446,6 +536,60 @@ fn closing_a_thread_waits_for_nothing() {
 }
 
 #[test]
+fn closing_a_thread_during_a_snapshot_leaves_the_window_responsive() {
+    let host = Host::new(None);
+    repository(&host.project());
+    let window = Window::new(&host);
+    let (other, _) = window.thread(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("Prompt".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+
+    // Git cannot finish saving the reply until the next window command returns.
+    let tree = owner.read(Thread::working_directory);
+    let gate = tree.with_file_name("gate");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    git(
+        &tree,
+        &["config", "filter.held.clean", "read line < ../gate; cat"],
+    );
+    fs::write(tree.join(".gitattributes"), "notes filter=held\n").unwrap();
+    fs::write(tree.join("notes"), "work").unwrap();
+    host.release("go");
+    until(&copy, |t| t.state() == State::Saving);
+
+    copy.close();
+    let renamed = other.desk(Action::Rename("Still linked".into()));
+    assert_eq!(renamed, Ok(Done::Yes));
+    assert!(host.engine.thread(copy.id()).is_none());
+    assert_eq!(owner.state(), State::Done);
+
+    // Undo reopens the conversation without attaching a partial snapshot.
+    window.engine.loaded(&host.project());
+    window.engine.sync();
+    let back = window.engine.thread(copy.id()).unwrap();
+    assert_eq!(back.state(), State::Done);
+    writeln!(release, "go").unwrap();
+    assert_eq!(fs::read_to_string(tree.join("notes")).unwrap(), "work");
+    git(&tree, &["config", "filter.held.clean", "cat"]);
+    back.desk(Action::Submit("Continue".into())).unwrap();
+    until(&back, |t| t.record().turn_count() == 2 && done(t));
+    assert!(back.read(|t| t.can_fork_after(0)).is_err());
+    assert_eq!(back.read(|t| t.can_fork_after(1)), Ok(()));
+}
+
+#[test]
 fn news_from_before_a_change_does_not_undo_it() {
     let host = Host::new(None);
     let window = Window::new(&host);
@@ -649,6 +793,117 @@ fn opened(thread: &Thread) -> bool {
 }
 
 #[test]
+fn snooze_and_archive_survive_a_restart_without_opening_or_losing_the_conversation() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    copy.desk(Action::KeepDraft("Continue here".into()))
+        .unwrap();
+    copy.desk(Action::TogglePin).unwrap();
+    copy.desk(Action::Snooze { until_ms: None }).unwrap();
+    same(&copy, &owner);
+    assert!(!owner.read(opened));
+    host.engine.shutdown();
+    host.restart();
+
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    assert_eq!(
+        copy.record().visibility,
+        Visibility::Snoozed { until_ms: None }
+    );
+    assert_eq!(copy.desk(Action::Wake), Ok(Done::Yes));
+    assert_eq!(copy.desk(Action::Wake), Ok(Done::No));
+    copy.desk(Action::Archive).unwrap();
+    assert_eq!(
+        copy.desk(Action::Submit("No".into())),
+        Err(Refusal::Archived)
+    );
+    assert_eq!(
+        copy.desk(Action::Enqueue("No".into())),
+        Err(Refusal::Archived)
+    );
+    let settings = Settings {
+        model: Model::default(),
+        effort: None,
+        permissions: Permissions::Manual,
+    };
+    let sent = host
+        .engine
+        .send_prompt("late", &id, "No", settings.clone(), &settings);
+    // The phone must not learn that a hidden thread even exists.
+    assert!(matches!(
+        sent.recv_blocking().unwrap(),
+        Err(globe_engine::engine::Rejection::NotFound)
+    ));
+    same(&copy, &owner);
+    assert!(!owner.read(opened));
+    host.engine.shutdown();
+    host.restart();
+
+    let owner = host.engine.thread(&id).unwrap();
+    assert_eq!(owner.record().visibility, Visibility::Archived);
+    assert_eq!(owner.desk(Action::Unarchive), Ok(Done::Yes));
+    assert_eq!(owner.desk(Action::Unarchive), Ok(Done::No));
+    assert!(!owner.read(opened));
+    owner.drain_saves();
+    let saved = host.saved();
+    assert_eq!(saved[0].visibility, Visibility::Visible);
+    assert!(saved[0].pinned);
+    assert_eq!(saved[0].draft, "Continue here");
+    assert_eq!(saved[0].session.turns().len(), 1);
+    assert_eq!(saved[0].session.turns()[0].prompt.as_deref(), Some("First"));
+}
+
+#[test]
+fn a_snooze_deadline_wakes_the_window_without_opening_a_transcript_or_sending_a_prompt() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    let until_ms = millis(SystemTime::now()) + 500;
+    copy.desk(Action::Snooze {
+        until_ms: Some(until_ms),
+    })
+    .unwrap();
+    until(&copy, |t| t.summary().open());
+    assert!(millis(SystemTime::now()) >= until_ms);
+    same(&copy, &owner);
+    assert!(!owner.read(opened) && !copy.read(opened));
+    assert!(owner.read(|t| t.agent().is_none()));
+    assert_eq!(
+        copy.desk(Action::Snooze { until_ms: Some(1) }),
+        Err(Refusal::Outdated)
+    );
+}
+
+#[test]
+fn a_new_follow_up_wakes_a_snoozed_agent_and_archive_cannot_hide_its_queue() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("First".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    copy.desk(Action::Snooze { until_ms: None }).unwrap();
+    assert!(owner.read(|t| t.busy() && t.summary().visibility.snoozed()));
+    copy.desk(Action::Enqueue("Second".into())).unwrap();
+    assert!(copy.read(|t| t.summary().open()));
+    copy.desk(Action::HoldQueued(Some(0))).unwrap();
+    host.release("go");
+    until(&copy, |t| !t.busy());
+    assert_eq!(copy.desk(Action::Archive), Err(Refusal::Busy));
+    assert_eq!(owner.read(|t| t.queue().len()), 1);
+    copy.desk(Action::HoldQueued(None)).unwrap();
+    until(&copy, |t| t.record().session.turns().len() == 2 && done(t));
+    same(&copy, &owner);
+    assert_eq!(owner.read(prompts), ["First", "Second"]);
+}
+
+#[test]
 fn a_transcript_comes_when_the_window_wants_it_or_the_thread_goes_on() {
     let mut host = Host::new(None);
     let id = host.with_a_saved_thread();
@@ -707,21 +962,24 @@ fn until_news(copy: &ThreadHandle, wanted: impl Fn(&Notice) -> bool) {
 fn a_prompt_waits_for_the_transcript_and_goes_on_from_it() {
     let mut host = Host::new(None);
     let mut record = Record::new(host.project());
-    // Long enough to see it wait.
-    let long = "reply ".repeat(2_000_000);
-    record.session.import_exchange("Go".into(), long);
+    record
+        .session
+        .import_exchange("Go".into(), "First reply".into());
     let id = record.id.clone();
     host.history().save(&record).unwrap();
     host.restart();
     let window = Window::new(&host);
     window.list(&host);
     let (copy, owner) = window.pair(&host, &id);
-    host.release("go");
+    assert!(!copy.read(opened) && !owner.read(opened));
     copy.desk(Action::Submit("And now?".into())).unwrap();
-    assert_eq!(copy.preparing(), Some("Opening…"));
-    until(&copy, |t| {
-        done(t) && opened(t) && t.record().session.turns().len() == 2
-    });
+    // Opening can finish before the action reply reaches the window.
+    until(&copy, |t| text(t).contains(HALF));
+    assert!(copy.read(opened));
+    assert_eq!(copy.read(prompts), ["Go", "And now?"]);
+    assert!(copy.read(|t| text(t).contains("First reply")));
+    host.release("go");
+    until(&copy, done);
     same(&copy, &owner);
 }
 
@@ -866,6 +1124,7 @@ fn a_picture_goes_over_the_link_to_the_engine_that_sends_it() {
     let folder = owner.read(Thread::pictures_folder).unwrap();
     assert_eq!(copy.read(Thread::pictures_folder), Some(folder.clone()));
     let picture = |file: &str| Picture {
+        document: None,
         file: file.into(),
         width: 1,
         height: 1,
@@ -923,6 +1182,75 @@ fn a_picture_goes_over_the_link_to_the_engine_that_sends_it() {
     assert_eq!(draft, message("Later", "a.png"));
 }
 
+#[test]
+fn a_linked_document_is_private_and_survives_source_removal_and_queueing() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let folder = owner.read(Thread::pictures_folder).unwrap();
+    let bytes = b"column,value\nx,1";
+    let source = tempfile::tempdir().unwrap();
+    let file = source.path().join("report.csv");
+    fs::write(&file, bytes).unwrap();
+    let doc = Picture::document(
+        "1439af67-17cd-43a2-8dc5-5105d369f80e",
+        "report.csv".into(),
+        bytes.len(),
+    )
+    .unwrap();
+    copy.save_document(&doc, &fs::read(&file).unwrap()).unwrap();
+    fs::remove_file(&file).unwrap();
+    let path = doc.path(&folder).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(copy.save_document(&doc, bytes).is_err());
+    copy.desk(Action::Submit("First".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    let follow = Message {
+        text: String::new(),
+        pictures: vec![doc.clone()],
+    };
+    copy.desk(Action::Enqueue(follow.clone())).unwrap();
+    same(&copy, &owner);
+    assert_eq!(owner.read(|t| t.queue().message(0).cloned()), Some(follow));
+    host.release("go");
+    until(&copy, |t| t.record().session.turns().len() == 2 && done(t));
+    same(&copy, &owner);
+    let turn = owner.record().session.turns()[1].clone();
+    assert_eq!(turn.prompt.as_deref(), Some(""));
+    assert_eq!(turn.pictures[0].document_bytes(&folder).unwrap(), bytes);
+    let mut renamed = doc.clone();
+    renamed.document.as_mut().unwrap().name = "renamed.csv".into();
+    owner.desk(Action::Discard(renamed)).unwrap();
+    owner.drain_saves();
+    assert!(path.exists(), "the transcript still owns this file");
+    fs::remove_file(&path).unwrap();
+    fs::write(&file, bytes).unwrap();
+    std::os::unix::fs::symlink(&file, &path).unwrap();
+    assert!(doc.document_bytes(&folder).is_err());
+    fs::remove_file(&path).unwrap();
+
+    let spare = Picture::document(
+        "ce0f10fd-535e-40ca-9f9a-fcb69d61100e",
+        "spare.txt".into(),
+        bytes.len(),
+    )
+    .unwrap();
+    copy.save_document(&spare, bytes).unwrap();
+    let original = folder.join("files");
+    let moved = source.path().join("unrelated");
+    fs::rename(&original, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &original).unwrap();
+    assert!(spare.document_bytes(&folder).is_err());
+    assert!(copy.save_document(&doc, bytes).is_err());
+    assert!(!moved.join(&doc.file).exists());
+    owner.desk(Action::Discard(spare.clone())).unwrap();
+    owner.drain_saves();
+    assert_eq!(fs::read(moved.join(spare.file)).unwrap(), bytes);
+}
+
 /// What runs in the background is no part of a transcript, so a window that
 /// links again has to hear of it.
 #[test]
@@ -935,6 +1263,8 @@ fn background_work_shows_in_the_next_window_and_stops_from_there() {
     until(&copy, done);
     let build = Task {
         id: TaskId::new("t"),
+        wait: Default::default(),
+        workflow: false,
         description: "Build".into(),
         call: None,
     };
@@ -1023,6 +1353,56 @@ fn a_reply_that_nobody_saw_is_unread_in_the_next_window_and_after_a_restart() {
     assert!(!unread(&host.engine.thread(copy.id()).unwrap()));
 }
 
+#[test]
+fn a_cli_wait_follows_the_reply_through_its_worktree_snapshot() {
+    let host = Host::new(None);
+    repository(&host.project());
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let changes = window.engine.watch_threads().changes;
+    host.release("go");
+    let send = |prompt: &str| {
+        let (socket, serving) = host.serve();
+        let command = cli::Command::Send {
+            thread: owner.id().into(),
+            prompt: prompt.into(),
+            wait: true,
+        };
+        let cli::Reply::Finished(result) = command.request(socket, BUILD.into()).unwrap() else {
+            panic!("expected a completed reply");
+        };
+        assert!(matches!(result.status, cli::RunStatus::Completed));
+        assert_eq!(owner.state(), State::Done);
+        assert_eq!(serving.join().unwrap().unwrap(), Left::Command);
+    };
+    send("First");
+    assert_eq!(owner.read(|t| t.can_fork_after(0)), Ok(()));
+    until(&copy, done);
+    assert_eq!(copy.read(|t| t.can_fork_after(0)), Ok(()));
+    let mut states = Vec::new();
+    while let Ok(update) = changes.try_recv() {
+        if let ListChange::Thread(row) = update {
+            states.push(row.summary.state);
+        }
+    }
+    states.dedup();
+    assert!(
+        states.ends_with(&[State::Saving, State::Done]),
+        "{states:?}"
+    );
+    assert_eq!(
+        states.iter().filter(|s| **s == State::Done).count(),
+        1,
+        "{states:?}"
+    );
+
+    // A nested repository prevents a snapshot, but the agent can still answer.
+    git(&owner.read(Thread::working_directory), &["init", "nested"]);
+    send("Second");
+    assert!(owner.read(|t| t.can_fork_after(1)).is_err());
+    assert_eq!(owner.read(|t| t.can_fork_after(0)), Ok(()));
+}
+
 /// The first prompt can wait for a copy of the project, and what is written
 /// meanwhile joins the queue.
 #[test]
@@ -1034,6 +1414,10 @@ fn a_prompt_joins_the_queue_while_the_first_is_on_its_way() {
     let held = host.engine.hold_steps();
     copy.desk(Action::Submit("First".into())).unwrap();
     until(&copy, |t| t.preparing().is_some());
+    assert_eq!(
+        copy.desk(Action::SetWorkspace(WorkspaceChoice::Project)),
+        Err(Refusal::Busy)
+    );
     same(&copy, &owner);
     assert!(copy.can_queue());
     copy.desk(Action::Submit("Second".into())).unwrap();
@@ -1041,8 +1425,133 @@ fn a_prompt_joins_the_queue_while_the_first_is_on_its_way() {
     assert_eq!(copy.queue().len(), 1);
     drop(held);
     host.release("go");
-    until(&copy, |t| t.record().session.turns().len() == 2 && done(t));
+    // The first worktree count arrives independently of the final turn. The
+    // summary displays zero even before the owner has reported a count.
+    until(&copy, |t| {
+        t.record().session.turns().len() == 2
+            && done(t)
+            && serde_json::to_value(t.record()).unwrap()["outside"].is_number()
+    });
     same(&copy, &owner);
+    assert_ne!(copy.read(Thread::working_directory), host.project());
+}
+
+#[test]
+fn a_queued_workspace_choice_cannot_fall_back_to_local_after_checkout_fails() {
+    let host = Host::new(None);
+    let project = host.project();
+    repository(&project);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::KeepDraft("First".into())).unwrap();
+    git(&project, &["branch", &copy.read(Thread::default_branch)]);
+    let held = host.engine.hold_steps();
+    copy.desk(Action::Submit("First".into())).unwrap();
+    copy.desk(Action::Submit("Waiting".into())).unwrap();
+    drop(held);
+    until(&copy, |t| !t.busy());
+    assert!(copy.error().is_some());
+    assert!(copy.queue().paused());
+    assert_eq!(copy.queue().len(), 1);
+    copy.desk(Action::SetWorkspace(WorkspaceChoice::Project))
+        .unwrap();
+    assert_eq!(copy.desk(Action::ResumeQueue), Err(Refusal::Busy));
+    same(&copy, &owner);
+    assert!(owner.record().session.turns().is_empty());
+    assert_eq!(owner.queue().len(), 1);
+    copy.desk(Action::SetWorkspace(WorkspaceChoice::NewWorktree))
+        .unwrap();
+    copy.desk(Action::CreateWorktree {
+        branch: "different".into(),
+        base: Some("main".into()),
+    })
+    .unwrap();
+    until(&copy, |t| !t.busy());
+    assert_eq!(
+        copy.desk(Action::SetWorkspace(WorkspaceChoice::Project)),
+        Err(Refusal::NoWorktree)
+    );
+    host.release("go");
+    copy.desk(Action::ResumeQueue).unwrap();
+    until(&copy, done);
+    assert!(copy.queue().is_empty());
+    assert_eq!(
+        copy.read(Thread::working_directory),
+        owner.read(Thread::working_directory)
+    );
+    assert_ne!(copy.read(Thread::working_directory), project);
+}
+
+#[test]
+fn workspace_choice_survives_a_host_restart_and_each_checkout_stages_its_own_edits() {
+    let fixture = include_str!("../../../fixtures/claude-code/text.jsonl");
+    let mut host = Host::new(Some(&replay(fixture, &[])));
+    let project = host.project();
+    repository(&project);
+    let mut window = Window::new(&host);
+    let (local, owner) = window.thread(&host);
+    assert_eq!(
+        local.desk(Action::SetWorkspace(WorkspaceChoice::Project)),
+        Ok(Done::Yes)
+    );
+    same(&local, &owner);
+    let id = local.id().to_owned();
+    window.cut();
+    host.engine.shutdown();
+    host.restart();
+
+    let window = Window::new(&host);
+    window.list(&host);
+    let (local, owner) = window.pair(&host, &id);
+    assert_eq!(
+        local.read(Thread::workspace_choice),
+        WorkspaceChoice::Project
+    );
+    assert!(
+        !owner.record().vacant(),
+        "the choice keeps an empty draft in the sidebar"
+    );
+    local.desk(Action::Submit("In place".into())).unwrap();
+    until(&local, |t| !t.busy() && t.agent().is_none());
+    assert!(local.read(done), "{:?}", local.error());
+    same(&local, &owner);
+    assert_eq!(
+        local.desk(Action::SetWorkspace(WorkspaceChoice::NewWorktree)),
+        Err(Refusal::Sent)
+    );
+    let here = local.read(Thread::workspace).unwrap();
+    assert_eq!(here, Workspace::Project(project.clone()));
+    let received = |folder: &Path| fs::read_to_string(folder.join("received")).unwrap();
+    assert!(received(&project).contains("In place"));
+
+    let (isolated, owner) = window.thread(&host);
+    isolated.desk(Action::Submit("Isolated".into())).unwrap();
+    // Git counts the new `received` file independently of the provider exit.
+    until(&isolated, |t| {
+        done(t) && t.agent().is_none() && t.outside() > 0
+    });
+    same(&isolated, &owner);
+    let there = isolated.read(Thread::workspace).unwrap();
+    assert!(matches!(there, Workspace::Worktree(_)));
+    assert!(received(&there.path()).contains("Isolated"));
+    assert!(!received(&there.path()).contains("In place"));
+    assert!(!received(&project).contains("Isolated"));
+
+    let edit = |place: &Workspace| {
+        git::changes(place)
+            .unwrap()
+            .files
+            .into_iter()
+            .find(|change| change.path == Path::new("received"))
+            .unwrap()
+    };
+    git::stage(&there, &[edit(&there)]).unwrap();
+    assert_eq!(edit(&there).area, Area::Staged);
+    assert_eq!(edit(&here).area, Area::Working);
+    git::stage(&here, &[edit(&here)]).unwrap();
+    git::unstage(&there, &[edit(&there)]).unwrap();
+    assert_eq!(edit(&here).area, Area::Staged);
+    assert_eq!(edit(&there).area, Area::Working);
 }
 
 #[test]
@@ -1220,7 +1729,13 @@ fn alike(thread: &Thread) -> String {
     format!(
         "{:#?}",
         (
-            (&record.title, record.pinned, record.settled),
+            (
+                &record.title,
+                record.pinned,
+                record.settled,
+                record.visibility,
+                thread.workspace_choice()
+            ),
             (
                 thread.summary().unread,
                 &record.draft,
@@ -1305,6 +1820,9 @@ fn every_action_does_the_same_to_a_copy() {
         };
         let model = Model::default();
         step(Action::LookForRepository, now);
+        step(Action::SetWorkspace(WorkspaceChoice::Project), now);
+        step(Action::OpenFolder, &|t| !t.busy());
+        step(Action::SetWorkspace(WorkspaceChoice::NewWorktree), now);
         step(Action::NoteOutside(3), now);
         step(Action::NoteOutside(0), now);
         step(Action::Remember, now);
@@ -1320,6 +1838,10 @@ fn every_action_does_the_same_to_a_copy() {
         step(Action::AskAgain, now);
         step(Action::OpenTranscript, now);
         step(Action::KeepDraft("A draft".into()), now);
+        step(Action::Snooze { until_ms: None }, now);
+        step(Action::Wake, now);
+        step(Action::Archive, now);
+        step(Action::Unarchive, now);
         step(Action::Rename("A name".into()), now);
         step(Action::TogglePin, now);
         step(Action::Report("Something".into()), now);
@@ -1392,7 +1914,7 @@ fn every_action_does_the_same_to_a_copy() {
 
         let (copy, owner) = make();
         copy.engine().set_models(Catalog::sample());
-        let pin = comparison_pin(&host.project()).unwrap();
+        let pin = git::comparison_pin(&host.project()).unwrap();
         let steps = host.engine.hold_steps();
         let acted = copy.desk(Action::SubmitComparison {
             message: "Compare".into(),
@@ -1409,7 +1931,7 @@ fn every_action_does_the_same_to_a_copy() {
             assert_eq!(thread.record().draft, "Compare");
         }
         steps.close();
-        until(&copy, |t| !t.busy());
+        until(&copy, |t| !t.busy() && t.saving_reply().is_none());
         assert!(copy.read(done));
         assert!(copy.read(|t| t.comparison_pin().is_none()));
         assert_eq!(copy.record().worktree().unwrap().start, pin.commit);
@@ -1446,4 +1968,75 @@ fn round_trip() {
     };
     println!("median and 99th, here: {:?}", time(&owner));
     println!("median and 99th, linked: {:?}", time(&copy));
+}
+
+#[test]
+fn a_private_companion_needs_tracking_and_survives_host_restart() {
+    let mut host = Host::new(None);
+    let project = host.project();
+    let web = project.with_file_name("web");
+    fs::create_dir(&web).unwrap();
+    repository(&project);
+    repository(&web);
+    fs::write(web.join("draft"), "owner only").unwrap();
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::CreateWorktree {
+        branch: "together".into(),
+        base: None,
+    })
+    .unwrap();
+    until(&copy, |t| !t.busy() && t.target().is_some());
+    let parent = copy.read(Thread::target).unwrap();
+    let plan = git::NestedWorktree::plan_independent(&parent, &web).unwrap();
+    let stop = git::Stop::default();
+    assert!(
+        copy.add_independent_repository(&parent, &plan, &stop)
+            .is_err()
+    );
+    assert!(!plan.target().root.exists());
+    let settings = host.dir.path().join("support/spaces.json");
+    let tracked =
+        serde_json::json!({"projects":[{"root":project,"profile":{"trackedRepositories":[web]}}]});
+    fs::write(&settings, tracked.to_string()).unwrap();
+    globe_testing::make_private(&settings);
+    // The same base commit and branch are still available, but the reviewed source moved.
+    git(&web, &["switch", "-c", "moved"]);
+    assert!(
+        copy.add_independent_repository(&parent, &plan, &stop)
+            .is_err()
+    );
+    assert!(!plan.target().root.exists());
+    git(&web, &["switch", "main"]);
+    until(&copy, |t| !t.busy());
+    copy.add_independent_repository(&parent, &plan, &stop)
+        .unwrap();
+    until(&copy, |t| {
+        !t.busy()
+            && t.target()
+                .is_some_and(|target| target.tree.companions.len() == 1)
+    });
+    let pinned = owner.read(Thread::target).unwrap();
+    assert_eq!(copy.read(Thread::target), Some(pinned.clone()));
+    assert!(!plan.target().root.join("draft").exists());
+    assert!(
+        copy.add_independent_repository(&parent, &plan, &stop)
+            .is_err()
+    );
+    let id = copy.id().to_owned();
+    window.cut();
+    drop((copy, owner, window));
+    host.restart();
+    let target = host
+        .engine
+        .thread(&id)
+        .unwrap()
+        .read(Thread::target)
+        .unwrap();
+    assert_eq!(target, pinned);
+    git::NestedWorktree::open(&target, &plan.target().root)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(fs::read_to_string(web.join("draft")).unwrap(), "owner only");
 }

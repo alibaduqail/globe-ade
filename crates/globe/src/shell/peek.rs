@@ -32,7 +32,7 @@ impl Peek {
 }
 
 impl Shell {
-    fn set_peek(&mut self, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_peek(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.peek.as_ref().map_or(!open, |peek| peek.open == open) {
             return;
         }
@@ -123,7 +123,6 @@ impl Shell {
             this.track_peek(event.position.x < sidebar.width + SLACK, cx);
         });
         let left = cx.listener(|this, _: &MouseExitEvent, _, cx| this.track_peek(false, cx));
-        let viewport = super::content_size(window);
         layer.child(
             div()
                 .debug_selector(|| "peek".into())
@@ -134,21 +133,7 @@ impl Shell {
                 .w(sidebar.width)
                 .h_full()
                 .overflow_hidden()
-                .bg(rgb(0x211f2b))
-                .border_r_1()
-                .border_color(rgba(0xffffff1f))
                 .shadow_lg()
-                // The window's own gradient, so that the colors don't change
-                // when the sidebar is shown for good.
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .child(frame.palette.backdrop(&self.grain, Some(sidebar.width))),
-                )
                 .child(
                     canvas(
                         |_, _, _| (),

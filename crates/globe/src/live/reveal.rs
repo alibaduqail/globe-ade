@@ -139,6 +139,10 @@ pub(super) struct Reveal {
 }
 
 impl Reveal {
+    pub(super) fn clear(&mut self, now: Instant) {
+        *self = Self::new(self.graph.clone(), now);
+    }
+
     pub fn new(graph: Entity<Graph>, now: Instant) -> Self {
         Self {
             graph,

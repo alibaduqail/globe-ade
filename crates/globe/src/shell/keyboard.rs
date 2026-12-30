@@ -2,9 +2,10 @@
 //! pane and the way back to the prompt.
 use super::{
     CloseWindow, LastThread, NextThread, NextWaiting, Page, PaneLeft, PaneRight, PreviousThread,
-    Shell, Space,
+    Shell, Space, shortcuts::ProjectSlot,
 };
 use crate::chat::Chat;
+use globe_engine::thread::IdlePrompt;
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -15,6 +16,20 @@ impl Shell {
             )
             .on_action(cx.listener(|this, _: &NextWaiting, w, cx| this.next_waiting(w, cx)))
             .on_action(cx.listener(|this, _: &LastThread, w, cx| this.last_thread(w, cx)))
+            .on_action(
+                cx.listener(|this, slot: &super::navigation::ThreadSlot, w, cx| {
+                    if let Some(chat) = this.listed_threads(cx).get(slot.0) {
+                        this.open_thread(chat, w, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(Self::review_script_shortcut))
+            .on_action(cx.listener(|this, slot: &ProjectSlot, w, cx| {
+                let index = this.project_indices().nth(slot.0);
+                if let Some(index) = index {
+                    this.switch(index, w, cx);
+                }
+            }))
             .on_action(|_: &CloseWindow, w, _| super::leave::close(w))
             .on_action(cx.listener(|this, _: &PaneRight, w, cx| this.step_pane(true, w, cx)))
             .on_action(cx.listener(|this, _: &PaneLeft, w, cx| this.step_pane(false, w, cx)))
@@ -26,19 +41,88 @@ impl Shell {
             }))
     }
 
+    pub(super) fn listed_threads(&self, cx: &App) -> Vec<Entity<Chat>> {
+        let space = &self.spaces[self.active];
+        if self.in_inbox() {
+            self.attention_threads(cx)
+        } else if self.all_projects() {
+            self.inbox_threads(cx)
+        } else {
+            space
+                .listed(cx)
+                .into_iter()
+                .map(|i| space.threads[i].clone())
+                .collect()
+        }
+    }
+
+    pub(super) fn send_background(
+        &mut self,
+        chat: &Entity<Chat>,
+        expected: Option<&IdlePrompt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stash.is_some()
+            || self.server_view().is_some()
+            || self.panel.is_some()
+            || self.question.is_some()
+            || self.overlaid()
+            || self.chat_in_front(window, cx).as_ref() != Some(chat)
+        {
+            return;
+        }
+        let Some(prompt) = chat.read(cx).background_prompt(window, cx) else {
+            return;
+        };
+        if expected.is_some_and(|shown| shown != &prompt) {
+            return;
+        }
+        // Sending can move the source to Working and reorder the inbox.
+        let next = if prompt.starts_thread() {
+            None
+        } else {
+            self.listed_threads(cx)
+                .into_iter()
+                .skip_while(|thread| thread != chat)
+                .nth(1)
+        };
+        let space = &self.spaces[self.active];
+        let scratch = space.origin != super::Origin::Project;
+        if next.is_none() && scratch && self.making_scratch {
+            return;
+        }
+        let base = chat.read(cx).checkout_branch();
+        if !chat.update(cx, |chat, cx| chat.send_background(&prompt, window, cx)) {
+            return;
+        }
+        if let Some(next) = next {
+            return self.open_thread(&next, window, cx);
+        }
+        let draft = prompt.next_draft(space.project.root.clone(), base);
+        if scratch {
+            return self.new_scratch_with(Some(draft), window, cx);
+        }
+        let fresh = self.list_first(self.active, draft, window, cx);
+        self.select_thread(fresh.entity_id(), window, cx);
+    }
+
     /// Goes around at the ends. From a thread the list leaves out, such as an
     /// empty new one, next is the first row and previous the last.
     fn step_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.listed_threads(cx);
+        let Some(last) = listed.len().checked_sub(1) else {
+            return;
+        };
         let space = &self.spaces[self.active];
-        if self.inbox.open {
-            let listed = self.inbox_threads(cx);
-            let selected = &space.threads[space.selected];
-            if let Some(thread) = adjacent(&listed, selected, forward) {
-                self.open_thread(thread, window, cx);
-            }
-        } else if let Some(&index) = adjacent(&space.listed(cx), &space.selected, forward) {
-            self.go_to(index, window, cx);
-        }
+        let current = &space.threads[space.selected];
+        let next = match listed.iter().position(|thread| thread == current) {
+            Some(at) if forward => (at + 1) % listed.len(),
+            Some(at) => at.checked_sub(1).unwrap_or(last),
+            None if forward => 0,
+            None => last,
+        };
+        self.open_thread(&listed[next], window, cx);
     }
 
     /// Opens the next thread that needs the user. Once none is left, it goes on with news
@@ -50,13 +134,22 @@ impl Shell {
     }
 
     pub(super) fn waiting_thread(&self, cx: &App) -> Option<Entity<Chat>> {
-        if self.inbox.open {
-            self.next_inbox_waiting(cx)
+        if self.in_inbox() {
+            return self.next_inbox_waiting(cx);
+        }
+        let waiting = if self.all_projects() {
+            let questions = self
+                .inbox_threads(cx)
+                .into_iter()
+                .filter(|thread| thread.read(cx).with_summary(|chat| chat.needs_attention))
+                .collect();
+            self.after_open(questions)
         } else {
             self.next_of(Space::waiting, cx)
-                .or_else(|| self.next_news(cx))
-                .or_else(|| self.next_to_review(cx))
-        }
+        };
+        waiting
+            .or_else(|| self.next_news(cx))
+            .or_else(|| self.next_to_review(cx))
     }
 
     /// The next thread with work that its project lacks. The open one comes last.
@@ -115,6 +208,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reveal_popout(thread, cx) {
+            return;
+        }
         let mut spaces = self.spaces.iter();
         let Some(index) = spaces.position(|space| space.threads.contains(thread)) else {
             return;
@@ -123,8 +219,16 @@ impl Shell {
             return;
         }
         self.leave_overlays(cx);
+        // A notification or the last-thread shortcut can outlive an archive.
+        if thread.read(cx).summary().visibility == crate::history::Visibility::Archived {
+            self.open_panel(super::Panel::Archive, window, cx);
+            return;
+        }
         let from = self.open_now();
-        self.change_space(index, window, cx);
+        // Open only the requested chat. Focusing the previous selection of
+        // the destination project first would load it and mark it as read.
+        let _ = self.change_project(index, cx);
+        self.slide = None;
         self.spaces[index].reveal = true;
         self.select_thread(thread.entity_id(), window, cx);
         if self.panel.is_some() {
@@ -176,7 +280,14 @@ impl Shell {
         if self.finder.is_some() || self.thread_menu.is_some() {
             return;
         }
-        if self.spaces[self.active].page == Page::Graph {
+        if let Page::Board(spot) = self.spaces[self.active].page {
+            let main = super::board::Spot::At(super::board::Place::Main);
+            if spot == main {
+                self.show(Page::Chat, window, cx);
+            } else {
+                self.show_talk(main, window, cx);
+            }
+        } else if self.spaces[self.active].page == Page::Graph {
             self.show(Page::Chat, window, cx);
         } else {
             let chat = self.focused_chat(window, cx);
@@ -190,15 +301,4 @@ impl Shell {
         }
         cx.stop_propagation();
     }
-}
-
-fn adjacent<'a, T: PartialEq>(listed: &'a [T], selected: &T, forward: bool) -> Option<&'a T> {
-    let last = listed.len().checked_sub(1)?;
-    let next = match listed.iter().position(|item| item == selected) {
-        Some(at) if forward => (at + 1) % listed.len(),
-        Some(at) => at.checked_sub(1).unwrap_or(last),
-        None if forward => 0,
-        None => last,
-    };
-    listed.get(next)
 }

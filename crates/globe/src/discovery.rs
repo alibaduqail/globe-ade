@@ -299,7 +299,7 @@ fn sqlite_paths(file: &Path, query: &str) -> Result<Vec<PathBuf>, ()> {
     Ok(rows.into_iter().map(|row| row.path).collect())
 }
 
-fn t3(file: &Path) -> Result<Vec<PathBuf>, ()> {
+pub(crate) fn t3(file: &Path) -> Result<Vec<PathBuf>, ()> {
     sqlite_paths(
         file,
         "SELECT workspace_root AS path FROM projection_projects

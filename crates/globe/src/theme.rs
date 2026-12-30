@@ -6,6 +6,9 @@ use image::{Frame, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub(crate) mod appearance;
+pub(crate) mod paint;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Hue {
     Rose,
@@ -165,6 +168,13 @@ impl Theme {
         }
     }
 
+    pub(crate) fn accent(self, tone: appearance::Tone) -> Rgba {
+        match tone {
+            appearance::Tone::Light => rgb(self.top.colors().0).blend(rgba(0x00000046)),
+            appearance::Tone::Dark => self.palette().ink,
+        }
+    }
+
     pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
         self.palette().backdrop(tile, sidebar_width)
     }
@@ -276,9 +286,81 @@ pub fn dither() -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
+    use super::appearance::{BUILT_INS, Tone};
     use super::{Grain, HUES, SOLID, Theme, dither};
     use crate::ui::{self, tests::contrast};
     use gpui::{Rgba, rgba, white};
+
+    #[test]
+    fn each_appearance_paints_its_canvas_and_keeps_text_and_actions_readable() {
+        let project = Theme::for_space(0);
+        ui::enter(project);
+        for (name, light, dark) in BUILT_INS {
+            for (tone, colors) in [(Tone::Light, light), (Tone::Dark, dark)] {
+                ui::set_palette(tone, colors);
+                assert_eq!(
+                    Rgba::from(ui::CARD),
+                    gpui::rgb(colors.canvas.0),
+                    "{name} {tone:?}"
+                );
+                for background in [ui::CARD, ui::RAISED, ui::SUNKEN, ui::SIDEBAR] {
+                    for text in [
+                        ui::TEXT,
+                        ui::MUTED,
+                        ui::STRONG,
+                        ui::ACCENT,
+                        ui::CODE_WORD,
+                        ui::DANGER,
+                    ] {
+                        let ratio = contrast(text.into(), background.into());
+                        assert!(
+                            ratio >= 4.5,
+                            "{name} {tone:?} {text:?} on {background:?} = {ratio}"
+                        );
+                    }
+                }
+                assert!(contrast(ui::ON_ACCENT.into(), ui::ACCENT.into()) >= 4.5);
+            }
+        }
+        ui::set_palette(Tone::Dark, BUILT_INS[0].2);
+        assert_eq!(Rgba::from(ui::ACCENT), project.palette().ink);
+    }
+
+    #[test]
+    fn a_dim_custom_theme_keeps_controls_and_code_readable() {
+        use super::appearance::{Color, Colors, Syntax};
+        for (tone, canvas) in [(Tone::Light, 0x878787), (Tone::Dark, 0x686868)] {
+            let same = Some(Color(canvas));
+            let colors = Colors {
+                canvas: Color(canvas),
+                accent: same,
+                text: same,
+                text_muted: same,
+                syntax: Syntax {
+                    keyword: same,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for accent in [same, None] {
+                ui::set_palette(tone, Colors { accent, ..colors });
+                for surface in [ui::CARD, ui::RAISED, ui::SUNKEN, ui::SIDE_SELECTED] {
+                    for layer in [ui::NONE, ui::HOVER, ui::SELECTED] {
+                        let ground = Rgba::from(surface).blend(layer.into());
+                        for text in [ui::TEXT, ui::ACCENT, ui::MUTED, ui::CODE_WORD] {
+                            let ratio = contrast(text.into(), ground);
+                            assert!(
+                                ratio >= 4.5,
+                                "{tone:?} {text:?} on {surface:?} + {layer:?} = {ratio}"
+                            );
+                        }
+                    }
+                }
+                assert!(contrast(ui::ON_ACCENT.into(), ui::ACCENT.into()) >= 4.5);
+            }
+        }
+        ui::set_palette(Tone::Dark, BUILT_INS[0].2);
+    }
 
     #[test]
     fn dark_text_is_readable_on_every_space_colour() {

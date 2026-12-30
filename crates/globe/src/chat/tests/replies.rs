@@ -217,6 +217,87 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_answer_field_sends_its_picture_and_leaves_the_composer_alone(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, QUESTION, false)
+    });
+    w.simulate_input("Keep my follow-up");
+    run.ask(&chat, w);
+    click(w, "acp-field-0");
+    w.simulate_input("As shown");
+    w.write_to_clipboard(super::pictures::copied());
+    w.simulate_keystrokes("secondary-v");
+    super::settle(w);
+    assert!(w.debug_bounds("remove-answer-0-0").is_some());
+    assert_eq!(run.lines().len(), 1);
+    click(w, "allow");
+    wait(&chat, w, |chat| chat.thread.request_id().is_none());
+    run.pass("finish");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    assert_eq!(draft(&chat, w), "Keep my follow-up");
+    chat.read_with(w, |chat, _| {
+        assert!(chat.pictures.list.is_empty());
+        assert!(chat.thread.queue().is_empty());
+        assert_eq!(
+            chat.thread.record().session.turns()[0].question_answers[0].files[0].name,
+            "Pasted image.png"
+        );
+    });
+    let lines = run.lines();
+    assert_eq!(lines.len(), 2);
+    let Command::Answer {
+        decision: Decision::Allow { input },
+        ..
+    } = claude::parse_host_line(&lines[1]).unwrap().command
+    else {
+        panic!("missing answer")
+    };
+    let text = input["answers"]["Do you prefer tabs or spaces?"]
+        .as_str()
+        .unwrap();
+    let path = text
+        .strip_prefix("As shown\n\nAttached image \"Pasted image.png\": ")
+        .unwrap();
+    let path: PathBuf = serde_json::from_str(path).unwrap();
+    assert!(path.starts_with(run.dir.path().join("support")));
+    assert_eq!(image::image_dimensions(path).unwrap(), (120, 80));
+    chat.update(w, |chat, _| chat.shutdown());
+}
+
+#[gpui::test]
+fn skipping_a_question_drops_its_unsent_files(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, QUESTION, false)
+    });
+    run.ask(&chat, w);
+    click(w, "acp-field-0");
+    w.write_to_clipboard(super::pictures::copied());
+    w.simulate_keystrokes("secondary-v");
+    super::settle(w);
+    assert!(w.debug_bounds("remove-answer-0-0").is_some());
+    click(w, "deny");
+    wait(&chat, w, |chat| chat.thread.request_id().is_none());
+    run.pass("finish");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    assert_eq!(run.denial(1).1, PLAIN);
+    chat.read_with(w, |chat, _| {
+        assert!(chat.pictures.list.is_empty());
+        assert!(
+            chat.thread.record().session.turns()[0]
+                .question_answers
+                .is_empty()
+        );
+        assert!(
+            !chat
+                .thread
+                .read(|thread| thread.pictures_folder().unwrap().with_file_name("answers"))
+                .exists()
+        );
+    });
+    chat.update(w, |chat, _| chat.shutdown());
+}
+
+#[gpui::test]
 fn an_answer_leaves_pictures_for_the_next_message(cx: &mut TestAppContext) {
     let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
         claude_agent(dir, PERMISSION, false)
@@ -393,7 +474,7 @@ fn codex_declines_and_takes_the_text_as_the_next_prompt(cx: &mut TestAppContext)
     let (run, chat, w) = Run::start(cx, model, |dir| {
         let thread = serde_json::json!({"id": 1, "result": {
             "model": "gpt-6.2-sol", "modelProvider": "openai", "thread": {"id": "thread"}, "cwd": dir,
-            "sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "on-request", "approvalsReviewer": "user",
+            "sandbox": {"type": "readOnly"}, "approvalPolicy": "untrusted", "approvalsReviewer": "user",
         }});
         let script = r#"recv
 echo '{"id":0,"result":{}}'

@@ -87,7 +87,12 @@ fn unfinished(thread: &Thread) -> Option<&Turn> {
 
 impl Chat {
     /// Puts a message in the composer, with the caret at its end.
-    fn set_draft(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_draft(
+        &mut self,
+        message: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.track_reply(cx);
         self.mentions = Default::default();
         let Message { text, pictures } = message;
@@ -254,7 +259,7 @@ impl Chat {
                         .tip("With your files as they were before this message. This thread stays as it is")
                         .acts_on(Serial(last))
                         .on_click(cx.listener(|_, &Serial(turn), _, cx| {
-                            cx.emit(BranchOff(turn));
+                            cx.emit(BranchOff::Before(turn));
                         }))
                 })),
         )
@@ -263,7 +268,7 @@ impl Chat {
     /// See [`BranchOff`].
     pub(crate) fn start_over(&self, cx: &mut Context<Self>) {
         if let Some(turn) = self.last_prompt() {
-            cx.emit(BranchOff(turn));
+            cx.emit(BranchOff::Before(turn));
         }
     }
 

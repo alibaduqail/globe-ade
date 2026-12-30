@@ -10,6 +10,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+mod rewind;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let args: Vec<_> = args.iter().map(OsStr::new).collect();
     text(dir, &args).expect("git fixture command")
@@ -233,7 +235,7 @@ fn a_clean_copy_comes_back_too_and_what_is_gone_is_said() {
     let temp = tempdir().expect("temp");
     let old = thread(temp.path());
     let kept = keep(&old).expect("keep");
-    assert_eq!(kept.files, None);
+    assert_eq!(kept.primary.files, None);
     let new = go_back(&old, &kept, "again").expect("go back");
     assert_eq!(git(&new.root, &["status", "--porcelain"]), "");
 
@@ -243,6 +245,35 @@ fn a_clean_copy_comes_back_too_and_what_is_gone_is_said() {
     let why = go_back(&old, &kept, "later").expect_err("gone");
     assert!(why.contains("no longer has the files"), "{why}");
     assert!(!old.root.with_file_name("later").exists());
+}
+
+#[test]
+fn keeping_or_forking_never_follows_a_redirected_object_store_or_index() {
+    use std::os::unix::fs::symlink;
+    let temp = tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = stores(&target);
+    let store = stores.join("thread");
+    let outside = target.root.with_file_name("outside");
+    fs::create_dir(&outside).unwrap();
+    assert!(super::keep(&target, &stores, "../outside", true, &Stop::default()).is_err());
+    assert!(!outside.join("objects").exists());
+
+    write(&target.root, "page", "saved");
+    let kept = keep(&target).unwrap();
+    let index = store.join("index");
+    let private = outside.join("private");
+    fs::write(&private, "keep me").unwrap();
+    fs::remove_file(&index).unwrap();
+    symlink(&private, &index).unwrap();
+    keep(&target).unwrap();
+    assert_eq!(fs::read_to_string(&private).unwrap(), "keep me");
+
+    fs::rename(store.join("objects"), outside.join("objects")).unwrap();
+    symlink(outside.join("objects"), store.join("objects")).unwrap();
+    assert!(keep(&target).is_err());
+    assert!(go_back(&target, &kept, "other").is_err());
+    assert!(!target.root.with_file_name("other").exists());
 }
 
 /// Such as a filter of the user's that fails, or a full disk.
@@ -293,7 +324,10 @@ fn an_edit_in_the_same_moment_as_a_commit_is_kept() {
         git(&old.root, &["commit", "-qam", text]);
         write(&old.root, "page", "zzz");
         let kept = keep(&old).expect("keep");
-        assert!(kept.files.is_some(), "the edit after {text} is missing");
+        assert!(
+            kept.primary.files.is_some(),
+            "the edit after {text} is missing"
+        );
     }
 }
 

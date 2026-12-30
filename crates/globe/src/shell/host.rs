@@ -4,9 +4,10 @@
 use super::{Shell, startup::Crash, unread};
 use crate::{press::Fixed, ui::button};
 use async_channel::Sender;
-use globe_engine::engine::{Engine, Greeted, Left, LinkError, Space, greet};
+use globe_engine::engine::{Engine, Greeted, Left, LinkError, Space, greet_with};
 use gpui::{prelude::*, *};
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
@@ -40,9 +41,21 @@ pub(crate) struct Claim {
 impl Claim {
     /// `None` when a window of this folder is open already.
     pub fn take(data: &Path) -> io::Result<Option<Self>> {
+        let Some(mut claim) = Self::reserve(data)? else {
+            return Ok(None);
+        };
+        // A full disk costs only the word of how this window ended.
+        let _ = claim.file.set_len(0);
+        let _ = claim.file.write_all(b"open");
+        Ok(Some(claim))
+    }
+
+    /// Exclude an import while starting a host, without changing the window's
+    /// crash marker. Dropping the file releases the reservation.
+    pub(crate) fn reserve(data: &Path) -> io::Result<Option<Self>> {
         fs::create_dir_all(data)?;
         #[allow(clippy::disallowed_methods)] // Holds one word, and only the owner reads it.
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
@@ -54,10 +67,7 @@ impl Claim {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
-        let unclean = file.metadata().is_ok_and(|file| file.len() > 0);
-        // A full disk costs only the word of how this window ended.
-        let _ = file.set_len(0);
-        let _ = file.write_all(b"open");
+        let unclean = file.metadata()?.len() > 0;
         Ok(Some(Self { file, unclean }))
     }
 
@@ -96,6 +106,7 @@ pub(super) struct Host {
     pub working: usize,
     /// The hosts this window has linked to, one after another.
     links: usize,
+    pub pending_boards: HashSet<EntityId>,
 }
 
 enum Step {
@@ -107,13 +118,13 @@ enum Step {
 
 /// Starts a host if none answers, and greets it. Runs on a thread of its own,
 /// since a host can take seconds to read every space.
-fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
+fn reach(at: At, spaces: impl Fn() -> io::Result<Vec<Space>>, tell: Sender<Step>) {
     reach_with_clock(at, spaces, tell, Instant::now, thread::sleep);
 }
 
 fn reach_with_clock(
     at: At,
-    spaces: Vec<Space>,
+    spaces: impl Fn() -> io::Result<Vec<Space>>,
     tell: Sender<Step>,
     now: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
@@ -124,7 +135,7 @@ fn reach_with_clock(
     let mut deadline = Some(now() + REACH);
     while !tell.is_closed() {
         match globe_host::connect(&at.data) {
-            Ok(stream) => match greet(stream, &at.build, spaces.clone()) {
+            Ok(stream) => match greet_with(stream, &at.build, &spaces) {
                 Ok(greeted) => {
                     let _ = tell.try_send(Step::Greeted(greeted));
                     return;
@@ -166,6 +177,42 @@ fn reach_with_clock(
     }
 }
 
+/// The question at Quit and what it explains, if there is something to ask.
+/// `phone` and `connect` are the ways in that are on.
+pub(super) fn question(
+    working: bool,
+    phone: bool,
+    connect: Option<bool>,
+) -> Option<(&'static str, &'static str)> {
+    let title = match (working, phone, connect) {
+        (false, false, Some(false)) => return None,
+        (true, ..) => "Agents are still working",
+        (_, true, Some(true)) => "Phone access and Globe Connect are on",
+        (_, true, Some(false)) => "Phone access is on",
+        (_, false, Some(true)) => "Globe Connect is on",
+        (_, _, None) => "Globe is still checking the host",
+    };
+    let detail = match connect {
+        Some(true) => {
+            "Stopping ends every agent, and none of your devices can reach this computer. \
+             Otherwise only this window closes, and the work goes on while this computer is awake."
+        }
+        Some(false) if phone => {
+            "Stopping ends every agent and phone access. Otherwise only this window closes, and \
+             the work goes on while this computer is awake."
+        }
+        Some(false) => {
+            "Stopping ends every agent. You can close only this window to keep the work going \
+             while this computer is awake."
+        }
+        None => {
+            "Stopping ends every agent and disconnects any devices using this computer. \
+             Close just the window to keep the host running."
+        }
+    };
+    Some((title, detail))
+}
+
 impl Host {
     pub fn new(at: Option<At>, claim: Option<Claim>) -> Self {
         Self {
@@ -177,12 +224,28 @@ impl Host {
             keep: false,
             working: 0,
             links: 0,
+            pending_boards: HashSet::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pretend(&mut self) {
+        self.at = Some(At {
+            data: "/nowhere".into(),
+            build: String::new(),
+            program: None,
+        });
     }
 
     /// Whether the agents run in another process.
     pub fn apart(&self) -> bool {
         self.at.is_some()
+    }
+
+    pub(super) fn share_address(&self) -> Option<(PathBuf, String)> {
+        let at = self.at.as_ref()?;
+        (self.links > 0 && matches!(self.says, Says::Nothing | Says::Kept(_)))
+            .then(|| (at.data.clone(), at.build.clone()))
     }
 
     /// Ends the link as the window goes.
@@ -217,10 +280,21 @@ impl Shell {
             build: at.build.clone(),
             program: at.program.clone(),
         };
-        let spaces = self.engine.spaces();
+        let engine = self.engine.clone();
+        let review = self.project_change.clone().zip(self.preferences.clone());
+        let flushed = review.is_some().then(|| self.saver.flushed());
+        let spaces = move || {
+            if let Some((pending, file)) = &review {
+                pending.recover(file, &engine)?;
+            }
+            Ok(engine.spaces())
+        };
         let (tell, heard) = async_channel::unbounded();
-        thread::spawn(move || reach(at, spaces, tell));
         self.host.reaching = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Some(flushed) = flushed {
+                flushed.await;
+            }
+            thread::spawn(move || reach(at, spaces, tell));
             while let Ok(step) = heard.recv().await {
                 let told = this.update_in(cx, |shell, window, cx| {
                     shell.host.says = match step {
@@ -247,6 +321,9 @@ impl Shell {
             self.lost(window, cx);
             return self.host.says;
         }
+        if self.save_on_link || !first {
+            self.save();
+        }
         if crashed {
             let before = self.crashed.take();
             let window = before.as_ref().is_some_and(|crash| crash.window);
@@ -254,6 +331,8 @@ impl Shell {
             self.crashed = Some(Crash::new(window, true, last, self.preferences.as_deref()));
         }
         self.phone.read(cx).report_again();
+        self.connect.read(cx).report_again();
+        self.link_boards(cx);
         self.share_notify();
         // Those read before there was a link couldn't be settled yet, and the
         // one on screen couldn't look at its project.
@@ -271,8 +350,17 @@ impl Shell {
 
     /// The link is gone. Starts a new host at once, unless they keep dying.
     pub(super) fn lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_computer(cx);
         self.host.working = 0;
+        self.host.pending_boards.clear();
+        self.sharing.shutdown();
         self.phone.update(cx, |phone, cx| phone.forget(cx));
+        self.connect.update(cx, |connect, cx| connect.forget(cx));
+        self.asking
+            .update(cx, |asking, cx| asking.forget(window, cx));
+        for space in &self.spaces {
+            space.board.update(cx, |board, cx| board.disconnect(cx));
+        }
         for chat in self.spaces.iter().flat_map(|space| &space.threads) {
             chat.update(cx, |chat, cx| chat.link_lost(window, cx));
         }
@@ -343,7 +431,7 @@ impl Shell {
                 .on_click(cx.listener(move |shell, _, window, cx| match says {
                     Says::Updating => shell.stop_old(cx),
                     Says::Gone => shell.try_again(window, cx),
-                    _ => cx.quit(),
+                    _ => super::leave::quit(cx),
                 }))
         });
         Some(unread::note("host-note", text, seen, action))
@@ -351,8 +439,16 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{At, REACH, Says, Step, reach, reach_with_clock};
+pub(super) mod tests {
+    mod board;
+    mod delegation;
+    mod pictures;
+    mod project_update;
+    mod schedules;
+    mod sharing;
+    mod workflows;
+
+    use super::{At, REACH, Says, Step, question, reach, reach_with_clock};
     use crate::{
         chat::Chat,
         shell::{Panel, Quit, Shell, Startup, StopAndQuit},
@@ -378,16 +474,29 @@ mod tests {
 
     /// A host in this process, on a real socket, with a fake CLI that never
     /// finishes a turn.
-    struct Served {
+    pub(in crate::shell) struct Served {
         dir: tempfile::TempDir,
-        engine: Engine,
-        /// How each link ended.
+        pub(in crate::shell) engine: Engine,
+        /// Only window disconnects. A one-shot command uses its own connection.
         left: mpsc::Receiver<Left>,
-        links: Arc<Mutex<Vec<UnixStream>>>,
+        links: Arc<Mutex<Vec<std::sync::Weak<UnixStream>>>>,
     }
 
     impl Served {
-        fn new() -> Self {
+        pub(in crate::shell) fn new() -> Self {
+            Self::with_transport(|stream, _| stream)
+        }
+
+        fn with_transport(
+            connect: impl Fn(UnixStream, &Engine) -> UnixStream + Send + 'static,
+        ) -> Self {
+            Self::configured(connect, std::convert::identity)
+        }
+
+        fn configured(
+            connect: impl Fn(UnixStream, &Engine) -> UnixStream + Send + 'static,
+            configure: impl FnOnce(Worker) -> Worker,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("project");
             std::fs::create_dir(&root).unwrap();
@@ -410,7 +519,7 @@ mod tests {
             let agent = dir.path().join("agent");
             // Its output stays open. One that closes it counts as ended a second later.
             globe_testing::script(&agent, "#!/bin/sh\nwhile read -r line; do :; done\n");
-            let engine = Engine::new(Some(Worker::start(dir.path().to_owned())));
+            let engine = Engine::new(Some(configure(Worker::start(dir.path().to_owned()))));
             engine.use_program(agent);
             let listener =
                 UnixListener::bind(globe_host::socket_path(dir.path()).unwrap()).unwrap();
@@ -419,15 +528,20 @@ mod tests {
             let (serving, held) = (engine.clone(), links.clone());
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    held.lock().unwrap().push(stream.try_clone().unwrap());
+                    let stream = connect(stream, &serving);
+                    // Remember live sockets for cut(), without prolonging a
+                    // completed controller's lifetime beyond its handler.
+                    let connection = Arc::new(stream.try_clone().unwrap());
+                    held.lock().unwrap().push(Arc::downgrade(&connection));
                     let (engine, tell) = (serving.clone(), tell.clone());
-                    let held = stream.try_clone().unwrap();
                     thread::spawn(move || {
-                        if let Ok(how) = engine.serve(stream, "test") {
+                        if let Ok(how) = engine.serve(stream, "test")
+                            && how != Left::Command
+                        {
                             let _ = tell.send(how);
                         }
                         // A host closes what it has served, whoever holds a copy.
-                        let _ = held.shutdown(Shutdown::Both);
+                        let _ = connection.shutdown(Shutdown::Both);
                     });
                 }
             });
@@ -439,7 +553,7 @@ mod tests {
             }
         }
 
-        fn open<'a>(
+        pub(in crate::shell) fn open<'a>(
             &self,
             cx: &'a mut TestAppContext,
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
@@ -476,9 +590,11 @@ mod tests {
         }
 
         /// Cuts the link, as a host that dies does.
-        fn cut(&self) {
+        pub(in crate::shell) fn cut(&self) {
             for link in self.links.lock().unwrap().drain(..) {
-                let _ = link.shutdown(Shutdown::Both);
+                if let Some(link) = link.upgrade() {
+                    let _ = link.shutdown(Shutdown::Both);
+                }
             }
         }
 
@@ -494,7 +610,10 @@ mod tests {
     }
 
     #[track_caller]
-    fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    pub(in crate::shell) fn until(
+        cx: &mut VisualTestContext,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
@@ -504,6 +623,236 @@ mod tests {
             assert!(Instant::now() < deadline, "not done after 20 s");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn connect_to_host<'a>(
+        cx: &'a mut TestAppContext,
+        engine: &Engine,
+        project_id: String,
+        access: t3_host::Access,
+    ) -> (
+        t3_host::Listener,
+        Entity<crate::shell::server::Server>,
+        &'a mut VisualTestContext,
+    ) {
+        use crate::shell::tests::{click, setup};
+        use gpui::{px, size};
+        use t3_host::{Listener, Options, token_digest};
+
+        let key = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let listener = Listener::start(
+            engine.clone(),
+            Options {
+                project_id,
+                token_digest: token_digest(&key).unwrap(),
+                access,
+            },
+        )
+        .unwrap();
+        cx.executor().allow_parking();
+        let (shell, w) = setup(cx);
+        w.simulate_resize(size(px(1140.), px(740.)));
+        w.simulate_input("Unsaved local note");
+        w.simulate_keystrokes("secondary-shift-h");
+        w.run_until_parked();
+        w.simulate_input(&format!("http://127.0.0.1:{}", listener.port()));
+        click(w, "use-token");
+        w.simulate_input(&key);
+        click(w, "connect-direct");
+        let server = shell.read_with(w, |shell, _| shell.server_view().expect("server view"));
+        (listener, server, w)
+    }
+
+    #[gpui::test]
+    fn the_window_can_resume_a_native_shell_without_agent_permissions(cx: &mut TestAppContext) {
+        use crate::shell::tests::click;
+        use globe_engine::engine::Space;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("terminal");
+        std::fs::create_dir(&project).unwrap();
+        let mut record = Record::new(project.clone());
+        record
+            .session
+            .import_exchange("Question".into(), "Answer".into());
+        let space = Space {
+            root: project.clone(),
+            name: "Scratch".into(),
+            symbol: "S".into(),
+            colors: (0, 0),
+            model: Default::default(),
+            instructions: None,
+        };
+        let engine = Engine::new(Some(Worker::start(base.join("profile"))));
+        engine.set_spaces(vec![space.clone()]);
+        engine.adopt(record, space.model.clone());
+        engine.loaded(&project);
+        let (listener, server, w) = connect_to_host(
+            cx,
+            &engine,
+            space.id(),
+            t3_host::Access {
+                terminal: true,
+                ..Default::default()
+            },
+        );
+        let wait = |w: &mut VisualTestContext, name: &'static str| {
+            until(w, |w| {
+                w.executor().advance_clock(Duration::from_millis(25));
+                w.debug_bounds(name).is_some()
+            });
+        };
+        let wait_for_text = |w: &mut VisualTestContext, marker: &str| {
+            until(w, |w| {
+                w.executor().advance_clock(Duration::from_millis(25));
+                server.read_with(w, |s, cx| {
+                    s.terminal_text(cx)
+                        .is_some_and(|text| text.contains(marker))
+                })
+            });
+        };
+        wait(w, "remote-terminal");
+        assert!(w.debug_bounds("remote-send").is_none());
+        assert!(w.debug_bounds("remote-files").is_none());
+        click(w, "remote-terminal");
+        wait(w, "remote-terminal-open");
+        click(w, "remote-terminal-open");
+        wait(w, "remote-terminal-grid");
+        w.simulate_input("n=17; echo joined-$((n+1))");
+        w.simulate_keystrokes("enter");
+        wait_for_text(w, "joined-18");
+        click(w, "remote-conversation");
+        wait(w, "remote-terminal");
+        click(w, "remote-terminal");
+        wait(w, "remote-terminal-open");
+        click(w, "remote-terminal-open");
+        wait_for_text(w, "joined-18");
+        w.simulate_input("echo kept-$((n+2))");
+        w.simulate_keystrokes("enter");
+        wait_for_text(w, "kept-19");
+        click(w, "remote-terminal-close");
+        wait(w, "remote-terminal-open");
+        click(w, "back-to-local");
+        w.run_until_parked();
+        w.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            w.read_from_clipboard().unwrap().text().as_deref(),
+            Some("Unsaved local note")
+        );
+        drop(listener);
+        engine.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_window_reviews_a_saved_turn_and_the_current_file_from_a_read_only_host(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{chat::tests::worktrees::project, shell::tests::click};
+        use globe_core::git::{self, Stop, Target};
+        use globe_engine::{engine::Space, history::Source};
+        use std::fs;
+        use t3_host::Access;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let project = project(&home);
+        let profile = home.join("remote");
+        let worker = Worker::start(profile.clone());
+        let mut record = Record::new(project.clone());
+        let copy = worker.archive.worktree_root(&record);
+        let stop = Stop::default();
+        let tree = git::create(&project, &copy, "test-review", None, &stop).unwrap();
+        record = record.in_worktree(tree.clone());
+        let target = Target {
+            project: project.clone(),
+            root: copy.clone(),
+            tree,
+        };
+        let stores = profile.join("kept");
+        let before = git::keep(&target, &stores, &record.id, true, &stop).unwrap();
+        fs::write(copy.join("module"), "Saved at the end of this turn\n").unwrap();
+        let after = git::keep(&target, &stores, &record.id, false, &stop).unwrap();
+        record
+            .session
+            .import_exchange("Change a line".into(), "Updated module".into());
+        record.sources.insert(
+            0,
+            Source {
+                kept: Some(before),
+                after: Some(after),
+                ..Source::default()
+            },
+        );
+        fs::write(copy.join("module"), "Newer server text").unwrap();
+
+        let space = Space {
+            root: project.clone(),
+            name: "Review".into(),
+            symbol: "R".into(),
+            colors: (0, 0),
+            model: Default::default(),
+            instructions: None,
+        };
+        let engine = Engine::new(Some(worker));
+        engine.set_spaces(vec![space.clone()]);
+        engine.adopt(record, space.model.clone());
+        engine.loaded(&project);
+        let (listener, _, w) = connect_to_host(
+            cx,
+            &engine,
+            space.id(),
+            Access {
+                changes: true,
+                files: true,
+                ..Access::default()
+            },
+        );
+        let wait = |w: &mut VisualTestContext, name: &'static str| {
+            until(w, |w| {
+                w.executor().advance_clock(Duration::from_millis(25));
+                w.debug_bounds(name).is_some()
+            });
+        };
+        wait(w, "remote-changes");
+        for hidden in ["remote-send", "remote-terminal", "explorer-edit-here"] {
+            assert!(
+                w.debug_bounds(hidden).is_none(),
+                "{hidden} in a read-only connection"
+            );
+        }
+        click(w, "remote-changes");
+        wait(w, "copy-remote-patch");
+        click(w, "copy-remote-patch");
+        let patch = w.read_from_clipboard().unwrap().text().unwrap();
+        assert!(patch.contains("+Saved at the end of this turn"));
+        assert!(!patch.contains("Newer server text"));
+        click(w, "remote-files");
+        wait(w, "remote-file-0");
+        click(w, "remote-file-0");
+        wait(w, "remote-file-copy");
+        click(w, "remote-file-copy");
+        assert_eq!(
+            w.read_from_clipboard().unwrap().text().unwrap(),
+            "Newer server text"
+        );
+        assert!(w.debug_bounds("explorer-edit-here").is_none());
+        click(w, "back-to-local");
+        w.run_until_parked();
+        w.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            w.read_from_clipboard().unwrap().text().unwrap(),
+            "Unsaved local note"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("module")).unwrap(),
+            "user changes"
+        );
+        drop(listener);
+        engine.shutdown();
     }
 
     /// Sends a prompt from the window, and waits until both sides see the turn.
@@ -517,7 +866,14 @@ mod tests {
         thread.desk(Action::Submit("Go".into())).unwrap();
         until(cx, |cx| {
             let seen = cx.read(|cx| shell.read(cx).engine.working());
-            seen == 1 && served.engine.working() == 1
+            // Running can arrive before the first prompt has been added to both records.
+            seen == 1
+                && served.engine.working() == 1
+                && thread.read(|t| !t.record().unsent())
+                && served
+                    .engine
+                    .thread(thread.id())
+                    .is_some_and(|origin| origin.read(|t| !t.record().unsent()))
         });
     }
 
@@ -545,13 +901,214 @@ mod tests {
     }
 
     #[gpui::test]
+    fn lost_receipt_cannot_undo_a_committed_project_on_reconnect(cx: &mut TestAppContext) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cut = Arc::new(AtomicBool::new(false));
+        let dropped = cut.clone();
+        let served = Served::with_transport(move |mut window, engine| {
+            if dropped.load(Ordering::Acquire) {
+                return window;
+            }
+            let (mut relay, host) = UnixStream::pair().unwrap();
+            let mut requests = window.try_clone().unwrap();
+            let mut to_host = relay.try_clone().unwrap();
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut requests, &mut to_host);
+                let _ = to_host.shutdown(Shutdown::Write);
+            });
+            let owner = engine.clone();
+            let lost = dropped.clone();
+            thread::spawn(move || {
+                for response in BufReader::new(&mut relay).lines().map_while(Result::ok) {
+                    if response.starts_with(r#"{"Acted":"#) && owner.spaces().len() == 2 {
+                        lost.store(true, Ordering::Release);
+                        break;
+                    }
+                    if writeln!(window, "{response}").is_err() {
+                        break;
+                    }
+                }
+                let _ = window.shutdown(Shutdown::Both);
+                let _ = relay.shutdown(Shutdown::Both);
+            });
+            host
+        });
+        let (shell, w) = served.open(cx);
+        let path = served.dir.path().join("approved");
+        std::fs::create_dir(&path).unwrap();
+        let root = path.canonicalize().unwrap();
+        let (sent, received) = mpsc::channel();
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let mut project = s.spaces[0].project.clone();
+                project.root = root.clone();
+                s.register_project(
+                    project,
+                    window,
+                    cx,
+                    |_| Ok(()),
+                    move |result| {
+                        sent.send(result).unwrap();
+                    },
+                );
+            })
+        });
+        until(w, |cx| cx.read(|cx| shell.read(cx).host.links >= 2));
+        assert!(cut.load(Ordering::Acquire));
+        let mut reply = None;
+        until(w, |_| {
+            reply = received.try_recv().ok();
+            reply.is_some()
+        });
+        reply.unwrap().unwrap();
+        assert_eq!(shell.read_with(w, |s, _| s.spaces.len()), 2);
+        assert_eq!(served.engine.spaces()[1].root, root);
+        assert_eq!(
+            shell.read_with(w, |s, _| s.engine.spaces()),
+            served.engine.spaces()
+        );
+        close(&shell, w);
+        let saved = Settings::load(&served.dir.path().join("spaces.json")).unwrap();
+        assert_eq!(saved.projects.len(), 2);
+        assert_eq!(saved.projects[1].root, root);
+    }
+
+    #[gpui::test]
+    fn registering_a_project_waits_for_the_host_and_preserves_intervening_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let served = Served::new();
+        let file = served.dir.path().join("spaces.json");
+        let (shell, w) = served.open(cx);
+        let original = served.engine.spaces();
+        let register = |name: &str, w: &mut VisualTestContext| {
+            let path = served.dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let (sent, received) = mpsc::channel();
+            w.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    let mut project = s.spaces[0].project.clone();
+                    project.root = path.canonicalize().unwrap();
+                    let host = served.engine.clone();
+                    let window_engine = s.engine.clone();
+                    let settings_file = file.clone();
+                    let root = project.root.clone();
+                    s.register_project(
+                        project,
+                        window,
+                        cx,
+                        |_| Ok(()),
+                        move |result| {
+                            if result.is_ok() {
+                                let saved = Settings::load(&settings_file).unwrap();
+                                assert_eq!(saved.projects[1].root, root);
+                                assert_eq!(host.spaces()[1].root, root);
+                                assert_eq!(host.spaces(), window_engine.spaces());
+                            }
+                            sent.send(result).unwrap();
+                        },
+                    );
+                    assert_eq!(s.spaces.len(), original.len());
+                    s.sidebar_width = gpui::px(307.);
+                    s.save();
+                })
+            });
+            let mut reply = None;
+            until(w, |_| {
+                reply = received.try_recv().ok();
+                reply.is_some()
+            });
+            reply.unwrap()
+        };
+        let backup = served.dir.path().join("backup");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(register("rejected", w).is_err());
+        assert_eq!(served.engine.spaces(), original);
+        assert_eq!(shell.read_with(w, |s, _| s.spaces.len()), original.len());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+        register("new", w).unwrap();
+        let saved = Settings::load(&file).unwrap();
+        assert_eq!(saved.sidebar_width, gpui::px(307.));
+        assert_eq!(saved.projects.len(), 2);
+        assert_eq!(
+            shell.read_with(w, |s, _| (s.active, s.spaces.len())),
+            (0, 2)
+        );
+        assert_eq!(saved.active, 0);
+        close(&shell, w);
+    }
+
+    #[gpui::test]
+    fn project_workspace_reaches_the_linked_host_before_a_prompt(cx: &mut TestAppContext) {
+        use globe_engine::thread::WorkspaceChoice::{NewWorktree, Project};
+
+        let served = Served::new();
+        let file = served.dir.path().join("project/t3.json");
+        std::fs::write(file, r#"{"defaultThreadEnvMode":"local"}"#).unwrap();
+        let (shell, w) = served.open(cx);
+        let selected = |w: &VisualTestContext| {
+            shell.read_with(w, |s, cx| {
+                let space = &s.spaces[0];
+                let id = space.threads[space.selected].read(cx).id();
+                s.engine.thread(id).unwrap()
+            })
+        };
+        let assert_copies = |w: &VisualTestContext, choice, vacant| {
+            let local = selected(w);
+            shell.read_with(w, |s, _| s.engine.sync());
+            let remote = served.engine.thread(local.id()).unwrap();
+            for handle in [local, remote] {
+                assert_eq!(
+                    handle.read(|t| (t.workspace_choice(), t.vacant())),
+                    (choice, vacant)
+                );
+            }
+        };
+        assert_copies(w, Project, true);
+        w.update(|window, cx| shell.update(cx, |s, cx| s.open_profile(window, cx)));
+        w.run_until_parked();
+        for button in ["profile-workspace-worktree", "profile-save"] {
+            let at = w.debug_bounds(button).unwrap().center();
+            w.simulate_click(at, Modifiers::default());
+            w.run_until_parked();
+        }
+        assert_copies(w, NewWorktree, true);
+        w.simulate_input("Keep this draft");
+        w.run_until_parked();
+        assert_copies(w, NewWorktree, false);
+        close(&shell, w);
+    }
+
+    #[gpui::test]
     fn quitting_with_nothing_running_asks_nothing_and_ends_the_host(cx: &mut TestAppContext) {
         let served = Served::new();
         let (shell, cx) = served.open(cx);
+        let status = globe_host::connect::Status::default();
+        let report = globe_host::Say::Connect(status);
+        served
+            .engine
+            .tell_window_of_host(serde_json::to_value(report).unwrap());
+        until(cx, |cx| {
+            cx.read(|cx| shell.read(cx).connect.read(cx).is_on() == Some(false))
+        });
         cx.dispatch_action(Quit);
         assert!(!asks(cx));
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[gpui::test]
+    fn quitting_before_the_host_answers_lets_the_user_keep_it_running(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        cx.dispatch_action(Quit);
+        answer(cx, "question-keep");
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Bye);
     }
 
     #[gpui::test]
@@ -585,6 +1142,21 @@ mod tests {
         assert_eq!(served.left(), Left::End { now: true });
     }
 
+    #[test]
+    fn the_question_at_quit_names_what_is_on() {
+        assert_eq!(question(false, false, Some(false)), None);
+        for (working, phone, connect, says) in [
+            (true, true, true, "Agents are still working"),
+            (false, true, false, "Phone access is on"),
+            (false, false, true, "Globe Connect is on"),
+            (false, true, true, "Phone access and Globe Connect are on"),
+        ] {
+            let (title, detail) = question(working, phone, Some(connect)).unwrap();
+            assert_eq!(title, says);
+            assert_eq!(detail.contains("none of your devices"), connect);
+        }
+    }
+
     #[gpui::test]
     fn quitting_twice_asks_once(cx: &mut TestAppContext) {
         let served = Served::new();
@@ -613,7 +1185,7 @@ mod tests {
         let finished = now.get() + REACH * 2;
         reach_with_clock(
             at,
-            Vec::new(),
+            || Ok(Vec::new()),
             tell,
             || now.get(),
             |_| {
@@ -647,7 +1219,7 @@ mod tests {
             build: "old".into(),
             program: Some(program),
         };
-        let reaching = thread::spawn(move || reach(at, Vec::new(), tell));
+        let reaching = thread::spawn(move || reach(at, || Ok(Vec::new()), tell));
         let deadline = Instant::now() + Duration::from_secs(20);
         while !started.exists() {
             assert!(Instant::now() < deadline, "not started after 20 s");

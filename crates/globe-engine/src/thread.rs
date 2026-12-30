@@ -11,7 +11,7 @@ use crate::{
     history::{Delivered, Delivery, Record, Source, millis},
     models::{Catalog, Model},
     store::{Row, Unopened},
-    usage::Entry,
+    usage::{Backend, Entry},
 };
 use checkout::Purpose;
 use globe_core::{
@@ -1438,6 +1438,10 @@ impl Thread {
                 project: self.record.project.clone(),
                 thread: self.record.id.clone(),
                 provider: model.provider,
+                backend: model
+                    .backend
+                    .clone()
+                    .map_or(Backend::BuiltIn, Backend::Custom),
                 model: spent.model,
                 tokens: spent.tokens,
             });

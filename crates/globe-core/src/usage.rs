@@ -144,8 +144,13 @@ impl Limits {
         for limit in newer.0 {
             match self.0.iter_mut().find(|known| known.key == limit.key) {
                 Some(known) => {
-                    let again = |at: i64| known.resets.is_none_or(|then| at > then + SAME);
-                    if known.used < 100 || limit.resets.is_some_and(again) {
+                    let again = match (known.resets, limit.resets) {
+                        (Some(then), Some(at)) if at < then.saturating_sub(SAME) => continue,
+                        (Some(then), Some(at)) => at > then.saturating_add(SAME),
+                        (None, Some(_)) => true,
+                        (_, None) => false,
+                    };
+                    if known.used < 100 || again {
                         known.used = limit.used;
                     }
                     known.resets = limit.resets.or(known.resets);
@@ -167,6 +172,40 @@ mod tests {
         limits.merge(Limits(vec![limit("b", 50.), limit("c", 1.)]));
         let used: Vec<_> = limits.0.iter().map(|l| (&*l.key, l.used)).collect();
         assert_eq!(used, [("a", 6), ("b", 50), ("c", 1)]);
+    }
+
+    #[test]
+    fn a_late_report_cannot_replace_a_newer_window_in_either_order() {
+        let window = |used, resets| {
+            Limits(vec![Limit::new(
+                "5h",
+                "5-hour limit".into(),
+                used,
+                Some(resets),
+            )])
+        };
+        for (old, current) in [
+            (window(12., 1000), window(100., 19_000)),
+            (window(100., 1000), window(12., 19_000)),
+        ] {
+            let mut forward = old.clone();
+            forward.merge(current.clone());
+            assert_eq!(forward, current);
+            let mut reversed = current.clone();
+            reversed.merge(old);
+            assert_eq!(reversed, current);
+            assert!(!reversed.0[0].over(2000));
+        }
+    }
+
+    #[test]
+    fn small_clock_differences_still_allow_updates_in_the_same_window() {
+        let report = |used, resets| Limits(vec![Limit::new("a", "a".into(), used, Some(resets))]);
+        let mut limits = report(10., 1000);
+        limits.merge(report(100., 940));
+        assert_eq!(limits.0[0].used, 100);
+        limits.merge(report(20., 1000));
+        assert_eq!(limits.0[0].used, 100);
     }
 
     #[test]

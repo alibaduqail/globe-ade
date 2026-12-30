@@ -16,7 +16,7 @@ use globe_core::{
     session::{Command, Event, Outcome, SessionId},
     usage::{Limits, Tokens},
 };
-use globe_engine::usage::Entry;
+use globe_engine::usage::{Backend, Entry};
 use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::PathBuf, time::Duration};
@@ -28,6 +28,7 @@ fn entry(at: &str, provider: Provider, model: &str, project: &str, output: u64) 
         project: project.into(),
         thread: "t".into(),
         provider,
+        backend: Backend::Unknown,
         model: model.into(),
         tokens: Tokens {
             input: 1,
@@ -63,7 +64,7 @@ fn a_report_has_every_day_and_ranks_what_was_used() {
     let total = report.total.tokens;
     assert_eq!((total.output, total.cache_read), (128, 4000));
     // Opus wrote less than Haiku, but it read the conversation twice.
-    let models = report.models.iter().map(|((_, model), _)| &**model);
+    let models = report.models.iter().map(|(model, _)| model.id.as_str());
     assert_eq!(models.collect::<Vec<_>>(), ["astra", "opus", "haiku"]);
     let projects = report
         .projects
@@ -96,6 +97,43 @@ fn a_limit_of_five_hours_has_what_was_used_since_it_began() {
     let used = report.threads.iter();
     let used = used.map(|(thread, sum)| (&*thread.id, sum.tokens.output));
     assert_eq!(used.collect::<Vec<_>>(), [("other", 17), ("t", 7)]);
+}
+
+#[test]
+fn codex_counts_custom_and_unknown_backends_by_day_but_not_against_the_plan() {
+    let at = "2026-12-25T17:00:00Z";
+    let now = "2026-12-25T20:00:00Z".parse().unwrap();
+    let with_backend = |backend, output| Entry {
+        backend,
+        ..entry(at, Provider::Codex, "same", "/bakery", output)
+    };
+    let entries = [
+        with_backend(Backend::Unknown, 10),
+        with_backend(Backend::Custom("ollama".into()), 30),
+        with_backend(Backend::BuiltIn, 20),
+    ];
+    let daily = Report::new(&entries, days(7, now, &TimeZone::UTC), None);
+    assert_eq!(daily.total.tokens.output, 60);
+    assert_eq!(daily.parts[6].used, [0, 69]);
+    let catalog = globe_engine::models::Catalog::loading();
+    let names = daily.models.iter().map(|(model, _)| model.name(&catalog));
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        ["ollama · same", "same", "same · unknown backend"]
+    );
+    let plan = Report::new(&entries, hours(now, &TimeZone::UTC), Some(Provider::Codex));
+    assert_eq!(plan.total.tokens.output, 20);
+    assert_eq!(plan.parts[2].used, [0, 23]);
+    assert_eq!(plan.models.len(), 1);
+    assert_eq!(plan.threads[0].1.tokens.output, 20);
+    assert_eq!(plan.projects[0].1.tokens.output, 20);
+    let local = Report::new(
+        &entries[..2],
+        hours(now, &TimeZone::UTC),
+        Some(Provider::Codex),
+    );
+    assert!(local.models.is_empty());
+    assert!(local.total.tokens.is_zero());
 }
 
 #[test]

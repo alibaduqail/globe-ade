@@ -13,6 +13,24 @@ use std::{
 
 const FILE: &str = "usage.jsonl";
 
+/// A missing field on an older line says nothing about the backend. New lines
+/// record null for the provider's own backend or the name of a custom one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Backend {
+    BuiltIn,
+    Custom(String),
+    #[default]
+    #[serde(skip)]
+    Unknown,
+}
+
+impl Backend {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
 /// What one model used in one turn. The names are on disk, so never change one,
 /// and give a new field a default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +40,8 @@ pub struct Entry {
     pub project: PathBuf,
     pub thread: String,
     pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Backend::is_unknown")]
+    pub backend: Backend,
     /// As the provider names it.
     pub model: String,
     #[serde(flatten)]
@@ -83,7 +103,7 @@ pub(crate) fn read(root: &Path) -> io::Result<Ledger> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, FILE, Ledger, append, read};
+    use super::{Backend, Entry, FILE, Ledger, append, read};
     use crate::accounts::Provider;
     use globe_core::usage::Tokens;
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -94,6 +114,7 @@ mod tests {
             project: "/work/bakery".into(),
             thread: "t".into(),
             provider: Provider::Codex,
+            backend: Backend::Unknown,
             model: "gpt-6.3-astra".into(),
             tokens: Tokens {
                 input: 1,
@@ -109,6 +130,52 @@ mod tests {
         let line = r#"{"at_ms":7,"project":"/work/bakery","thread":"t","provider":"Codex","model":"gpt-6.3-astra","input":1,"output":2,"cache_read":3,"cache_write":4}"#;
         assert_eq!(serde_json::to_string(&entry(7)).unwrap(), line);
         assert_eq!(serde_json::from_str::<Entry>(line).unwrap(), entry(7));
+    }
+
+    #[test]
+    fn codex_tokens_keep_the_backend_of_the_turn() {
+        use crate::{
+            archive::Worker,
+            history::Record,
+            models::{Catalog, Model},
+            thread::Thread,
+        };
+        use globe_core::{runtime::Update, usage::Spent};
+
+        let root = tempfile::tempdir().unwrap();
+        let worker = Worker::start(root.path().to_owned());
+        let catalog = Catalog::loading();
+        let record = Record::new(root.path().join("project"));
+        let mut thread = Thread::new(record, Some(worker.archive.clone()), Model::default());
+        for backend in [Some("ollama".into()), None] {
+            thread.set_model(
+                &catalog,
+                Model {
+                    provider: Provider::Codex,
+                    id: Some("same".into()),
+                    backend,
+                },
+            );
+            thread.receive(
+                &catalog,
+                [Update::Spent(Spent {
+                    model: "same".into(),
+                    tokens: entry(1).tokens,
+                })],
+            );
+        }
+        let ledger = worker.archive.usage().recv_blocking().unwrap().unwrap();
+        assert_eq!(ledger.unreadable, 0);
+        assert_eq!(ledger.entries.len(), 2);
+        assert_eq!(ledger.entries[0].backend, Backend::Custom("ollama".into()));
+        assert_eq!(ledger.entries[1].backend, Backend::BuiltIn);
+        let lines = fs::read_to_string(root.path().join(FILE)).unwrap();
+        let rows: Vec<serde_json::Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["backend"], "ollama");
+        assert_eq!(rows[1].get("backend"), Some(&serde_json::Value::Null));
     }
 
     #[test]

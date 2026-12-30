@@ -291,6 +291,29 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    fn only_a_full_refresh_can_move_a_limit_back_to_an_earlier_window(cx: &mut TestAppContext) {
+        let report = |used, resets| {
+            Limits(vec![Limit {
+                key: "5h".into(),
+                name: "5-hour limit".into(),
+                used,
+                resets: Some(resets),
+                model: None,
+            }])
+        };
+        let now = Timestamp::from_second(2000).unwrap();
+        let retry = |cx: &App| free_at(plan(Provider::Codex, cx).unwrap(), "astra", now);
+        cx.update(|cx| {
+            heard(Provider::Codex, report(100, 19_000), cx);
+            heard(Provider::Codex, report(12, 1000), cx);
+            assert_eq!(retry(cx), Some(19_000));
+            listed(Provider::Codex, report(12, 1000), cx);
+            assert_eq!(retry(cx), None);
+            assert_eq!(plan(Provider::Codex, cx).unwrap(), report(12, 1000).0);
+        });
+    }
+
+    #[gpui::test]
     fn an_account_without_a_plan_ends_what_was_known(cx: &mut TestAppContext) {
         cx.update(|cx| hear(95, cx));
         let used = |cx: &mut TestAppContext| {

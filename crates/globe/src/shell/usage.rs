@@ -8,7 +8,7 @@ use crate::{
     usage::{self, NEAR, meter, short},
 };
 use globe_core::usage::{Limit, Tokens};
-use globe_engine::usage::{Entry, Ledger};
+use globe_engine::usage::{Backend, Entry, Ledger};
 use gpui::{prelude::*, *};
 use jiff::{SignedDuration, Timestamp, ToSpan, tz::TimeZone};
 use std::{
@@ -132,13 +132,39 @@ struct Thread {
     project: PathBuf,
 }
 
+/// The same model ID can run on several backends.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct UsedModel {
+    provider: Provider,
+    id: String,
+    backend: Backend,
+}
+
+impl UsedModel {
+    fn name(&self, catalog: &globe_engine::models::Catalog) -> String {
+        let choice = Model {
+            provider: self.provider,
+            ..Model::default()
+        };
+        match &self.backend {
+            Backend::BuiltIn => catalog.author(&choice, &self.id),
+            Backend::Custom(backend) => catalog.name(&Model {
+                id: Some(self.id.clone()),
+                backend: Some(backend.clone()),
+                ..choice
+            }),
+            Backend::Unknown => format!("{} · unknown backend", self.id),
+        }
+    }
+}
+
 /// What a range adds up to.
 #[derive(Debug, Default, PartialEq)]
 struct Report {
     parts: Vec<Part>,
     total: Sum,
     /// The most used first.
-    models: Vec<((Provider, String), Sum)>,
+    models: Vec<(UsedModel, Sum)>,
     projects: Vec<(PathBuf, Sum)>,
     threads: Vec<(Thread, Sum)>,
 }
@@ -150,8 +176,8 @@ fn ranked<K: Ord>(sums: impl IntoIterator<Item = (K, Sum)>) -> Vec<(K, Sum)> {
 }
 
 impl Report {
-    /// Adds up everything from the first part on, or what one provider had of it. A
-    /// reply counts when it ended.
+    /// Adds up everything from the first part on, or only what belongs to one
+    /// provider's plan. A reply counts when it ended.
     fn new(entries: &[Entry], parts: Vec<Part>, only: Option<Provider>) -> Self {
         let mut report = Self {
             parts,
@@ -159,8 +185,17 @@ impl Report {
         };
         let (mut models, mut projects) = (HashMap::new(), HashMap::new());
         let mut threads = HashMap::new();
-        let counts = |entry: &&Entry| only.is_none_or(|only| only == entry.provider);
-        for entry in entries.iter().filter(counts) {
+        for entry in entries {
+            // Claude Code never offered custom backends, even on older lines.
+            let backend = match (&entry.backend, entry.provider) {
+                (Backend::Unknown, Provider::Claude) => &Backend::BuiltIn,
+                (backend, _) => backend,
+            };
+            if only
+                .is_some_and(|provider| provider != entry.provider || *backend != Backend::BuiltIn)
+            {
+                continue;
+            }
             let at = i64::try_from(entry.at_ms).ok();
             let Some(at) = at.and_then(|at| Timestamp::from_millisecond(at).ok()) else {
                 continue;
@@ -179,7 +214,11 @@ impl Report {
                 id: entry.thread.clone(),
                 project: entry.project.clone(),
             };
-            let model = (entry.provider, entry.model.clone());
+            let model = UsedModel {
+                provider: entry.provider,
+                id: entry.model.clone(),
+                backend: backend.clone(),
+            };
             let sums: [&mut Sum; 4] = [
                 &mut report.total,
                 models.entry(model).or_default(),
@@ -470,6 +509,9 @@ impl UsageView {
             return body
                 .child(muted(match (never, shown) {
                     (true, _) => "Nothing yet. Globe counts from the next reply on.",
+                    (_, Range::Limit(Provider::Codex, _)) => {
+                        "No matching Codex replies for this limit. Daily totals also include custom and unknown backends."
+                    }
                     (_, Range::Limit(..)) => {
                         "No reply in Globe has ended since this limit began. Other apps can use it up too."
                     }
@@ -518,12 +560,8 @@ impl UsageView {
         });
         let catalog = cx.global::<Catalog>();
         let all = report.total.weight;
-        let models = rows(&report.models, all, |(provider, model), sum| {
-            let choice = Model {
-                provider: *provider,
-                ..Model::default()
-            };
-            Row::new(catalog.author(&choice, model), Some(*provider), sum, all)
+        let models = rows(&report.models, all, |model, sum| {
+            Row::new(model.name(catalog), Some(model.provider), sum, all)
         });
         let projects = rows(&report.projects, all, |project, sum| {
             Row::new(folder(project, &report.projects), None, sum, all)
@@ -531,6 +569,10 @@ impl UsageView {
         let titles = self.titles.as_ref().map(|titles| titles(cx));
         let threads = threads(report, &titles.unwrap_or_default());
         let (by, of) = match shown {
+            Range::Limit(Provider::Codex, _) => (
+                "Written and read by hour",
+                "Shares cover completed replies in Globe through Codex’s own backend. Daily totals also include custom and unknown backends.",
+            ),
             Range::Limit(..) => (
                 "Written and read by hour",
                 "Shares are of what Globe’s replies used, not of the whole limit. A reply counts once it ends, and other apps aren’t in it.",

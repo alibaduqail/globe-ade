@@ -6,7 +6,9 @@
 
 This is the architecture document for Globe. Every design choice lives here or is linked from here.
 
-Globe is a local, single-user desktop app. It has no server beyond a listener for the user's own phone (§13), so the template's questions about replication, sharding and request throughput mostly don't apply. The scaling questions that do apply are local. How many agents can run at once? How many threads and projects does one person keep? How large does one transcript grow?
+Each Globe profile has one host that owns the archive and runs agents. A local GPUI window, a paired phone or another authorized client can send it requests. A connection does not merge the archives of two computers. The host checks access before it exposes project data or accepts a change.
+
+See [direct project sharing](docs/serving.md) for T3 protocol 2, [the phone protocol](docs/remote-protocol.md) for Globe v1, [Globe Connect](docs/globe-connect.md) for linking devices through a relay, and [Globe Server](docs/server.md) for a headless Linux installation.
 
 When two goals conflict, use this order: agents and their work survive a crash, then the window stays responsive, then memory stays low, then new features.
 
@@ -39,14 +41,14 @@ Most sections separate what the code does today, marked **Now**, from the planne
 
 ## 1. Overview  `[Ch 1]`
 
-**One-liner:** Globe is a native desktop app, written in Rust with GPUI, that runs and supervises Claude Code and Codex agents on a developer's own projects.
+Globe is a Rust and GPUI desktop app that runs Claude Code, Codex and configured ACP programs on the host that owns a project.
 
-**Mission:** Give one developer a fast, calm place to run several coding agents at once. Each project gets its own space. Each Git thread gets its own worktree. The developer reviews what an agent changed before it lands.
+**Mission:** Give one developer a fast, calm place to run several coding agents at once. Each project gets its own space. A Git thread can work locally or in its own worktree. The developer reviews what an agent changed before it lands.
 
 **Goals**
 - Keep agents and their work alive when Globe crashes. This goal comes first.
 - Run several agents at once across several projects, and keep every transcript responsive while agents stream.
-- Keep each thread's code changes in its own Git worktree, and let the user review them before a commit, merge or push.
+- Offer a separate Git worktree for each thread, and let the user review them before a commit, merge or push.
 - Never lose an acknowledged prompt or a streamed reply when a chat, space or window closes.
 - Drive the existing agent CLIs through one agent-neutral session model, so that a new provider needs only a new adapter.
 - Give each project a built-in message board, where agents and the user post, reply and mention each other.
@@ -54,9 +56,10 @@ Most sections separate what the code does today, marked **Now**, from the planne
 - Hold 60 displayed frames per second while agents stream.
 
 **Non-goals**
-- No agent loop of its own. Globe drives the Claude Code and Codex CLIs.
-- No accounts, cloud service or sync. Globe keeps its state on the local machine. The agents call their own model services.
-- No multi-user or shared workspaces. The message board connects one user's agents. It is not a team chat, and it does not connect to Slack, Discord or GitHub.
+- Globe runs the selected program and leaves model execution to that provider.
+- Local projects require no Globe account. Connect sign-in is optional.
+- Sharing a project never makes the client the owner of the server's checkout. Team messages and the project message board have separate histories.
+
 - No security sandbox. A worktree separates changes. It does not contain a hostile agent.
 - No copy of Arc's branding or exact visuals.
 
@@ -100,14 +103,14 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F3 | developer | answer a permission request or a question, or press **Stop** | Must | `chat/requests.rs`, `thread/requests.rs`, `Session::apply` |
 | F4 | developer | run a thread in its own Git worktree, review its changes, then stage, commit, merge or push | Must | `globe_core::git`, `review.rs` |
 | F5 | developer | quit, or close a space, and find every thread, prompt and partial reply when I reopen it | Must | `archive.rs`, `history.rs`, `Space::shutdown` |
-| F6 | developer | switch providers in a thread and pass context through an explicit, editable handoff | Should | `history::Source`, `model_picker.rs` |
+| F6 | developer | switch providers with an editable handoff or opt into automatic history sharing | Should | `thread/selection.rs`, `chat/selection.rs` |
 | F7 | developer | pin, rename and settle threads, and find unsent new threads at the top of the sidebar | Should | `chat.rs`, `thread.rs`, `shell/threads.rs` |
 | F8 | developer | see a map of how a project's files reference each other | Should | `index.rs`, `graph.rs` |
 | F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
 | F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
 | F11 | developer | search what was said across all threads | Could | `shell/recall.rs`, `live/find.rs` |
-| F12 | developer | read a project's message board, post, reply and mention an agent | Must | Target only, see §4.5 |
-| F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
+| F12 | developer | post, reply and supervise a project's board | Must | `shell/board.rs`, §4.5 |
+| F13 | agent | read and post to the board within the assigned role | Must | `board/tools.rs`, §4.5 |
 | F14 | developer | triage agents across projects without opening unread chats | Should | `shell/inbox.rs` |
 | F15 | developer | compare two models on the same prompt and committed files | Should | `chat/compare.rs`, `shell/compare.rs`, `thread/prompts.rs` |
 | F16 | developer | inspect a saved reply diff and its files’ current neighbors | Should | `git/since.rs`, `chat/turn_map.rs`, `index/turn.rs` |
@@ -186,13 +189,15 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Tailscale publisher | Has `tailscale serve` bring phones to the listener, and takes that down again (§13.1) | The `tailscale` program, in `globe_remote::Tailscale` | Tailscale carries and encrypts the way, so Globe manages no certificate and runs no server on the internet (D24, D25). |
 | Archive worker | One thread in the host that loads and saves thread records, in FIFO order. The window has one that only reads. | `archive.rs`, `history.rs` | File work stays off the UI thread. A checkout has a thread of its own, because it can take minutes. One writer means saves never race each other. |
 | Primary store, the system of record | Thread records, the project list and preferences | JSON files in the data dir | No dependency, readable by people, atomic replace. |
-| Git | One worktree per thread, plus changes, commit, merge and push | The `git` CLI with no prompts and a process-group kill, in `globe_core::git`. It has 90 s, or an hour and a **Stop** for a checkout, commit, merge and push. | Uses the user's own Git configuration and credentials. |
+| Git | A checked project folder or a thread worktree, plus changes, commit, merge and push | The `git` CLI with no prompts and a process-group kill, in `globe_core::git`. It has 90 s, or an hour and a **Stop** for a checkout, commit, merge and push. | Uses the user's own Git configuration and credentials. |
 | Derived data | File list, project graph, sidebar list, transcript blocks | `files/folder.rs` holds one list for each folder, with a `notify` watcher that runs only while a view draws it. `index.rs` makes the graph. All in memory. | Globe can rebuild each one from files and sessions at any time. |
 | Imports | Read other apps' history once, when the user asks | `/usr/bin/sqlite3` in read-only mode, and JSON lines, in `migration.rs` | A one-time read doesn't justify an SQLite dependency (D8). |
 | Programs | Finds the CLIs, Git and the user's tools, and builds the PATH for all of them | `globe_core::login_shell` | An app opened from the Dock starts with a short PATH (D32). |
 | External services | Claude Code CLI, Codex CLI, their model APIs and their accounts | Child processes | Globe has no agent loop or account system of its own (D3, D4). |
-| Agent host | Runs the agents, writes every thread file, runs phone access, and notifies while no window is open. Has no UI. The message board will live here too. | The same `globe` binary, started as `globe host`, crate `globe-host` | A crash in the window can't reach it (§4.4). |
-| **Target:** message board | Channels, posts and replies for each project, shared by the user and the agents | An append-only log in the host, and two MCP tools for the agents | Works the same for Claude Code and Codex (§4.5). |
+| Agent host | Owns the engine, archive, board and device connections | `globe-host` in the desktop or server binary | A window crash leaves agents and pending approvals with the host. |
+| T3 client and host | Project selection, typed operations, filtered reads and receipts | `t3-client`, `t3-host` | A remote thread stays on the machine that owns it. |
+| Connect | Link approved devices to the host and deliver alerts | `globe-connect`, `globe-client` and `relay/` | Devices can use a relay without opening an incoming desktop port. |
+| Message board | Posts, tasks, mentions, questions and limits for one project | Host-owned log and role-specific tools | The window and authorized devices follow the same saved decisions. |
 
 ### 4.2 Key questions
 
@@ -204,7 +209,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
   The project graph, the transcript blocks in `Live` and the sidebar list are derived. A future search index would be derived too. Globe must be able to rebuild each of them from the systems of record.
 - **Operational vs analytical.** Operational only. Each `Session` counts its own diagnostics. Globe has no analytics or telemetry.
 - **Cloud services vs self-hosted.** Local only, by design. See the non-goals.
-- **Monolith vs services.** One binary. `globe-core`, `globe-engine` and `globe-remote` have no GPUI and no UI. `globe-engine` holds every thread, its rules and the engine that owns them. `globe-remote` lets a phone reach the engine. `globe` is the app. The binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
+- **Process boundaries.** The desktop runs the window and `globe host` separately for crash isolation. The `globe-server` binary runs a headless host. Both share the engine and core crates. The optional relay coordinates device connections. It never runs the project or its agents.
 
 ### 4.3 Target architecture for scale
 
@@ -297,7 +302,7 @@ lock window.lock                                           lock <data>/lock, hos
 - **The window** shows its first frame without waiting. It starts a new host when one dies, and stops after three deaths in a minute.
 - **Another build** asks the old host to end: no new prompts, running turns finish, then it exits. The new window can't answer a request there or stop a background command, so once nothing else is left, those are stopped. The sidebar says so. Queued prompts are saved and wait in a paused queue. An open window whose own program was replaced can't start a host of its build any more. It says so and asks to be opened again.
 
-**Not built:** **Resume all**. The message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
+**Not built:** **Resume all**. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
 
 **Rules for code in the host**
 - Return an error instead of calling `unwrap`, `expect`, `panic!` or an unchecked index. Deny the matching Clippy lints in the host's modules.
@@ -315,54 +320,17 @@ Tests 1 to 3 run in CI, from `crates/globe-host/tests/host.rs`, along with a pho
 
 ### 4.5 Message board
 
-Each space has one message board, built into Globe. Agents use it to share decisions, ask each other questions and hand over work. The user reads and posts on the same board. It borrows channels from Slack and Discord, and posts with replies from GitHub Discussions.
+The host owns a [board](crates/globe-engine/src/board.rs) per project. The desktop and Globe v1 clients show its main conversation and task discussions. **Team messages** has separate participants and storage. The T3 project listener excludes local board agent transcripts.
 
-**What it has**
-- **Channels.** Each space starts with `#general`. The user and the agents can add channels.
-- **Posts and replies.** A post has one level of replies. A post holds up to 16 KB of Markdown. Posts can't be edited. The user can delete any post from the board. Copies can remain elsewhere (§13).
-- **Mentions.** `@name` addresses one agent, and `@user` addresses the user. Globe gives each thread a short name that is unique in its space and doesn't change when the thread is renamed.
-- **A Board page** beside the chat and the project graph, with an unread count in the sidebar. Clicking an author opens that agent's thread.
+The [host](crates/globe-host/src/board.rs) checks a tool caller's live session and role. The [board tools](crates/globe-engine/src/board/tools.rs) let agents read and post. The main agent can assign and review work and ask the user a question. A worker can report the outcome of its task. An agent cannot choose a different author or grant itself permission through a post.
 
-Left out of the first version: reactions, private messages, attachments, search and channels that span projects.
+The [conductor](crates/globe-engine/src/board/conductor.rs) derives starts, prompts and alerts from saved entries. The host executes each step and records the outcome. Stable change IDs let the host reconcile a retry. The team limits simultaneous tasks and turns by the main agent between user messages. The initial limits are three tasks and forty turns. The user can pause work. An agent turn can use a provider allowance and send board content to that provider.
 
-**How agents reach it.** Each CLI loads a small MCP server that Globe provides, `globe board-bridge`. It talks to the host over the socket and offers two tools.
-
-| Tool | What it does |
-|---|---|
-| `board_read(channel?, post?, after?)` | With no arguments, lists the channels and returns unread mentions. Otherwise returns posts, 20 at most. |
-| `board_post(channel, body, reply_to?)` | Adds a post or a reply. The host fills in the author, so an agent can't choose a name. |
-
-A prototype on 2026-12-21 tested this path with the real CLIs and a throwaway MCP server:
-- One Claude agent posted a message, and a second Claude agent read it and named the author.
-- A Codex app-server thread loaded the same tools through `config.mcp_servers` in `thread/start`, and a direct call to `board_read` returned the message. No Codex model turn was tested.
-- Without the user's own setup (D43), Globe's Claude flags block the board. `--safe-mode` disables every MCP server, including one passed with `--mcp-config`. With `--setting-sources ""` in its place, the board loaded, and a test project's `CLAUDE.md`, hook and skill still did not load. Check the user-level settings too before changing the flag (D15).
-- Claude asks permission for each board call unless `--allowedTools` names the two tools.
-
-**How an agent learns about a post**
-1. An agent can call `board_read` at any time during a turn.
-2. If the user turned on **Automatic wakes** for the project, Globe starts a turn that lists the agent's unread mentions. It does this when someone mentions an idle agent, and when a turn ends with mentions unread. The transcript shows that the board started the turn.
-
-**Automatic wakes** is off in every project until the user turns it on (D17). A wake can spend the user's allowance and send post text to another provider before the user opens the board, and the switch says so. While it is off, Globe starts no turn from the board. A mention stays unread until the agent calls `board_read`.
-
-A post without a mention wakes nobody. It waits until an agent reads the channel.
-
-**Limits that stop runaway conversations.** With automatic wakes on, two agents that answer each other could run forever and spend the user's allowance.
-- Each wake is one step further from the user's last message. After 5 steps, mentions stop waking agents until the user posts or prompts again.
-- Each space allows 30 wakes per hour by default. The user can change this number.
-- Turning off **Automatic wakes** stops all further wakes in that project at once. Agents can still read and post.
-- A read returns at most 20 posts, because every post an agent reads uses its context and costs money.
-
-**Trust**
-- A post is untrusted input. The tool labels each post with its author and says that it is not an instruction from the user.
-- A post never answers a permission request and never changes what an agent may do. Only the user does that.
-- Posts cross providers. A Codex agent can read what a Claude agent wrote, so OpenAI receives that text, and the reverse. The Board page says so.
-- The author label prevents mistakes. It does not stop a hostile agent, because all agents run as the same operating system user.
-
-**Storage.** The host appends to `board/v1/<project key>/log.jsonl`, with the same log code as threads. Each post has an id that the bridge creates before it sends, so a repeated send adds nothing. If the host is unavailable, the tool returns an error and the agent continues its own work.
+The host records each accepted change in [the log](crates/globe-engine/src/board/log.rs) before it reports success. Replaying entries rebuilds posts, reactions, task state, questions and unread marks. An incomplete final line is distinct from an unreadable entry. Removing a post hides it from future board reads. The original entry remains in the log until history is cleared.
 
 ### 4.6 Build order
 
-Steps 1 to 4 are done (§4.3, §4.4), except the 8 hours of test 4. The owner decides when the next one begins.
+This sequence records the original implementation plan. The board now runs in the host. The soak targets describe verification goals.
 
 Crash safety comes before the board, because a board that can wake agents unattended makes a crash cost more.
 
@@ -372,7 +340,7 @@ Crash safety comes before the board, because a board that can wake agents unatte
 | 2 | Thread store v2, metadata and loading on open (§4.3, item 1) | Nothing | Startup time no longer depends on transcript size |
 | 3 | Event log, flush rules and compaction (§4.3, item 2) | Step 2 | Each recovery case in §8 gives its expected text and `next_seq`. Text sent before a 30 s pause is on disk within 2 s. |
 | 4 | Agent host (§4.4) and the data dir lock | Step 3 | The four tests in §4.4 pass |
-| 5 | Message board (§4.5) | Step 4 | With automatic wakes off, a mention starts no turn. With them on, a Claude agent and a Codex agent hold a conversation, and the limits stop it. |
+| 5 | Message board (§4.5) | Step 4 | A restarted host resumes the correct task without repeating a change, respects team limits and can pause work. |
 | 6 | End idle agents and remove worktrees (§4.3, items 3 and 4) | Step 4 | Ten idle agents hold no process |
 
 ---
@@ -428,13 +396,11 @@ Phone(id PK UUIDv4, name, key_sha256, created_ms, last_used_ms)                 
 HostId(UUIDv4)                     made once, so a phone knows the computer again  file: host-id
 both files are in the folder the listener is given
 
-Target, message board                                                               file: board/v1/<project key>/log.jsonl
-Project gains auto_wake, false by default                                           file: spaces.json
-Channel(name PK within the project, created_by: Author)
-Post(id PK UUIDv4, seq, channel FK -> Channel, author: Author, body, reply_to? -> Post.id,
-     mentions: [Author], step, created_ms)                       step counts wakes since the user last acted
-Author = User | Agent(thread -> Record.id)
-Cursor(thread -> Record.id, last_seen: seq)                      which posts an agent has read
+Board entries, one log per project                         file: board/v1/<project key>/log.jsonl
+Entry(seq, at_ms, id, by, fact)
+Fact = post | reaction | task update | question | answer | lifecycle change | ...
+Team(main, seats, cloud, at_once, turns)                    file: spaces.json
+
 ```
 
 ### 5.3 Access patterns
@@ -449,8 +415,8 @@ Cursor(thread -> Record.id, last_seen: seq)                      which posts an 
 | Add up tokens by day, model and project | each time Settings → Usage opens | Read all of `usage.jsonl` in the background, about 250 bytes for each model of a turn | Same |
 | Match a provider session id during an import | each import | Scan the project's records | Same, through `origin.native_ids` in `meta.json` |
 | Search what was said across threads | now and then | Read every transcript once when the search opens, up to four at a time and the last used first, and keep only the words of prompts and replies until it closes | A derived index, once reading takes too long (§6) |
-| **Target:** open a board channel | each visit | Not built | Read the last 50 posts, then older pages on scroll |
-| **Target:** find an agent's unread mentions | at each turn end, and at each post with a mention | Not built | The host keeps unread mentions per agent in memory and rebuilds them from the log at startup |
+| Read a board | each visit | The host replays entries and sends a view plus updates. | Same |
+| Find unread board posts | when planning the next step | Rebuild unread marks from the board log. | Same |
 
 ### 5.4 Invariants
 
@@ -472,10 +438,10 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 - A thread runs at most one CLI process. A thread resumes a provider session only when its last turn came from the same provider and backend.
 - Earlier transcript text reaches a new provider only through the explicit, editable handoff.
 - Provider wire fields stay in `globe_core::claude` and `globe_core::runtime::codex`.
-- Only the host starts an agent or writes a thread file. The window never does, except that an import adds new threads. **Target:** only the host writes a board file.
+- Only the host starts an agent or writes a thread file. The window never does, except that an import adds new threads. Only the host writes a board file.
 - A provider session has at most one live process, across crashes and restarts, except for the gaps in §4.4.
-- **Target:** the host sets the author of every post. A post never answers a permission request.
-- **Target:** the board starts no turn unless the user turned on automatic wakes for that project. A wake never goes more than 5 steps past the user's last action.
+- The host identifies the author of a post. A post never answers a permission request.
+- The board checks the team limits and pause state before dispatching another step.
 
 ### 5.5 Normalization
 
@@ -491,7 +457,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 
 - **Primary engine:** one folder per thread at `threads/v2/<UUIDv5 of the project path>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3). `meta.json` and the snapshot are written to a private temporary file in the same folder, synced with `sync_all`, then renamed over the old one. An append is synced before the save counts. `spaces.json` is written by a background task, one at a time and only the newest state, and quitting writes the last one first. It uses `fsync` in place of `sync_all`. On a Mac, that leaves the file in the drive's cache, so a sudden loss of power can still lose it. All of them go through `saved_file`, so the mode is 0600.
 - **Threads of earlier builds:** one JSON file per thread in `threads/v1`. `store::v1` reads them and never changes them. The archive worker copies each into a folder when no other work waits, 320 threads in about 3 s on an M2 MacBook Air. If an earlier build goes on with a thread after that, its file wins at the next start, and the folder it replaces is renamed to `<thread id>.kept-<n>`. A file wins only if the thread was last used there, so a newer file time alone changes nothing. It never stands in for a folder that can't be read, because that folder can hold turns the file lacks.
-- **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
+- The host appends entries to `board/v1/<project key>/log.jsonl`. A post removal is an entry. Clearing history is a separate operation (§4.5).
 - **Paired phones:** `devices.json` and `host-id`, mode 0600, written with `saved_file::prepare` and an fsync of the file and its folder. A `devices.json` that can't be read is renamed to `devices.unreadable-<ms>.json`, and nobody gets in until they pair again. The time of last use is written at most once an hour.
 - **Phone access:** `phone-access.json` beside `spaces.json` holds whether it is on and which ports a Tailscale handler of Globe's may send to. A missing or unreadable file means off. The listener's files are in `phone/` beside it.
 - **Tokens:** `usage.jsonl` in the data dir, append-only, mode 0600. The archive worker adds a line for each model of a turn as the turn ends. It holds counts, the project's path, the thread's id, the provider, the backend and the model, with no conversation text. A named `backend` identifies a custom backend. A null value means the provider's own backend. Older lines lack this field. Daily totals include every backend. The five-hour charts exclude custom backends and older Codex counts whose backend is unknown. Nothing rewrites the file, so removing a thread changes no total. A line that can't be read stays, and the page says how many there are. A turn whose agent is killed before its result is not counted.
@@ -518,7 +484,9 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Engine to its clients | In-process calls | Rust types | The window's code and the phone listener | `globe-protocol` types stay out of the engine, so either can change alone. |
 | Listener to the phone app | WebSocket at `/ws` on loopback | JSON from `globe-protocol`, at most 1 MiB from the phone | `globe_remote` and `mobile/` | Both sides state their protocol versions first. [docs/remote-protocol.md](docs/remote-protocol.md) is the contract, and its examples in `fixtures/remote-protocol/` are replayed against the listener. |
 | Window to the host (§4.4) | JSON lines over a Unix stream, size limit for each kind of line | JSON | The window's engine and the engine that owns the threads | Both ends are one build, which the first lines check. No compatibility rules. |
-| **Target:** board tools | MCP over stdio | JSON-RPC | Claude Code and Codex | Add optional arguments only. Agents read the tool description at each start, so wording can change. |
+| Board tools | MCP over stdio | JSON-RPC | Agents with an active board role | Validate the session and task at the host. |
+| Direct T3 clients | HTTP and WebSocket | T3 protocol 2 | `t3-host`, `t3-client`, `web/` | Scope reads to one project and check each mutation. Keep existing `orbit.` receipt namespaces across product renames. |
+| Connect | Outgoing relay connection | [Connect protocol](docs/globe-connect.md) | Devices and relay | Authenticate membership and route Globe v1 requests to the owner. |
 
 ### 7.2 Evolution rules
 
@@ -555,8 +523,8 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Tailscale is missing, signed out, stopped, without HTTPS, or refuses the handler | **Phone access** names it and gives one next step | No phone gets in until a reading shows the handler. Globe itself opens and works. |
 | A client loses the reply to a change | It asks again with the same id | The engine returns the first result and does nothing more. |
 | Globe crashes while it sends another client's prompt | The outcome is unknown | The id was saved first, so the same id can't send it again. A prompt that only waited comes back in a paused queue with its id. One that was on its way comes back without the id and says that the agent may have it already, so only the person at the computer can send it again. |
-| Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
-| The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
+| A board reaches its turn limit | Work waits for the user | The conductor checks the team's limits before scheduling more turns. |
+| The board is unavailable | The agent sees a tool error | A failed write cannot be acknowledged as a saved post. |
 | The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |
 | `meta.json` of a thread is damaged, or holds a value this build doesn't know | That thread is missing. The sidebar of its space says how many are, and in which folder. Other threads load. | Load skips the thread, leaves its files where they are and counts it. |
 | `snapshot.json` of a thread is damaged | The thread is listed. Opening it says that the conversation can't be read, and where the files are. It takes no prompt. | The transcript is never replaced, because only a record with its transcript writes one. |
@@ -593,7 +561,7 @@ Recovery restores both the text and `next_seq`. The tests in `store/log.rs` use 
 Each test then replays the same log over its own result, as after a crash between the rename and the truncate. The result must not change. An earlier draft merged A and B into one row, and that log gave `ABCC`.
 
 Checklist:
-- [x] Every network call has a timeout. Globe makes no network calls itself. Git has 90 s or an hour (§4.1), and **Stop** has 5 s. The CLIs own the timeouts for model calls.
+- [ ] Check deadlines and disconnect handling whenever a new transport is added. The host bounds partial frames. CLIs manage their own calls to model services.
 - [x] Retries are capped. Globe never retries an agent turn on its own.
 - [x] Operations that may run twice are idempotent. Imports use `persist_noclobber` and provider ids. A save replaces a file whole or adds numbered rows, and replay skips the ones a snapshot has. A change from another client carries an id. In the target design, the board skips a post id it already has.
 - [x] Event order comes from `Seq`, not from clocks. The one exception is the sidebar, which sorts by `updated_ms`. That is acceptable on one machine.
@@ -630,12 +598,12 @@ Globe needs no consensus or distributed locks. It runs on one machine, and one p
 
 ## 10. Scaling: replication & sharding  `[Ch 6, Ch 7]`
 
-N/A: Globe runs on one machine, with no server to replicate or shard.
+One host serializes changes to a profile. Remote sessions receive filtered views of its state. A handoff creates a separate copy at the destination. No client writes a replica of a live thread archive.
 
 The local form of partitioning still applies.
 
 - Data is partitioned by project, with one directory each, and by thread, with one directory each. Only the search through all threads (§6) and the page of tokens cross partitions, and both only read.
-- Work is partitioned by agent. Each live agent has one runtime thread and one process group, and agents share nothing except the UI thread. In the target design they also share the message board.
+- Each live agent has a runtime thread and process group. They share the host's archive worker and project board.
 - The hot spot is one very large thread, up to 50 MB of transcript. Its save cost is proportional to the new events (§4.3, item 2).
 
 ---
@@ -669,7 +637,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 | Import history | The user starts an import | Other apps' state to new records | Yes, through no-clobber writes and id matching | Damaged rows are skipped and reported once. |
 | Check accounts, discover models | Settings and the model picker | CLI output to a status or a model list | Yes | Shown as a status. |
 | Copy a thread of an earlier build | Nothing else waits, after a space loads | A file of `threads/v1` to a folder | Yes | The old file stays, and the next start tries again. |
-| **Target:** wake an agent, if automatic wakes are on | A mention of an idle agent, or a turn that ends with unread mentions | Unread mentions to one new turn | Yes. The cursor moves when the turn starts, so one mention starts one turn. | The mention stays unread, and the next turn end tries again. |
+| Dispatch a board step | A saved event or change in a worker | A start, prompt or alert | Stable change or entry ID | Reconcile the outcome before starting work again. |
 
 ### 11.3 Streams & queues
 
@@ -697,15 +665,12 @@ Globe writes each session to one store, so there are no dual writes. The provide
 
 ## 13. Privacy, security & ethics  `[Ch 14]`
 
-- **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. It stays on the local disk, unencrypted. A paired phone gets copies of transcripts, with each tool input and output cut at 4 KiB.
-- **Data minimization:** Globe stores no account data. How much of a plan is used stays in memory. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
-- **Retention & deletion:** **Now**, a user can settle a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
-- **Deleting a board post, target:** this removes the post from the board log and nothing else. The delete dialog says that copies may remain in the threads of agents that posted, read or were woken by the post, and with the providers that received it.
-  - In Globe: such a thread holds the text as `board_post` input, as a `board_read` result or in the wake prompt. Those copies stay until the user deletes each thread (F10).
-  - Outside Globe: the agent's CLI may keep its own transcript of that thread, and its model provider received the text. Globe can't delete either.
-  - If the user wrote the post and deletes it before any agent reads it or is woken by it, no thread and no provider has a copy.
+- Host data includes prompts, replies, tool activity, project paths, attachments and board content. Treat private files and device credentials as sensitive. The thread archive is unencrypted.
+- The project graph excludes likely secret files. Authorized conversations can still include file content, commands and paths. See [Connect](docs/globe-connect.md) for the relay's data and retention.
+- Settling or archiving a thread keeps its stored history. Removing a board post hides it from future board reads. Neither action removes text already copied into a provider session or thread.
+
 - **Access control:** thread files, `spaces.json` and its copies, `crash.log`, `host.log`, the socket and the lists in `running/` have mode 0600.
-- **Sharing between providers:** today, text moves from one provider to another only through the explicit handoff. The board adds a second path that needs no approval for each post. Update the README's promise about earlier messages when the board ships.
+- Earlier messages stay out of a new provider session by default. A user can insert an editable excerpt or enable history sharing. Supervised children inherit explicit sharing. A schema-only grant can return its requested result without granting access to thread history. Board participants can see each other's posts. An external project read grant covers visible sent conversations independently of per-thread agent sharing.
 - **Repository settings:** a project's own agent settings are ignored, because they can name commands to run (D34). Claude Code starts with `--setting-sources user`, and with `--safe-mode` until the user turns on their own setup (D43). Codex gets the working folder and every folder above it as untrusted, for that thread only. So `deny` rules of a project and its `.codex` folder don't count either. Programs are never taken from a folder inside a project.
 - **Project instructions:** a project's `CLAUDE.md` or `AGENTS.md` reaches an agent only after the user said yes for that space (D37). `globe_core::instructions` reads the file as the agent starts, follows `@` to at most 20 `.md` and `.txt` files inside the project, and cuts the whole at 128 KiB. Claude Code gets the text in the `initialize` request on stdin, for each new process. Codex gets it as `developerInstructions` with `thread/start` and keeps it with the thread. A phone never sees or changes the answer.
 - **Agent trust:** agent output and repository content are untrusted. A link in a reply leaves Globe only as http, https or mailto, and one that hides its address asks first. Files go to other programs only by a fixed list of kinds. Posts on the message board are untrusted too (§4.5). A worktree is not a sandbox. The user picks what an agent may do without asking, in the composer of each thread: Manual, Auto or Bypass. A change applies from the next prompt, never to a reply that is running, and ends an idle agent that started with another choice. Globe passes that choice on every launch, so the CLI's own settings don't decide it. A new thread starts on Manual. On Bypass nothing is asked, and Codex runs without its sandbox, so Globe asks once in each thread before it turns this on. Globe takes an answer only for a request that has been in view to its end for half a second. Globe shows each permission request and offers **Stop**. A request may also offer **Allow for session**, built only from what the agent offers for it: Claude Code’s suggestions of a kind Globe knows, sent with the destination `session`, or Codex’s `acceptForSession`. The card says what it covers. Only the person at the computer can give a grant. Globe keeps it with the running agent and saves none of it, so it ends with the process, and a change of permissions ends it too. Child processes don't inherit a parent CLI's identity or messaging channel.
@@ -713,6 +678,8 @@ Globe writes each session to one store, so there are no dual writes. The provide
 - **Human override:** **Stop**, **Deny**, and review before a commit, merge or push. Stage, discard and commit refuse content that changed since it was shown. A push first checks that the head the user reviewed is still the head.
 
 ### 13.1 Phone access
+
+These listener rules describe direct Tailscale pairing. [Globe Connect](docs/globe-connect.md) uses separate device membership and relay transport.
 
 A paired phone can send prompts and approve commands, so it can do what the user can do on this computer. Everything that reaches the listener is untrusted until the phone has paired or signed in. A phone can also start a thread on Bypass, where nothing is asked. So **Phone access** is off until the user turns it on, and the page says what a paired phone can do.
 
@@ -736,7 +703,7 @@ A paired phone can send prompts and approve commands, so it can do what the user
 |---|---|---|---|
 | A crash of the host cuts off every running agent | Lost work across all projects at once | The host has no UI and no panics of its own (§4.4). Run `scripts/soak.sh 28800` before a release. | Open |
 | An agent runs unsupervised between a host crash and the next host start | It can run commands that nobody sees | An open window starts the next host at once. Accept the rest, or add a watcher process that ends agents when the host dies. | Owner, with D13 |
-| Agents that wake each other spend the user's allowance | Unexpected cost | Automatic wakes stay off until the user turns them on for a project (D17). The limits in §4.5 apply after that. | Owner to accept D17 and the limits in D14 |
+| A board starts more turns than expected | Provider usage | Limit concurrent tasks and main agent turns. Pause the board when needed. | Check the conductor tests and team settings. |
 | A post carries a hidden instruction from one agent to another | A misled agent spreads bad instructions | Label posts as untrusted, and keep permission with the user. Labels lower the risk and don't remove it. | Open |
 | Connections that have not signed in count toward the listener's 8 | Another program, or another device on a shared tailnet, can keep a phone out by reconnecting | Each gets 10 s. Count signed-in phones apart if it happens. | Open |
 | One turn over 64 KiB is sent whole, though its older tool calls are shortened, and the phone app drops a connection that brings no whole message for 15 s | On a very slow link the transcript of a turn with a lot of prose or calls may never arrive. A request can be answered all the same, because `early_status` comes first. | Pages end at 20 turns or 64 KiB, and the write limit grows with size. Send large turns in parts if it happens. | Open |

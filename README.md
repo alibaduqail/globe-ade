@@ -2,7 +2,7 @@
 
 # Globe
 
-Globe is a desktop app for working with Claude Code and Codex. Open a project folder and ask an agent to explain the code, fix a bug, or add a feature.
+Globe ADE is a native desktop app for supervising coding agents. Open a project folder, choose Claude Code, Codex or a configured ACP agent, and ask it to explain the code or make a change.
 
 Each project has its own space with pinned chats, a default model and a map of how its files connect. Swipe sideways in the sidebar to switch projects while agents keep working.
 
@@ -12,7 +12,11 @@ Each project has its own space with pinned chats, a default model and a map of h
 
 ## Download
 
-Get the latest version from the [releases page](https://github.com/alibaduqail/globe-ade/releases/latest). You can explore the file map without signing in to an agent.
+Get a packaged build from the [releases page](https://github.com/alibaduqail/globe-ade/releases/latest). This guide describes the source tree. A release may have fewer options. You can explore a project map without signing in.
+
+**Windows with WSLg**
+
+Follow the [Windows setup guide](docs/windows.md). The Windows launcher starts the Linux app in WSLg.
 
 **Mac with Apple silicon, macOS 12 or newer**
 
@@ -35,7 +39,7 @@ Then open **Globe ADE** from your apps. The script copies the program to `~/.loc
 
 Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 
-On GNOME, Globe opens its window through X11, because GNOME draws a title bar only there.
+On GNOME, Globe prefers X11 when available so the desktop can draw the title bar. For the optional web view, see [the Linux browser guide](docs/linux-browser.md).
 
 <details>
 <summary>Build it yourself</summary>
@@ -74,20 +78,23 @@ While the agent works, a small globe of your project turns to the files it opens
 
 ### Which files it changes
 
-- **With Git**, each thread works on a copy of your project, a Git worktree on a branch of its own. Your folder stays as it is until you [bring the work in](#bring-the-work-into-your-project). The copy starts from the last commit, so it lacks edits you haven't committed.
-- **Without Git**, or before the first commit, agents change the files in your folder directly. Globe can't undo that. All threads of the project share those files, and Globe warns you when another one is at work there.
+Choose a workspace before the first prompt.
+
+- **New worktree** creates a separate Git branch and folder from the selected commit. Edits you haven't committed stay in your original folder. [Review and bring in the changes](#bring-the-work-into-your-project) when you’re ready.
+- **Local** works directly in your project folder, including uncommitted changes. Other local threads see the same files. Folders without a Git commit use this mode.
 
 A copy keeps changes apart. It doesn't lock an agent in: a command that you allow can reach anything your account can.
 
 ### What it may do without asking
 
-The button beside the model says what your next prompt runs with. A new thread starts on **Manual**, or on what you chose in **Edit space…** for the threads of a project. **Bypass permissions** can’t be chosen there, and a thread that you start on a phone always begins on Manual.
+Check the permission button beside the model before sending a prompt. The desktop uses these names for built-in agents.
 
-- **Plan first** has Claude Code look around, write a plan and wait for you. Meanwhile it asks as on Manual. What your own Claude settings or a skill of yours allow still runs without a question. Press **Start** to begin as on Manual, or **Start and allow edits** if it needn't ask before each edit until its process ends. What you queued then waits for **Resume**. To change the plan, type what you want and press Enter. Codex doesn't have this.
-- **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
-- **Allow edits** is like Manual, but Claude Code changes files in its folder without asking. It can delete some there too. It still asks before most commands, and before it writes anywhere else. In a thread with a copy, your project stays as it is until you add the work. Codex doesn't need this, because Manual lets it edit already.
-- **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
-- **Bypass permissions** never asks, except when the agent makes a plan by itself. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
+- **Supervised** asks you before edits and most commands in Claude Code. Codex starts in a read-only sandbox and asks about edits and untrusted commands.
+- **Auto-accept edits** allows edits in the workspace. Codex requests workspace write access and can ask for additional permissions.
+- **Auto** lets the provider's reviewer handle requests.
+- **Full access** lets the agent act with your account's privileges. Codex runs without its sandbox.
+
+Use **Plan first** to request a plan. Codex tracks planning separately from its permissions. Claude Code can wait for you to approve a plan before it starts editing. An external ACP program controls its own access. Review the program before you run it.
 
 A change applies from the next prompt. A reply that is running keeps its mode until it ends or you press **Stop**. After a change Globe restarts the agent, so what it left running in the background ends.
 
@@ -110,22 +117,21 @@ Files in a project can come from anyone, so Globe doesn't let them change how an
 - **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
 - **A project's instructions count once you say so.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get the text of the file, and of the Markdown and text files it names with `@`. Nothing in the project runs because of it. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
 - **Your own Claude Code setup is off until you turn it on.** **Settings → Accounts** has one switch for your skills, commands, agents, plugins, your own `CLAUDE.md` and what Claude Code remembers of each project. The other is for your hooks and MCP servers, which are programs. Of the servers, only those that you added with `--scope user` count. A project’s own ones stay off. Switching off also ends the agents that had them, once they have nothing to finish.
-- **An agent can't plant anything in Claude Code's memory.** Claude Code lets agents write there without a question, and later sessions read it, also in a terminal. Globe refuses it while your own setup is off. While it is on, Globe asks on Manual and Plan first.
-- **Your own Codex setup always counts.** Codex starts the MCP servers in your `~/.codex/config.toml` for each thread, and Globe has no switch for that.
+- **An agent can't plant anything in Claude Code's memory.** Claude Code lets agents write there without a question, and later sessions read it, also in a terminal. Globe refuses it while your own setup is off. While it is on, Globe asks on Supervised and Plan first.
+- **Check your tool servers.** Codex can load servers in `~/.codex/config.toml`. Review the project and shared tools in **Settings → Tools and skills** before enabling them.
 - **Git runs your project's hooks.** Saving a thread's work, adding it to your project and pushing run them, as they would in a terminal. In a thread's copy, Globe runs the version that your project has, and not one that the agent changed there. If a thread wrote a file that Git runs by itself, a script that one of your hooks names, or a file that tells npm, make, Lefthook, pre-commit, Husky or lint-staged what to run, Globe names it before that happens. **Add to project** also says which hooks can start. It doesn't look further: a hook that runs your tests runs what the agent wrote in them.
-- **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
+- **Review links and visuals.** Check a link's destination before you open it. Saved visuals start with a static preview. Choose **Run offline** only if you trust the content.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ### What leaves your computer
 
-- Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
-- With your own Claude Code setup on, your `CLAUDE.md`, the names and descriptions of your skills, and what Claude Code remembers of the project go to Anthropic with your messages.
-- Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command. Globe also asks GitHub by itself what became of the branches that were pushed, with the names of these branches and your `gh` account. It does that when you come back to its window, when a reply ends, and each minute while checks run.
-- Claude Code and Codex ask their own services how much of your plan is used, when Globe starts and when you open the list of models or **Settings → Usage**.
-- A phone gets your threads only after you [pair it](#use-globe-from-your-phone).
+- Your selected provider receives your prompts, attachments and any project content the agent sends. Commands and tool servers can contact other services.
+- Your Claude Code settings can add user instructions, skills and project memory. Provider status and usage checks contact the services you use.
+- Git hosting tools can check pull requests, branches, issues and CI status. Publishing a comment, commit or pull request sends it to the selected host.
+- A [paired phone](#use-globe-from-your-phone) or an [authorized client](docs/serving.md) can read conversations within its grant. Agents on a [message board](#work-with-several-agents) can see board content across providers.
 
-Globe has no server and collects nothing. It keeps your chats on your computer, readable only by your account but not encrypted.
+Globe keeps the thread archive on the computer running the host. It stores the archive as private files without encrypting their contents. [Globe Connect](docs/globe-connect.md) uses a relay when you configure and sign in to that service.
 
 ## Make a space your own
 
@@ -139,11 +145,13 @@ Click the project name to see every space, and type to find one. You can also sw
 
 - **Name, symbol, model for new threads, and whether agents follow the project's instructions:** click the project name, then **Edit space…**.
 - **Colors and Dither:** **Settings → Appearance**. On a Mac you can choose the Dock icon there too.
-- **Order:** **Settings → Spaces**. You can remove a space there. Its files and chats stay, and they come back when you add the folder again.
+- **Order:** **Settings → Projects**. You can remove a space there. Its files and chats stay, and they come back when you add the folder again.
 
 ### Import chats
 
-**Settings → Import projects** copies chats from Claude Code, Codex and T3 Code. The originals stay as they are. At the end Globe says how many chats came, and what it couldn't read.
+**Settings → Import projects** copies chats from Claude Code, Codex and T3 Code. The originals stay as they are. Globe reports the chats it copied and any records it couldn't read.
+
+To import a T3 snapshot from a terminal, close Globe and finish running agents first. Run `globe import-t3 /path/to/statev2.sqlite /absolute/project/path`. Omit the project path to import all eligible projects. Repeating the same import keeps the existing local copies.
 
 ### Save its commands
 
@@ -181,19 +189,23 @@ Globe saves what you have typed and not sent.
 
 ### Use your skills and commands
 
-Turn on **Skills and commands** in **Settings → Accounts**. Then type **/** at the start of a message to pick one, or let Claude Code use a skill by itself. **/compact** works without the switch: it turns a long conversation into a summary, which frees up context. The list is for Claude Code only.
+Open **Settings → Tools and skills** to review what your agent can use. Type `/` in the composer to see commands. Type `$` for skills or `@` for project files. The choices depend on the provider and project.
 
 ### Choose a model
 
 The button under the composer names the model and how hard it works. Click it to choose another version, search, or type a model ID. The slider beside the list sets the effort. A change applies to the next prompt.
 
-You can switch between Claude Code and Codex in a thread. The new agent starts without the earlier messages. **Insert last exchange** puts the last one into your draft, and nothing goes out until you send it.
+Switching providers keeps the local conversation and workspace. By default, the next provider starts without the previous conversation. **Insert last exchange** puts an editable excerpt in the draft. Check it before sending.
+
+After a reply finishes, turn on **Share history with providers and tools** above the composer to let new sessions, side chats and agent tools use earlier messages. Agent-launched tasks and threads inherit sharing. Turn it off to revoke future access through this thread. This cannot recall text already sent. The switch is separate from project access granted to a paired client.
+
+The CLI equivalent for a new thread is `globe thread start /absolute/project/path "Review the tests" --local --provider codex --share-history`. Omit `--share-history` to keep sharing off.
 
 ### Compare two models
 
 Start a new thread in a Git project on a local branch. Type a text prompt, click **Compare two models**, and choose two different models and their effort levels. Review the branch and commit. Both runs start from that commit in separate copies. Uncommitted changes, attached pictures and pasted files stay out of the comparison.
 
-Click **Start 2 runs** to confirm. Both runs use Manual permissions, and each counts toward provider usage. The two threads open side by side. Use **Changes** to inspect either result and **Add to project…** on the one you want. If a run fails to start, check its saved draft and base commit, then retry just that pane.
+Click **Start 2 runs** to confirm. Both runs use Supervised permissions, and each counts toward provider usage. The two threads open side by side. Use **Changes** to inspect either result and **Add to project…** on the one you want. If a run fails to start, check its saved draft and base commit, then retry just that pane.
 
 ### See how much is used
 
@@ -221,7 +233,7 @@ The map prioritizes changed files within its 320-file limit and reports omission
 
 ### Look at files
 
-Click the folder icon. Search by name, or type `src/app.ts:42` to go to a line. **Add to chat** puts the path into your message.
+Click the folder icon. Search by name, or type `src/app.ts:42` to go to a line. **Add to chat** puts the path into your message. Open an editable text file to change it. Save checks whether the file changed on disk.
 
 Files, **@**, the command bar and the map show the same list. In a Git project it has what Git tracks and new files that aren't ignored. Elsewhere it leaves out `node_modules`, Python environments and build output. `.env` files are hidden.
 
@@ -260,7 +272,15 @@ Globe remembers which threads came from one another. The new thread says where i
 
 ### Take something back
 
-For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
+Right-click an earlier prompt and choose **Edit from here…** to review a rewind. Restoring the files requires a separate **Revert files too** choice. If the copy changes during review, Globe refuses the restore. Check the new changes before trying again.
+
+For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty.
+
+## Work with several agents
+
+Open **Message board** in the sidebar. Choose the main agent and workers in **Board settings**. Post a task, follow replies and check **Needs you** for questions and approvals. Board posts and project memory can reach other providers on the team. Each turn can use your provider allowance.
+
+Use **Settings → Scheduled tasks** for a prompt that runs later or repeats. Use **Settings → Workflows** for a sequence of steps. Review the project, provider and permissions before starting unattended work. Run `globe schedule --help` or `globe workflow --help` for the command line options.
 
 ## Bring the work into your project
 
@@ -309,7 +329,7 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 - **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
 - **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
 - **While no window is open, a notification tells you** when a thread needs you, fails or finishes, unless you turned them off. A paired phone shows it too, and so does the next window.
-- With no window and phone access off, the host ends 10 minutes after the last work ended. It stays for a thread that continues later.
+- The host can stay up for background work, a service, or connected devices. Check **Settings → Background service** and `globe status` before an update.
 - The terminal and the commands of **Run** belong to the window and end with it.
 - The computer has to be awake. Agents don't run while it sleeps.
 - After an update, the old host finishes its turns and takes no new prompts. What waits for your answer or runs in the background is stopped, because the new window can't reach it. Then the new host starts. **Stop them now** ends the turns at once.
@@ -317,7 +337,16 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 
 Its short log is `host.log` in Globe's data folder. It holds starts and stops, and no conversation.
 
+## Connect another computer or browser
+
+- To share a project with a T3 client, open **Settings → Local server**. Review [which conversations and tools the client can access](docs/serving.md).
+- To open an existing T3 environment, choose **Connect to a T3 Code server** in the command bar or run `globe --connect`. The server keeps its own files and runs the agents.
+- To use the built-in [web client](docs/web.md), serve the bundled web directory and issue a browser or guest link.
+- To use another Globe computer, configure [Globe Connect](docs/globe-connect.md). The [relay guide](relay/README.md) covers self-hosting. [Globe Server](docs/server.md) runs without a desktop on Linux.
+
 ## Use Globe from your phone
+
+The [phone app](mobile/README.md) can connect through a configured Globe Connect relay or directly over Tailscale. The steps below describe direct pairing.
 
 **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
@@ -343,7 +372,7 @@ Good to know:
 - Other devices on your Tailscale network can reach the port, but need a code or a key to get in.
 - Turning the switch off cuts off every phone and removes the handler. **Stop All Agents and Quit** does the same, and the phones connect again at the next start. After a crash of the host the handler stays until then.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
-- The phone app connects only to `ts.net` names.
+- Direct Tailscale pairing uses a `ts.net` name. Relay sign-in has a separate device approval step.
 
 ## Keyboard shortcuts
 
@@ -391,4 +420,4 @@ Escape goes from a tool back to the chat, except in the terminal, where the prog
 
 ## License
 
-Globe is under the [MIT license](LICENSE). Each download lists the open source libraries inside it in `THIRD_PARTY_LICENSES.txt`. The Claude and OpenAI logos are [trademarks of their owners](assets/providers/README.md).
+Globe is under the [MIT license](LICENSE). The native integration includes code from [T3 Code](https://github.com/pingdotgg/t3code) under [its MIT license](LICENSE-T3) and [Lucide icons](crates/globe/src/collaboration/icons/LICENSE-LUCIDE). The Claude and OpenAI logos are [trademarks of their owners](assets/providers/README.md).

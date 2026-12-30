@@ -9,14 +9,14 @@ An agentic development environment: an app for running and supervising coding ag
 These are assumptions the owner can overturn, not settled decisions. Build on them, and settle a doubt by prototype instead of by asking.
 
 - Built from scratch as a native desktop app in Rust. GPUI draws the interface. The owner chose it over Tauri on 2026-12-19, and the evidence is under "Why GPUI" below.
-- It runs on macOS and Linux. CI tests both, so a change has to work on each.
-- The app drives existing coding agents, Claude Code and Codex, behind an interface that other agents can implement later. It has no agent loop of its own.
-- It is single-user, with no accounts, cloud, or sync of its own. globe keeps its state on the local machine. The agents it drives still call their own remote model services.
-- Each task gets its own git worktree. A worktree separates changes. It is not a security sandbox.
+- The desktop runs on macOS and Linux. The [Windows launcher](docs/windows.md) uses WSLg. Run the Linux application and the launcher checks on their own platforms.
+- Globe drives Claude Code, Codex and configured ACP programs. The selected provider runs the model loop.
+- A host owns one local profile. [Project sharing](docs/serving.md), [Globe Connect](docs/globe-connect.md) and [Globe Server](docs/server.md) are optional. Keep the T3 protocol 2 listener separate from the [phone protocol](docs/remote-protocol.md). A remote path belongs to its host.
+- A thread can use the project folder or its own Git worktree. A worktree separates changes. It does not restrict what a program can access.
 - It borrows Arc's organizing ideas (spaces, pinned items, split view, a command bar) and its feel. It does not copy Arc's branding or exact visuals.
 - Treat every push as public. Keep secrets, personal details and real chat text out of commits, fixtures and screenshots. The license is MIT.
 
-The feature set is undecided.
+Check the [user guide](README.md) for the current commands and permission labels.
 
 ## Why GPUI
 
@@ -46,8 +46,8 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 
 - `cargo run` starts the app, which starts `globe host`. `HOME=<temporary folder>` keeps both away from your own threads.
 - `scripts/soak.sh <seconds>` runs ten fake agents through the host and prints the memory of both processes.
-- `cargo test --locked` runs the headless views, session model and CLI simulations. `cargo test --locked -p globe-core` runs the model and runtime tests without GPUI.
-- `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
+- `cargo test --workspace --locked` runs the headless views, session model, server and CLI simulations. The default workspace member is `globe`. Use `cargo test --locked -p globe-core` to run the model and runtime tests without GPUI.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` must pass before work is called done.
 - `scripts/check-on-github.py` runs every check on GitHub's computers, waits, and prints only what failed. Push the branch first. It takes six minutes or more, so start it in the background.
 - `scripts/build-queue install` lets two Rust builds run at a time on a computer, whatever project they belong to. The owner's Mac has it. A build that waits shows nothing after its first `Compiling` line, so look with `~/.cargo/build-queue/queue` before you take it for stuck, and don't start it again.
 - `claude --cloud "<task>"` gives a whole task to a Claude session on another computer, which goes on when the laptop is closed. Only a person can start it, in a terminal. It begins with the branch as GitHub has it, and `scripts/cloud-setup.sh` prepares it for a build. It has no Mac and no window to take a picture of.
@@ -70,11 +70,11 @@ Re-record with `scripts/record-claude-session.py fixtures/claude-code` after a C
 
 Globe drives [Codex app-server](https://developers.openai.com/codex/app-server/) over stdio. Check the installed CLI with `codex app-server generate-json-schema --out <temporary-directory>` when updating the adapter. Keep execution messages in `globe_core::runtime::codex` and model discovery in `globe-engine/src/models.rs`. Run `cargo test --locked -p globe-core --test codex` against the scripted app server.
 
-Space profiles supply defaults. The composer owns the selection for its chat. Only resume a provider session when the last turn belongs to that provider and backend. Changing providers keeps the worktree and local transcript. Earlier conversation text enters a new provider's prompt only through an explicit, editable handoff. [Profile checks](.claude/skills/verify-globe/features/profiles.md) cover this boundary.
+Space profiles supply defaults. The composer owns the selection for its chat. Only resume a provider session when the last turn belongs to that provider and backend. Changing providers keeps the worktree and local transcript. A new provider starts without earlier messages unless the user inserts a handoff or enables history sharing. Keep automatic sharing off for new and unmarked records. A paired client's project read grant is separate. [Profile checks](.claude/skills/verify-globe/features/profiles.md) cover this boundary.
 
 ## Code rules
 
-The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo test --locked`. Rows marked for review still need human or agent judgment.
+The [CI workflow](.github/workflows/ci.yml) runs the tests below with `scripts/check.sh`. Rows marked for review still need human or agent judgment.
 
 | Rule | Enforcement |
 |---|---|
@@ -135,7 +135,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Leave the app open and in front when the owner asks to try it. | [scripts/open.sh](scripts/open.sh) lets macOS start it without the agent’s own variables, fails if no window stays up, and refuses to open a second copy over the same threads. Review that it was used. |
 | Keep GPUI and tokio out of `globe-remote`. | A [test](crates/globe-remote/tests/tree.rs) reads its dependency tree. |
 | Install no logger. The WebSocket library logs whole messages, keys included. | [Source rules](crates/globe-core/tests/source_rules.rs) reject setting one. |
-| A phone gets nothing before it pairs or signs in, and nothing after it is removed. | [Access tests](crates/globe-remote/tests/access.rs) act as a phone, a web page and a slow client. Review each new message the listener carries out. |
+| A phone gets no conversations before it pairs or signs in, and none after it is removed. | [Access tests](crates/globe-remote/tests/access.rs) act as a phone, a web page and a slow client. Review each new message the listener carries out. |
 | The listener does what [docs/remote-protocol.md](docs/remote-protocol.md) and its examples say. | [Example tests](crates/globe-remote/tests/examples.rs) replay every file in `fixtures/remote-protocol/` against it. Run `pnpm check` in `mobile/` when one changes. |
 | Never change a Tailscale handler that isn't ours, and never open Funnel. | [Tailscale tests](crates/globe-remote/tests/tailscale.rs) run a [stand-in](crates/globe-remote/tests/fake-tailscale.sh) with someone else's handler and with Funnel on. Review each new `tailscale` command. |
 | Phone access is off until turned on, and leaves no handler behind when it is switched off or the host ends. One thread does all Tailscale work. | [Page tests](crates/globe/src/shell/phone/tests.rs) pair a phone on a real socket, remove it, switch off, quit and repair after a crash. [Host tests](crates/globe-host/tests/host.rs) keep a phone connected while the window is killed. |

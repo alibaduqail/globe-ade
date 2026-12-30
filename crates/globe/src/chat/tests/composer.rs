@@ -198,6 +198,12 @@ pub(super) fn program(dir: &Path) -> std::path::PathBuf {
 fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
+    // A linked window can see the previous reply finish before the next
+    // queued prompt starts. Wait for the queue to drain or deliberately pause.
+    let settled = |c: &Chat| {
+        c.thread
+            .read(|t| !t.busy() && (t.queue().is_empty() || t.queue().paused()))
+    };
     for (pause, draft) in [
         (false, "second"),
         (false, "second\n\nNew details"),
@@ -223,7 +229,7 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         }
         w.simulate_input(draft);
         fs::write(tmp.path().join("release"), "").unwrap();
-        wait(&chat, w, |c| !c.thread.busy());
+        wait(&chat, w, settled);
         let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
         chat.read_with(w, |c, cx| {
             assert_eq!(c.draft_field().unwrap().read(cx).value().as_ref(), draft)
@@ -231,7 +237,7 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         if pause {
             assert_eq!(lines.lines().count(), 1);
             send_queued_as_selected_now(w);
-            wait(&chat, w, |c| !c.thread.busy());
+            wait(&chat, w, settled);
             let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
             assert!(lines.lines().nth(1).unwrap().contains("second"));
         } else {

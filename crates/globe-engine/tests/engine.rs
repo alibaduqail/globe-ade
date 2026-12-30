@@ -2502,7 +2502,8 @@ fn a_tool_that_opens_after_a_reply_does_not_stop_the_files_from_being_kept() {
 #[test]
 fn reading_goes_on_from_the_last_message_whose_answer_was_whole_and_changed_something() {
     let host = in_git(
-        "[ -e ../quiet ] || echo x >> notes\nif [ -e ../fails ]; then rm ../fails; exit 1; fi",
+        "[ -e ../quiet ] || echo x >> notes\n\
+         if [ -e ../fails ]; then IFS= read -r line; rm ../fails; exit 1; fi",
     );
     let project = host.project();
     fs::write(project.join(".gitignore"), "received\n").unwrap();
@@ -2530,7 +2531,7 @@ fn reading_goes_on_from_the_last_message_whose_answer_was_whole_and_changed_some
     fs::write(outside("quiet"), "").unwrap();
     say(&thread, "How does it work?");
     assert_eq!(since(&thread), Some(Some("Third".into())));
-    // It changes something and ends before it says anything. The one after it changes more.
+    // It must take the prompt before exiting without a reply, or the turn never starts.
     fs::remove_file(outside("quiet")).unwrap();
     fs::write(outside("fails"), "").unwrap();
     say(&thread, "Now the footer");
@@ -2619,7 +2620,7 @@ fn say(thread: &ThreadHandle, text: &str) {
 fn a_reply_that_only_commits_or_none_at_all_moves_no_starting_point() {
     let mut host = in_git(
         "if [ -e ../commits ]; then git add -A; git commit -q -m Work; else echo x >> notes; fi\n\
-         if [ -e ../fails ]; then rm ../fails; exit 1; fi",
+         if [ -e ../fails ]; then IFS= read -r line; rm ../fails; exit 1; fi",
     );
     leave_out_the_notes_of_the_test(&host);
     let thread = host.thread();

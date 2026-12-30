@@ -23,8 +23,12 @@ stdbuf -oL dbus-monitor --session "type='method_call',member='AddMatch'" > "$HOM
 monitor=$!
 trap 'kill "$daemon" "$monitor" ${probe:+"$probe"} 2>/dev/null || true' EXIT
 gdbus wait --session --timeout 5 org.freedesktop.Notifications
-until [[ -s "$HOME/matches" ]]; do
+# The daemon can finish registering before the monitor starts. Send a
+# distinct subscription until the monitor sees one on this private bus.
+until grep -q 'ProbeReady' "$HOME/matches"; do
     kill -0 "$monitor"
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.AddMatch "string:type='signal',member='ProbeReady'" >/dev/null
     sleep 0.05
 done
 

@@ -41,7 +41,7 @@ jobs:
             libglib2.0-bin xvfb xauth jq
       - name: Install the window manager for manual desktop checks
         if: github.event_name == 'workflow_dispatch'
-        run: sudo apt-get install -y openbox xdotool imagemagick fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get install -y openbox x11-utils xdotool imagemagick fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:

@@ -6,6 +6,7 @@ use globe_core::runtime::{Own, Permissions};
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -55,6 +56,9 @@ pub struct Project {
     pub last_thread: Option<String>,
     #[serde(default, skip_serializing_if = "crate::groups::ThreadGroups::is_empty")]
     pub groups: crate::groups::ThreadGroups,
+    /// Thread IDs hidden in the all-projects inbox until they need attention.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub snoozed: BTreeSet<String>,
     /// When the space was last in use, in milliseconds since 1970.
     #[serde(default)]
     pub used_ms: u64,
@@ -664,6 +668,7 @@ mod tests {
                     profile: Default::default(),
                     last_thread: None,
                     groups: Default::default(),
+                    snoozed: Default::default(),
                     used_ms: i as u64,
                     instructions: None,
                 })

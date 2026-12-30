@@ -219,11 +219,31 @@ impl Shell {
             return Empty.into_any_element();
         };
         let finder = self.finder.as_ref().filter(|_| index == self.active);
-        let column = div().size_full().flex().flex_col().child(self.space_header(
-            index,
-            finder.is_some(),
-            cx,
-        ));
+        let header = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .mb(px(7.))
+            .child(self.space_header(index, finder.is_some(), cx))
+            .when(finder.is_none(), |header| {
+                let open = self.inbox.open;
+                let label = if open {
+                    "Show this project's threads"
+                } else {
+                    "Show questions, running work and replies across projects"
+                };
+                header.child(
+                    button("all-projects", "All projects")
+                        .small()
+                        .quiet()
+                        .selected(open)
+                        .when(open, |s| s.bg(ui::SIDE_SELECTED))
+                        .tip(label)
+                        .acts_on(label)
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_inbox(w, cx))),
+                )
+            });
+        let column = div().size_full().flex().flex_col().child(header);
         // Below the list, so that what is clicked most stays where it is.
         // In a short window they scroll, so that threads stay in sight.
         let notes = div()
@@ -237,9 +257,14 @@ impl Shell {
             .children(self.host_note(cx))
             .children(self.limit_note(cx));
         let Some(finder) = finder else {
+            let threads = if self.inbox.open {
+                self.inbox_list(cx).into_any_element()
+            } else {
+                self.thread_scroll(index, cx).into_any_element()
+            };
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))
-                .child(self.thread_scroll(index, cx))
+                .child(threads)
                 .child(notes)
                 .into_any_element();
         };
@@ -265,9 +290,9 @@ impl Shell {
             .aria_label(format!("{name}, switch space"))
             .aria_expanded(open)
             .h(px(34.))
-            .mb(px(7.))
+            .flex_1()
+            .min_w_0()
             .px(px(10.))
-            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(3.))

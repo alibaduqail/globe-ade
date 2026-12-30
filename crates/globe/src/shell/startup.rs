@@ -130,6 +130,7 @@ impl Startup {
                 profile: Default::default(),
                 last_thread: None,
                 groups: Default::default(),
+                snoozed: Default::default(),
                 used_ms: 0,
                 instructions: None,
             });
@@ -291,6 +292,7 @@ mod tests {
                         profile: Default::default(),
                         last_thread: None,
                         groups: Default::default(),
+                        snoozed: Default::default(),
                         used_ms: 0,
                         instructions: None,
                     })

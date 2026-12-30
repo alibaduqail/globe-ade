@@ -30,26 +30,32 @@ impl Shell {
     /// empty new one, next is the first row and previous the last.
     fn step_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        let listed = space.listed(cx);
-        let Some(last) = listed.len().checked_sub(1) else {
-            return;
-        };
-        let next = match listed.iter().position(|&i| i == space.selected) {
-            Some(at) if forward => (at + 1) % listed.len(),
-            Some(at) => at.checked_sub(1).unwrap_or(last),
-            None if forward => 0,
-            None => last,
-        };
-        self.go_to(listed[next], window, cx);
+        if self.inbox.open {
+            let listed = self.inbox_threads(cx);
+            let selected = &space.threads[space.selected];
+            if let Some(thread) = adjacent(&listed, selected, forward) {
+                self.open_thread(thread, window, cx);
+            }
+        } else if let Some(&index) = adjacent(&space.listed(cx), &space.selected, forward) {
+            self.go_to(index, window, cx);
+        }
     }
 
     /// Opens the next thread that needs the user. Once none is left, it goes on with news
     /// from any space, what failed first, and then with work that no project has yet.
     pub(super) fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let waiting = self.next_of(Space::waiting, cx);
-        let next = waiting.or_else(|| self.next_news(cx));
-        if let Some(next) = next.or_else(|| self.next_to_review(cx)) {
+        if let Some(next) = self.waiting_thread(cx) {
             self.open_thread(&next, window, cx);
+        }
+    }
+
+    pub(super) fn waiting_thread(&self, cx: &App) -> Option<Entity<Chat>> {
+        if self.inbox.open {
+            self.next_inbox_waiting(cx)
+        } else {
+            self.next_of(Space::waiting, cx)
+                .or_else(|| self.next_news(cx))
+                .or_else(|| self.next_to_review(cx))
         }
     }
 
@@ -67,6 +73,10 @@ impl Shell {
             let space = &self.spaces[index];
             threads.extend(of(space, cx).into_iter().map(|i| space.threads[i].clone()));
         }
+        self.after_open(threads)
+    }
+
+    pub(super) fn after_open(&self, mut threads: Vec<Entity<Chat>>) -> Option<Entity<Chat>> {
         let space = &self.spaces[self.active];
         let open = &space.threads[space.selected];
         if space.page == Page::Chat
@@ -180,4 +190,15 @@ impl Shell {
         }
         cx.stop_propagation();
     }
+}
+
+fn adjacent<'a, T: PartialEq>(listed: &'a [T], selected: &T, forward: bool) -> Option<&'a T> {
+    let last = listed.len().checked_sub(1)?;
+    let next = match listed.iter().position(|item| item == selected) {
+        Some(at) if forward => (at + 1) % listed.len(),
+        Some(at) => at.checked_sub(1).unwrap_or(last),
+        None if forward => 0,
+        None => last,
+    };
+    listed.get(next)
 }

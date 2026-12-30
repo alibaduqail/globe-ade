@@ -211,6 +211,7 @@ pub struct Shell {
     sidebar_width: Pixels,
     sidebar_collapsed: bool,
     sidebar_drag_offset: Option<Pixels>,
+    inbox: inbox::Inbox,
     peek: Option<peek::Peek>,
     finder: Option<finder::Finder>,
     thread_menu: Option<thread_menu::ThreadMenu>,
@@ -314,6 +315,7 @@ impl Shell {
             // A collapsed sidebar would hide what went wrong.
             sidebar_collapsed: settings.sidebar_collapsed && damage.is_none() && crashed.is_none(),
             sidebar_drag_offset: None,
+            inbox: inbox::Inbox::default(),
             peek: None,
             finder: None,
             thread_menu: None,
@@ -755,7 +757,10 @@ impl Shell {
     }
 
     fn can_slide(&self, cx: &App) -> bool {
-        self.panel.is_none() && self.sidebar_drag_offset.is_none() && !reduce_motion(cx)
+        !self.inbox.open
+            && self.panel.is_none()
+            && self.sidebar_drag_offset.is_none()
+            && !reduce_motion(cx)
     }
 
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -838,6 +843,7 @@ impl Shell {
                         theme: self.free_theme(),
                         last_thread: None,
                         groups: Default::default(),
+                        snoozed: Default::default(),
                         used_ms: 0,
                         instructions: None,
                     },
@@ -1530,6 +1536,7 @@ mod finder;
 mod github_account;
 mod host;
 mod imports;
+mod inbox;
 mod keyboard;
 mod leave;
 mod limits;

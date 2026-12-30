@@ -108,6 +108,7 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F11 | developer | search what was said across all threads | Could | `shell/recall.rs`, `live/find.rs` |
 | F12 | developer | read a project's message board, post, reply and mention an agent | Must | Target only, see §4.5 |
 | F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
+| F14 | developer | triage agents across projects without opening unread chats | Should | `shell/inbox.rs` |
 
 ### 2.2 Nonfunctional requirements
 
@@ -389,7 +390,7 @@ Crash safety comes before the board, because a board that can wake agents unatte
 ```
 Settings(projects: [Project], active, icon, sidebar_width, sidebar_collapsed,
          window?, notify, stay_awake, removed: [Project])                            file: spaces.json
-Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id, used_ms)
+Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id, used_ms, snoozed?: [Record.id])
 Profile(name, symbol, model: Model, environment: Environment)
 Environment(setup, build, launch, variables, setup_worktrees)     the commands of Run. Variables are plain text.
 Model(provider: Claude | Codex, id?, backend?)
@@ -756,6 +757,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D62 | 2026-12-30 | The optional All projects sidebar orders thread summaries and saves snoozed IDs with each space. Questions and failures wake a thread. | Build a second transcript list | Listing summaries preserves unread state and lazy loading. | Snoozes survive a restart. The choice to show the inbox lasts for the current window. |
 | D61 | 2026-12-29 | A phone receives optional desktop permission details for the running reply and next prompt. | Add two new writable permission modes | The phone can distinguish **Plan first** and **Allow edits** without gaining the ability to set them. | Older clients still see the Manual fallback. |
 | D60 | 2026-12-29 | Derive T3 thread UUIDs from both the project path and source ID. Read a closed SQLite backup as immutable only if it stays unchanged and has no journal or sidecars. | Use global source IDs and open every import as immutable | Open projects share an engine. They need distinct handles, and live databases may have newer messages in the WAL. | Reimports recognize previous IDs inside their own project. Existing files keep their IDs and local edits. |
 | D59 | 2026-12-29 | **Proposed, and built:** Record the backend with each token count. Daily totals include all backends. The five-hour view counts only the provider's own backend. | Infer the backend from the model name or the thread's current selection. | A local backend can use the same model name as Codex. A thread can change backends or disappear. | Older Codex entries remain in daily totals with an unknown backend. They cannot be attributed to a plan. |

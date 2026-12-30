@@ -304,7 +304,10 @@ impl Space {
         let now = millis(SystemTime::now());
         let mut moved = false;
         for (i, thread) in self.threads.iter().enumerate() {
-            if i != self.selected && !self.grouped(thread.read(cx)) {
+            if i != self.selected
+                && !self.grouped(thread.read(cx))
+                && !self.project.snoozed.contains(thread.read(cx).id())
+            {
                 moved |= thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
             }
         }
@@ -434,6 +437,7 @@ impl Shell {
         cx.observe_in(&chat, window, move |shell, chat, window, cx| {
             let summary = chat.read(cx).summary();
             if shown != summary {
+                shell.wake_inbox(&chat, &summary, cx);
                 shell.tell(&chat, &shown, &summary, window, cx);
                 // The agent can have pushed, or made the pull request itself. The engine
                 // finds out a moment later that it is on another branch.
@@ -606,11 +610,17 @@ impl Shell {
             })
             .collect::<Vec<_>>();
         self.engine.loaded(&self.spaces[i].project.root);
-        // The switcher shows what is going on in every space, but a thread read
-        // from disk has no agent. The rest of a space only shows while it is
-        // visible, unless its age brings it into the switcher.
+        if self.spaces[i].wake_loaded(&chats, cx) {
+            self.save();
+        }
+        // Only a visible inbox also lists threads from off-screen projects.
         let redraw = switched
             || i == self.active
+            || self.inbox.open
+                && self.panel.is_none()
+                && self.finder.is_none()
+                && self.welcome.is_none()
+                && (!self.sidebar_collapsed || self.peek.is_some())
             || self.slide.as_ref().is_some_and(|slide| slide.from == i);
         let space = &mut self.spaces[i];
         if let Some(newest) = newest

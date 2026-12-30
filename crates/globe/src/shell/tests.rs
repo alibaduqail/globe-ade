@@ -929,6 +929,7 @@ mod answer_keys;
 mod attention;
 mod cost;
 mod first_run;
+mod inbox;
 mod keyboard;
 mod leave;
 mod lifecycle;

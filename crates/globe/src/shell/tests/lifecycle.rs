@@ -770,6 +770,7 @@ fn a_thread_another_client_starts_appears_in_the_sidebar(cx: &mut TestAppContext
             profile: Default::default(),
             last_thread: None,
             groups: Default::default(),
+            snoozed: Default::default(),
             used_ms: 0,
             instructions: None,
         }],

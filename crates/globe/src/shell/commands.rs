@@ -30,6 +30,7 @@ enum Destination {
     Profile,
     Graph,
     Sidebar,
+    Inbox,
     Open(Tool),
     Changes,
     /// Adds the thread's work to the project, after its question.
@@ -84,13 +85,18 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
-        let news = self.spaces.iter().any(|space| !space.news(cx).is_empty());
-        if self.needing(cx) > 0 || news || self.next_to_review(cx).is_some() {
+        if self.waiting_thread(cx).is_some() {
             let title = "Next thread that needs you";
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }
         let everywhere = keys(&FindEverywhere);
         add("Find in all threads", &everywhere, Destination::Recall);
+        let inbox = if self.inbox.open {
+            "Close all projects inbox"
+        } else {
+            "All projects inbox"
+        };
+        add(inbox, "Sidebar", Destination::Inbox);
         add("New project", "", Destination::Make);
         add("Open folder as project", "", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
@@ -316,6 +322,7 @@ impl Shell {
             Some(Destination::Profile) => self.open_profile(w, cx),
             Some(Destination::Graph) => self.show(Page::Graph, w, cx),
             Some(Destination::Sidebar) => self.toggle_sidebar(w, cx),
+            Some(Destination::Inbox) => self.toggle_inbox(w, cx),
             Some(Destination::Space(path)) => {
                 if let Some(i) = self.spaces.iter().position(|s| &s.project.root == path) {
                     self.switch(i, w, cx);

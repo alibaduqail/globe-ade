@@ -1609,15 +1609,22 @@ fn go_back(host: &Host, from: &ThreadHandle, turn: usize) -> Record {
     records.into_iter().find(|record| record.id == id).unwrap()
 }
 
+/// The recorded CLI takes one prompt per process. A reply can reach the thread
+/// before the process exits, when a second write would hit a closed pipe.
+fn three_replies(thread: &ThreadHandle) {
+    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
+        submit(thread, prompt);
+        replied(thread, i + 1);
+        until(thread, |t| t.agent().is_none());
+    }
+}
+
 /// The CLI is asked to go on from there in a session of its own, once.
 #[test]
 fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
     let mut host = in_git("echo x >> notes; { printf '%s ' \"$@\"; echo; } >> ../launches");
     let old = host.thread();
-    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
-        submit(&old, prompt);
-        replied(&old, i + 1);
-    }
+    three_replies(&old);
     let (id, session) = (old.id().to_owned(), old.record().session);
     drop(old);
     host.restart();
@@ -1736,10 +1743,7 @@ fn a_new_thread_from_the_first_prompt_begins_where_the_old_one_did() {
 fn a_new_thread_after_a_stopped_reply_goes_on_from_the_one_before() {
     let host = in_git("echo x >> notes");
     let old = host.thread();
-    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
-        submit(&old, prompt);
-        replied(&old, i + 1);
-    }
+    three_replies(&old);
     let whole = go_back(&host, &old, 2);
     assert!(!whole.forgets());
     // As if the second had been stopped before it said anything whole.

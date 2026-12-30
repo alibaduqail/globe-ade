@@ -3,6 +3,11 @@ name: CI
 on:
   # scripts/check-on-github.py starts it for a branch without a pull request.
   workflow_dispatch:
+    inputs:
+      cloud:
+        description: Also verify the cloud container and its build cache
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -39,6 +44,15 @@ jobs:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
+
+  cloud:
+    if: inputs.cloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-cloud.sh
+      - run: scripts/check-cloud.sh cargo test --offline --locked --test engine
 
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:

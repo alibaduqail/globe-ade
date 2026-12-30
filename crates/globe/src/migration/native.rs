@@ -172,6 +172,8 @@ fn prompt(thread: &mut Thread, id: &str, model: &Model, mut text: String) {
     thread.turns.push(Exchange {
         prompt: text,
         reply: String::new(),
+        outcome: super::Outcome::Completed,
+        external_author: None,
         model: model.clone(),
         session: Some(id.into()),
     });

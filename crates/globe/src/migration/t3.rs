@@ -1,5 +1,6 @@
 use super::{Data, Exchange, Thread, query, query_json_lines, timestamp};
 use crate::{accounts::Provider, models::Model, spaces::Profile};
+use globe_core::session::Outcome;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -19,7 +20,9 @@ fn load(file: &Path, roots: &[PathBuf], data: &mut Data) -> Result<(), ()> {
         file,
         "SELECT project_id, workspace_root,
         CASE WHEN has_custom_title THEN title END AS name,
-        default_model_selection_json AS settings
+        default_model_selection_json AS settings,
+        (SELECT count(*) = 5 FROM pragma_table_info('orchestration_v2_projection_turn_items')
+          WHERE name IN ('thread_id','run_id','ordinal','type','payload_json')) AS timeline
         FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL",
     )?;
     let mut result = Ok(());
@@ -52,8 +55,13 @@ fn load(file: &Path, roots: &[PathBuf], data: &mut Data) -> Result<(), ()> {
             continue;
         };
         let id = id.replace('\'', "''");
-        let Ok(rows) = query_json_lines(file, &format!("{THREADS} AND t.project_id = '{id}'"))
-        else {
+        let items = if project["timeline"] == 1 {
+            ITEMS
+        } else {
+            "json('[]')"
+        };
+        let sql = THREADS.replace("$ITEMS", items);
+        let Ok(rows) = query_json_lines(file, &format!("{sql} AND t.project_id = '{id}'")) else {
             result = Err(());
             continue;
         };
@@ -100,12 +108,14 @@ SELECT CASE WHEN json_valid(t.payload_json) THEN json_object(
             AND json_extract(p.payload_json, '$.nativeThreadRef.driver') IS p.provider
         ) END) FROM orchestration_v2_projection_provider_threads p
         WHERE p.thread_id = t.thread_id),
+       'items', $ITEMS,
        'messages', (SELECT json_group_array(CASE WHEN json_valid(m.payload_json)
           AND (r.run_id IS NULL OR json_valid(r.payload_json)) THEN json_object(
-          'role', m.role, 'text', json_extract(m.payload_json, '$.text'),
+          'id', m.message_id, 'role', m.role, 'text', json_extract(m.payload_json, '$.text'),
+          'attachments', coalesce(json_array_length(m.payload_json, '$.attachments'), 0),
           'run', m.run_id, 'provider', r.provider, 'provider_thread', r.provider_thread_id,
           'model', json_extract(r.payload_json, '$.modelSelection.model'),
-          'status', r.status
+          'status', r.status, 'started', json_extract(r.payload_json, '$.startedAt') IS NOT NULL
         ) END ORDER BY m.created_at, m.message_id)
         FROM orchestration_v2_projection_messages m
         LEFT JOIN orchestration_v2_projection_runs r
@@ -128,6 +138,21 @@ WHERE t.deleted_at IS NULL
     AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL
   ELSE 1 END";
 
+// Only message anchors identify delivery. Never read tool inputs, outputs or reasoning.
+const ITEMS: &str = "
+(SELECT json_group_array(json_object(
+    'run', i.run_id, 'role', CASE i.type WHEN 'user_message' THEN 'user' ELSE 'assistant' END,
+    'message', json_extract(i.payload_json, '$.messageId'),
+    'queued', json_extract(i.payload_json, '$.inputIntent') IS 'queued_turn'
+ ) ORDER BY i.ordinal)
+ FROM orchestration_v2_projection_turn_items i
+ WHERE i.thread_id = t.thread_id AND i.type IN ('user_message','assistant_message')
+   AND CASE WHEN json_valid(i.payload_json) THEN
+       coalesce(json_extract(i.payload_json, '$.threadId'), i.thread_id) = i.thread_id
+   AND coalesce(json_extract(i.payload_json, '$.runId'), i.run_id) = i.run_id
+   AND coalesce(json_extract(i.payload_json, '$.type'), i.type) = i.type
+   AND json_type(i.payload_json, '$.messageId') = 'text' END)";
+
 #[derive(Deserialize)]
 struct Reference {
     id: String,
@@ -138,18 +163,72 @@ struct Reference {
 
 #[derive(Deserialize)]
 struct Message {
+    id: String,
+    #[serde(skip)]
+    position: Option<usize>,
     role: String,
     text: String,
+    attachments: usize,
     run: Option<String>,
     provider: Option<String>,
     provider_thread: Option<String>,
     model: Option<String>,
     status: Option<String>,
+    started: i32,
+}
+
+impl Message {
+    fn outcome(&self) -> Outcome {
+        match self.status.as_deref() {
+            Some("completed") => Outcome::Completed,
+            Some("failed") => Outcome::Failed { errors: vec![] },
+            Some("interrupted" | "cancelled") => Outcome::Interrupted,
+            None if self.run.is_none() => Outcome::Completed,
+            _ => Outcome::Abandoned,
+        }
+    }
+}
+
+fn delivered(items: &Value, messages: &mut Vec<Message>) {
+    let Some(items) = items.as_array() else {
+        return;
+    };
+    let mut anchors = HashMap::new();
+    for (position, item) in items.iter().enumerate() {
+        if let (Some(id), Some(run), Some(role)) = (
+            item["message"].as_str(),
+            item["run"].as_str(),
+            item["role"].as_str(),
+        ) {
+            anchors
+                .entry((id, run, role))
+                .or_insert((position, item["queued"] == 1));
+        }
+    }
+    messages.retain_mut(|message| {
+        let Some(run) = message.run.as_deref() else {
+            return true;
+        };
+        let key = (message.id.as_str(), run, message.role.as_str());
+        let Some(&(position, queued)) = anchors.get(&key) else {
+            return true;
+        };
+        message.position = Some(position);
+        !(queued
+            && (message.status.as_deref() == Some("queued")
+                || (message.status.as_deref() == Some("cancelled") && message.started == 0)))
+    });
+    // Older or partial timelines only have reliable creation order.
+    if messages.iter().all(|message| message.position.is_some()) {
+        messages.sort_by_key(|message| message.position);
+    }
 }
 
 fn thread(mut row: Value, root: &Path) -> Result<Thread, ()> {
     let refs: Vec<Reference> = serde_json::from_value(row["providers"].take()).map_err(|_| ())?;
-    let messages: Vec<Message> = serde_json::from_value(row["messages"].take()).map_err(|_| ())?;
+    let mut messages: Vec<Message> =
+        serde_json::from_value(row["messages"].take()).map_err(|_| ())?;
+    delivered(&row["items"], &mut messages);
     let mut thread = Thread {
         id: format!("t3:{}", row["thread_id"].as_str().ok_or(())?),
         root: root.to_owned(),
@@ -176,9 +255,13 @@ fn thread(mut row: Value, root: &Path) -> Result<Thread, ()> {
     // A steer starts another visible exchange in the same run. Match each
     // response to its own run, including when a queued prompt intervenes.
     let mut latest = HashMap::<Option<String>, usize>::new();
-    for message in messages {
+    for mut message in messages {
         if message.text.trim().is_empty() {
-            continue;
+            message.text = match message.attachments {
+                0 => continue,
+                1 => "[Attachment not imported]".into(),
+                n => format!("[{n} attachments not imported]"),
+            };
         }
         if message.role == "assistant" {
             if let Some(&index) = latest.get(&message.run) {
@@ -206,18 +289,33 @@ fn thread(mut row: Value, root: &Path) -> Result<Thread, ()> {
                         == row["active_provider_thread_id"].as_str(),
             )
         };
-        let Some(driver) = driver.and_then(provider) else {
-            continue;
+        let (model, session, external_author) = if let Some(local) = driver.and_then(provider) {
+            let session = active
+                .as_ref()
+                .filter(|(p, _)| resumable && *p == local)
+                .map(|(_, id)| id.clone());
+            (model(local, selection), session, None)
+        } else {
+            let driver = driver.unwrap_or("T3 Code");
+            let name =
+                selection.map_or_else(|| driver.to_owned(), |model| format!("{driver} · {model}"));
+            let label = globe_core::readable::visible(&name)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            (Model::default(), None, Some(label))
         };
-        let session = active
-            .as_ref()
-            .filter(|(p, _)| resumable && *p == driver)
-            .map(|(_, id)| id.clone());
+        let outcome = message.outcome();
         latest.insert(message.run, thread.turns.len());
         thread.turns.push(Exchange {
             prompt: message.text,
             reply: String::new(),
-            model: model(driver, selection),
+            outcome,
+            external_author,
+            model,
             session,
         });
     }
@@ -247,6 +345,8 @@ fn model(provider: Provider, id: Option<&str>) -> Model {
 #[cfg(test)]
 mod tests {
     use super::{Data, Provider, read};
+    use crate::history::{History, Record};
+    use globe_core::session::{ItemContent, Outcome, TurnState};
     use std::{fs, process::Command};
 
     fn fixture(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -302,6 +402,126 @@ mod tests {
                 .success()
         );
         (home, root)
+    }
+
+    #[test]
+    fn attachment_only_messages_and_run_outcomes_survive_an_incomplete_timeline() {
+        let chat = imported_chat(
+            r#"
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,ordinal,type,status);
+            UPDATE orchestration_v2_projection_messages SET payload_json=
+              '{"createdBy":"user","text":"","attachments":[{"path":"HIDDEN"}]}' WHERE message_id='1';
+            UPDATE orchestration_v2_projection_messages SET payload_json=
+              '{"text":"","attachments":[{},{}]}' WHERE message_id='6';
+            UPDATE orchestration_v2_projection_runs SET status='interrupted' WHERE run_id='r1';
+            UPDATE orchestration_v2_projection_runs SET status='failed' WHERE run_id='r2';
+            "#,
+        );
+        let turns = chat.session.turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns[0].prompt.as_deref(),
+            Some("[Attachment not imported]")
+        );
+        assert_eq!(turns[0].state, TurnState::Finished(Outcome::Interrupted));
+        assert_eq!(
+            turns[1].state,
+            TurnState::Finished(Outcome::Failed { errors: vec![] })
+        );
+        assert_eq!(
+            turns[1].items[0].content,
+            ItemContent::Text("[2 attachments not imported]".into())
+        );
+        assert!(
+            !serde_json::to_string(&chat.session)
+                .unwrap()
+                .contains("HIDDEN")
+        );
+    }
+
+    fn imported_chat(extra: &str) -> Record {
+        let (home, root) = fixture(extra);
+        let storage = tempfile::tempdir().unwrap();
+        let history = History::new(storage.path().into());
+        let report = crate::migration::run(
+            home.path(),
+            storage.path().into(),
+            std::slice::from_ref(&root),
+            Default::default(),
+            |_| {},
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        history
+            .load(&root)
+            .unwrap()
+            .into_iter()
+            .find(|chat| chat.title == "Chat")
+            .unwrap()
+    }
+
+    #[test]
+    fn queued_requests_count_only_after_delivery_and_replies_follow_their_run() {
+        let chat = imported_chat(
+            r#"
+            UPDATE orchestration_v2_projection_runs SET status='cancelled',
+                payload_json='{"startedAt":"2026-01-01T12:00:00Z"}' WHERE run_id='r2';
+            INSERT INTO orchestration_v2_projection_runs VALUES
+              ('mix','r3','b','codex','cancelled','{"startedAt":null}'),
+              ('mix','r4','b','codex','queued','{}'),
+              ('mix','r5','b','codex','waiting','{}');
+            INSERT INTO orchestration_v2_projection_messages VALUES
+              ('mix','9','r1',9,'user','{"createdBy":"user","text":"steer"}'),
+              ('mix','10','r3',10,'user','{"createdBy":"user","text":"never started"}'),
+              ('mix','11','r4',11,'user','{"createdBy":"user","text":"not delivered"}'),
+              ('mix','12','r5',12,'user','{"createdBy":"user","text":"unfinished"}');
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,ordinal,type,status,payload_json);
+            INSERT INTO orchestration_v2_projection_turn_items VALUES
+              ('mix','r1',1,'user_message','completed','{"messageId":"1"}'),
+              ('mix','r1',2,'assistant_message','completed','{"messageId":"3"}'),
+              ('mix','r1',3,'user_message','completed','{"messageId":"9","inputIntent":"steer"}'),
+              ('mix','r1',4,'assistant_message','completed','{"messageId":"4"}'),
+              ('mix','r2',5,'user_message','completed','{"messageId":"2","inputIntent":"queued_turn"}'),
+              ('mix','r2',6,'assistant_message','completed','{"messageId":"6"}'),
+              ('mix','r3',7,'user_message','cancelled','{"messageId":"10","inputIntent":"queued_turn"}'),
+              ('mix','r4',8,'user_message','pending','{"messageId":"11","inputIntent":"queued_turn"}'),
+              ('mix','r5',9,'user_message','completed','{"messageId":"12"}');
+            "#,
+        );
+        let turns = chat.session.turns();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(
+            turns[0].items[0].content,
+            ItemContent::Text("progress".into())
+        );
+        assert_eq!(turns[1].prompt.as_deref(), Some("steer"));
+        assert_eq!(turns[1].items[0].content, ItemContent::Text("done".into()));
+        assert_eq!(turns[2].prompt.as_deref(), Some("queued"));
+        assert_eq!(turns[2].state, TurnState::Finished(Outcome::Interrupted));
+        assert_eq!(turns[3].prompt.as_deref(), Some("unfinished"));
+        assert_eq!(turns[3].state, TurnState::Finished(Outcome::Abandoned));
+    }
+
+    #[test]
+    fn a_foreign_provider_keeps_its_history_and_never_resumes_as_a_local_agent() {
+        let chat = imported_chat(
+            r#"
+            UPDATE orchestration_v2_projection_runs SET provider='acpRegistry',
+                payload_json='{"modelSelection":{"model":"showcase"}}' WHERE run_id='r2';
+            UPDATE orchestration_v2_projection_threads SET payload_json='{}' WHERE thread_id='mix';
+            "#,
+        );
+        assert_eq!(chat.session.turns().len(), 2);
+        assert_eq!(
+            chat.session.turns()[1].items[0].content,
+            ItemContent::Text("answer".into())
+        );
+        let last = &chat.sources[&1];
+        assert_eq!(
+            last.external_author.as_deref(),
+            Some("acpRegistry · showcase")
+        );
+        assert!(chat.model.is_none());
+        assert!(chat.resume(&last.model).is_none());
     }
 
     #[test]

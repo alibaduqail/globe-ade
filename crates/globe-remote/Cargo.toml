@@ -31,6 +31,7 @@ sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+globe-core = { path = "../globe-core", features = ["test-support"] }
 globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-remote = { path = ".", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }

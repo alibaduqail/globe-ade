@@ -151,6 +151,9 @@ pub(crate) fn named_after(prompt: &str) -> String {
 /// What answered a turn, and what it takes to go back to it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
+    /// Display only. An imported provider Globe cannot run has no local session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_author: Option<String>,
     pub model: Model,
     pub session: Option<SessionId>,
     pub resolved: String,
@@ -392,7 +395,7 @@ impl Record {
 
     pub fn resume(&self, model: &Model) -> Option<Resume> {
         let (&turn, source) = self.sources.last_key_value()?;
-        if !source.model.same_provider(model) {
+        if source.external_author.is_some() || !source.model.same_provider(model) {
             return None;
         }
         // Without a copy, both threads work in the same folder.

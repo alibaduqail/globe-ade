@@ -61,10 +61,17 @@ pub(super) fn project(temp: &Path) -> PathBuf {
 }
 
 fn agent(temp: &Path) -> PathBuf {
+    replay_agent(
+        temp,
+        include_str!("../../../../../fixtures/claude-code/text.jsonl"),
+    )
+}
+
+fn replay_agent(temp: &Path, exchange: &str) -> PathBuf {
     let program = temp.join("replay");
     let mut script =
         String::from("#!/bin/sh\nset -eu\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> module\n");
-    for line in include_str!("../../../../../fixtures/claude-code/text.jsonl").lines() {
+    for line in exchange.lines() {
         let step: serde_json::Value = serde_json::from_str(line).expect("recorded exchange");
         if step["dir"] == "out" {
             let msg = step["msg"].to_string().replace('\'', "'\\''");
@@ -531,6 +538,16 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
             .unwrap()
             .contains("Codex reply")
     );
+    use_model(w, "model-gpt-6.3-astra");
+    w.simulate_input("another question");
+    click(w, "handoff");
+    chat.read_with(w, |chat, cx| {
+        let draft = chat.draft_value(cx);
+        assert!(draft.contains("next request") && draft.contains("A git worktree"));
+        assert!(!draft.contains("Codex reply"));
+        assert!(draft.ends_with("another question"));
+        assert_eq!(chat.turns().len(), 4);
+    });
     assert_eq!(
         fs::read_to_string(root.join("module")).unwrap(),
         "user changes"
@@ -683,6 +700,57 @@ fn terminal_retry_and_restart_run_an_interactive_shell_in_a_non_git_project(
         );
         assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), "ready");
     }
+}
+
+#[gpui::test]
+fn a_lost_claude_fork_offers_start_fresh_before_handoff(cx: &mut TestAppContext) {
+    use crate::history::Source;
+    use globe_core::session::{Outcome, SessionId};
+    use globe_engine::{models::Model, thread::Thread};
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("support");
+    let worker = Worker::start(storage.clone());
+    let mut old = Record::new(temp.path().into());
+    old.session.import_exchange("First".into(), "Done".into());
+    old.sources.insert(
+        0,
+        Source {
+            session: Some(SessionId::new("00000000-0000-4000-8000-000000000001")),
+            reached: Some("00000000-0000-4000-8000-000000000031".into()),
+            ..Source::default()
+        },
+    );
+    old.session.import_turn(
+        "Second".into(),
+        "Partial answer".into(),
+        Outcome::Interrupted,
+    );
+    old.sources.insert(1, Source::default());
+    old.session
+        .import_exchange("Try again".into(), "Done".into());
+    let old = Thread::new(old, Some(worker.archive.clone()), Model::default());
+    let branch = old.branch_off(2, &[]).unwrap();
+    branch.make(&globe_core::git::Stop::default()).unwrap();
+    let record = History::new(storage).load(temp.path()).unwrap().remove(0);
+    assert!(record.forgets());
+    let (chat, w) = open(cx, record, &worker);
+    assert!(w.debug_bounds("handoff").is_some());
+    let missing = include_str!("../../../../../fixtures/claude-code/resume-missing.jsonl");
+    let program = replay_agent(temp.path(), missing);
+    chat.update(w, |c, _| c.thread.use_program(program));
+    click(w, "send");
+    wait(&chat, w, |c| !c.thread.busy() && c.thread.agent().is_none());
+    assert!(chat.read_with(w, |c, _| c.thread.read(Thread::session_lost)));
+    assert!(w.debug_bounds("handoff").is_none());
+    click(w, "fresh-session");
+    click(w, "handoff");
+    chat.read_with(w, |c, cx| {
+        assert!(c.thread.record().resume(&c.thread.choice()).is_none());
+        assert!(c.draft_value(cx).contains("Partial answer"));
+        assert!(!c.thread.busy());
+    });
 }
 
 #[gpui::test]

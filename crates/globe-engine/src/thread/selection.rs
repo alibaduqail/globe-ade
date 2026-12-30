@@ -6,6 +6,39 @@ use crate::{
 };
 use globe_core::{claude, session::ItemContent, usage::Context};
 
+const START: &str = "Context from the previous conversation:\n";
+const END: &str = "\n[End of previous conversation]\n\n";
+const HANDOFF_BYTES: usize = 8_192;
+
+// A previous switch put its own excerpt before the user's request.
+fn request(prompt: &str) -> &str {
+    let Some(history) = prompt.strip_prefix(START) else {
+        return prompt;
+    };
+    if let Some((_, request)) = history.rsplit_once(END) {
+        return request;
+    }
+    // Earlier versions marked the end only when they cut at the 8 KiB UTF-8 boundary.
+    if let Some((quoted, request)) = prompt.rsplit_once("… [truncated]\n\n")
+        && (HANDOFF_BYTES - 3..=HANDOFF_BYTES).contains(&quoted.len())
+    {
+        return request;
+    }
+    prompt
+}
+
+fn excerpt(context: &mut String, text: &str, bytes: usize) {
+    if text.len() <= bytes {
+        context.push_str(text);
+        return;
+    }
+    const CUT: &str = "\n… [truncated]\n";
+    let half = (bytes - CUT.len()) / 2;
+    context.push_str(&text[..text.floor_char_boundary(half)]);
+    context.push_str(CUT);
+    context.push_str(&text[text.ceil_char_boundary(text.len() - half)..]);
+}
+
 impl Thread {
     /// The saved choice, which may leave the model to the provider. See [`Self::model`].
     pub fn choice(&self) -> &Model {
@@ -21,6 +54,7 @@ impl Thread {
     pub fn resolve(&self, catalog: &Catalog, choice: &Model) -> Model {
         if choice.id.is_none()
             && let Some(last) = self.record.sources.values().next_back()
+            && last.external_author.is_none()
             && last.model.same_provider(choice)
             && let Some(model) = catalog.running(choice, &last.resolved)
         {
@@ -97,7 +131,9 @@ impl Thread {
     /// to the provider holds nothing yet.
     pub fn context(&self) -> Option<&Context> {
         let last = self.record.sources.values().next_back()?;
-        let goes_on = last.session.is_some() && last.model.same_provider(self.choice());
+        let goes_on = last.external_author.is_none()
+            && last.session.is_some()
+            && last.model.same_provider(self.choice());
         self.record
             .session
             .context()
@@ -127,36 +163,122 @@ impl Thread {
     pub fn handoff(&self) -> Option<String> {
         let (&index, _) = self.record.sources.last_key_value()?;
         let goes_on = self.record.resume(self.choice()).is_some();
-        if self.busy() || goes_on && !self.record.forgets() {
+        if self.busy() || goes_on && (self.lost || !self.record.forgets()) {
             return None;
         }
         // A summary was for the session that is left behind.
         let turns = self.record.session.turns().get(..=index)?;
-        let last = turns
+        let index = turns
             .iter()
-            .rfind(|turn| !turn.prompt.as_deref().is_some_and(claude::shortens))
-            .or(turns.last())?;
-        let mut context = String::from("Context from the previous conversation:\n");
-        if let Some(prompt) = &last.prompt {
+            .rposition(|turn| !turn.prompt.as_deref().is_some_and(claude::shortens))
+            .unwrap_or(index);
+        let last = turns.get(index)?;
+        let request = request(last.prompt.as_deref().unwrap_or_default());
+        let mut context = String::from(START);
+        let mut between = String::new();
+        if !request.is_empty() {
             context.push_str("Request: ");
-            context.push_str(prompt);
-            context.push('\n');
+            between.push('\n');
         }
         if !last.pictures.is_empty() {
             let pictures = counted(last.pictures.len());
-            context.push_str(&format!("(It came with {pictures}, not included here.)\n"));
+            between.push_str(&format!("(It came with {pictures}, not included here.)\n"));
         }
-        for item in &last.items {
-            if let ItemContent::Text(reply) = &item.content {
-                context.push_str(reply);
-                context.push('\n');
-            }
+        if let Some(author) = self
+            .record
+            .sources
+            .get(&index)
+            .and_then(|s| s.external_author.as_deref())
+        {
+            between.push_str(&format!("Reply from {author:.160}:\n"));
         }
-        if context.len() > 8192 {
-            context.truncate(context.floor_char_boundary(8192));
-            context.push_str("… [truncated]\n");
-        }
-        context.push('\n');
+        let reply = last
+            .items
+            .iter()
+            .filter_map(|item| match &item.content {
+                ItemContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Share the budget, letting either side use the other's spare room.
+        let bytes = HANDOFF_BYTES - context.len() - between.len() - END.len();
+        let reserve = reply.len().min(bytes / 2);
+        excerpt(&mut context, request, bytes - reserve);
+        context.push_str(&between);
+        let remaining = HANDOFF_BYTES - context.len() - END.len();
+        excerpt(&mut context, &reply, remaining);
+        context.push_str(END);
         Some(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Catalog, Model, Thread};
+    use crate::history::{Record, Source};
+
+    #[test]
+    fn a_second_handoff_keeps_the_latest_exchange_without_quoting_the_first() {
+        let mut record = Record::new("/project".into());
+        record
+            .session
+            .import_exchange("Earlier question".into(), "古".repeat(8_192));
+        record.sources.insert(0, Source::default());
+        let mut thread = Thread::new(record, None, Model::default());
+        let first = thread.handoff().unwrap();
+        assert!(first.contains("Earlier question"));
+        let prompt = format!("{first}Follow up {} end of request", "🧪".repeat(4_096));
+        let reply = format!("Latest answer {} final result", "界".repeat(4_096));
+        thread.record.session.import_exchange(prompt, reply);
+        thread.record.sources.insert(1, Source::default());
+        let next = thread.handoff().unwrap();
+        for expected in [
+            "Follow up",
+            "end of request",
+            "Latest answer",
+            "final result",
+        ] {
+            assert!(next.contains(expected), "missing {expected}");
+        }
+        assert!(!next.contains("Earlier question") && !next.contains('古'));
+        assert!(first.len() <= 8_192 && next.len() <= 8_192);
+    }
+
+    #[test]
+    fn a_handoff_recognizes_a_truncated_excerpt_from_before_the_end_marker() {
+        let mut record = Record::new("/project".into());
+        let mut prompt = String::from("Context from the previous conversation:\nRequest: ");
+        prompt.push_str(&"x".repeat(8_192 - prompt.len()));
+        prompt.push_str("… [truncated]\n\nLatest request");
+        record
+            .session
+            .import_exchange(prompt, "Latest reply".into());
+        record.sources.insert(0, Source::default());
+        let handoff = Thread::new(record, None, Model::default())
+            .handoff()
+            .unwrap();
+        assert!(handoff.contains("Request: Latest request") && handoff.contains("Latest reply"));
+        assert!(!handoff.contains("xxxx"));
+    }
+
+    #[test]
+    fn a_handoff_credits_an_external_author_without_selecting_its_model() {
+        let catalog = Catalog::sample();
+        let mut record = Record::new("/project".into());
+        record
+            .session
+            .import_exchange("Question".into(), "Answer".into());
+        record.sources.insert(
+            0,
+            Source {
+                external_author: Some("Imported agent".into()),
+                resolved: "claude-opus-5-6".into(),
+                ..Source::default()
+            },
+        );
+        let thread = Thread::new(record, None, Model::default());
+        assert_eq!(thread.model(&catalog), catalog.settle(&Model::default()));
+        assert!(thread.handoff().unwrap().contains("Imported agent"));
     }
 }

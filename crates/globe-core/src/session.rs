@@ -921,8 +921,13 @@ impl Session {
         self
     }
 
-    /// Replay a saved exchange without reviving tool calls or permission requests.
+    #[cfg(feature = "test-support")]
     pub fn import_exchange(&mut self, prompt: String, reply: String) {
+        self.import_turn(prompt, reply, Outcome::Completed);
+    }
+
+    /// Replay a saved exchange without reviving tool calls or permission requests.
+    pub fn import_turn(&mut self, prompt: String, reply: String, outcome: Outcome) {
         let block = BlockId::new(self.next_block_number());
         self.apply(Event::Sent(Command::Prompt(prompt)));
         if !reply.is_empty() {
@@ -932,9 +937,7 @@ impl Session {
                 aborted: false,
             });
         }
-        self.apply(Event::TurnFinished {
-            outcome: Outcome::Completed,
-        });
+        self.apply(Event::TurnFinished { outcome });
     }
 
     /// The pictures of the prompt whose event comes next.

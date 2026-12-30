@@ -4,7 +4,7 @@ use crate::{
     models::Model,
     spaces::Profile,
 };
-use globe_core::session::{Event, SessionId};
+use globe_core::session::{Event, Outcome, SessionId};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -40,6 +40,8 @@ struct Thread {
 struct Exchange {
     prompt: String,
     reply: String,
+    outcome: Outcome,
+    external_author: Option<String>,
     model: Model,
     session: Option<String>,
 }
@@ -126,6 +128,7 @@ fn native_id(provider: Provider, id: &str) -> Option<NativeId> {
 struct Imports {
     t3: HashSet<NativeId>,
     native: HashSet<NativeId>,
+    saved: HashSet<String>,
 }
 
 impl Imports {
@@ -141,6 +144,7 @@ impl Imports {
     }
 
     fn include(&mut self, record: Record) {
+        self.saved.insert(record.id);
         let ids = if record.origin.as_ref().is_some_and(|origin| origin.t3) {
             &mut self.t3
         } else {
@@ -196,6 +200,7 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
         if latest.insert(thread.root.clone())
             && profile.model == Model::default()
             && let Some(last) = thread.turns.last()
+            && last.external_author.is_none()
         {
             profile.model = last.model.clone();
         }
@@ -205,9 +210,12 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
         let Some(project) = imports.get_mut(&thread.root) else {
             continue;
         };
-        if thread
-            .identities()
-            .any(|id| project.contains(id, thread.is_t3()))
+        // Older T3 imports used a global id. Only this project's listing can
+        // establish that its local copy already exists, even after a rename.
+        if (thread.is_t3() && project.saved.contains(&thread.legacy_id()))
+            || thread
+                .identities()
+                .any(|id| project.contains(id, thread.is_t3()))
         {
             report.known += 1;
             continue;
@@ -239,6 +247,14 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
 }
 
 impl Thread {
+    fn legacy_id(&self) -> String {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("globe/import/{}", self.id).as_bytes(),
+        )
+        .to_string()
+    }
+
     fn is_t3(&self) -> bool {
         self.id.starts_with("t3:")
     }
@@ -251,16 +267,22 @@ impl Thread {
 
     fn into_record(self, options: Options) -> Record {
         let t3 = self.is_t3();
+        // Engine::adopt indexes threads by UUID across all open projects.
+        let id = if t3 {
+            let project = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                self.root.as_os_str().as_encoded_bytes(),
+            );
+            Uuid::new_v5(&project, self.id.as_bytes()).to_string()
+        } else {
+            self.legacy_id()
+        };
         let mut record = Record::new(self.root);
         record.updated_ms = match u64::try_from(self.updated_ms) {
             Ok(known @ 1..) => known,
             _ => millis(SystemTime::now()),
         };
-        record.id = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            format!("globe/import/{}", self.id).as_bytes(),
-        )
-        .to_string();
+        record.id = id;
         record.title = self
             .title
             .split_whitespace()
@@ -312,10 +334,11 @@ impl Thread {
             let resolved = model.id.clone().unwrap_or_default();
             record
                 .session
-                .import_exchange(exchange.prompt, exchange.reply);
+                .import_turn(exchange.prompt, exchange.reply, exchange.outcome);
             record.sources.insert(
                 i,
                 Source {
+                    external_author: exchange.external_author,
                     model,
                     session,
                     resolved,
@@ -325,6 +348,7 @@ impl Thread {
         }
         if let Some(source) = record.sources.values().next_back()
             && options.models
+            && source.external_author.is_none()
             && source.model.validate().is_ok()
         {
             record.model = Some(source.model.clone());
@@ -356,6 +380,8 @@ mod tests {
             turns: vec![Exchange {
                 prompt: "What changed?".into(),
                 reply: "Updated the tests.".into(),
+                outcome: super::Outcome::Completed,
+                external_author: None,
                 model: Model {
                     provider: Provider::Codex,
                     id: Some("fixture".into()),
@@ -492,6 +518,70 @@ mod tests {
         let records = history.load(&project).unwrap();
         assert_eq!(records.len(), 1);
         assert!(records[0].resume(saved.model.as_ref().unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_t3_chat_in_two_projects_keeps_separate_threads_in_either_import_order() {
+        for reverse in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().canonicalize().unwrap();
+            let history = History::new(project.clone());
+            let mut roots = [project.join("a"), project.join("b")];
+            if reverse {
+                roots.reverse();
+            }
+            let import = |root: &Path| {
+                let mut data = fixture(root);
+                data.threads[1].turns[0].reply = root.display().to_string();
+                persist(data, &history, &roots, Options::default())
+            };
+            let engine = globe_engine::engine::Engine::new(None);
+            for root in &roots {
+                assert_eq!(import(root).imported, 1);
+                let mut saved = history.load(root).unwrap().remove(0);
+                saved.title = "Renamed locally".into();
+                history.save(&saved).unwrap();
+                assert_eq!(import(root).imported, 0);
+                let mut records = history.load(root).unwrap();
+                assert_eq!(records.len(), 1);
+                let opened = engine.adopt(records.remove(0), Model::default()).record();
+                assert_eq!(&opened.project, root);
+                assert_eq!(opened.title, "Renamed locally");
+                assert_eq!(
+                    opened.session.turns()[0].items[0].content,
+                    ItemContent::Text(root.display().to_string())
+                );
+            }
+            engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn an_older_t3_id_only_matches_in_its_own_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        let other = project.join("other");
+        let history = History::new(project.clone());
+        let mut saved = fixture(&project)
+            .threads
+            .remove(1)
+            .into_record(Options::default());
+        saved.id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"globe/import/t3:1").to_string();
+        saved.title = "My earlier edit".into();
+        saved.sources.get_mut(&0).unwrap().session = None;
+        history.save(&saved).unwrap();
+        let mut data = fixture(&project);
+        data.threads.extend(fixture(&other).threads);
+        let roots = [project.clone(), other.clone()];
+        assert_eq!(
+            persist(data, &history, &roots, Options::default()).imported,
+            1
+        );
+        let records = history.load(&project).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, saved.title);
+        assert_eq!(records[0].id, saved.id);
+        assert_ne!(history.load(&other).unwrap()[0].id, saved.id);
     }
 
     #[test]

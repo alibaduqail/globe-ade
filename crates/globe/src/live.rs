@@ -1132,19 +1132,22 @@ impl Live {
             ),
             Key::Author(_) => {
                 let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
+                    Some(source) if let Some(label) = &source.external_author => {
+                        (None, label.clone())
+                    }
                     Some(source) => (
-                        source.model.provider,
+                        Some(source.model.provider),
                         cx.global::<Catalog>()
                             .author(&source.model, &source.resolved),
                     ),
-                    None => (Provider::Claude, Provider::Claude.name().into()),
+                    None => (Some(Provider::Claude), Provider::Claude.name().into()),
                 };
                 row.flex_row()
                     .items_center()
                     .gap(px(8.))
                     .text_size(ui::pt(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(logo::mark(provider, ui::pt(17.)))
+                    .children(provider.map(|p| logo::mark(p, ui::pt(17.))))
                     .child(div().min_w_0().truncate().child(label))
             }
             Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(ui::DANGER).child(

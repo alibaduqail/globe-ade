@@ -216,11 +216,58 @@ fn sqlite(file: &Path, query: &str) -> Result<Vec<u8>, ()> {
     read_sqlite(file, query, "-json")
 }
 
+/// A closed WAL database can lack both sidecar files. Opening it read-only
+/// then fails on macOS or creates new sidecars on some other SQLite builds.
+/// Never use immutable mode when a journal could contain newer transactions.
+fn clean_snapshot(file: &Path) -> Option<(u64, u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(file).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = file.as_os_str().to_owned();
+        sidecar.push(suffix);
+        if !matches!(fs::symlink_metadata(sidecar), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+    }
+    Some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    ))
+}
+
+fn immutable_uri(file: &Path) -> String {
+    use std::fmt::Write;
+    let mut uri = String::from("file:");
+    for &b in file.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
 pub(crate) fn read_sqlite(file: &Path, query: &str, mode: &str) -> Result<Vec<u8>, ()> {
+    let path = file.canonicalize().map_err(|_| ())?;
+    let before = clean_snapshot(&path);
+    let source = if before.is_some() {
+        std::ffi::OsString::from(immutable_uri(&path))
+    } else {
+        path.as_os_str().to_owned()
+    };
     let mut command = Command::new("/usr/bin/sqlite3");
     command
         .args(["-readonly", mode, "-init", "/dev/null"])
-        .arg(file)
+        .arg(source)
         .arg(query)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -230,6 +277,10 @@ pub(crate) fn read_sqlite(file: &Path, query: &str, mode: &str) -> Result<Vec<u8
     let timeout = Duration::from_secs(120);
     let result =
         capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).map_err(|_| ())?;
+    if before.is_some() && clean_snapshot(&path) != before {
+        // A writer opened or replaced it during the read. Do not import a torn view.
+        return Err(());
+    }
     result.status.success().then_some(result.stdout).ok_or(())
 }
 
@@ -338,6 +389,67 @@ mod tests {
                 .expect("sqlite3")
                 .success()
         );
+    }
+
+    #[test]
+    fn a_closed_wal_snapshot_needs_no_writable_sidecar() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a name ? # 100% café.sqlite");
+        database(
+            &file,
+            "PRAGMA journal_mode=WAL; CREATE TABLE smoke(value TEXT); INSERT INTO smoke VALUES ('ready');",
+        );
+        // A backup of a checkpointed WAL database has just the main file.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir
+                .path()
+                .join(format!("a name ? # 100% café.sqlite{suffix}"));
+            if sidecar.exists() {
+                fs::remove_file(sidecar).unwrap();
+            }
+        }
+        let before = fs::read(&file).unwrap();
+        let bytes = super::read_sqlite(&file, "SELECT value FROM smoke", "-list").unwrap();
+        assert_eq!(bytes, b"ready\n");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_live_database_includes_transactions_still_in_the_wal() {
+        use std::{io::Read, process::Stdio};
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("live.sqlite");
+        database(
+            &file,
+            "PRAGMA journal_mode=WAL; CREATE TABLE smoke(value TEXT); INSERT INTO smoke VALUES ('old');",
+        );
+        let mut writer = Command::new("/usr/bin/sqlite3")
+            .args([
+                "-batch",
+                "-bail",
+                "-init",
+                "/dev/null",
+                "-cmd",
+                "UPDATE smoke SET value='new'; SELECT value FROM smoke;",
+            ])
+            .arg(&file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut committed = [0; 4];
+        writer
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut committed)
+            .unwrap();
+        let bytes = super::read_sqlite(&file, "SELECT value FROM smoke", "-list");
+        assert!(writer.wait().unwrap().success());
+        assert_eq!(&committed, b"new\n");
+        assert_eq!(bytes.unwrap(), committed);
     }
 
     #[test]

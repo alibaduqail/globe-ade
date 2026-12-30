@@ -1043,6 +1043,7 @@ impl Thread {
             self.record.sources.insert(
                 index,
                 Source {
+                    external_author: None,
                     model: model.clone(),
                     session: Some(session.clone()),
                     resolved: resolved.clone(),

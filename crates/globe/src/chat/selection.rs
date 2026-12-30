@@ -203,17 +203,17 @@ impl Chat {
 
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let choice = self.thread.choice();
-        let (index, last, lost, imported, goes_on, forgets) = self.thread.read(|thread| {
+        let (index, lost, imported, goes_on, forgets) = self.thread.read(|thread| {
             let record = thread.record();
             let goes_on = record.resume(&choice).is_some();
-            let (&index, last) = record.sources.last_key_value()?;
+            let (&index, _) = record.sources.last_key_value()?;
             let origin = record.origin.as_ref();
             let imported = origin.is_some_and(|origin| index < origin.turns);
             let lost = thread.session_lost();
             let forgets = goes_on && record.forgets();
-            (!thread.at_work()).then(|| (index, last.clone(), lost, imported, goes_on, forgets))
+            (!thread.at_work()).then_some((index, lost, imported, goes_on, forgets))
         })?;
-        if goes_on && !forgets {
+        if goes_on && (lost || !forgets) {
             if !lost && !imported {
                 return None;
             }
@@ -221,7 +221,7 @@ impl Chat {
                 true => "Go on without the old session".into(),
                 false => format!(
                     "Send to resume the original {} chat",
-                    last.model.provider.name()
+                    choice.provider.name()
                 ),
             };
             return Some(

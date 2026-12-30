@@ -41,6 +41,17 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# CI rebuilds these crates on every change. Keep the optimized libraries in
+# the cache, but skip optimization for the tests and the code they exercise.
+[profile.test.package.globe]
+opt-level = 0
+
+[profile.test.package.globe-engine]
+opt-level = 0
+
+[profile.test.package.globe-core]
+opt-level = 0
+
 # What people download. Both settings make the program a fifth smaller, and a full build
 # takes no longer. Leave out `strip`, because `crash.log` would lose the names of functions,
 # and `panic = "abort"`, because Globe recovers from an agent's thread that panics. Cargo

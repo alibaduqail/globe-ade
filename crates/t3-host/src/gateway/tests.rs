@@ -157,6 +157,8 @@ fn grants_bound_discovery_and_direct_calls_to_one_visible_project() {
             reject(&reader, name, json!({"threadId":hidden.id()}));
         }
     }
+    // A project read grant is independent of sharing history with the local agent.
+    assert!(!handle.read(|thread| thread.shares_history()));
     let newest = read("t3_thread_read", json!({"threadId":handle.id(),"limit":2}));
     assert!(!newest.to_string().contains("Private draft"));
     assert_eq!(newest["items"][0]["text"], "Next");

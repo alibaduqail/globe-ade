@@ -90,7 +90,8 @@ Choose at most one extra permission with --mcp --operate.
               With --receive-from, offer read and import access only. Confirm
               separately to accept reviewed unified diffs as unsent drafts.
               This link cannot apply patches, edit files or start agents.
-Paired clients can read project conversations by default.
+Paired clients can read sent messages in visible project conversations,
+even when agent history sharing is off.
   --operate   Allow supervised turns, queued messages, answers and stops
   --changes   Share saved worktree patches and public tool activity
   --issues    Read issues and comments for this project’s origin, including private issues

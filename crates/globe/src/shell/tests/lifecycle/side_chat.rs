@@ -166,7 +166,10 @@ fn side_chat_can_open_beside_the_parent_or_move_to_the_main_view(cx: &mut TestAp
 fn side_chat_returns_results_to_the_detached_parents_own_composer(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let saved = Saved::new();
-    saved.history().save(&conversation(&saved, "Parent")).unwrap();
+    saved
+        .history()
+        .save(&conversation(&saved, "Parent"))
+        .unwrap();
     let (shell, w) = window(cx);
     saved.open(&shell, w);
     wait_for(w, "live-prompt");
@@ -291,6 +294,73 @@ fn a_side_chat_can_be_mentioned_after_reopening_the_parent(cx: &mut TestAppConte
         assert_eq!(chat.turns().len(), 1);
         assert!(!chat.summary().at_work);
     });
+}
+
+#[gpui::test]
+fn side_chat_commands_keep_the_draft_private_after_sharing_is_revoked(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    saved
+        .history()
+        .save(&conversation(&saved, "Parent"))
+        .unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    wait_for(w, "side-chat-consent");
+    let parent = selected(&shell, w);
+    assert!(w.debug_bounds("new-side-chat").is_none());
+    allow_side_chats(w);
+    wait_for(w, "new-side-chat");
+    assert!(w.debug_bounds("side-chat-consent").is_none());
+    click(w, "handoff-toggle");
+    wait_for(w, "side-chat-consent");
+    assert!(w.debug_bounds("new-side-chat").is_none());
+    w.simulate_input("/side Private question");
+    w.simulate_keystrokes("enter");
+    wait_for(w, "thread-error");
+    assert_eq!(thread_count(&shell, w), 1);
+    assert_eq!(selected(&shell, w), parent);
+    parent.read_with(w, |chat, cx| {
+        assert_eq!(chat.typed(cx), "/side Private question");
+        assert_eq!(chat.turns().len(), 1);
+        assert!(!chat.summary().at_work);
+    });
+}
+
+#[gpui::test]
+fn changing_providers_leaves_the_side_question_unsent_for_review(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    saved
+        .history()
+        .save(&conversation(&saved, "Parent"))
+        .unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    wait_for(w, "live-prompt");
+    let parent = selected(&shell, w);
+    allow_side_chats(w);
+    let program =
+        crate::chat::tests::worktrees::codex(saved.storage.path(), &saved.root(), "local-model");
+    shell.read_with(w, |s, _| s.engine.use_program(program));
+    click(w, "choose-model");
+    w.simulate_input("local-model");
+    click(w, "model-typed-codex");
+    w.simulate_keystrokes("escape");
+    w.simulate_input("/side Explain this");
+    w.simulate_keystrokes("enter");
+    wait_for(w, "side-chat-bar");
+    let child = selected(&shell, w);
+    assert_ne!(child, parent);
+    assert!(w.debug_bounds("side-chat-destination").is_some());
+    child.read_with(w, |chat, cx| {
+        assert_eq!(chat.model(cx).provider, crate::accounts::Provider::Codex);
+        assert_eq!(chat.typed(cx), "Explain this");
+        assert!(chat.turns().is_empty());
+        assert!(!chat.summary().at_work);
+    });
+    assert_eq!(parent.read_with(w, |chat, cx| chat.typed(cx)), "");
+    assert!(!saved.root().join("codex-input").exists());
 }
 
 #[gpui::test]

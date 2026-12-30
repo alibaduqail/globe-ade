@@ -175,6 +175,7 @@ button[value=read]{{background:#1355ba;color:white}}small{{opacity:.8}}
 </style></head><body><main>
 <strong>Globe ADE</strong><h1>Connect an outside app</h1>
 <p><bdi>{client}</bdi> wants to read conversations, Home Screen widgets, workflow status and project information in <strong><bdi>{project}</bdi></strong>.</p>
+<p>The app can read sent messages in this project’s visible conversations even when agent history sharing is off. Your unsent drafts stay private.</p>
 <p>Read access also includes this device’s saved theme colors and sidebar row layout when host policy allows it. Globe hides custom theme names and IDs. The app cannot change the appearance.</p>
 <p>The app supplied its own name. Continue only if you started this request and recognize the return address.</p>
 <code dir="ltr">{callback}</code>{more}{managed_actions}{link}

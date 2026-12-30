@@ -116,8 +116,15 @@ fn the_new_thread_shortcut_makes_room_for_commands_in_a_narrow_sidebar(cx: &mut 
             assert!(shortcut.is_none());
             assert!(search.is_none());
         } else {
-            assert!(shortcut.unwrap().right() <= new.right());
-            assert!(search.unwrap().right() <= commands.right());
+            let shortcut = shortcut.unwrap();
+            assert!(shortcut.right() <= new.right());
+            let search = search.unwrap();
+            assert!(search.right() <= commands.right());
+            // Both default hints have a modifier and one letter. Only Search can shrink.
+            assert!(
+                search.size.width >= shortcut.size.width,
+                "search hint {search:?} shrank below the new thread hint {shortcut:?}"
+            );
         }
     }
 }

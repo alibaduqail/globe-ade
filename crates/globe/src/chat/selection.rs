@@ -403,7 +403,7 @@ impl Chat {
         })?;
         let label = "Share history with providers and tools";
         let toggle = ui::switch("handoff-toggle", label, subject.sharing)
-            .tip("Share earlier messages with new sessions and side chats, even with another provider. Allow agent tools to read this thread and supervise new tasks and threads it launches.")
+            .tip("Share earlier messages with new sessions, side chats and agent tools, even with another provider. Tasks and threads this agent starts inherit sharing. Project access for paired clients is separate.")
             .acts_on(subject.clone())
             .on_click(cx.listener(|this, target: &HandoffTarget, w, cx| {
                 let action = Action::SetHistory {

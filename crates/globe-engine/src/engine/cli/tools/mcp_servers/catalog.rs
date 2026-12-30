@@ -38,7 +38,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name":"t3_mcp_server_update",
-            "description":"Propose adding, replacing or removing (server: null) an Globe MCP server for local user review. Full access outside plan mode required. With projectId, {enabled} alone switches a shared server for this project. Otherwise give command with args and env, or url with headers. Only environment references such as ${NAME} or Bearer ${NAME} or {stored:true} for the same destination and key. Never include secrets in arguments or URLs. Manage OAuth in Tools and skills. Saving runs nothing. Changes apply to future sessions.",
+            "description":"Propose adding, replacing or removing (server: null) a Globe MCP server for local user review. Full access outside plan mode required. With projectId, {enabled} alone switches a shared server for this project. Otherwise give command with args and env, or url with headers. Only environment references such as ${NAME} or Bearer ${NAME} or {stored:true} for the same destination and key. Never include secrets in arguments or URLs. Manage OAuth in Tools and skills. Saving runs nothing. Changes apply to future sessions.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["name","server"],"properties":{
                 "environmentId":environment,"projectId":project,
                 "name":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,47}$"},"server":server

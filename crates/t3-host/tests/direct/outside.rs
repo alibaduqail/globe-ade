@@ -104,6 +104,7 @@ fn login(listener: &Listener, operate: bool, source: Option<Invitation>) -> Stri
         None,
     );
     assert_eq!(page.status, 200);
+    assert!(page.data.contains("even when agent history sharing is off"));
     assert!(
         page.data
             .contains("saved theme colors and sidebar row layout")

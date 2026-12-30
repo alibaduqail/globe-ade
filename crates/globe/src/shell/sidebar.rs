@@ -287,7 +287,13 @@ impl Shell {
         let commands = shortcuts::label(&OpenCommands, cx);
         let shortcut_label = shortcuts::label(&NewThread, cx);
         let short_keys = commands.chars().count() <= 2 && shortcut_label.chars().count() <= 2;
-        let named_inbox = width >= px(320.) || (hints && short_keys);
+        let inbox_label = if width >= px(320.) {
+            Some("All projects")
+        } else if hints && short_keys {
+            Some("Inbox")
+        } else {
+            None
+        };
         let mut bar = div()
             .flex()
             .items_center()
@@ -381,8 +387,8 @@ impl Shell {
                 .gap(px(4.))
                 .text_color(ui::SIDE_MUTED)
                 .map(|s| {
-                    if named_inbox {
-                        s.child("All projects")
+                    if let Some(label) = inbox_label {
+                        s.child(label)
                     } else {
                         s.child(glyph::SPACES.draw(px(17.), ui::SIDE_MUTED))
                     }

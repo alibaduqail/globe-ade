@@ -13,7 +13,9 @@ fn allow_side_chats(parent: &gpui::Entity<crate::chat::Chat>, w: &mut gpui::Visu
                         model: "sonnet".into(),
                         cwd: String::new(),
                     },
-                    Event::TurnFinished { outcome: Outcome::Completed },
+                    Event::TurnFinished {
+                        outcome: Outcome::Completed,
+                    },
                 ],
                 window,
                 cx,
@@ -25,7 +27,6 @@ fn allow_side_chats(parent: &gpui::Entity<crate::chat::Chat>, w: &mut gpui::Visu
     w.run_until_parked();
     assert!(parent.read_with(w, |chat, _| chat.can_start_side_chat()));
 }
-
 
 #[test]
 fn a_visual_selection_is_a_bounded_quote_without_an_attachment_or_command() {

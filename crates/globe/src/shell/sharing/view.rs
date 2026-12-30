@@ -147,9 +147,9 @@ impl Shell {
                 .child(action),
         );
         let mut page = page.child(detail(if grant.extras.iter().all(|p| *p == Permission::Tailnet) {
-            "The session token gives read-only access to this project’s conversations."
+            "The token gives read-only access to sent messages in this project’s visible conversations, even when agent history sharing is off."
         } else {
-            "Anyone with the session token can read this project’s conversations and use the access below."
+            "Anyone with the token can read this project’s visible conversations, even when agent history sharing is off, and use the access below."
         }));
         if let State::Failed(root, reason) = state
             && *root == grant.root

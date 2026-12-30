@@ -105,8 +105,10 @@ impl Chat {
         } else if self.rewriting.is_some() {
             Some("Finish editing the queued message before starting a side chat.")
         } else {
-            self.side_chat_consent_hint()
-                .or_else(|| self.thread.read(|thread| thread.can_start_side_chat().err()))
+            self.side_chat_consent_hint().or_else(|| {
+                self.thread
+                    .read(|thread| thread.can_start_side_chat().err())
+            })
         };
         if let Some(why) = refusal {
             let _ = self.thread.desk(Action::Report(why.into()));
@@ -396,21 +398,22 @@ impl Chat {
         };
         let child = self.is_side_chat();
         if !self.thread.read(|t| {
-                t.record().session.turns().iter().rev().any(|turn| {
-                    (!child || matches!(turn.state, TurnState::Finished(Outcome::Completed)))
-                        && turn.items.iter().any(|item| {
-                            item.block == block
-                                && matches!(item.content, ItemContent::Text(_))
-                                && (!child || item.state == BlockState::Completed)
-                        })
-                })
+            t.record().session.turns().iter().rev().any(|turn| {
+                (!child || matches!(turn.state, TurnState::Finished(Outcome::Completed)))
+                    && turn.items.iter().any(|item| {
+                        item.block == block
+                            && matches!(item.content, ItemContent::Text(_))
+                            && (!child || item.state == BlockState::Completed)
+                    })
             })
-        {
+        }) {
             return menu;
         }
         if !child && !self.can_start_side_chat() {
             return if self.side_chat_consent_hint().is_some() {
-                menu.item(PopupMenuItem::new("Ask in side chat · Enable history sharing").disabled(true))
+                menu.item(
+                    PopupMenuItem::new("Ask in side chat · Enable history sharing").disabled(true),
+                )
             } else {
                 menu
             };

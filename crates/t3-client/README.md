@@ -6,7 +6,7 @@ A connection owns one background worker. Keep it alive and await `connection.eve
 
 A successful `send` only queues a command. Wait for the matching receipt. An accepted command can still fail during provider execution. On a transient disconnect, `Connection::take_recovery` returns a single-use session for the same origin and environment. Call `Recovery::reconnect` to check the server identity and reload permissions. For fresh credentials use `Connection::reconnect` with the previous `Config.environment_id`. Check the server before retrying any operation whose outcome is uncertain. The client never replays mutations.
 
-In Orbit, choose **Servers → Connect another server** to keep more than one session open. Each has its own credentials, subscriptions and drafts. When you switch servers, Orbit closes the old thread subscription and keeps the shell connected. It retries a dropped connection with backoff and offers a manual retry after repeated failures. Disconnecting drops the in-memory session.
+In Globe, choose **Servers → Connect another server** to keep more than one session open. Each has its own credentials, subscriptions and drafts. When you switch servers, Globe closes the old thread subscription and keeps the shell connected. It retries a dropped connection with backoff and offers a manual retry after repeated failures. Disconnecting drops the in-memory session.
 
 For a second address on the same server, sign in separately using `Connection::reconnect` with the expected environment ID. Wait for the replacement’s configuration and shell before calling `Connection::park` on the old connection. The returned session can reopen only its original address. Store only addresses checked by `direct_origin` and the environment ID. Keep session tokens and one-time codes out of saved settings.
 
@@ -51,12 +51,7 @@ Use HTTPS or WSS outside loopback. The client first checks the public environmen
 
 ## Wire contract
 
-| Rust source                            | Upstream sources                                                                                                                                                                                                                                  |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Direct connection](src/direct.rs)     | [HTTP endpoints](../../../../packages/contracts/src/environmentHttp.ts), [auth](../../../../apps/server/src/auth/EnvironmentAuth.ts), [permissions](../../../../apps/server/src/auth/RpcAuthorization.ts)                                         |
-| [Effect RPC and commands](src/rpc.rs)  | [WebSocket handler](../../../../apps/server/src/ws.ts), [session](../../../../packages/client-runtime/src/rpc/session.ts), [commands](../../../../packages/client-runtime/src/operations/commands.ts)                                             |
-| [Question responses](src/questions.rs) | [Answer normalization and validation](../../../../packages/client-runtime/src/state/pendingUserInput.ts)                                                                                                                                          |
-| [Projections](src/projection.rs)       | [Orchestration schemas](../../../../packages/contracts/src/orchestrationV2.ts), [shell reducer](../../../../packages/client-runtime/src/state/shellReducer.ts), [approval state](../../../../packages/client-runtime/src/state/threadRequests.ts) |
+The [direct connection](src/direct.rs) handles authentication and permissions. The [RPC layer](src/rpc.rs) sends typed commands. The client validates [question responses](src/questions.rs) and builds [thread projections](src/projection.rs). The [wire tests](tests/wire.rs) exercise these contracts against local fixtures.
 
 The client requests full records and accepts a bounded thread snapshot, with a 64 MiB WebSocket message limit. Use `Command::LoadEarlier` when `Thread.history` indicates more messages. The client loads earlier pages over authenticated HTTP while live updates continue over WebSocket. Historical approvals stay closed. It reads attachment metadata and public activity, skips reasoning records and omits attachment downloads. `Command::WatchModels` follows provider changes. `Command::RefreshModels` asks for an updated catalog without replacing the open thread.
 
@@ -70,7 +65,7 @@ Check `Config::can_upload_images` for pictures and `Config::can_upload_files` fo
 
 ## Inspect Git on the server
 
-Use `Command::GitStatus` and `Command::ListRefs` with the selected thread’s checkout. The Rust host requires file access and reports tracked changes and locally known branches. Guest sessions cannot read Git. On servers granting `source-control:write`, `Command::Commit` accepts a reviewed status, selected file paths and an explicit message. The client checks the branch and status again before sending the commit. The Rust host currently exposes read-only Git.
+Use `Command::GitStatus` and `Command::ListRefs` with the selected thread’s checkout. The Rust host requires file access and reports tracked changes and locally known branches. Guest sessions cannot read Git. On servers granting `source-control:write`, `Command::Commit` accepts a reviewed status, selected file paths and an explicit message. The client checks the branch and status again before sending the commit. On the native host, the owner must grant Git changes explicitly with `--git-write` or **Git changes**.
 
 ## Save a server file
 

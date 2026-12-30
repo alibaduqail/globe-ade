@@ -11,7 +11,7 @@ use std::{ops::Range, path::Path, sync::Arc};
 const BYTES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Row {
+pub(crate) enum Row {
     /// Lines were left out here. Says which function comes next, if Git can tell.
     Gap(SharedString),
     /// Something about the file and not in it.
@@ -20,7 +20,7 @@ pub(super) enum Row {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Line {
+pub(crate) struct Line {
     pub side: Side,
     /// The number before and after the change. A row that goes on with a long
     /// line has none, and no sign either.
@@ -36,7 +36,7 @@ pub(super) struct Line {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Patch {
+pub(crate) struct Patch {
     pub rows: Arc<[Row]>,
     /// How many digits the largest line number has.
     pub digits: usize,

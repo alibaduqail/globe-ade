@@ -211,6 +211,14 @@ Click **Start 2 runs** to confirm. Both runs use Manual permissions, and each co
 - **⌘+**, **⌘−** and **⌘0** change the size of the text in threads, Changes, Files and terminals.
 - For less motion, choose **Reduced** under **Motion** in **Settings → Appearance**. Globe also follows Reduce Motion, Increase Contrast and Reduce Transparency in macOS.
 
+### See what one reply changed
+
+After an agent finishes a reply in its Git copy, click **Show changes on map** above the composer. The map highlights the changed files and shows what they connect to in the current copy. The list also includes deleted files. Filter the list, use the arrow keys to choose a file and press Enter to open the saved diff.
+
+The diff compares the files saved just before your prompt with those saved at the end of that reply. It includes other edits made in the same copy during that time. Later edits stay out of the diff. Choose **Open current file** to inspect the file as it is now.
+
+The map prioritizes changed files within its 320-file limit and reports omissions. It leaves out private paths, links and moves across the project boundary. If either snapshot is unavailable, use **Changes** to review the current work instead.
+
 ### Look at files
 
 Click the folder icon. Search by name, or type `src/app.ts:42` to go to a line. **Add to chat** puts the path into your message.

@@ -71,8 +71,13 @@ pub(super) struct Store {
 impl Store {
     /// The store in `folder`, for the repository around `dir`.
     pub fn new(dir: &Path, folder: &Path) -> Result<Self, String> {
+        fs::create_dir_all(folder.join("objects")).map_err(|e| e.to_string())?;
+        Self::open(dir, folder)
+    }
+
+    /// Read an existing store without creating anything if the files have gone away.
+    pub fn open(dir: &Path, folder: &Path) -> Result<Self, String> {
         let objects = folder.join("objects");
-        fs::create_dir_all(&objects).map_err(|e| e.to_string())?;
         let lent = ["rev-parse", "--git-path", "objects"].map(OsStr::new);
         let lent = dir.join(text(dir, &lent)?);
         Ok(Self {
@@ -155,6 +160,11 @@ impl Store {
     }
 }
 
+enum Mode<'a> {
+    Hooks(&'a Path),
+    Saved(&'a str),
+}
+
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     run_until(dir, args, &Stop::default(), QUICK, None, None)
 }
@@ -170,6 +180,22 @@ pub(super) fn git_with(
     succeeded(run_until(dir, args, stop, within, store, None)?, args)
 }
 
+/// Read saved objects without following a replacement, fetching missing objects
+/// or using today's .gitattributes to decide which files are binary.
+pub(super) fn git_saved(
+    dir: &Path,
+    args: &[&OsStr],
+    store: Option<&Store>,
+    stop: &Stop,
+    within: Duration,
+    tree: &str,
+) -> Result<Vec<u8>, String> {
+    succeeded(
+        run_until(dir, args, stop, within, store, Some(Mode::Saved(tree)))?,
+        args,
+    )
+}
+
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
     run_until(dir, args, stop, LONG, None, None)
@@ -182,7 +208,7 @@ pub(super) fn run_hooked(
     stop: &Stop,
     hooks: Option<&Path>,
 ) -> Result<Output, String> {
-    run_until(dir, args, stop, LONG, None, hooks)
+    run_until(dir, args, stop, LONG, None, hooks.map(Mode::Hooks))
 }
 
 fn run_until(
@@ -191,7 +217,7 @@ fn run_until(
     stop: &Stop,
     within: Duration,
     store: Option<&Store>,
-    hooks: Option<&Path>,
+    mode: Option<Mode<'_>>,
 ) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore" | "read-tree")) {
@@ -228,7 +254,7 @@ fn run_until(
             "-c",
             "core.quotepath=false",
         ]);
-    if let Some(hooks) = hooks {
+    if let Some(Mode::Hooks(hooks)) = mode {
         let mut set = OsString::from("core.hooksPath=");
         set.push(hooks);
         cmd.arg("-c").arg(set);
@@ -243,6 +269,13 @@ fn run_until(
         // some line ends.
         cmd.args(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
         store.lend(&mut cmd);
+    }
+    if let Some(Mode::Saved(tree)) = mode {
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_ATTR_SOURCE", tree)
+            .args(["-c", "diff.submodule=short", "-c", "diff.relative=false"]);
     }
     cmd.args(args);
     stoppable(&mut cmd, "Git", within, stop)

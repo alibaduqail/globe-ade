@@ -14,7 +14,7 @@ use std::{collections::HashMap, path::Path, path::PathBuf, sync::Arc};
 
 pub(crate) mod comments;
 mod keyboard;
-mod patch;
+pub(crate) mod patch;
 mod view;
 use patch::Patch;
 

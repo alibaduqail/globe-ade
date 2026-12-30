@@ -115,6 +115,7 @@ impl Chat {
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         match &self.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
+            Page::TurnMap(map) => return map.view(self.narrow, cx),
             Page::Setup(form) => return self.setup_view(form, cx),
             Page::Loading(focus) => {
                 return div()
@@ -286,6 +287,7 @@ impl Chat {
             .children(self.begun_bar(cx))
             .children(self.handoff_bar(cx))
             .children(self.again_bar(cx))
+            .children(self.turn_map_button(cx))
             .child(self.composer(window, cx));
         let (place, marks) = (self.checkout_line(cx), self.usage_marks(cx));
         if place.is_some() || marks.is_some() {

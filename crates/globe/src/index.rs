@@ -3,11 +3,12 @@
 //! References are matched as text, so this follows ordinary code and not every construct a compiler
 //! accepts. A reference only becomes a link when it resolves to a listed file.
 
+mod turn;
+
 use crate::files::Listing;
 use regex::{Captures, Regex};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    ffi::OsStr,
     fs::{self, File, Metadata},
     io::Read as _,
     mem,
@@ -28,10 +29,12 @@ pub(crate) struct Snapshot {
     pub files: Vec<PathBuf>,
     /// Indices into `files`, from the file that holds the reference to the file it names.
     pub links: Vec<(usize, usize)>,
-    /// How many files of the folder could be listed.
+    /// How many files are in scope, including any that didn't fit or are now missing.
     pub total: usize,
-    /// Whether there are even more, which nobody counted.
+    /// Whether part of the folder or its references could not be scanned.
     pub limited: bool,
+    /// On a saved turn's map, the indices of the files changed during that turn.
+    pub changed: Option<BTreeSet<usize>>,
 }
 
 /// What each file references, and the state of the file it was read from.
@@ -67,12 +70,13 @@ impl Index {
                 self.sources.insert(path.clone(), source);
             }
         }
-        let links = links(&files, &self.sources);
+        let links = links(&files, &self.sources, |_, _| true);
         Snapshot {
             files,
             links,
             total,
             limited: listing.limit().is_some(),
+            changed: None,
         }
     }
 }
@@ -138,10 +142,13 @@ fn read(
     let now = SystemTime::now();
     let file = File::open(path).ok()?;
     let stamp = Stamp::settled(&file.metadata().ok()?, now);
+    Some((stamp, parse_file(file, language)?))
+}
+
+fn parse_file(file: File, language: Language) -> Option<Source> {
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes).ok()?;
-    let source = Source::parse(language, &String::from_utf8_lossy(&bytes));
-    Some((stamp, source))
+    Some(Source::parse(language, &String::from_utf8_lossy(&bytes)))
 }
 
 /// Folders that hold dependencies or build output even when no ignore file names them.
@@ -199,17 +206,31 @@ const HARMLESS_EXTENSIONS: &[&str] = &[
     "pub", "rb", "scala", "sh", "sql", "swift", "tf", "zig",
 ];
 
-fn is_skipped(name: &OsStr) -> bool {
-    let name = name.to_string_lossy();
-    name.starts_with('.') || NOISY_FOLDERS.contains(&&*name)
+/// The same path exclusions apply to the saved file list and both maps.
+pub(crate) fn map_path_allowed(path: &Path) -> bool {
+    // Saved paths have not been through Listing's screen for unprintable names.
+    path.to_str()
+        .is_some_and(|s| !s.is_empty() && !s.contains(char::is_control))
+        && path.components().all(|part| {
+            let Component::Normal(name) = part else {
+                return false;
+            };
+            let name = name.to_string_lossy();
+            !name.starts_with('.') && !NOISY_FOLDERS.contains(&&*name)
+        })
+        && is_listed(path)
+}
+
+fn eligible(listing: &Listing) -> impl Iterator<Item = &PathBuf> {
+    listing
+        .paths
+        .iter()
+        .filter(|path| map_path_allowed(path) && !listing.links.contains_key(*path))
 }
 
 /// Returns the sorted files to show, and how many there were to pick from.
 fn pick(listing: &Listing) -> (Vec<PathBuf>, usize) {
-    let files = listing.paths.iter().filter(|path| {
-        !path.iter().any(is_skipped) && is_listed(path) && !listing.links.contains_key(*path)
-    });
-    let mut files: Vec<_> = files.collect();
+    let mut files: Vec<_> = eligible(listing).collect();
     let total = files.len();
     if total > MAX_FILES {
         // Code comes before data, and files near the root come before deep ones. The folders at
@@ -616,7 +637,11 @@ fn rust_references(text: &str) -> RustSource {
     }
 }
 
-fn links(files: &[PathBuf], sources: &Sources) -> Vec<(usize, usize)> {
+fn links(
+    files: &[PathBuf],
+    sources: &Sources,
+    include: impl Fn(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
     let mut project = Project {
         files,
         places: (files.iter().map(PathBuf::as_path)).zip(0..).collect(),
@@ -638,10 +663,12 @@ fn links(files: &[PathBuf], sources: &Sources) -> Vec<(usize, usize)> {
 
     let mut links = BTreeSet::new();
     for (file, source) in sources {
-        let targets = project.targets(file, source);
-        links.extend(targets.into_iter().map(|target| (file, target)));
+        for target in project.targets(file, source) {
+            if file != target && include(file, target) {
+                links.insert((file, target));
+            }
+        }
     }
-    links.retain(|(from, to)| from != to);
     links.into_iter().collect()
 }
 
@@ -954,7 +981,9 @@ fn imported_names(list: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Index, Listing, MAX_FILES, Snapshot, Source, scan};
+    use super::{
+        Index, Listing, MAX_FILES, MAX_SOURCE_BYTES, Snapshot, Source, map_path_allowed, scan,
+    };
     use std::{
         env,
         fs::{self, File, FileTimes, Permissions},
@@ -986,6 +1015,11 @@ mod tests {
 
         fn rescan(&self, index: &mut Index) -> Snapshot {
             index.scan(&Listing::of(&self.0).unwrap())
+        }
+
+        fn turn(&self, paths: &[&str]) -> Snapshot {
+            let changed = paths.iter().map(PathBuf::from).collect();
+            Index::new(self.0.clone()).scan_changes(&Listing::of(&self.0).unwrap(), &changed)
         }
 
         /// The links as `from -> to`, in order.
@@ -1047,6 +1081,128 @@ mod tests {
         assert_eq!(snapshot.files, expected);
         assert!(!snapshot.limited);
         assert_eq!(snapshot, project.scan());
+    }
+
+    #[test]
+    fn a_saved_turn_finds_deep_files_and_both_directions_before_sampling() {
+        let names: Vec<_> = (0..MAX_FILES).map(|i| format!("src/{i}.ts")).collect();
+        let mut files: Vec<_> = names.iter().map(|name| (name.as_str(), "")).collect();
+        files.extend([
+            ("src/late/deep/edit.ts", "import './used'"),
+            ("src/late/deep/used.ts", "import './further'"),
+            ("src/late/deep/further.ts", ""),
+            ("src/late/deep/notes.txt", ""),
+            (
+                "src/late/user.ts",
+                "import './deep/edit'; import './deep/used'",
+            ),
+        ]);
+        let project = Project::new("turn-deep", &files);
+        let ordinary = project.scan();
+        assert!(
+            ordinary
+                .files
+                .iter()
+                .all(|path| !path.starts_with("src/late"))
+        );
+        let turn = project.turn(&[
+            "src/late/deep/notes.txt",
+            "src/late/deep/edit.ts",
+            "src/late/deep/edit.ts",
+            "src/gone.ts",
+        ]);
+        assert_eq!(
+            turn.files,
+            [
+                "src/late/deep/edit.ts",
+                "src/late/deep/notes.txt",
+                "src/late/deep/used.ts",
+                "src/late/user.ts",
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(turn.changed, Some([0, 1].into()));
+        assert_eq!(turn.links, [(0, 2), (3, 0)]);
+        assert_eq!(turn.total, 5, "the missing file is counted once");
+        assert!(!turn.limited);
+        assert_eq!(project.scan(), ordinary);
+    }
+
+    #[test]
+    fn a_saved_turn_reserves_space_for_changes_and_counts_excess_neighbors() {
+        let names: Vec<_> = (0..MAX_FILES).map(|i| format!("a{i}.ts")).collect();
+        let mut files: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), "import './z'"))
+            .collect();
+        files.push(("z.ts", ""));
+        let project = Project::new("turn-full", &files);
+        let turn = project.turn(&["z.ts"]);
+        assert_eq!(turn.files.len(), MAX_FILES);
+        assert_eq!(turn.total, MAX_FILES + 1);
+        assert_eq!(turn.files.last().unwrap(), Path::new("z.ts"));
+        assert_eq!(turn.changed, Some([MAX_FILES - 1].into()));
+        assert_eq!(turn.links.len(), MAX_FILES - 1);
+        assert!(
+            turn.links
+                .iter()
+                .all(|&(from, to)| from < to && to == MAX_FILES - 1)
+        );
+        assert!(turn.files.is_sorted());
+
+        let all: Vec<_> = files.iter().map(|&(name, _)| name).collect();
+        let full = project.turn(&all);
+        assert_eq!(full.files.len(), MAX_FILES);
+        assert_eq!(full.changed.unwrap().len(), MAX_FILES);
+        assert_eq!(full.total, MAX_FILES + 1);
+        assert!(
+            full.links.is_empty(),
+            "the omitted file has no dangling links"
+        );
+    }
+
+    #[test]
+    fn a_saved_turn_skips_ineligible_paths_and_marks_an_incomplete_scan() {
+        for path in [
+            "",
+            "/other.rs",
+            "../other.rs",
+            "src/../other.rs",
+            "src/new\nline.ts",
+            ".env.local",
+            "app/.hidden/token.ts",
+            "vendor/a.rs",
+            "credentials.json",
+            "cert.pem",
+            "x.min.js",
+            "logo.PNG",
+        ] {
+            assert!(!map_path_allowed(Path::new(path)), "{path}");
+        }
+        assert!(map_path_allowed(Path::new("src/secrets.rs")));
+        let text = format!(
+            "import './alias'; import './ok';{}import './late'",
+            " ".repeat(MAX_SOURCE_BYTES as usize)
+        );
+        let project = Project::new(
+            "turn-filter",
+            &[
+                ("edit.ts", &text),
+                ("ok.ts", ""),
+                ("late.ts", ""),
+                ("credentials.json", ""),
+            ],
+        );
+        symlink("late.ts", project.0.join("alias.ts")).unwrap();
+        let turn = project.turn(&["edit.ts", "credentials.json", "alias.ts"]);
+        assert_eq!(turn.files, ["edit.ts", "ok.ts"].map(PathBuf::from));
+        assert_eq!(turn.links, [(0, 1)]);
+        assert_eq!(turn.total, 4);
+        assert!(turn.limited);
+        let deleted = project.turn(&["gone.ts"]);
+        assert!(deleted.files.is_empty());
+        assert_eq!(deleted.total, 1);
+        assert_eq!(deleted.changed, Some(Default::default()));
     }
 
     #[test]

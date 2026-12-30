@@ -25,7 +25,7 @@ pub use files::{Tracked, Untracked, tracked, untracked};
 pub use hooks::Started;
 pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Brought, Standing, bring_home, init, installed, standing};
-pub use since::since;
+pub use since::{during_turn, since};
 pub use worktree::{
     Again, Merged, Pin, Restore, Start, checkout_root, comparison_pin, create, discover,
     has_commit, linked_target, merge, recreate, take_back,
@@ -166,6 +166,11 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// For a missing project subfolder, Git may have checked its enclosing repository.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     pub fn into_path(self) -> PathBuf {
         self.folder
     }

@@ -17,6 +17,10 @@ impl Chat {
             self.focus_draft(window, cx);
             return true;
         }
+        if matches!(self.page, Page::TurnMap(_)) {
+            self.escape_turn_map(window, cx);
+            return true;
+        }
         if let Page::Review(review) = &self.page {
             // It has questions and a filter that close first, and stays while Git writes.
             if !review.update(cx, |review, cx| review.escape(window, cx)) {
@@ -117,6 +121,9 @@ impl Chat {
     /// Opens the search of what has the keyboard, or that of the conversation.
     /// Returns whether there is one.
     pub(crate) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Page::TurnMap(map) = &self.page {
+            return map.find(window, cx);
+        }
         if let Page::Review(review) = &self.page {
             review.update(cx, |review, cx| review.find(window, cx));
             return true;
@@ -161,12 +168,14 @@ impl Chat {
     }
 
     pub(crate) fn tool_open(&self, cx: &App) -> bool {
-        self.tools.active.is_some() || self.reviewing(cx)
+        self.tools.active.is_some() || self.reviewing(cx) || matches!(self.page, Page::TurnMap(_))
     }
 
     /// Leaves Changes, or else the tool that is open.
     pub(crate) fn leave_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reviewing(cx) {
+        if matches!(self.page, Page::TurnMap(_)) {
+            self.close_turn_map(window, cx);
+        } else if self.reviewing(cx) {
             self.back_to_chat(window, cx);
         } else {
             self.hide_tool(window, cx);
@@ -202,7 +211,10 @@ impl Chat {
     /// The name field and the model picker are part of the conversation, which
     /// a tool that is not beside it covers.
     pub(super) fn show_conversation(&mut self) {
-        if matches!(self.page, Page::Review(_)) {
+        if matches!(self.page, Page::TurnMap(_)) {
+            self.page = Page::Chat;
+            self.hold();
+        } else if matches!(self.page, Page::Review(_)) {
             self.page = Page::Chat;
         }
         if !self.beside() {

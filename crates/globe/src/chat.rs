@@ -51,6 +51,7 @@ mod selection;
 use checkout::Page;
 mod tools;
 mod top_bar;
+mod turn_map;
 pub(crate) mod usage;
 mod view;
 pub(crate) use globe_engine::thread::{State, Summary};
@@ -106,6 +107,7 @@ struct Shown {
     draft: Entity<TextareaState>,
     live: Entity<Live>,
     focus: FocusHandle,
+    map_reply: Option<Entity<turn_map::Reply>>,
 }
 
 /// A thread on screen. The engine owns it and runs its agent. Everything the shell can read about one is in
@@ -342,9 +344,23 @@ impl Chat {
             live.update(cx, |live, cx| live.look(session, cx));
         })
         .detach();
-        cx.observe_global::<TextSize>(|chat, _| chat.resize_card())
-            .detach();
-        Shown { draft, live, focus }
+        cx.observe_global::<TextSize>(|chat, _| {
+            chat.resize_card();
+            if let Page::TurnMap(map) = &chat.page {
+                map.lines.remeasure();
+            }
+        })
+        .detach();
+        let map_reply = self
+            .thread
+            .read(turn_map::Reply::latest)
+            .map(|reply| cx.new(|_| reply));
+        Shown {
+            draft,
+            live,
+            focus,
+            map_reply,
+        }
     }
 
     /// The composer, if this chat has been on screen.
@@ -453,6 +469,8 @@ impl Chat {
             focus.clone()
         } else if let Page::Review(review) = &self.page {
             review.read(cx).focus_handle(cx)
+        } else if let Page::TurnMap(map) = &self.page {
+            map.focus.clone()
         } else if let Page::Setup(form) = &self.page {
             form.name.focus_handle(cx)
         } else if let Some(name) = &self.rename {
@@ -483,7 +501,7 @@ impl Chat {
         self.keep_rewriting();
         self.keep_comments();
         // The page holds files that go away with it.
-        if matches!(self.page, Page::Review(_)) {
+        if matches!(self.page, Page::Review(_) | Page::TurnMap(_)) {
             self.page = Page::Chat;
         }
         self.tools = Tools::default();
@@ -666,6 +684,9 @@ impl Chat {
                 self.take_back(window, cx);
             }
             return;
+        }
+        if news.changed || !matches!(news.heard, Heard::Text(_)) || !news.notices.is_empty() {
+            self.refresh_reply(window, cx);
         }
         // A frame is on its way already, or this chat isn't on screen.
         let waiting = self.needs_sync && !self.unsent();

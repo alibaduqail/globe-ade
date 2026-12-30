@@ -110,6 +110,7 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
 | F14 | developer | triage agents across projects without opening unread chats | Should | `shell/inbox.rs` |
 | F15 | developer | compare two models on the same prompt and committed files | Should | `chat/compare.rs`, `shell/compare.rs`, `thread/prompts.rs` |
+| F16 | developer | inspect a saved reply diff and its files’ current neighbors | Should | `git/since.rs`, `chat/turn_map.rs`, `index/turn.rs` |
 
 ### 2.2 Nonfunctional requirements
 
@@ -759,6 +760,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D64 | 2026-12-30 | Show the latest completed prompt’s own before and after trees in a chat-specific view. Resolve neighbors in its current copy. | Compare against the live checkout or reuse the space graph | The saved diff must stay fixed while the user edits. An open map must keep its own thread and folder. | Both snapshots are required. Concurrent edits in that copy are included. Cross-project moves, symlinks and private paths are excluded. |
 | D63 | 2026-12-30 | A comparison starts two ordinary threads at one reviewed commit. Each host submission saves its draft and pin before creating a private copy. Only an accepted first prompt clears that pin. | Resolve the same branch twice | A branch can move between starts. A failed attempt must remain retryable without repeating the other. | Two provider runs, both Manual. First sends accept text only and skip project Setup. A replaced Git directory invalidates the saved pin. |
 | D62 | 2026-12-30 | The optional All projects sidebar orders thread summaries and saves snoozed IDs with each space. Questions and failures wake a thread. | Build a second transcript list | Listing summaries preserves unread state and lazy loading. | Snoozes survive a restart. The choice to show the inbox lasts for the current window. |
 | D61 | 2026-12-29 | A phone receives optional desktop permission details for the running reply and next prompt. | Add two new writable permission modes | The phone can distinguish **Plan first** and **Allow edits** without gaining the ability to set them. | Older clients still see the Manual fallback. |

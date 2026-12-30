@@ -47,6 +47,7 @@ mod queue;
 mod requests;
 mod selection;
 mod submission;
+mod turn_changes;
 
 pub use action::{Acted, Action, Done};
 pub use checkout::LookBack;
@@ -63,6 +64,7 @@ pub(crate) use requests::denial;
 pub use requests::{Reply, said_against};
 use submission::Submission;
 pub use submission::comparison_model;
+pub use turn_changes::TurnChanges;
 
 /// The longest that text an agent sent stays only in memory. It leaves time for
 /// the save, so that a crash loses at most 2 s of it.

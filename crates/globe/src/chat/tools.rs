@@ -130,13 +130,19 @@ impl Chat {
                 self.tools.active = Some(Tool::GitHub);
             }
             Opening::Tool(Tool::Files) => {
-                if self.tools.files.is_none() {
+                // A missing project subfolder can cause an earlier visit to
+                // open the repository root. Reuse only the checked directory.
+                let cwd = cwd.into_path();
+                if self
+                    .tools
+                    .files
+                    .as_ref()
+                    .is_none_or(|view| view.read(cx).root() != cwd)
+                {
                     let project = self.thread.read(|thread| thread.record().project.clone());
                     let name = project.file_name().unwrap_or(project.as_os_str());
                     let name = name.to_string_lossy().into_owned();
-                    let files = cx.new(|cx| {
-                        crate::explorer::Explorer::new(cwd.into_path(), name, window, cx)
-                    });
+                    let files = cx.new(|cx| crate::explorer::Explorer::new(cwd, name, window, cx));
                     cx.subscribe_in(
                         &files,
                         window,
@@ -291,6 +297,10 @@ impl Chat {
 
     fn set_narrow(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.narrow = narrow;
+        if matches!(self.page, Page::TurnMap(_)) {
+            cx.notify();
+            return;
+        }
         // The tool would cover them, and they keep the keyboard.
         if narrow && (self.rename.is_some() || self.picker.is_some()) {
             self.show_conversation();

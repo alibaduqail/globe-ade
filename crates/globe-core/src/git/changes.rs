@@ -3,7 +3,7 @@ use super::{
     Workspace,
     command::{error, git, lines, run, run_hooked, succeeded, tail, text},
     hooks::{self, Hooks, Started},
-    since::Since,
+    since::{Since, in_project},
     validate,
     worktree::{
         Checkout, ancestor, brings_nothing, has_nothing_of, name_files, occupied,
@@ -406,12 +406,19 @@ fn only_caught_up(root: &Path) -> bool {
 fn committed_files(root: &Path, from: &str, to: &str) -> Result<Vec<Change>, String> {
     let output = git(root, &list_between(from, to))?;
     let commits = Arc::new((from.to_owned(), to.to_owned()));
-    listed(&output, Area::Committed, &Seen::Commits(commits))
+    listed(&output, Area::Committed, &Seen::Commits(commits)).map(|(files, _)| files)
 }
 
 /// The files that differ between two moments of a copy.
-pub(super) fn between(root: &Path, since: &Arc<Since>) -> Result<Vec<Change>, String> {
-    let output = since.git(root, &list_between(&since.then, &since.now))?;
+pub(super) fn between(
+    root: &Path,
+    since: &Arc<Since>,
+    stop: &Stop,
+) -> Result<(Vec<Change>, usize), String> {
+    // Detect renames across the whole copy. A pathspec here would present
+    // a move from a private path outside the project as an ordinary addition.
+    let args = list_between(&since.then, &since.now);
+    let output = since.git(root, &args, stop)?;
     listed(&output, Area::Since, &Seen::Since(since.clone()))
 }
 
@@ -421,8 +428,9 @@ fn list_between<'a>(from: &'a str, to: &'a str) -> Vec<&'a OsStr> {
     with_paths(&[&["diff"], &DIFF[..], &range, &ends].concat(), &[])
 }
 
-fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String> {
+fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<(Vec<Change>, usize), String> {
     let mut files = Vec::new();
+    let mut omitted = 0;
     let mut rest = output;
     let field = |rest: &mut &[u8]| {
         let end = rest.iter().position(|&b| b == 0)?;
@@ -443,6 +451,23 @@ fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String>
             'R' => (Some(first), next()?),
             _ => (None, first),
         };
+        if let Seen::Since(since) = seen
+            && let Some(target) = since.target()
+        {
+            let to = in_project(target, &path);
+            let was = from.as_deref().map_or(to, |old| in_project(target, old));
+            if !to && !was {
+                continue;
+            }
+            // The current file says nothing about an earlier link. Never
+            // include link targets or gitlinks in a saved file preview.
+            let mut modes = record.trim_start_matches(':').split(' ');
+            let regular = |mode: Option<&str>| matches!(mode, Some("000000" | "100644" | "100755"));
+            if !to || !was || !regular(modes.next()) || !regular(modes.next()) {
+                omitted += 1;
+                continue;
+            }
+        }
         files.push(Change {
             path,
             from,
@@ -457,7 +482,7 @@ fn listed(output: &[u8], area: Area, seen: &Seen) -> Result<Vec<Change>, String>
         file.lines = counts.get(file.path.as_path()).copied();
     }
     sort(&mut files);
-    Ok(files)
+    Ok((files, omitted))
 }
 
 const MARKERS: [&str; 2] = ["^<<<<<<< ", "^>>>>>>> "];
@@ -873,7 +898,11 @@ fn unchanged(files: &[Change], now: &[Change], what: &str) -> Result<(), String>
 
 /// Shows a change as it is now. Stage or discard the one that comes back.
 pub fn diff(place: impl Into<Workspace>, change: &Change) -> Result<Preview, String> {
-    let root = &place.into().place()?.root;
+    let place = place.into();
+    if let Seen::Since(since) = &change.seen {
+        since.check(&place, change)?;
+    }
+    let root = &place.place()?.root;
     let mut change = if matches!(change.area, Area::Committed | Area::Since) {
         // Two commits never change, and neither do two moments.
         change.clone()
@@ -916,7 +945,19 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
         args.push("--no-index");
     }
     args.extend(DIFF);
-    args.extend(["--find-renames", "--numstat", "-z", "--patch"]);
+    let saved = matches!(&change.seen, Seen::Since(since) if since.target().is_some());
+    // A deletion can leave a directory at the very same path. Limit the patch to
+    // that deletion instead of also showing the new files under the directory.
+    let filter = saved.then(|| format!("--diff-filter={}", change.kind));
+    if let Some(filter) = &filter {
+        args.push(filter);
+    }
+    args.push(if saved && change.from.is_none() {
+        "--no-renames"
+    } else {
+        "--find-renames"
+    });
+    args.extend(["--numstat", "-z", "--patch"]);
     match &change.seen {
         Seen::Index(..) => args.push("--cached"),
         Seen::Commits(commits) => args.extend(["--end-of-options", &commits.0, &commits.1]),
@@ -935,7 +976,7 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
         args.extend(change.paths().map(Path::as_os_str));
     }
     let bytes = if let Seen::Since(since) = &change.seen {
-        since.git(root, &args)?
+        since.git(root, &args, &Stop::default())?
     } else {
         let output = run(root, &args)?;
         if !(output.status.success() || untracked && output.status.code() == Some(1)) {
@@ -954,6 +995,16 @@ fn patch(root: &Path, change: &mut Change) -> Result<String, String> {
     change.lines = numstat(counts).into_values().next();
     if binary || patch.contains(&0) {
         return Err("This isn’t a text file, so there are no lines to show.".into());
+    }
+    if saved {
+        // Git can pair renames differently when asked about fewer paths. Check
+        // both names in the NUL-delimited numstat prefix before showing any text.
+        let names = counts.splitn(3, |&b| b == b'\t').nth(2).unwrap_or_default();
+        let names = names.strip_prefix(b"\0").unwrap_or(names);
+        let paths = names.split(|&b| b == 0).map(OsStr::from_bytes);
+        if !paths.eq(change.paths().map(Path::as_os_str)) {
+            return Err("Git couldn’t isolate this saved change.".into());
+        }
     }
     if patch.len() > PREVIEW || patch.split(|&b| b == b'\n').count() > PREVIEW_LINES {
         return Err("This change is too large to show here.".into());

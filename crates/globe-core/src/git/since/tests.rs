@@ -1,5 +1,6 @@
 use crate::git::{
-    Area, Change, Stop, Target, command::text, create, diff, keep, project::tests::run, since,
+    Area, Change, Kept, Stop, Target, command::text, create, diff, during_turn, keep,
+    project::tests::run, since,
 };
 use std::{ffi::OsStr, fs, path::Path};
 
@@ -112,4 +113,162 @@ fn only_what_changed_since_then_is_there_wherever_it_is_now() {
     fs::remove_dir_all(stores.join("thread")).unwrap();
     let why = since(&thread, &then, &stores, &stop).unwrap_err();
     assert!(why.contains("no longer has"), "{why}");
+}
+
+#[test]
+fn a_saved_turn_excludes_later_edits_and_keeps_its_deletions() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let deep = target.root.join("src/one/two/three/file.rs");
+    fs::create_dir_all(deep.parent().unwrap()).unwrap();
+    fs::write(&deep, "before\n").unwrap();
+    let before = keep(&target, &stores, "thread", true, &stop).unwrap();
+    fs::write(&deep, "during\n").unwrap();
+    fs::remove_file(target.root.join("old")).unwrap();
+    let after = keep(&target, &stores, "thread", false, &stop).unwrap();
+    fs::write(&deep, "later\n").unwrap();
+    fs::write(target.root.join("old"), "back\n").unwrap();
+    fs::write(target.root.join("new"), "later\n").unwrap();
+    // A newer snapshot in the same store is no part of this turn.
+    keep(&target, &stores, "thread", true, &stop).unwrap();
+    fs::write(target.root.join(".gitattributes"), "*.rs -diff\n").unwrap();
+    let (files, omitted) = during_turn(&target, &before, &after, &stores, &stop).unwrap();
+    assert_eq!(omitted, 0);
+    assert_eq!(
+        shown(&files),
+        ["D old +0 -1", "M src/one/two/three/file.rs +1 -1"]
+    );
+    assert_eq!(fs::read_dir(&stores).unwrap().count(), 1);
+    fs::write(&deep, "later still\n").unwrap();
+    let patch = |file| diff(&target, file).unwrap().patch.unwrap();
+    assert!(patch(&files[0]).contains("\n-goes\n"));
+    assert!(patch(&files[1]).contains("\n-before\n+during\n"));
+    assert_eq!(fs::read_to_string(&deep).unwrap(), "later still\n");
+    let root = target.root.with_file_name("another");
+    let tree = create(&target.project, &root, "another", None, &stop).unwrap();
+    let another = Target {
+        root,
+        tree,
+        project: target.project,
+    };
+    assert!(diff(&another, &files[1]).is_err());
+}
+
+#[test]
+fn saved_renames_and_patches_stay_in_the_project_subdirectory() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let root = &target.root;
+    let app = root.join("app");
+    target.tree.subdir = "app".into();
+    target.project.push("app");
+    fs::create_dir(&target.project).unwrap();
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("old"), "moves within\n").unwrap();
+    fs::write(app.join("leaves"), "moves out\n").unwrap();
+    let before = keep(&target, &stores, "thread", true, &stop).unwrap();
+    fs::rename(app.join("old"), app.join("renamed")).unwrap();
+    fs::rename(app.join("leaves"), root.join("outside")).unwrap();
+    fs::rename(root.join("same"), app.join("arrives")).unwrap();
+    fs::write(root.join("app-other"), "outside\n").unwrap();
+    let after = keep(&target, &stores, "thread", false, &stop).unwrap();
+    // The current branch no longer has the subdirectory. Scope must not expand.
+    fs::remove_dir_all(&app).unwrap();
+    let (files, omitted) = during_turn(&target, &before, &after, &stores, &stop).unwrap();
+    // Moves into and out of the project must not expose the other endpoint.
+    assert_eq!(omitted, 2);
+    assert_eq!(shown(&files), ["R app/renamed +0 -0"]);
+    assert_eq!(files[0].from.as_deref(), Some(Path::new("app/old")));
+    for file in &files {
+        let patch = diff(&target, file).unwrap().patch.unwrap();
+        assert!(
+            !patch.contains("outside") && !patch.contains("same"),
+            "{patch}"
+        );
+    }
+    let mut changed = files[0].clone();
+    changed.from = Some("app/../same".into());
+    assert!(diff(&target, &changed).is_err());
+    changed.from = Some("same".into());
+    assert!(diff(&target, &changed).is_err());
+}
+
+#[test]
+fn clean_snapshots_from_older_builds_stay_at_their_saved_commits() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let saved = || -> Kept {
+        let head = text(&target.root, &["rev-parse", "HEAD"].map(OsStr::new)).unwrap();
+        serde_json::from_value(serde_json::json!({"head": head, "store": "thread"})).unwrap()
+    };
+    let before = saved();
+    fs::write(target.root.join("same"), "during\n").unwrap();
+    run(&target.root, &["commit", "-qam", "Reply"]);
+    let after = saved();
+    fs::write(target.root.join("same"), "after\n").unwrap();
+    run(&target.root, &["commit", "-qam", "Later"]);
+    let (files, omitted) = during_turn(&target, &before, &after, &stores, &stop).unwrap();
+    assert_eq!(omitted, 0);
+    assert_eq!(shown(&files), ["M same +1 -1"]);
+    let patch = diff(&target, &files[0]).unwrap().patch.unwrap();
+    assert!(patch.contains("\n-x\n+during\n"), "{patch}");
+    assert!(!stores.exists());
+    let blob = text(&target.root, &["rev-parse", "HEAD:same"].map(OsStr::new)).unwrap();
+    for id in ["HEAD".to_owned(), "0".repeat(40), blob] {
+        let mut bad = serde_json::to_value(&after).unwrap();
+        bad["all"] = serde_json::json!(id);
+        let bad = serde_json::from_value(bad).unwrap();
+        assert!(during_turn(&target, &before, &bad, &stores, &stop).is_err());
+        assert!(during_turn(&target, &bad, &after, &stores, &stop).is_err());
+    }
+}
+
+#[test]
+fn a_missing_or_foreign_store_never_falls_back_to_live_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let before = keep(&target, &stores, "thread", true, &stop).unwrap();
+    fs::write(target.root.join("page"), "during\n").unwrap();
+    let after = keep(&target, &stores, "thread", false, &stop).unwrap();
+    let other = keep(&target, &stores, "other", false, &stop).unwrap();
+    let compare = || during_turn(&target, &before, &after, &stores, &stop);
+    assert_eq!(shown(&compare().unwrap().0), ["M page +1 -2"]);
+    let stopped = Stop::default();
+    stopped.now();
+    assert!(during_turn(&target, &before, &after, &stores, &stopped).is_err());
+    assert!(during_turn(&target, &before, &other, &stores, &stop).is_err());
+    fs::remove_dir_all(stores.join("thread")).unwrap();
+    assert!(compare().is_err());
+    assert!(!stores.join("thread").exists());
+    std::os::unix::fs::symlink("other", stores.join("thread")).unwrap();
+    assert!(compare().is_err());
+}
+
+#[test]
+fn a_saved_file_deletion_never_includes_files_in_a_replacement_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = thread(temp.path());
+    let stores = temp.path().join("kept");
+    let stop = Stop::default();
+    let before = keep(&target, &stores, "thread", true, &stop).unwrap();
+    let page = target.root.join("page");
+    fs::remove_file(&page).unwrap();
+    fs::create_dir(&page).unwrap();
+    fs::write(page.join(".env"), "private value\n").unwrap();
+    run(&target.root, &["add", "-f", "page/.env"]);
+    let after = keep(&target, &stores, "thread", false, &stop).unwrap();
+    let (files, omitted) = during_turn(&target, &before, &after, &stores, &stop).unwrap();
+    assert_eq!(omitted, 0);
+    assert_eq!(shown(&files), ["D page +0 -2", "A page/.env +1 -0"]);
+    let patch = diff(&target, &files[0]).unwrap().patch.unwrap();
+    assert!(patch.contains("\n-one\n-two\n"), "{patch}");
+    assert!(!patch.contains(".env") && !patch.contains("private value"));
 }

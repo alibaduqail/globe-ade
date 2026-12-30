@@ -1,5 +1,5 @@
 //! The setup and review pages of a thread's folder.
-use super::{Chat, again::Published, tools::Opening};
+use super::{Chat, again::Published, tools::Opening, turn_map::TurnMap};
 use crate::review::{Adding, Closed, Commented, Quote, Renamed, Review};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Message, Thread};
@@ -14,6 +14,7 @@ pub(super) enum Page {
     Loading(FocusHandle),
     Setup(Box<Setup>),
     Review(Entity<Review>),
+    TurnMap(Box<TurnMap>),
 }
 
 pub(super) struct Setup {
@@ -51,6 +52,9 @@ impl Chat {
     /// Closes what belongs to the folder the thread has left.
     pub(super) fn leave_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tools(window, cx);
+        if matches!(self.page, Page::TurnMap(_)) {
+            self.close_turn_map(window, cx);
+        }
         if let Page::Setup(form) = &self.page {
             let focused = form.name.focus_handle(cx).is_focused(window);
             self.page = Page::Chat;

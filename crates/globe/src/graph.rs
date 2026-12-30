@@ -2,9 +2,11 @@
 //! separate kinds of edges. It follows its folder only while it is on screen.
 mod orbit;
 pub(crate) mod small;
+#[cfg(test)]
+mod turn_tests;
 use crate::{
     files::{Edited, Folder, Listing, Need, count},
-    index::{Index, Snapshot},
+    index::{Index, Snapshot, map_path_allowed},
     motion::reduce_motion,
     theme::Theme,
     ui,
@@ -13,7 +15,7 @@ use euclid::default::{Vector2D, Vector3D};
 use gpui::{prelude::*, *};
 use orbit::Orbit;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -93,7 +95,20 @@ fn label_size(radius: f32) -> f32 {
 
 impl Atlas {
     fn status(&self) -> Option<&'static str> {
-        self.data.files.is_empty().then_some("No files yet")
+        self.data
+            .files
+            .is_empty()
+            .then_some(if self.data.changed.is_some() {
+                "No changed files on the current map"
+            } else {
+                "No files yet"
+            })
+    }
+    fn changed(&self, i: usize) -> bool {
+        self.data
+            .changed
+            .as_ref()
+            .is_some_and(|files| files.contains(&i))
     }
     fn simplify(data: &mut Snapshot) {
         // The drawing is undirected. Reciprocal imports share a single arc.
@@ -109,7 +124,13 @@ impl Atlas {
         let mut paths = data.files.clone();
         let mut parents = BTreeMap::new();
         let mut folders = Vec::new();
-        for (i, path) in data.files.iter().enumerate() {
+        // A turn shows only direct file references. Folder lines would imply unrelated links.
+        let grouped = if data.changed.is_none() {
+            data.files.as_slice()
+        } else {
+            &[]
+        };
+        for (i, path) in grouped.iter().enumerate() {
             let parent = path.parent().unwrap_or(Path::new(""));
             let j = *parents.entry(parent).or_insert_with(|| {
                 paths.push(parent.to_owned());
@@ -119,7 +140,7 @@ impl Atlas {
         }
         // The folders at the root say what the parts of a project are, also when
         // all files lie deeper.
-        for path in &data.files {
+        for path in grouped {
             if let Some(top) = path.ancestors().skip(1).filter(|p| is_top(p)).last() {
                 parents.entry(top).or_insert_with(|| {
                     paths.push(top.to_owned());
@@ -230,6 +251,8 @@ pub struct Graph {
     status: Option<&'static str>,
     /// The folder to show, once a view has asked for it.
     root: Option<PathBuf>,
+    /// Fixed for the life of a turn map, even as its current neighbors change.
+    turn: Option<Arc<HashSet<PathBuf>>>,
     files: Option<Files>,
     /// Lives as long as the graph is drawn.
     drawn: Weak<()>,
@@ -263,6 +286,7 @@ impl Graph {
             bounds: Bounds::default(),
             status: Some("Reading files…"),
             root: None,
+            turn: None,
             files: None,
             drawn: Weak::new(),
             waited_for: false,
@@ -273,17 +297,7 @@ impl Graph {
     /// Says which folder to show. Nothing is read before somebody looks: the page of the graph,
     /// or a reply that a small globe waits for.
     pub fn follow(&mut self, root: PathBuf, working: bool, cx: &mut Context<Self>) {
-        if self.root.as_ref() != Some(&root) {
-            let drawn = self.drawn.strong_count() > 0;
-            // A press, a pending scan and every point belong to the old folder.
-            *self = Self {
-                root: Some(root),
-                ..Self::new(self.theme)
-            };
-            if drawn {
-                cx.notify();
-            }
-        }
+        self.scope(root, None, cx);
         if working
             && !self.waited_for
             && let Some(files) = self.files(cx)
@@ -293,6 +307,37 @@ impl Graph {
             self.rebuild(cx);
         }
         self.waited_for = working;
+    }
+
+    /// Follows current references around the saved paths, relative to this project folder.
+    pub(crate) fn follow_changes(
+        &mut self,
+        root: PathBuf,
+        changed: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope(root, Some(Arc::new(changed.into_iter().collect())), cx);
+    }
+
+    fn scope(
+        &mut self,
+        root: PathBuf,
+        turn: Option<Arc<HashSet<PathBuf>>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.root.as_ref() == Some(&root) && self.turn == turn {
+            return;
+        }
+        let drawn = self.drawn.strong_count() > 0;
+        // A press, a pending scan and every point belong to the previous map.
+        *self = Self {
+            root: Some(root),
+            turn,
+            ..Self::new(self.theme)
+        };
+        if drawn {
+            cx.notify();
+        }
     }
 
     fn files(&mut self, cx: &mut Context<Self>) -> Option<&mut Files> {
@@ -339,16 +384,31 @@ impl Graph {
         let Some(listing) = listing else {
             if folder.error.is_some() {
                 self.glance = None;
+                if self.turn.is_some() {
+                    self.atlas = Arc::default();
+                    self.arrival = Arrival::default();
+                    self.hover = None;
+                    self.pressed = None;
+                    files.shown = None;
+                }
                 self.status = Some("Folder unavailable");
                 cx.notify();
             }
             return;
         };
+        // The provisional Git listing can still include deleted files.
+        if self.turn.is_some() && !current {
+            return;
+        }
         let listed = files
             .shown
             .as_ref()
             .is_some_and(|shown| Arc::ptr_eq(shown, &listing));
-        let on_map = |path: &PathBuf| self.atlas.data.files.binary_search(path).is_ok();
+        // Any eligible file can start importing a changed one.
+        let on_map = |path: &PathBuf| match self.turn {
+            Some(_) => map_path_allowed(path),
+            None => self.atlas.data.files.binary_search(path).is_ok(),
+        };
         let edited = files
             .edited
             .as_ref()
@@ -366,10 +426,16 @@ impl Graph {
         };
         let changed = files.edited.replace(Vec::new()).unwrap_or_default();
         files.shown = Some(listing.clone());
+        let turn = self.turn.clone();
+        let folder_id = files.folder.entity_id();
         let old = self.atlas.clone();
         let task = cx.spawn(async move |this, cx| {
+            let requested = turn.clone();
             let work = async move {
-                let mut data = index.scan(&listing);
+                let mut data = match requested {
+                    Some(paths) => index.scan_changes(&listing, &paths),
+                    None => index.scan(&listing),
+                };
                 Atlas::simplify(&mut data);
                 let atlas = if data == old.data {
                     old
@@ -380,13 +446,36 @@ impl Graph {
             };
             let (index, atlas) = cx.background_spawn(work).await;
             let _ = this.update(cx, |graph, cx| {
-                if let Some(files) = &mut graph.files {
-                    files.index = Some(index);
-                    if let Some(done) = files.building.take() {
-                        done.detach();
+                let Some(files) = &mut graph.files else {
+                    return;
+                };
+                if files.folder.entity_id() != folder_id || graph.turn != turn {
+                    return;
+                }
+                files.index = Some(index);
+                if let Some(done) = files.building.take() {
+                    done.detach();
+                }
+                if turn.is_some() {
+                    let folder = files.folder.read(cx);
+                    let same_list = files
+                        .shown
+                        .as_ref()
+                        .zip(folder.listing.as_ref())
+                        .is_some_and(|(shown, latest)| Arc::ptr_eq(shown, latest));
+                    let edited = files
+                        .edited
+                        .as_ref()
+                        .is_none_or(|paths| paths.iter().any(|p| map_path_allowed(p)));
+                    if !folder.is_current() || !same_list || edited {
+                        // Resolve edits that arrived during the scan before showing new links.
+                        files.shown = None;
+                        graph.rebuild(cx);
+                        return;
                     }
                 }
-                graph.receive(atlas, &changed, cx);
+                // A current edit must not briefly light up as a saved change.
+                graph.receive(atlas, if turn.is_some() { &[] } else { &changed }, cx);
                 graph.rebuild(cx);
             });
         });
@@ -416,7 +505,7 @@ impl Graph {
                 .degree
                 .iter()
                 .enumerate()
-                .max_by_key(|(_, degree)| *degree)
+                .max_by_key(|(i, degree)| (atlas.changed(*i), **degree))
         {
             let [yaw, pitch] = toward(atlas.points[i]);
             self.orbit = Orbit::facing(yaw, pitch);
@@ -448,6 +537,9 @@ impl Graph {
         }
         if !Arc::ptr_eq(&self.atlas, &atlas) {
             self.hover = None;
+            if self.turn.is_some() {
+                self.pressed = None;
+            }
         }
         self.arrival = arrival;
         self.atlas = atlas;
@@ -493,6 +585,9 @@ impl Graph {
     pub fn scroll(&mut self, e: &ScrollEvent, now: Instant, cx: &mut Context<Self>) {
         self.drag = None;
         self.hover = None;
+        if self.turn.is_some() {
+            self.pressed = None;
+        }
         let delta = self.rotation_delta(e.delta.pixel_delta(px(22.)));
         self.orbit.track(delta, e.touch_phase, now);
         if reduce_motion(cx) {
@@ -521,6 +616,14 @@ impl Graph {
             && let Some(from) = self.drag
         {
             let delta = ev.position - from;
+            if self.turn.is_some()
+                && let Some((_, start)) = &self.pressed
+            {
+                let moved = ev.position - *start;
+                if f32::from(moved.x).hypot(f32::from(moved.y)) >= 4. {
+                    self.pressed = None;
+                }
+            }
             self.orbit.rotate(self.rotation_delta(delta));
             self.drag = Some(ev.position);
             self.hover = None;
@@ -531,22 +634,33 @@ impl Graph {
         if self.orbit.label_opacity(cx.background_executor().now()) < 1. {
             return;
         }
-        let hit = self
-            .atlas
-            .points
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| {
-                let d = ev.position - self.screen(p).0;
-                let dist = f32::from(d.x).hypot(f32::from(d.y));
-                (dist < 14.).then_some((i, dist))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i);
+        let hit = self.hit(ev.position, cx);
         if self.hover != hit {
             self.hover = hit;
             cx.notify();
         }
+    }
+
+    fn hit(&self, at: Point<Pixels>, cx: &App) -> Option<usize> {
+        if self.turn.is_some() && !self.contains(at) {
+            return None;
+        }
+        let t = if self.turn.is_some() && !reduce_motion(cx) {
+            self.animation_time(cx.background_executor().now())
+        } else {
+            1.
+        };
+        self.atlas
+            .points
+            .iter()
+            .enumerate()
+            .filter_map(|(i, _)| {
+                let d = at - self.screen(self.position(i, t)).0;
+                let dist = f32::from(d.x).hypot(f32::from(d.y));
+                (dist < 14.).then_some((i, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 }
 
@@ -664,6 +778,7 @@ fn visible_edges(
 impl Graph {
     fn paint(&self, t: f32, label_opacity: f32, window: &mut Window, cx: &mut App) {
         let world = &self.atlas;
+        let turn = world.data.changed.is_some();
         let center = self.bounds.center();
         let warm = Hsla::from(rgb(self.theme.top.colors().1));
         let cool = Hsla::from(rgb(self.theme.bottom.colors().1));
@@ -697,9 +812,14 @@ impl Graph {
             .collect::<Vec<_>>();
         let mut active = vec![false; coords.len()];
         let mut emphasis = PathBuilder::fill();
+        let link_budget = if turn {
+            DRAWN_LINKS.max(world.data.files.len())
+        } else {
+            DRAWN_LINKS
+        };
         for (edges, files, budget) in [
             (&world.folders, false, 1500),
-            (&world.data.links, true, DRAWN_LINKS),
+            (&world.data.links, true, link_budget),
         ] {
             let mut lines = PathBuilder::fill();
             for (i, j, highlighted) in visible_edges(edges, budget, self.hover) {
@@ -722,7 +842,9 @@ impl Graph {
             paint_lines(
                 window,
                 lines,
-                if files {
+                if turn {
+                    Hsla::from(ui::LINK).opacity(0.85 * dim)
+                } else if files {
                     cool.opacity(0.85 * dim)
                 } else {
                     white.opacity(0.28 * dim)
@@ -737,26 +859,32 @@ impl Graph {
             let front = (1. + z) / 2.;
             let folder = i >= world.data.files.len();
             let hub = world.degree[i] > 1;
+            let changed = world.changed(i);
             let selected = self.hover == Some(i);
             let bright = selected || active[i];
-            let fresh = self.arrival.fresh[i] && t < 1.;
+            let fresh = !turn && self.arrival.fresh[i] && t < 1.;
             let pulse = if fresh { (1. - t).powi(2) } else { 0. };
-            let strength = if bright || fresh {
+            let strength = if bright || fresh || changed {
                 1.
             } else if self.hover.is_some() {
                 0.26
             } else {
                 0.48 + 0.52 * front
             };
-            let tint = if selected || fresh {
+            let tint = if changed {
+                ui::WARNING.into()
+            } else if selected || fresh {
                 white
+            } else if turn {
+                ui::LINK.into()
             } else {
                 world.tint(i, warm, cool)
             };
-            let r = 2.
-                + front * 1.9
-                + (world.degree[i] as f32).sqrt() * 1.4
-                + if bright { 2. } else { 0. };
+            let r = if turn {
+                if changed { 6. } else { 3.5 + front }
+            } else {
+                2. + front * 1.9 + (world.degree[i] as f32).sqrt() * 1.4
+            } + if bright { 2. } else { 0. };
             if fresh {
                 dots.push(dot(p, r * (2. + 5. * t), warm.opacity(0.29 * pulse)));
             }
@@ -775,13 +903,18 @@ impl Graph {
             if hub || bright || fresh {
                 dots.push(dot(p, r * 1.9, tint.opacity(0.13 * strength)));
             }
-            dots.push(if !folder && world.degree[i] == 0 {
+            if changed {
+                // The ring distinguishes a change even when the colors look alike.
+                dots.push(dot(p, r + 3., white));
+                dots.push(dot(p, r + 1.5, ui::CARD.into()));
+            }
+            dots.push(if !turn && !folder && world.degree[i] == 0 {
                 // Another shape, for those who can't tell the colours apart.
                 dot(p, r * 0.9, tint.opacity(strength)).corner_radii(px(0.))
             } else {
                 dot(p, r, tint.opacity(strength))
             });
-            if hub {
+            if hub && !turn {
                 dots.push(dot(p, r * 0.36, white.opacity(strength * 0.85)));
             }
             if folder {
@@ -792,7 +925,7 @@ impl Graph {
             let named = if folder {
                 top
             } else {
-                hub || world.paths.len() < 14
+                changed || hub || world.paths.len() < 14
             };
             if label_opacity > 0. && (bright || self.hover.is_none() && named) {
                 labels.push((i, top, p));
@@ -802,9 +935,14 @@ impl Graph {
         // Reserve room for the hovered file before placing other labels.
         labels.sort_by_key(|(i, top, _)| {
             let links = std::cmp::Reverse(world.degree[*i]);
-            (self.hover != Some(*i), !top, links)
+            (self.hover != Some(*i), !world.changed(*i), !top, links)
         });
-        let letters = label_size(self.radius());
+        let letters = label_size(self.radius())
+            * if turn {
+                crate::text_size::scale(cx)
+            } else {
+                1.
+            };
         let height = px(letters * 1.75);
         let mut occupied = Vec::new();
         for (i, top, p) in labels.into_iter().take(24) {
@@ -888,31 +1026,7 @@ impl Render for Graph {
         self.look(window, cx);
         let label_opacity = self.orbit.label_opacity(now);
         let view = cx.entity();
-        let data = &self.atlas.data;
-        let detail = if let Some(status) = self.status {
-            status.to_owned()
-        } else if let Some(path) = self.hover.and_then(|i| self.atlas.paths.get(i)) {
-            if path.as_os_str().is_empty() {
-                "Project root".to_owned()
-            } else {
-                path.to_string_lossy().replace(['\n', '\r'], " ")
-            }
-        } else {
-            let plural = |n: usize, name: &str| match n {
-                1 => format!("1 {name}"),
-                n => format!("{} {name}s", count(n)),
-            };
-            let files = match (data.files.len(), data.total) {
-                (shown, _) if data.limited => {
-                    format!("{shown} of more than {} files", count(data.total))
-                }
-                (shown, total) if total > shown => {
-                    format!("{shown} of {} files", count(total))
-                }
-                (shown, _) => plural(shown, "file"),
-            };
-            format!("{files}  ·  {}", plural(data.links.len(), "link"))
-        };
+        let turn = self.turn.is_some();
         div()
             .id("graph")
             .debug_selector(|| "graph".into())
@@ -925,16 +1039,27 @@ impl Render for Graph {
                 if !over {
                     this.hover = None;
                     this.drag = None;
+                    if this.turn.is_some() {
+                        this.pressed = None;
+                    }
                     cx.notify();
                 }
             }))
             .on_mouse_move(cx.listener(Self::pointer))
             .cursor(CursorStyle::OpenHand)
+            .when(turn && self.hover.is_some(), |view| view.cursor_pointer())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     // After the files come their folders.
-                    let file = this.hover.filter(|i| *i < this.atlas.data.files.len());
+                    let file = if this.turn.is_some() {
+                        // A file can arrive under a still pointer. A spinning globe only brakes.
+                        let now = cx.background_executor().now();
+                        this.hit(event.position, cx)
+                            .filter(|_| this.orbit.label_opacity(now) >= 1.)
+                    } else {
+                        this.hover.filter(|i| *i < this.atlas.data.files.len())
+                    };
                     let file = file.and_then(|i| this.atlas.paths.get(i));
                     this.pressed = file.map(|path| (path.clone(), event.position));
                     this.stop();
@@ -967,22 +1092,76 @@ impl Render for Graph {
                 .min_h_0()
                 .w_full(),
             )
-            .child(key(self.theme))
+            .child(key(
+                self.theme,
+                self.turn.as_ref().map(|_| &self.atlas.data),
+            ))
             .child(
                 div()
                     .flex_shrink_0()
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(rgba(0xffffffc0))
+                    .when(turn, |line| {
+                        line.text_size(ui::pt(13.))
+                            .line_height(ui::pt(20.))
+                            .text_color(ui::TEXT)
+                    })
                     .max_w(relative(0.94))
                     .truncate()
-                    .child(detail),
+                    .when(turn && self.hover.is_some(), |line| {
+                        line.text_ellipsis_middle()
+                    })
+                    .child(self.detail()),
             )
     }
 }
 
+impl Graph {
+    fn detail(&self) -> String {
+        if let Some(status) = self.status {
+            return status.to_owned();
+        }
+        let data = &self.atlas.data;
+        if let Some(i) = self.hover
+            && let Some(path) = self.atlas.paths.get(i)
+        {
+            if path.as_os_str().is_empty() {
+                return "Project root".to_owned();
+            }
+            let Some(changed) = &data.changed else {
+                return path.to_string_lossy().replace(['\n', '\r'], " ");
+            };
+            let path = path.to_string_lossy();
+            let path = globe_core::readable::visible(&path);
+            let role = if changed.contains(&i) {
+                "Changed this turn"
+            } else {
+                "Direct neighbor"
+            };
+            return format!("{role}  ·  {path}");
+        }
+        let plural = |n: usize, name: &str| match n {
+            1 => format!("1 {name}"),
+            n => format!("{} {name}s", count(n)),
+        };
+        if let Some(changed) = &data.changed {
+            let neighbors = plural(data.files.len() - changed.len(), "neighbor");
+            return format!("{} changed  ·  {neighbors}", changed.len());
+        }
+        let files = match (data.files.len(), data.total) {
+            (shown, _) if data.limited => {
+                format!("{shown} of more than {} files", count(data.total))
+            }
+            (shown, total) if total > shown => format!("{shown} of {} files", count(total)),
+            (shown, _) => plural(shown, "file"),
+        };
+        format!("{files}  ·  {}", plural(data.links.len(), "link"))
+    }
+}
+
 /// Says what the dots and lines mean, beside the globe that has them.
-fn key(theme: Theme) -> Div {
+fn key(theme: Theme, turn: Option<&Snapshot>) -> Div {
     let warm = rgb(theme.top.colors().1);
     let cool = rgb(theme.bottom.colors().1);
     let entry = |mark: Div, title: &'static str| {
@@ -996,7 +1175,7 @@ fn key(theme: Theme) -> Div {
     let round = |size: f32| div().rounded_full().size(px(size));
     let line = |height: f32| div().w(px(15.)).h(px(height));
     let folder = round(9.).border_2().border_color(cool);
-    div()
+    let key = div()
         .debug_selector(|| "graph-key".into())
         .flex()
         .flex_wrap()
@@ -1007,8 +1186,42 @@ fn key(theme: Theme) -> Div {
         .px(px(16.))
         .pb(px(8.))
         .text_size(px(12.))
-        .text_color(ui::MUTED)
-        .child(entry(round(9.).bg(warm), "Several links"))
+        .text_color(ui::MUTED);
+    if let Some(data) = turn {
+        let changed = round(12.)
+            .border_2()
+            .border_color(ui::STRONG)
+            .bg(ui::WARNING);
+        return key
+            .w_full()
+            .text_size(ui::pt(12.))
+            .child(entry(changed, "Changed this turn"))
+            .child(entry(round(8.).bg(ui::LINK), "Direct neighbor"))
+            .child(entry(line(2.).bg(ui::LINK), "Current link"))
+            .when(data.changed.is_some(), |key| {
+                let omitted = data.total - data.files.len();
+                let label = match (data.limited, omitted) {
+                    (true, 0) => "0 known omissions".to_owned(),
+                    (true, n) => format!("At least {} omitted", count(n)),
+                    (false, n) => format!("{} omitted", count(n)),
+                };
+                key.child(
+                    ui::said("turn-map-omitted", Role::Label, &label)
+                        .debug_selector(|| "turn-map-omitted".into())
+                        .text_color(ui::TEXT)
+                        .child(label),
+                )
+            })
+            .when(data.limited, |key| {
+                key.child(
+                    ui::said("turn-map-partial", Role::Label, "Partial scan")
+                        .debug_selector(|| "turn-map-partial".into())
+                        .text_color(ui::WARNING)
+                        .child("Partial scan"),
+                )
+            });
+    }
+    key.child(entry(round(9.).bg(warm), "Several links"))
         .child(entry(round(7.).bg(cool), "One link"))
         .child(entry(div().size(px(6.)).bg(white()), "No links"))
         .child(entry(folder, "Folder"))
@@ -1034,6 +1247,7 @@ impl Graph {
             links: Vec::new(),
             total: files.len(),
             limited: false,
+            changed: None,
         };
         self.install(Arc::new(Atlas::build(data)), &[], Instant::now());
     }
@@ -1119,6 +1333,7 @@ mod tests {
             links: vec![(0, 1), (1, 0)],
             total: names.len(),
             limited: false,
+            changed: None,
         };
         Atlas::simplify(&mut snapshot);
         Arc::new(Atlas::build(snapshot))

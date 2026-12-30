@@ -7,7 +7,7 @@
 //! deletes what is kept nor trips over it.
 use super::{
     Stop, Target, Worktree,
-    command::{Store, git_with, text},
+    command::{Store, git_saved, git_with, text},
     worktree::{create_at, remove_new, tip, validate},
 };
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,64 @@ fn store_with(
 }
 
 impl Kept {
+    /// A turn in a fork can still name the parent thread's store.
+    pub fn belongs_to(&self, thread: &str) -> bool {
+        self.store == thread && Path::new(thread).file_name() == Some(OsStr::new(thread))
+    }
+
+    /// Both snapshots must belong to the same store. Clean trees already live in Git.
+    pub(super) fn turn_store(
+        &self,
+        after: &Self,
+        root: &Path,
+        stores: &Path,
+    ) -> Result<Option<Store>, String> {
+        if !self.belongs_to(&after.store) {
+            return Err("These saved files don’t belong to the same thread.".into());
+        }
+        if self.files.is_none() && after.files.is_none() {
+            return Ok(None);
+        }
+        let folder = stores.join(&self.store);
+        for path in [stores, &folder, &folder.join("objects")] {
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return Err(GONE.into());
+            }
+        }
+        Store::open(root, &folder).map(Some)
+    }
+
+    /// Only full object IDs from this repository's hash format may reach Git. A
+    /// damaged snapshot that says HEAD would otherwise follow later commits.
+    pub(super) fn saved_tree(
+        &self,
+        root: &Path,
+        hash_len: usize,
+        store: Option<&Store>,
+        stop: &Stop,
+    ) -> Result<String, String> {
+        let valid = |id: &str| id.len() == hash_len && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let tree = self.files.as_ref().or(self.all.as_ref());
+        if !valid(&self.head)
+            || tree.is_some_and(|id| !valid(id))
+            || self
+                .files
+                .as_ref()
+                .zip(self.all.as_ref())
+                .is_some_and(|(files, all)| files != all)
+        {
+            return Err("The saved Git snapshot is damaged.".into());
+        }
+        // An older build only recorded the commit for a clean copy.
+        let tree = tree.cloned().unwrap_or_else(|| self.tree());
+        let args = ["cat-file", "-t", &tree].map(OsStr::new);
+        match git_saved(root, &args, store, stop, PATIENCE, &tree) {
+            Ok(kind) if kind == b"tree\n" => Ok(tree),
+            _ if stop.stopped() => Err("Stopped.".into()),
+            _ => Err(GONE.into()),
+        }
+    }
+
     /// Whether something wasn't committed then, and a new folder for the thread would have
     /// it again. Once the branch went on, it is older than what was done since.
     pub fn can_come_back(&self, target: &Target) -> bool {

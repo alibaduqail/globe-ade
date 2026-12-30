@@ -122,6 +122,10 @@ fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
 }
 
 impl Explorer {
+    pub(crate) fn root(&self) -> &Path {
+        &self.cwd
+    }
+
     pub(crate) fn new(
         cwd: PathBuf,
         name: String,

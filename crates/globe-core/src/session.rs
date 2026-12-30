@@ -352,6 +352,9 @@ pub struct Question {
     pub header: Option<String>,
     pub options: Vec<Choice>,
     pub multi_select: bool,
+    /// A single written answer can take the place of a listed option.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_custom_answer: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,6 +9,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
@@ -48,7 +49,8 @@ export function RequestCard({
   // A request can come while the reader is anywhere on the screen.
   useEffect(() => AccessibilityInfo.announceForAccessibility(title), [title]);
   const open = live && !sending;
-  const [choices, setChoices] = useState<string[][]>([]);
+  // A written answer and a selection replace one another.
+  const [answers, setAnswers] = useState<(string | string[])[]>([]);
   const { height, fontScale } = useWindowDimensions();
   const [more, setMore] = useState(false);
   const size = useRef({ box: 0, content: 0 });
@@ -58,16 +60,31 @@ export function RequestCard({
   const description =
     request.kind === 'permission' && request.description ? visible(request.description) : null;
   const extra = fields.some((field) => field.value === description) ? null : description;
-  const ready = questions.every((_, i) => choices[i]?.length);
+  const choices = questions.map((_, i) => {
+    const value = answers[i];
+    if (typeof value !== 'string') return value ?? [];
+    const text = value.trim();
+    return text && !text.includes('\0') ? [text] : [];
+  });
+  const ready = choices.every((labels) => labels.length > 0);
 
   const send = (value: Answer) => {
     if (Date.now() - shownAt.current >= ARM_MS) answer(value);
   };
 
+  function write(question: number, text: string) {
+    setAnswers((old) => {
+      const next = [...old];
+      next[question] = text;
+      return next;
+    });
+  }
+
   function choose(question: number, label: string, many: boolean) {
-    setChoices((old) => {
-      const next = questions.map((_, i) => old[i] ?? []);
-      const held = next[question]!;
+    setAnswers((old) => {
+      const next = [...old];
+      const value = old[question];
+      const held = Array.isArray(value) ? value : [];
       next[question] = held.includes(label)
         ? held.filter((other) => other !== label)
         : many
@@ -84,6 +101,7 @@ export function RequestCard({
     <View style={[styles.card, { maxHeight: height * 0.6 }]}>
       <ScrollView
         style={styles.scroll}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={styles.content}
         persistentScrollbar
         indicatorStyle="white"
@@ -129,11 +147,30 @@ export function RequestCard({
             <View key={i} style={styles.question}>
               {question.header ? <Text style={type.small}>{visible(question.header)}</Text> : null}
               <Text style={type.body}>{visible(question.text)}</Text>
-              <Text style={type.small}>
-                {question.multi_select ? 'Choose one or more' : 'Choose one'}
-              </Text>
+              {question.options.length > 0 ? (
+                <Text style={type.small}>
+                  {question.allow_custom_answer
+                    ? 'Choose one or write your own answer'
+                    : question.multi_select
+                      ? 'Choose one or more'
+                      : 'Choose one'}
+                </Text>
+              ) : null}
+              {question.allow_custom_answer ? (
+                <TextInput
+                  accessibilityLabel={visible(question.text)}
+                  placeholder="Your answer"
+                  placeholderTextColor={colors.muted}
+                  keyboardAppearance="dark"
+                  selectionColor={colors.link}
+                  editable={open}
+                  value={typeof answers[i] === 'string' ? answers[i] : ''}
+                  onChangeText={(text) => write(i, text)}
+                  style={[type.body, styles.input, styles.answer]}
+                />
+              ) : null}
               {question.options.map((option) => {
-                const on = choices[i]?.includes(option.label) ?? false;
+                const on = Array.isArray(answers[i]) && answers[i].includes(option.label);
                 return (
                   <Pressable
                     key={option.label}
@@ -228,6 +265,7 @@ const styles = StyleSheet.create({
   content: { gap: 10 },
   input: { gap: 8, padding: 12, borderRadius: 14, backgroundColor: colors.background },
   question: { gap: 6 },
+  answer: { minHeight: 44 },
   option: {
     minHeight: 44,
     flexDirection: 'row',

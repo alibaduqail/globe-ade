@@ -52,6 +52,14 @@ pub enum Permissions {
     Bypass,
 }
 
+/// Display detail for Manual. Only the computer can set these modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopMode {
+    Plan,
+    Edits,
+}
+
 /// What a prompt runs with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -216,6 +224,11 @@ pub struct Status {
     /// only the computer can bring about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_permissions: Option<Permissions>,
+    /// Details belong to the status, never to a client's requested settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_mode: Option<DesktopMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_desktop_mode: Option<DesktopMode>,
     /// Present while the running agent holds something the person at the
     /// computer allowed for the session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -286,6 +299,8 @@ pub struct Question {
     pub header: Option<String>,
     pub options: Vec<Choice>,
     pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_custom_answer: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

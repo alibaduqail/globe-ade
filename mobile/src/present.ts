@@ -375,15 +375,20 @@ export const PERMISSIONS = {
  * whatever the mode, since the mode alone would no longer be true.
  */
 export function permissionNotes(
-  status: Pick<Status, 'settings' | 'running_permissions' | 'allowed_for_session'> | null,
+  status: Pick<Status,
+    'settings' | 'running_permissions' | 'desktop_mode' | 'running_desktop_mode' | 'allowed_for_session'
+  > | null,
 ) {
   if (!status) return [];
-  const note = (prefix: string, mode: Permissions) => ({
-    text: `${prefix}${PERMISSIONS[mode].label}`,
+  const display = (mode: Permissions, detail: Status['desktop_mode']) =>
+    mode === 'manual' && detail ? detail : mode;
+  const note = (prefix: string, mode: ReturnType<typeof display>) => ({
+    text: prefix + (mode === 'plan' ? 'Plan first' : mode === 'edits' ? 'Allow edits' : PERMISSIONS[mode].label),
     bypass: mode === 'bypass',
   });
-  const next = status.settings.permissions;
-  const running = status.running_permissions;
+  const next = display(status.settings.permissions, status.desktop_mode);
+  const running = status.running_permissions &&
+    display(status.running_permissions, status.running_desktop_mode);
   const notes =
     running && running !== next
       ? [note('This reply: ', running), note('Next: ', next)]

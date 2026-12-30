@@ -13,7 +13,7 @@ use async_channel::{Receiver, Sender};
 use globe_core::{
     login_shell,
     runtime::Permissions,
-    session::{Ask, Question, RequestId, TurnState},
+    session::{Ask, RequestId, TurnState},
 };
 use std::{collections::HashMap, path::Path};
 
@@ -70,7 +70,7 @@ pub enum Answer {
     Allow,
     /// Refuses, and may say what to do instead.
     Deny { message: Option<String> },
-    /// The option labels chosen for each question, in the order asked.
+    /// The chosen labels or one written answer per question, in the order asked.
     Choices(Vec<Vec<String>>),
 }
 
@@ -82,6 +82,7 @@ impl From<Refusal> for Rejection {
             Refusal::Unsaved => Self::CouldNotSave,
             Refusal::Unknown => Self::OutcomeUnknown,
             Refusal::Empty => Self::Invalid("Write a message first."),
+            Refusal::Unanswered => Self::Invalid("That answer doesn't fit the request."),
             Refusal::Failed(why) => Self::Failed(why),
             _ => Self::Busy,
         }
@@ -415,18 +416,6 @@ fn prompt(
     Ok(None)
 }
 
-/// Whether the chosen labels are ones these questions offer.
-fn fits(choices: &[Vec<String>], questions: &[Question]) -> bool {
-    choices.len() == questions.len()
-        && choices.iter().zip(questions).all(|(chosen, question)| {
-            !chosen.is_empty()
-                && (question.multi_select || chosen.len() == 1)
-                && chosen
-                    .iter()
-                    .all(|label| question.options.iter().any(|o| o.label == *label))
-        })
-}
-
 fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Answer) -> Verdict {
     let thread = &mut inner.thread;
     let open = (thread.request_id().as_ref() == Some(request) && thread.pending().is_none())
@@ -438,11 +427,9 @@ fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Ans
         (Answer::Allow, Ask::Permission { .. }) => Reply::Allow {
             choices: Vec::new(),
         },
-        (Answer::Choices(choices), Ask::Question { questions, .. }) if fits(choices, questions) => {
-            Reply::Allow {
-                choices: choices.clone(),
-            }
-        }
+        (Answer::Choices(choices), Ask::Question { .. }) => Reply::Allow {
+            choices: choices.clone(),
+        },
         (Answer::Deny { message }, _) => Reply::Deny {
             reason: message.clone(),
         },

@@ -571,8 +571,20 @@ fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
     let mut other = computer.sign_in(&keys);
     let ended = computer.listener().ended();
     other.result("send_prompt", prompt(thread.id(), "Say a lot"));
-    // The agent finishes, though one phone reads nothing.
-    finish(&thread);
+    // Only the slow phone is silent. Sending 20 MB can outlast the
+    // connection's idle deadline, so the other phone pings as the app does.
+    std::thread::scope(|scope| {
+        let (finished, wait) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            finish(&thread);
+            let _ = finished.send(());
+        });
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            wait.recv_timeout(globe_protocol::limits::PING_INTERVAL)
+        {
+            other.result("ping", Value::Null);
+        }
+    });
     other.result("ping", Value::Null);
     // Longer than the largest message may take, which ends both: one is still
     // being written to, and the other has been silent.
@@ -710,7 +722,7 @@ printf '{"id":1,"result":{"thread":{"id":"thread"},"model":"test-model","modelPr
 recv
 echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
 echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
-echo '{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Color?","header":"Color","options":[{"label":"Blue","description":"Calm"},{"label":"Red","description":"Loud"}]}]}}'
+echo '{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Color?","header":"Color","options":[{"label":"Blue","description":"Calm"},{"label":"Red","description":"Loud"}]},{"id":"q2","question":"Notes?","header":"Notes","isOther":true}]}}'
 recv
 echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"cargo test","cwd":"/tmp"}}}'
 echo '{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd"}}'
@@ -749,7 +761,28 @@ fn a_phone_drives_codex() {
     let question = watched.request(&mut phone);
     assert_eq!(question["kind"], "question");
     assert_eq!(question["questions"][0]["options"][1]["label"], "Red");
-    let choices = json!({"kind": "choices", "choices": [["Blue"]]});
+    assert!(
+        question["questions"][0]
+            .get("allow_custom_answer")
+            .is_none()
+    );
+    assert_eq!(question["questions"][1]["allow_custom_answer"], true);
+    assert_eq!(question["questions"][1]["options"], json!([]));
+    for invalid in [
+        json!([["Blue"]]),
+        json!([["Unlisted"], ["Notes"]]),
+        json!([["Blue", "Red"], ["Notes"]]),
+        json!([["Blue"], ["  "]]),
+        json!([["Blue"], ["a", "b"]]),
+        json!([["Blue"], ["bad\0input"]]),
+    ] {
+        let choices = json!({"kind": "choices", "choices": invalid});
+        assert_eq!(
+            phone.refused("answer", answer(&thread, &question, choices)),
+            "invalid_message"
+        );
+    }
+    let choices = json!({"kind": "choices", "choices": [["Blue"], ["Try teal, too."]]});
     phone.result("answer", answer(&thread, &question, choices));
 
     watched.until(&mut phone, |w| {
@@ -779,7 +812,14 @@ fn a_phone_drives_codex() {
     assert_eq!(cut.unwrap()["state"], "aborted");
 
     let received = computer.received();
-    assert!(received.contains(r#""answers":["Blue"]"#), "{received}");
+    assert!(
+        received.contains(r#""q1":{"answers":["Blue"]}"#),
+        "{received}"
+    );
+    assert!(
+        received.contains(r#""q2":{"answers":["Try teal, too."]}"#),
+        "{received}"
+    );
     assert!(received.contains(r#""decision":"decline""#), "{received}");
     assert!(received.contains("turn/interrupt"), "{received}");
 }

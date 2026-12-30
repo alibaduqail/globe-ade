@@ -1,5 +1,5 @@
-//! The choices of a question from the agent. The mouse picks one, and so do the
-//! number keys, or the arrows and Space, while the composer is empty.
+//! Questions take a selection, a written answer, or either. The number keys
+//! and arrows choose options only while the empty composer has focus.
 use super::{Chat, request_card::Body};
 use crate::{glyph, press::Press, ui};
 use globe_core::{
@@ -7,7 +7,7 @@ use globe_core::{
     session::{Question, RequestId},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{MoveDown, MoveUp};
+use gpui_component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::rc::Rc;
 
 /// Where the keyboard is among the choices.
@@ -20,6 +20,16 @@ pub(super) struct At {
 }
 
 impl At {
+    pub(super) fn first(questions: &[Question]) -> Self {
+        Self {
+            question: questions
+                .iter()
+                .position(|q| !q.options.is_empty())
+                .unwrap_or(0),
+            choice: None,
+        }
+    }
+
     /// The choice below this one, or above it, in the same question or the next.
     fn moved(self, down: bool, questions: &[Question]) -> Self {
         let all = questions.iter().enumerate().flat_map(|(question, q)| {
@@ -43,20 +53,80 @@ impl At {
     }
 }
 
-impl Chat {
-    fn open_questions(&self) -> Option<(RequestId, Rc<[Question]>, ScrollHandle)> {
-        let card = self.card.as_ref()?;
-        match &card.body {
-            Body::Question { questions, scroll } => {
-                Some((card.request.clone(), questions.clone(), scroll.clone()))
-            }
-            Body::Permission { .. } => None,
+pub(super) fn editor(i: usize, window: &mut Window, cx: &mut Context<Chat>) -> Entity<InputState> {
+    let field = cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"));
+    cx.subscribe(&field, move |chat, field, event: &InputEvent, cx| {
+        if chat.answer_field(i) != Some(&field) {
+            return;
         }
+        match event {
+            InputEvent::Focus => chat.show_question(i, None),
+            InputEvent::Change => {
+                if field.read(cx).text().len() > 0
+                    && let Some(chosen) = chat.choices.get_mut(i)
+                {
+                    chosen.clear();
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    })
+    .detach();
+    field
+}
+
+impl Chat {
+    fn answer_field(&self, i: usize) -> Option<&Entity<InputState>> {
+        let Body::Question { fields, .. } = &self.card.as_ref()?.body else {
+            return None;
+        };
+        fields.get(i)?.as_ref()
+    }
+
+    /// Read the editors at submission, even if their last change event is pending.
+    pub(super) fn question_answers(&self, cx: &App) -> Option<Vec<Vec<String>>> {
+        let Body::Question { questions, .. } = &self.card.as_ref()?.body else {
+            return Some(Vec::new());
+        };
+        if questions.is_empty() {
+            return None;
+        }
+        (0..questions.len())
+            .map(|i| {
+                if let Some(field) = self.answer_field(i) {
+                    let value = field.read(cx).value();
+                    if !value.is_empty() {
+                        let text = value.trim();
+                        return (!text.is_empty() && !text.contains('\0'))
+                            .then(|| vec![text.to_owned()]);
+                    }
+                }
+                self.choices.get(i).filter(|set| !set.is_empty()).cloned()
+            })
+            .collect()
+    }
+
+    fn open_choices(&self) -> Option<(RequestId, Rc<[Question]>)> {
+        let card = self.card.as_ref()?;
+        let Body::Question { questions, .. } = &card.body else {
+            return None;
+        };
+        // A text-only form leaves digits and arrows with the composer.
+        (!questions.get(self.at.question)?.options.is_empty())
+            .then(|| (card.request.clone(), questions.clone()))
     }
 
     /// Picks a choice, or takes it back.
-    fn choose(&mut self, request: &RequestId, i: usize, j: usize, cx: &mut Context<Self>) {
-        let Some((open, questions, _)) = self.open_questions() else {
+    fn choose(
+        &mut self,
+        request: &RequestId,
+        i: usize,
+        j: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((open, questions)) = self.open_choices() else {
             return;
         };
         if open != *request || self.thread.request_id().as_ref() != Some(request) {
@@ -66,6 +136,9 @@ impl Chat {
         else {
             return;
         };
+        if let Some(field) = self.answer_field(i) {
+            field.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         let count = self.choices.len().max(questions.len());
         self.choices.resize_with(count, Vec::new);
         let set = &mut self.choices[i];
@@ -80,9 +153,12 @@ impl Chat {
         }
         self.at.question = i;
         // One choice is all it takes, so the keys go on to the next question.
-        if !had && !question.multi_select && i + 1 < questions.len() {
+        if !had
+            && !question.multi_select
+            && let Some(next) = (i + 1..questions.len()).find(|&n| !questions[n].options.is_empty())
+        {
             self.at = At {
-                question: i + 1,
+                question: next,
                 choice: None,
             };
         }
@@ -92,7 +168,7 @@ impl Chat {
     /// Whether the choice that the arrows went to is chosen already.
     fn marked_is_chosen(&self) -> bool {
         let marked = || {
-            let (_, questions, _) = self.open_questions()?;
+            let (_, questions) = self.open_choices()?;
             let question = questions.get(self.at.question)?;
             let option = question.options.get(self.at.choice?)?;
             let chosen = self.choices.get(self.at.question)?;
@@ -102,12 +178,8 @@ impl Chat {
     }
 
     /// The question that takes the keys, if one does now.
-    fn asks_keys(
-        &self,
-        window: &Window,
-        cx: &App,
-    ) -> Option<(RequestId, Rc<[Question]>, ScrollHandle)> {
-        let open = self.open_questions().filter(|_| self.may_ask(window, cx))?;
+    fn asks_keys(&self, window: &Window, cx: &App) -> Option<(RequestId, Rc<[Question]>)> {
+        let open = self.open_choices().filter(|_| self.may_ask(window, cx))?;
         self.settled(&open.0, cx).then_some(open)
     }
 
@@ -131,10 +203,10 @@ impl Chat {
             if digit.is_none() && key.key != "space" && !(key.key == "enter" && marks) {
                 return;
             }
-            let Some((request, _, _)) = this.asks_keys(window, cx) else {
+            let Some((request, _)) = this.asks_keys(window, cx) else {
                 // Too early to count. Typed into the composer, it would turn the
                 // next Enter into a refusal.
-                if this.open_questions().is_some() && this.may_ask(window, cx) {
+                if this.open_choices().is_some() && this.may_ask(window, cx) {
                     cx.stop_propagation();
                 }
                 return;
@@ -144,7 +216,7 @@ impl Chat {
                 None => this.at.choice,
             };
             if let Some(choice) = choice {
-                this.choose(&request, this.at.question, choice, cx);
+                this.choose(&request, this.at.question, choice, window, cx);
             }
             cx.stop_propagation();
         }))
@@ -153,17 +225,29 @@ impl Chat {
     }
 
     fn move_choice(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, questions, scroll)) = self.asks_keys(window, cx) else {
+        let Some((_, questions)) = self.asks_keys(window, cx) else {
             return;
         };
         cx.stop_propagation();
         self.at = self.at.moved(down, &questions);
-        let above: usize = questions[..self.at.question]
-            .iter()
-            .map(|q| q.options.len() + 1)
-            .sum();
-        scroll.scroll_to_item(above + 1 + self.at.choice.unwrap_or(0));
+        self.show_question(self.at.question, self.at.choice);
         cx.notify();
+    }
+
+    fn show_question(&self, i: usize, choice: Option<usize>) {
+        let Some(Body::Question {
+            questions, scroll, ..
+        }) = self.card.as_ref().map(|card| &card.body)
+        else {
+            return;
+        };
+        let above: usize = questions
+            .iter()
+            .take(i)
+            .map(|q| q.options.len() + 1 + usize::from(q.allow_custom_answer))
+            .sum();
+        let offset = choice.map_or(0, |j| j + usize::from(self.answer_field(i).is_some()));
+        scroll.scroll_to_item(above + 1 + offset);
     }
 
     pub(super) fn questions(
@@ -193,8 +277,18 @@ impl Chat {
                     .when(i > 0, |s| s.pt(px(6.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::STRONG)
-                    .child(text),
+                    .child(text.clone()),
             );
+            if let Some(field) = self.answer_field(i) {
+                content = content.child(
+                    div()
+                        .id(("answer-field", i))
+                        .debug_selector(move || format!("answer-field-{i}"))
+                        .flex_shrink_0()
+                        .w_full()
+                        .child(Input::new(field).w_full().aria_label(text)),
+                );
+            }
             for j in 0..q.options.len() {
                 content = content.child(self.choice(request, q, i, j, cx));
             }
@@ -265,6 +359,6 @@ impl Chat {
                 )
             })
             .acts_on(request.clone())
-            .on_click(cx.listener(move |this, id, _, cx| this.choose(id, i, j, cx)))
+            .on_click(cx.listener(move |this, id, window, cx| this.choose(id, i, j, window, cx)))
     }
 }

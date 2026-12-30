@@ -163,6 +163,7 @@ const question = object({
   header: optional(string),
   options: list(object({ label: string, description: optional(string) })),
   multi_select: boolean,
+  allow_custom_answer: optional(boolean),
 });
 const request = both(
   object({ id: string, deny_text: oneOf('sent', 'queued') }),
@@ -182,6 +183,8 @@ const status = object({
   requests: list(request),
   settings,
   running_permissions: optional(oneOf('manual', 'auto', 'bypass')),
+  desktop_mode: optional(oneOf('plan', 'edits')),
+  running_desktop_mode: optional(oneOf('plan', 'edits')),
   allowed_for_session: optional(boolean),
   unread: boolean,
 });

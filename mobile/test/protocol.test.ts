@@ -5,6 +5,26 @@ import { HELLO, STATUS, fixture, fixtureNames } from './support.ts';
 
 const parse = (message: unknown) => parseHostMessage(JSON.stringify(message));
 
+test('desktop permission labels stay outside the settings sent back to the host', () => {
+  const status = {
+    ...STATUS, desktop_mode: 'edits', running_permissions: 'manual', running_desktop_mode: 'plan',
+  };
+  const message = { type: 'status', watch: 'w', status };
+  assert.deepEqual(parse(message), message);
+});
+
+test('a mixed question keeps the opt-in on the text field alone', () => {
+  const questions = [
+    { text: 'Color?', options: [{ label: 'Blue' }], multi_select: false },
+    { text: 'Notes?', options: [], multi_select: false, allow_custom_answer: true },
+  ];
+  const requests = [{ id: 'r', kind: 'question', deny_text: 'queued', questions }];
+  const message = { type: 'status', watch: 'w', status: { ...STATUS, requests } };
+  assert.deepEqual(parse(message), message);
+  const broken = { ...requests[0], questions: [{ ...questions[1], allow_custom_answer: 1 }] };
+  assert.equal(parse({ ...message, status: { ...STATUS, requests: [broken] } }), null);
+});
+
 test('reads every recorded message from the computer, losing nothing', () => {
   let read = 0;
   for (const name of fixtureNames) {

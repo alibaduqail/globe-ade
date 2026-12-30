@@ -222,7 +222,7 @@ If someone else answered first, or the agent withdrew the request:
 {"type":"reply","id":"00000000-0000-4000-8000-000000000019","error":{"code":"request_closed","message":"That request was already answered or withdrawn."}}
 ```
 
-Answer questions. `choices` has one list of option labels for each question, in order. A question with `multi_select` false takes one label.
+Answer questions. `choices` has one list per question, in order. Send one option label unless `multi_select` is true. When `allow_custom_answer` is true, you can send a single nonblank string in place of a label.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000020","op":"answer","thread":"thread-1","request":"request-2","answer":{"kind":"choices","choices":[["Blue"],["Settings","Toolbar"]]}}
@@ -381,6 +381,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
+| `desktop_mode`, `running_desktop_mode` | Optional display details for `manual` in the next prompt and running reply respectively. Show `plan` as **Plan first** and `edits` as **Allow edits**. Keep these fields out of `settings` and `seen`. |
 | `allowed_for_session` | Present, and `true`, only while the running agent holds something the person at the computer allowed for the session, or the thread is on **Allow edits** |
 | `unread` | Nobody has looked at the last reply |
 
@@ -391,7 +392,7 @@ While `allowed_for_session` is `true`, say that some steps run without asking, w
 A request has `id`, `kind` and `deny_text`.
 
 - `kind` `permission` has `tool`, `input` and sometimes `description`. `input` is the exact input, never shortened. Show all of it, with the project and thread.
-- `kind` `question` has `questions`. Each has `text`, sometimes `header`, `options` with a `label` and sometimes a `description`, and `multi_select`.
+- `kind` `question` has `questions`. Each has `text`, sometimes `header`, `options` with a `label` and sometimes a `description`, and `multi_select`. The optional `allow_custom_answer` defaults to false. If true, show a text field even when `options` is empty.
 - `deny_text` `sent` means the agent gets your denial message with the denial. `queued` means it becomes the next prompt. Label the button to match: "Deny and send" or "Deny and queue".
 
 ```json

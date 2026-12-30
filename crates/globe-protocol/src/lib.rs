@@ -14,9 +14,9 @@ pub use client::{Answer, ClientMessage, Op, Rejected};
 pub use error::{Error, ErrorCode, Side};
 pub use host::{Body, Hello, Host, HostMessage, Response};
 pub use thread::{
-    Ask, Change, Choice, Content, Cursor, DenyText, Item, Listing, ModelEntry, ModelGroup,
-    ModelRef, OpenRequest, Permissions, Progress, Question, Queue, Queued, Settings, Space, State,
-    Status, Thread, ToolState, Turn, TurnHeader, TurnState,
+    Ask, Change, Choice, Content, Cursor, DenyText, DesktopMode, Item, Listing, ModelEntry,
+    ModelGroup, ModelRef, OpenRequest, Permissions, Progress, Question, Queue, Queued, Settings,
+    Space, State, Status, Thread, ToolState, Turn, TurnHeader, TurnState,
 };
 
 use serde::{Deserialize, Serialize};

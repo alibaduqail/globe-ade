@@ -359,6 +359,23 @@ test('the next step never says again what the refusal says', () => {
   }
 });
 
+test('a desktop permission change during a reply names both modes and never disguises bypass', () => {
+  const settings = { ...SETTINGS, permissions: 'manual' as const };
+  const status = {
+    settings, desktop_mode: 'edits', running_permissions: 'manual', running_desktop_mode: 'plan',
+  } as const;
+  assert.deepEqual(permissionNotes(status), [
+    { text: 'This reply: Plan first', bypass: false },
+    { text: 'Next: Allow edits', bypass: false },
+  ]);
+  assert.deepEqual(permissionNotes({ ...status, running_permissions: 'bypass' })[0], {
+    text: 'This reply: Bypass permissions', bypass: true,
+  });
+  assert.deepEqual(permissionNotes({ settings, desktop_mode: 'plan' }), [
+    { text: 'Plan first', bypass: false },
+  ]);
+});
+
 test('a thread never hides or renames what a reply runs on', () => {
   const modes: Permissions[] = ['manual', 'auto', 'bypass'];
   const notes = (next: Permissions, running?: Permissions) =>

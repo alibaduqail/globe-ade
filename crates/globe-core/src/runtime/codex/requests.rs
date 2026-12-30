@@ -242,20 +242,28 @@ fn questions(params: &Value) -> Option<(Ask, Reply)> {
     for q in params["questions"].as_array()? {
         let id = q["id"].as_str()?;
         let text = q["question"].as_str()?;
-        if q["isSecret"] == true || keys.iter().any(|(i, t)| i == id || t == text) {
+        if !matches!(q.get("isSecret"), None | Some(Value::Bool(false)))
+            || keys.iter().any(|(i, t)| i == id || t == text)
+        {
             return None;
         }
-        let options = q["options"]
-            .as_array()?
-            .iter()
-            .map(|option| {
-                Some(Choice {
-                    label: option["label"].as_str()?.to_owned(),
-                    description: option["description"].as_str().map(str::to_owned),
-                })
+        // Codex defaults isOther to false. An absent options list alone
+        // never asks the user to write an answer.
+        let allow_custom_answer = q["isOther"] == true
+            && matches!(q.get("allowCustomAnswer"), None | Some(Value::Bool(true)));
+        let options = match &q["options"] {
+            Value::Null if allow_custom_answer => &[][..],
+            value => value.as_array()?.as_slice(),
+        }
+        .iter()
+        .map(|option| {
+            Some(Choice {
+                label: option["label"].as_str()?.to_owned(),
+                description: option["description"].as_str().map(str::to_owned),
             })
-            .collect::<Option<Vec<_>>>()?;
-        if options.is_empty() {
+        })
+        .collect::<Option<Vec<_>>>()?;
+        if options.is_empty() && !allow_custom_answer {
             return None;
         }
         keys.push((id.to_owned(), text.to_owned()));
@@ -264,6 +272,7 @@ fn questions(params: &Value) -> Option<(Ask, Reply)> {
             header: q["header"].as_str().map(str::to_owned),
             options,
             multi_select: false,
+            allow_custom_answer,
         });
     }
     (!questions.is_empty()).then(|| {
@@ -290,5 +299,44 @@ pub(super) fn reject(id: &Value, method: &str) -> Value {
             json!({"id":id,"result":{"action":"decline","content":null}})
         }
         _ => json!({"id":id,"error":{"code":-32601,"message":"Unsupported Codex request."}}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_nonsecret_questions_offer_text() {
+        let choice = json!({"id":"choice","question":"Which?","options":[{"label":"One"}]});
+        let mut other = json!({"id":"other","question":"Why?","isOther":true,"options":[]});
+        let form = |q: &Value| questions(&json!({"questions":[choice, q]}));
+        for options in [json!([]), Value::Null, json!([{"label":"Today"}])] {
+            other["options"] = options;
+            let Some((Ask::Question { questions, .. }, _)) = form(&other) else {
+                panic!("expected a mixed form");
+            };
+            assert!(!questions[0].allow_custom_answer);
+            assert!(questions[1].allow_custom_answer);
+        }
+        for secret in [json!(true), json!("false"), Value::Null] {
+            other["isSecret"] = secret;
+            assert!(form(&other).is_none());
+        }
+        for invalid in [
+            json!({}),
+            json!({"isOther":false}),
+            json!({"isOther":"true"}),
+            json!({"isOther":true,"allowCustomAnswer":false}),
+            json!({"isOther":true,"options":{}}),
+            json!({"isOther":true,"id":"choice"}),
+            json!({"isOther":true,"question":"Which?"}),
+        ] {
+            let mut q = json!({"id":"other","question":"Why?"});
+            q.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(form(&q).is_none(), "{q}");
+        }
     }
 }

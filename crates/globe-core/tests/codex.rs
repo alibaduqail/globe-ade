@@ -353,6 +353,47 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
 }
 
 #[test]
+fn mixed_questions_return_choices_and_text_under_their_codex_ids() {
+    let dir = tempdir().unwrap();
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+echo '{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","isBlocking":true,"itemId":"q","questions":[{"id":"q1","header":"Color","question":"Color?","isOther":false,"options":[{"label":"Blue","description":"Pick blue"}]},{"id":"q2","header":"Notes","question":"Anything else?","isOther":true,"isSecret":false,"options":null}]}}'
+recv
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#,
+    );
+    let notes = "Two lines,\nwith a comma";
+    drain(&updates, &mut session, |event| {
+        if let Event::RequestOpened {
+            request,
+            ask: Ask::Question { questions, input },
+            ..
+        } = event
+        {
+            assert_eq!(questions[0].options[0].label, "Blue");
+            assert!(questions[1].options.is_empty());
+            let decision =
+                claude::answer_questions(input, &[("Anything else?", notes), ("Color?", "Blue")]);
+            runtime
+                .send(Command::Answer {
+                    request: request.clone(),
+                    decision,
+                })
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        received(dir.path())[4],
+        json!({"id":9,"result":{"answers":{"q1":{"answers":["Blue"]},"q2":{"answers":[notes]}}}})
+    );
+    assert!(session.requests().is_empty());
+}
+
+#[test]
 fn approval_is_one_time_by_request_and_denial_is_honored() {
     let dir = tempdir().expect("worktree");
     let mut session = Session::new();

@@ -1,6 +1,6 @@
 //! What a request says, as the card draws it. It is put together once for each
 //! request, because the card is drawn for every key typed under it.
-use super::Chat;
+use super::{Chat, questions};
 use crate::{
     live::pieces,
     plan,
@@ -15,6 +15,7 @@ use globe_core::{
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
+use gpui_component::input::InputState;
 use serde_json::Value;
 use std::{cell::Cell, ops::Range, path::Path, rc::Rc};
 
@@ -56,6 +57,7 @@ pub(super) enum Body {
     Question {
         questions: Rc<[Question]>,
         scroll: ScrollHandle,
+        fields: Vec<Option<Entity<InputState>>>,
     },
 }
 
@@ -454,7 +456,7 @@ pub(super) fn permission(
 
 impl Chat {
     /// Puts together the card of the open request, unless it is there already.
-    pub(super) fn prepare_card(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn prepare_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let request = self.thread.read(|thread| {
             let open = !thread.stopping() && thread.pending().is_none();
             let first = thread.record().session.requests().first();
@@ -462,13 +464,35 @@ impl Chat {
             let same = self.card.as_ref().is_some_and(|c| c.request == first.id);
             Some((!same).then(|| first.clone()))
         });
-        match request {
-            None => self.card = None,
-            Some(None) => {}
-            Some(Some(request)) => {
-                self.card = Some(self.card_for(&request, None, cx));
-            }
+        if matches!(request, Some(None)) {
+            return;
         }
+        if let Some(Body::Question { fields, .. }) = self.card.as_ref().map(|card| &card.body)
+            && fields
+                .iter()
+                .flatten()
+                .any(|field| field.focus_handle(cx).is_focused(window))
+        {
+            self.focus_draft(window, cx);
+        }
+        self.card = request.flatten().map(|request| {
+            let mut card = self.card_for(&request, None, cx);
+            if let Body::Question {
+                questions, fields, ..
+            } = &mut card.body
+            {
+                self.at = questions::At::first(questions);
+                *fields = questions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| {
+                        q.allow_custom_answer
+                            .then(|| questions::editor(i, window, cx))
+                    })
+                    .collect();
+            }
+            card
+        });
     }
 
     fn card_for(&self, request: &Request, reach: Option<&Reach>, cx: &mut Context<Self>) -> Card {
@@ -477,6 +501,7 @@ impl Chat {
             Ask::Question { questions, .. } => Body::Question {
                 questions: questions.clone().into(),
                 scroll: ScrollHandle::new(),
+                fields: Vec::new(),
             },
             Ask::Permission {
                 tool,

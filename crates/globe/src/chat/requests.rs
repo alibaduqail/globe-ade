@@ -5,7 +5,7 @@ use super::{
     request_card::{self, Body, Read},
 };
 use crate::ui::{self, button};
-use globe_core::session::{Ask, Question, RequestId};
+use globe_core::session::{Ask, RequestId};
 use globe_engine::thread::{Action, Reply, Thread};
 use gpui::{prelude::*, *};
 
@@ -77,12 +77,15 @@ impl Chat {
                 request,
                 reply: Reply::Deny { reason },
             },
-            Verdict::Once => Action::Answer {
-                request,
-                reply: Reply::Allow {
-                    choices: self.choices.clone(),
-                },
-            },
+            Verdict::Once => {
+                let Some(choices) = self.question_answers(cx) else {
+                    return;
+                };
+                Action::Answer {
+                    request,
+                    reply: Reply::Allow { choices },
+                }
+            }
             Verdict::Session => Action::AllowForSessionAtTheComputer { request },
         };
         self.expect_same_models(cx);
@@ -116,19 +119,12 @@ impl Chat {
         card.is_some_and(|card| card.complete() && card.read.get() == Read::ToTheEnd)
     }
 
-    /// Whether every question has a choice.
-    fn chosen(&self, questions: &[Question]) -> bool {
-        !questions.is_empty()
-            && self.choices.len() == questions.len()
-            && self.choices.iter().all(|set| !set.is_empty())
-    }
-
     pub(super) fn request_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        self.prepare_card(cx);
+        self.prepare_card(window, cx);
         let card = self.card.as_ref()?;
         let id = card.request.clone();
         let provider = self.thread.read(Thread::active_provider).name();
@@ -149,7 +145,9 @@ impl Chat {
                 let room = room - px(120.);
                 request_card::permission(rows, scroll, &card.read, room, window, cx)
             }
-            Body::Question { questions, scroll } => self
+            Body::Question {
+                questions, scroll, ..
+            } => self
                 .questions(&id, questions, scroll, cx)
                 .child(request_card::end(card.read.clone()))
                 .into_any_element(),
@@ -157,10 +155,7 @@ impl Chat {
         let offers = matches!(card.body, Body::Permission { offers: true, .. });
         let plan = card.body.is_plan();
         let [yes, no] = card.body.answers();
-        let answered = match &card.body {
-            Body::Permission { .. } => None,
-            Body::Question { questions, .. } => Some(self.chosen(questions)),
-        };
+        let needs_answer = self.question_answers(cx).is_none();
         let partly = card.read.get() == Read::Partly;
         // The text of the request needs the room more than the buttons do.
         let narrow = window.viewport_size().width < px(640.);
@@ -177,8 +172,8 @@ impl Chat {
                 .when(!card.complete(), |allow| {
                     allow.tip("Looking up the files it names")
                 })
-                .when(answered == Some(false), |allow| {
-                    allow.off("Choose an answer to each question")
+                .when(needs_answer, |allow| {
+                    allow.off("Answer each question to continue")
                 })
                 .acts_on(id.clone())
                 .on_click(

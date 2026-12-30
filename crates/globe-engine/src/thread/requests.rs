@@ -4,7 +4,7 @@ use super::{Refusal, Thread};
 use crate::{accounts::Provider, models::Catalog};
 use globe_core::{
     claude,
-    session::{Ask, Command, Decision, RequestId},
+    session::{Ask, Command, Decision, Question, RequestId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +32,7 @@ pub fn said_against(result: &str) -> Option<&str> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Reply {
-    /// Lets a tool run, or answers a question with the options picked for each part.
+    /// Lets a tool run, or sends the selected labels or written answer for each question.
     Allow { choices: Vec<Vec<String>> },
     /// `reason` is what the user wrote in place of allowing.
     Deny { reason: Option<String> },
@@ -97,13 +97,15 @@ impl Thread {
                         input: input.clone(),
                     },
                     Ask::Question { questions, input } => {
-                        if questions.is_empty()
-                            || choices.len() != questions.len()
-                            || choices.iter().any(Vec::is_empty)
-                        {
+                        if questions.is_empty() || choices.len() != questions.len() {
                             return Err(Refusal::Unanswered);
                         }
-                        let labels = choices.iter().map(|set| set.join(", ")).collect::<Vec<_>>();
+                        let labels = questions
+                            .iter()
+                            .zip(&choices)
+                            .map(|(question, answers)| label(question, answers))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(Refusal::Unanswered)?;
                         let chosen = questions
                             .iter()
                             .zip(&labels)
@@ -119,4 +121,22 @@ impl Thread {
             decision,
         })
     }
+}
+
+fn label(question: &Question, answers: &[String]) -> Option<String> {
+    if question.allow_custom_answer {
+        let [text] = answers else { return None };
+        return (!text.trim().is_empty() && !text.contains('\0')).then(|| text.clone());
+    }
+    if answers.is_empty()
+        || (!question.multi_select && answers.len() != 1)
+        || answers.len() > question.options.len()
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    answers
+        .iter()
+        .all(|answer| seen.insert(answer) && question.options.iter().any(|o| o.label == *answer))
+        .then(|| answers.join(", "))
 }

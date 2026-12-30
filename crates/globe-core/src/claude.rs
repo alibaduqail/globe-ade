@@ -1716,6 +1716,7 @@ impl From<WireQuestion> for Question {
                 })
                 .collect(),
             multi_select: q.multi_select,
+            allow_custom_answer: false,
         }
     }
 }

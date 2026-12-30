@@ -897,6 +897,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_modes_describe_the_running_and_next_prompt_without_changing_settings() {
+        use globe_core::runtime::Permissions;
+        let mut current = waiting();
+        let original = convert::status(&current).unwrap();
+        let legacy = serde_json::to_value(&original).unwrap();
+        assert!(legacy.get("desktop_mode").is_none());
+        assert!(legacy.get("running_desktop_mode").is_none());
+        current.permissions = Permissions::Edits;
+        current.running_permissions = Some(Permissions::Plan);
+        let status = convert::status(&current).unwrap();
+        assert_eq!(status.settings, original.settings);
+        assert_eq!(
+            status.running_permissions,
+            Some(protocol::Permissions::Manual)
+        );
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["desktop_mode"], "edits");
+        assert_eq!(wire["running_desktop_mode"], "plan");
+    }
+
     fn collect(watch: &mut ThreadWatch) {
         watch.collect(&mut Context::from_waker(std::task::Waker::noop()));
     }

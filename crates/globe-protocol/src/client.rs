@@ -111,7 +111,7 @@ pub enum Answer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    /// The chosen option labels of each question, in the order asked.
+    /// The chosen labels or one written answer per question, in the order asked.
     Choices { choices: Vec<Vec<String>> },
 }
 

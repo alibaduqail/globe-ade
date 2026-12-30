@@ -383,6 +383,7 @@ fn request(
                         })
                         .collect(),
                     multi_select: question.multi_select,
+                    allow_custom_answer: question.allow_custom_answer,
                 })
                 .collect(),
         },
@@ -396,12 +397,20 @@ fn request(
 
 fn permissions(permissions: Permissions) -> protocol::Permissions {
     match permissions {
-        // The app has no word for the other two. It gets the same questions, or fewer.
+        // Keep the three values a phone can send back. Status carries the label.
         Permissions::Plan | Permissions::Manual | Permissions::Edits => {
             protocol::Permissions::Manual
         }
         Permissions::Auto => protocol::Permissions::Auto,
         Permissions::Bypass => protocol::Permissions::Bypass,
+    }
+}
+
+fn desktop_mode(permissions: Permissions) -> Option<protocol::DesktopMode> {
+    match permissions {
+        Permissions::Plan => Some(protocol::DesktopMode::Plan),
+        Permissions::Edits => Some(protocol::DesktopMode::Edits),
+        Permissions::Manual | Permissions::Auto | Permissions::Bypass => None,
     }
 }
 
@@ -436,6 +445,8 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             permissions: permissions(status.permissions),
         },
         running_permissions: status.running_permissions.map(permissions),
+        desktop_mode: desktop_mode(status.permissions),
+        running_desktop_mode: status.running_permissions.and_then(desktop_mode),
         allowed_for_session: status.allowed_for_session,
         unread: status.unread,
     })

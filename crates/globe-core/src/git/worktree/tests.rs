@@ -869,6 +869,37 @@ fn wait_for(path: &Path) {
 }
 
 #[test]
+fn waiting_for_another_checkout_can_be_stopped_without_starting_a_branch() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    // This other checkout shares the worktree registry, but its commit has
+    // no slow filter. Left to itself the second copy would finish first.
+    let other = start(&original, "other");
+    let pin = comparison_pin(&other.root).expect("pin");
+    let started = slow_checkout(&original);
+    let root = original.with_file_name("second");
+    let stop = Stop::default();
+    let copy = |stop: &Stop| super::create(&other.root, &root, "second", Start::Pinned(&pin), stop);
+    let (done, result) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| start(&original, "first"));
+        wait_for(&started);
+        let second = scope.spawn(|| done.send(copy(&stop)).unwrap());
+        let early = result.recv_timeout(std::time::Duration::from_millis(500));
+        stop.now();
+        let outcome = early.or_else(|_| result.recv_timeout(std::time::Duration::from_secs(5)));
+        fs::write(original.with_file_name("release"), "").expect("release");
+        first.join().expect("first checkout");
+        second.join().expect("second checkout");
+        assert_eq!(outcome.expect("checkout stopped"), Err("Stopped.".into()));
+    });
+    assert!(!root.exists());
+    assert!(git(&original, &["branch", "--list", "second"]).is_empty());
+    let retry = copy(&Stop::default()).expect("retry");
+    assert_eq!(retry.start, pin.commit);
+}
+
+#[test]
 fn a_stopped_checkout_leaves_nothing_behind() {
     let temp = tempdir().expect("temp");
     let original = project(&temp);

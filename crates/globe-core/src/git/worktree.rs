@@ -11,6 +11,7 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -284,6 +285,28 @@ impl<'a> From<Option<&'a str>> for Start<'a> {
     }
 }
 
+/// Git reads the other worktrees while adding one. Two simultaneous adds can
+/// read a half-written `commondir`. All checkouts share this directory, even
+/// when the two projects were opened from different linked worktrees.
+fn lock_worktrees(project: &Path, stop: &Stop) -> Result<fs::File, String> {
+    let (_, common, _) = repository_of(project)?;
+    let lock = fs::File::open(&common).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    loop {
+        if stop.stopped() {
+            return Err("Stopped.".into());
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() >= LONG => {
+                return Err("Timed out waiting for another checkout. Try again.".into());
+            }
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// Makes the folder of a thread, on a new branch.
 pub fn create<'a>(
     project: &Path,
@@ -292,6 +315,7 @@ pub fn create<'a>(
     base: impl Into<Start<'a>>,
     stop: &Stop,
 ) -> Result<Worktree, String> {
+    let _registration = lock_worktrees(project, stop)?;
     let checkout = Checkout::open(project)?;
     let (base, start) = match base.into() {
         Start::Branch(Some(name)) => {
@@ -324,6 +348,7 @@ pub(super) fn create_at(
     stop: &Stop,
     files: Option<(&str, &Store)>,
 ) -> Result<Worktree, String> {
+    let _registration = lock_worktrees(&old.project, stop)?;
     let tree = Worktree {
         branch: branch.to_owned(),
         ..old.tree.clone()
@@ -495,6 +520,7 @@ pub fn recreate(
         root,
         tree,
     } = target;
+    let _registration = lock_worktrees(project, stop)?;
     let half_made = || {
         let entry = registration(project, root).ok().flatten();
         entry.is_some_and(|entry| field(&entry, "locked ") == Some(HALF_MADE))

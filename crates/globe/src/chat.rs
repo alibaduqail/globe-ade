@@ -60,7 +60,7 @@ use tools::{Opening, Tools};
 
 const PLACEHOLDER: &str = "Ask the agent, or type @ to add a file";
 /// Claude Code has commands as well.
-const WITH_COMMANDS: &str = "Ask the agent. Type @ to add a file, or / for a command";
+const WITH_COMMANDS: &str = "Ask the agent. @ for files, / for commands";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}

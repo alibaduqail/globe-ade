@@ -208,7 +208,7 @@ impl Shell {
     pub(super) fn space_column(
         &mut self,
         pane: EntityId,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(index) = self
@@ -263,7 +263,11 @@ impl Shell {
                 self.thread_scroll(index, cx).into_any_element()
             };
             return column
-                .child(new_thread_row(self.on_new_thread(index, cx), cx))
+                .child(new_thread_row(
+                    self.on_new_thread(index, cx),
+                    self.sidebar_size(window).width,
+                    cx,
+                ))
                 .child(threads)
                 .child(notes)
                 .into_any_element();
@@ -327,7 +331,8 @@ impl Shell {
     }
 }
 
-fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
+fn new_thread_row(selected: bool, width: Pixels, cx: &Context<Shell>) -> Div {
+    let shortcut = shortcuts::label(&NewThread, cx);
     div()
         .flex()
         .gap(px(5.))
@@ -357,13 +362,19 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
                 .child(glyph::PLUS.draw(px(16.), white()))
                 .child("New thread")
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .text_color(ui::SIDE_MUTED)
-                        .text_size(px(12.))
-                        .child(shortcuts::label(&NewThread, cx)),
-                ),
+                .map(|button| {
+                    // Ctrl+N and Ctrl+K need more space than their Mac equivalents.
+                    if width < px(264.) {
+                        return button.tooltip(Tip::view(format!("New thread  {shortcut}")));
+                    }
+                    button.child(div().flex_1()).child(
+                        div()
+                            .debug_selector(|| "new-thread-shortcut".into())
+                            .text_color(ui::SIDE_MUTED)
+                            .text_size(px(12.))
+                            .child(shortcut),
+                    )
+                }),
         )
         .child(
             div()
@@ -379,7 +390,9 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(40.))
+                .flex_shrink_0()
+                .min_w(px(40.))
+                .px(px(5.))
                 .text_size(px(12.))
                 .child(shortcuts::label(&OpenCommands, cx))
                 .acts_on(Fixed)

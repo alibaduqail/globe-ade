@@ -95,6 +95,24 @@ fn wait(w: &mut VisualTestContext, ms: u64) {
 }
 
 #[gpui::test]
+fn the_new_thread_shortcut_makes_room_for_commands_in_a_narrow_sidebar(cx: &mut TestAppContext) {
+    let (_, w) = setup(cx);
+    for width in [1210., 680., 1210.] {
+        w.simulate_resize(size(px(width), px(660.)));
+        w.run_until_parked();
+        let new = w.debug_bounds("new-thread").unwrap();
+        let commands = w.debug_bounds("command-bar").unwrap();
+        assert!(new.right() < commands.left());
+        let shortcut = w.debug_bounds("new-thread-shortcut");
+        if width == 680. {
+            assert!(shortcut.is_none());
+        } else {
+            assert!(shortcut.unwrap().right() <= new.right());
+        }
+    }
+}
+
+#[gpui::test]
 fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
     w.simulate_resize(size(px(1320.), px(840.)));

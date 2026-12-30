@@ -189,8 +189,8 @@ mod tests {
                 .expect("UTC instant")
                 .as_millisecond()
         };
-        let bangkok = TimeZone::get("Asia/Bangkok").expect("Bangkok time");
-        let tokyo = TimeZone::get("Asia/Tokyo").expect("Tokyo time");
+        let bangkok = TimeZone::fixed(jiff::tz::offset(7));
+        let tokyo = TimeZone::fixed(jiff::tz::offset(9));
         let now = ms("2026-12-13T23:45Z");
         let daily = Schedule::fixed("07:30", 127).expect("daily");
         // Monday ran in Shanghai. Moving west should still leave Tuesday pending.
@@ -207,7 +207,8 @@ mod tests {
 
     #[test]
     fn a_weekly_run_survives_a_skipped_hour_and_never_repeats_the_fall_back_hour() {
-        let ny = TimeZone::get("America/New_York").expect("New York time");
+        // Exercise both 2026 transitions without relying on the host's zoneinfo files.
+        let ny = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("US Eastern rules");
         let ms = |utc: &str| {
             utc.parse::<Timestamp>()
                 .expect("UTC instant")

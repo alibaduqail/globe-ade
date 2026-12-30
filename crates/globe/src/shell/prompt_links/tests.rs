@@ -22,7 +22,9 @@ fn reviewed_turn_links_scroll_without_replacing_the_draft_or_opening_other_threa
                     .session
                     .import_exchange(format!("Question {number:03}"), "Answer".into());
             }
-            record.sources.insert(59, globe_engine::history::Source::default());
+            record
+                .sources
+                .insert(59, globe_engine::history::Source::default());
             let url = |id: &str| format!("globe://threads/{}/{id}?turn=12", space_id(&root));
             let target = url(&record.id);
             let mut unrelated = Record::new(root.clone());

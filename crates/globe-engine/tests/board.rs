@@ -9,6 +9,7 @@ use globe_engine::board::{
     Agent, Board, By, End, Fact, Refusal, Seat, Seen, State, Step, TaskId, TaskState, Team, Who,
     tools,
 };
+use globe_engine::saved_file;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use tempfile::{TempDir, tempdir};
@@ -1879,16 +1880,16 @@ fn a_cloud_seat_never_relaxes_local_supervision_or_shares_a_handle() {
 
 #[test]
 fn an_unknown_cloud_format_is_left_in_place_without_running_the_board() {
-    let folder = tempdir().unwrap();
-    let dir = folder.path().join("space");
-    std::fs::create_dir(&dir).unwrap();
-    let file = dir.join("log.jsonl");
     for row in [
         json!({"seq":1,"at_ms":1,"by":"main","id":"a","fact":"assigned","seat":"builder","cloud":{"assistant":"AAAAAAAAAAAAAAAAAAAAAA","maker":"future","title":"Research","name":"builder"},"name":"builder","title":"Task","text":"Private."}),
         json!({"seq":1,"at_ms":1,"by":"globe","id":"b","fact":"cloud_unknown","task":1}),
     ] {
+        let folder = tempdir().unwrap();
+        let dir = folder.path().join("space");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("log.jsonl");
         let original = format!("{row}\n");
-        std::fs::write(&file, &original).unwrap();
+        saved_file::append(&file, original.as_bytes()).unwrap();
         assert!(Board::open(folder.path(), "space").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     }
@@ -1912,7 +1913,7 @@ fn connect_v1_rows_replay_without_resending_an_assignment_or_opening_a_local_thr
         r#"{"seq":5,"at_ms":5,"id":"e","by":"globe","fact":"cloud_delayed","task":1}"#,
         "\n",
     );
-    std::fs::write(&log, original).unwrap();
+    saved_file::append(&log, original.as_bytes()).unwrap();
     let mut board = Board::open(dir.path(), "space").unwrap();
     assert_eq!(board.unreadable(), 0);
     assert!(board.cloud_steps().next().is_none());

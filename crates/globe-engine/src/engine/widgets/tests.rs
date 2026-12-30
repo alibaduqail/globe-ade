@@ -151,7 +151,8 @@ fn only_supported_content_and_this_projects_actions_reach_the_phone() {
     let profile = dir.path().join("profile");
     let saved = crate::saved_file::prepare(&profile, |writer| {
         serde_json::to_writer(writer, &[task]).map_err(std::io::Error::other)
-    }).unwrap();
+    })
+    .unwrap();
     saved.persist(profile.join("scheduled-tasks.json")).unwrap();
     engine.enable_schedules();
     assert!(

@@ -2,7 +2,10 @@ use super::*;
 use serde_json::json;
 
 fn release() -> &'static str {
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/workflows/release.ts"))
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/workflows/release.ts"
+    ))
 }
 
 #[test]

@@ -438,7 +438,8 @@ impl Shell {
         let phone = cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx));
         let connect = cx.new(|cx| GlobeConnect::new(engine.clone(), phone.clone(), cx));
         let asking = cx.new(|cx| Asking::new(connect.clone(), focus.clone(), window, cx));
-        cx.subscribe_in(&connect, window, Self::open_computer).detach();
+        cx.subscribe_in(&connect, window, Self::open_computer)
+            .detach();
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
@@ -2163,8 +2164,8 @@ mod notify;
 mod organization;
 mod pane;
 mod peek;
-mod peer_handoff;
 mod peer_computer;
+mod peer_handoff;
 mod phone;
 mod policy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

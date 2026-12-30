@@ -171,7 +171,9 @@ fn a_run_that_exists_is_used_and_only_its_failures_are_printed() {
 #[test]
 fn a_cancelled_windows_job_is_not_a_passing_run() {
     let project = Project::new();
-    let windows = PASSED.replace("linux", "windows").replace("success", "cancelled");
+    let windows = PASSED
+        .replace("linux", "windows")
+        .replace("success", "cancelled");
     project.answer("completed", "cancelled", &[PASSED, &windows]);
     let (code, printed) = project.check();
     assert_eq!(code, Some(2), "{printed}");

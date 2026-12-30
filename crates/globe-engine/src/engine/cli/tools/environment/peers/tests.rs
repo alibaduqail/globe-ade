@@ -863,6 +863,7 @@ fn peer_handoff_reviews_each_exact_copy_and_only_sends_completed_exchanges() {
             git(&["add", "selected", "other"]);
             git(&["commit", "-m", "original"]);
             std::fs::write(cwd.join("new.txt"), "new content\n").unwrap();
+            globe_testing::make_shareable(cwd.join("new.txt"));
             git(&["add", "new.txt"]);
             std::fs::write(cwd.join("selected"), "first\n").unwrap();
             std::fs::write(cwd.join("other"), "not selected\n").unwrap();

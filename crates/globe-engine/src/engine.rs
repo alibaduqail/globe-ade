@@ -26,8 +26,8 @@ mod window;
 
 pub use link::LinkError;
 pub use remote::{
-    Accepted, Answer, BoardCall, ImageReceipt, Organize, Pending, Rejection, Settings,
-    LaunchGrants, SupervisedAction, SupervisedId, SupervisedImage, SupervisedLaunch, Verdict, changes,
+    Accepted, Answer, BoardCall, ImageReceipt, LaunchGrants, Organize, Pending, Rejection,
+    Settings, SupervisedAction, SupervisedId, SupervisedImage, SupervisedLaunch, Verdict, changes,
 };
 pub use serve::{Left, end, request_service};
 pub use spaces::SpacesSave;

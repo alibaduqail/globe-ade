@@ -1564,13 +1564,10 @@ esac
     fn select_agent<'a>(
         cx: &'a mut TestAppContext,
         project: &Path,
-        script: &str,
+        script: impl AsRef<Path>,
     ) -> (Entity<Shell>, &'a mut VisualTestContext, ThreadHandle) {
         let node = std::env::var("T3_NODE").expect("absolute path to Node");
-        let program = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(script)
-            .canonicalize()
-            .unwrap();
+        let program = script.as_ref().canonicalize().unwrap();
         select_program(cx, project, node, program.display().to_string())
     }
 
@@ -1652,7 +1649,7 @@ esac
         let (shell, w, handle) = select_agent(
             cx,
             folder.path(),
-            &std::env::var("T3_REPLAY_AGENT").expect("absolute path to the T3 replay fixture"),
+            std::env::var_os("T3_REPLAY_AGENT").expect("absolute path to the T3 replay fixture"),
         );
         for (i, expected) in [
             "first fixture turn complete",
@@ -1745,8 +1742,11 @@ IFS= read -r msg
     #[ignore = "uses T3_NODE and T3's generated ACP schemas"]
     fn form_answers_and_permission_decisions_have_separate_wires(cx: &mut TestAppContext) {
         let folder = tempfile::tempdir().unwrap();
-        let (shell, w, handle) =
-            select_agent(cx, folder.path(), "../../scripts/verify-acp-form.mjs");
+        let (shell, w, handle) = select_agent(
+            cx,
+            folder.path(),
+            globe_testing::t3_script("verify-acp-form.mjs"),
+        );
         let chat = shell.read_with(w, |s, _| {
             let space = &s.spaces[s.active];
             space.threads[space.selected].clone()

@@ -490,6 +490,8 @@ fn thread_transfer_merges_only_fork_excerpts_once_on_the_next_prompt_across_rest
         true
     );
     let handle = window.thread(parent).unwrap();
+    handle.desk(Action::OpenTranscript).unwrap();
+    until(|| handle.read(|thread| thread.record().opened()));
     handle
         .desk(Action::SetHistory {
             index: 0,
@@ -500,6 +502,8 @@ fn thread_transfer_merges_only_fork_excerpts_once_on_the_next_prompt_across_rest
         tool(&live, TOOL, json!({"action":"fork","threadId":parent}))["isError"],
         true
     );
+    assert_eq!(tool(&live, TOOL, request.clone())["isError"], true);
+    assert_eq!(tool(&live, TOOL, merge.clone())["isError"], true);
     handle
         .desk(Action::SetHistory {
             index: 0,

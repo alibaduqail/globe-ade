@@ -819,7 +819,10 @@ mod tests {
             {"kind":"wait","name":"ci","channel":"build"},
             {"kind":"step","name":"show","value":"{{steps.ci.status}}"}
         ]}"#;
-        let release = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/workflows/release.ts"));
+        let release = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/workflows/release.ts"
+        ));
         for (name, source) in [("build", source), ("release", release)] {
             let file = globe_engine::saved_file::prepare(profile.path(), |writer| {
                 writer.write_all(source.as_bytes())

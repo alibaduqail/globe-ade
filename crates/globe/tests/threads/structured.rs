@@ -156,6 +156,7 @@ fn a_later_turn_supplies_the_original_runs_output_across_restarts() {
     let launch = tool_text(&tool(&caller, "t3_thread_launch", request.clone()));
     let id = launch["threadId"].as_str().unwrap();
     let run = &launch["runId"];
+    assert_eq!(*run, format!("orbit:{id}:run:0"));
     let wait = |caller: &Value, ms: u64, settle: bool| {
         tool_text(&tool(
             caller,
@@ -190,6 +191,7 @@ fn a_later_turn_supplies_the_original_runs_output_across_restarts() {
         launch
     );
     assert_eq!(wait(&live, 1, false)["timedOut"], true);
+    fs::create_dir(f.home.join("resumed/worker")).unwrap();
     let result = thread::scope(|scope| {
         let waiting = scope.spawn(|| wait(&live, 30_000, false));
         let follow = tool_text(&tool(
@@ -212,10 +214,11 @@ fn a_later_turn_supplies_the_original_runs_output_across_restarts() {
     assert_eq!(result["timedOut"], false);
     assert_eq!(result["runId"], *run);
     assert_eq!(wait(&live, 1, true)["timedOut"], true);
-    fs::create_dir(f.home.join("resumed/worker")).unwrap();
     fs::write(f.home.join("resumed/worker/go"), "").unwrap();
     let settled = wait(&live, 10000, true);
+    assert_eq!(settled["timedOut"], false, "{settled}");
     assert_eq!(settled["resultRun"]["runId"], format!("orbit:{id}:run:1"));
+    assert_eq!(settled["resultRun"]["status"], "completed");
     assert_eq!(settled["runId"], *run);
     assert_eq!(settled.get("output"), Some(&Value::Null));
     let latest = tool_text(&tool(
@@ -234,6 +237,7 @@ fn a_later_turn_supplies_the_original_runs_output_across_restarts() {
     let (_host, window, live) = reopen(&f, parent, "restored");
     assert_eq!(tool_text(&tool(&live, "t3_thread_launch", request)), launch);
     let restored = wait(&live, 1, false);
+    assert_eq!(restored["runId"], *run);
     assert_eq!(restored.get("output"), Some(&Value::Null));
     assert_eq!(restored["timedOut"], false);
     window.shutdown();

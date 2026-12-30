@@ -483,13 +483,20 @@ fn a_side_chat_cannot_inherit_context_until_the_parent_allows_it() {
     let temporary = tempfile::tempdir().unwrap();
     let engine = Engine::new(Some(Worker::start(temporary.path().join("history"))));
     let mut record = Record::new(temporary.path().join("project"));
-    record.session.import_exchange("Private question".into(), "Private reply".into());
+    record
+        .session
+        .import_exchange("Private question".into(), "Private reply".into());
     record.sources.insert(0, Source::default());
     let parent = engine.adopt(record, Model::default());
     engine.sync();
     assert!(parent.start_side_chat("Explain".into()).is_err());
     assert!(parent.read(|thread| !thread.shares_history()));
-    parent.desk(Action::SetHistory { index: 0, enabled: true }).unwrap();
+    parent
+        .desk(Action::SetHistory {
+            index: 0,
+            enabled: true,
+        })
+        .unwrap();
     let child = parent.start_side_chat("Explain".into()).unwrap();
     assert!(child.read(Thread::shares_history));
     engine.shutdown();

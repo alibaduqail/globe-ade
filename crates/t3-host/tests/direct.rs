@@ -543,11 +543,7 @@ fn verify_upstream(fixture: &Fixture, script: &str, input: serde_json::Value) {
     use globe_core::process::{Leftovers, Limit, capture};
     use std::process::{Command, Stdio};
     let node = std::env::var_os("T3_NODE").expect("absolute path to Node");
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts")
-        .join(script)
-        .canonicalize()
-        .unwrap();
+    let script = globe_testing::t3_script(script);
     let (reader, mut writer) = std::io::pipe().unwrap();
     writer.write_all(input.to_string().as_bytes()).unwrap();
     drop(writer);
@@ -690,7 +686,11 @@ fn upstream_mobile_runs_an_existing_task_from_a_visible_widget() {
         state: State::Paused,
     };
     let file = fixture._dir.path().join("profile/scheduled-tasks.json");
-    fs::write(&file, serde_json::to_vec(&[&task]).unwrap()).unwrap();
+    let saved = serde_json::to_vec(&[&task]).unwrap();
+    globe_engine::saved_file::prepare(file.parent().unwrap(), |out| out.write_all(&saved))
+        .unwrap()
+        .persist_noclobber(&file)
+        .unwrap();
     fixture.engine.enable_schedules();
     fixture
         .engine

@@ -101,5 +101,5 @@ fn importing_an_explicit_snapshot_is_scoped_and_idempotent() {
     assert_eq!(listing.records.len(), 1);
     assert!(history.list(Path::new(other)).unwrap().records.is_empty());
     assert!(!home.join(".t3").exists());
-    assert!(!home.join(base).join("Globe ADE").exists());
+    assert!(!home.join(base).join("Orbit Code").exists());
 }

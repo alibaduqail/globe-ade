@@ -4,6 +4,7 @@ use crate::git::{
     project::tests::{run, website},
 };
 use crate::runtime::repositories::Approval;
+use globe_testing::make_shareable;
 use serde_json::json;
 use std::{
     fs,
@@ -40,6 +41,7 @@ fn repository_capture_requires_current_tracking_and_local_agent_approval() {
     let added = ["page.html".into()];
     fs::write(repo.join("index.html"), "intermediate\n").unwrap();
     fs::write(repo.join("page.html"), "welcome\n").unwrap();
+    make_shareable(repo.join("page.html"));
     fs::write(repo.join("extra"), "unrelated\n").unwrap();
     run(&repo, &["add", "."]);
     fs::write(repo.join("index.html"), "final\n").unwrap();
@@ -117,6 +119,9 @@ fn repository_capture_only_accepts_fully_staged_shareable_additions() {
     fs::write(&page, "first\n").unwrap();
     fs::write(repo.join("private.key"), "local only\n").unwrap();
     fs::write(repo.join("settings"), "password=example\n").unwrap();
+    for name in ["page.html", "private.key", "settings"] {
+        make_shareable(repo.join(name));
+    }
     assert!(selected("page.html").is_err());
     run(
         &repo,
@@ -163,6 +168,7 @@ fn only_explicitly_selected_new_files_join_the_reviewed_edits() {
     let workspace = Workspace::Project(root.clone());
     fs::create_dir(root.join("pages")).unwrap();
     fs::write(root.join("pages/new page.html"), "Welcome\n").unwrap();
+    make_shareable(root.join("pages/new page.html"));
     fs::write(root.join("extra"), "unrelated\n").unwrap();
     fs::write(root.join("index.html"), "intermediate\n").unwrap();
     run(&root, &["add", "."]);
@@ -209,6 +215,7 @@ fn new_files_must_still_match_the_reviewed_stage_zero_blob_and_mode() {
     let added = ["added".into()];
     let capture_new = || capture_with_additions(&workspace, &[], &added);
     fs::write(&file, "first\n").unwrap();
+    make_shareable(&file);
     assert!(capture_new().is_err());
     run(checkout, &["add", "-N", "added"]);
     assert!(capture_new().is_err());
@@ -236,6 +243,7 @@ fn git_normalization_cannot_hide_unstaged_bytes_in_an_addition() {
     let workspace = Workspace::Project(root.clone());
     fs::write(root.join(".gitattributes"), "added text eol=lf\n").unwrap();
     fs::write(root.join("added"), "first\n").unwrap();
+    make_shareable(root.join("added"));
     run(&root, &["add", "added"]);
     let added = ["added".into()];
     assert!(capture_with_additions(&workspace, &[], &added).is_ok());
@@ -253,6 +261,7 @@ fn one_unsafe_new_file_refuses_the_whole_patch_even_if_force_added() {
     fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
     fs::write(root.join("index.html"), "updated\n").unwrap();
     fs::write(root.join("safe"), "safe\n").unwrap();
+    make_shareable(root.join("safe"));
     let cases = [
         ("ignored/config", "ignored by the project\n"),
         (".aws/config", "local profile\n"),
@@ -270,9 +279,11 @@ fn one_unsafe_new_file_refuses_the_whole_patch_even_if_force_added() {
     ];
     for (name, text) in cases {
         fs::write(root.join(name), text).unwrap();
+        make_shareable(root.join(name));
     }
     symlink("safe", root.join("pointer")).unwrap();
     fs::write(root.join("linked"), "linked\n").unwrap();
+    make_shareable(root.join("linked"));
     fs::hard_link(root.join("linked"), temp.path().join("also-linked")).unwrap();
     fs::write(root.join("personal"), "owner only\n").unwrap();
     fs::set_permissions(root.join("personal"), fs::Permissions::from_mode(0o600)).unwrap();
@@ -295,6 +306,7 @@ fn a_staged_addition_cannot_bypass_ignore_or_encryption_rules_during_review() {
     let (root, _) = website(temp.path());
     let workspace = Workspace::Project(root.clone());
     fs::write(root.join("notes"), "review this\n").unwrap();
+    make_shareable(root.join("notes"));
     run(&root, &["add", "notes"]);
     let capture_new = || capture_with_additions(&workspace, &[], &["notes".into()]);
     assert!(capture_new().is_ok());
@@ -476,6 +488,7 @@ fn refuses_overflow_and_ambiguous_index_entries_instead_of_dropping_paths() {
         fs::write(root.join(name), "changed\n").unwrap();
     }
     fs::write(root.join("new"), "new text\n").unwrap();
+    make_shareable(root.join("new"));
     run(&root, &["add", "file0", "new"]);
     let added = ["new".into()];
     assert!(capture_with_additions(&workspace, &paths[..11], &added).is_ok());
@@ -496,6 +509,7 @@ fn additions_and_modifications_share_one_complete_diff_budget() {
     let workspace = Workspace::Project(root.clone());
     fs::write(root.join("index.html"), "page\n".repeat(5000)).unwrap();
     fs::write(root.join("added"), "note\n".repeat(5000)).unwrap();
+    make_shareable(root.join("added"));
     run(&root, &["add", "added"]);
     let modified = ["index.html".into()];
     let added = ["added".into()];
@@ -516,6 +530,7 @@ fn clearing_conflict_markers_does_not_resolve_an_unmerged_index() {
     assert!(crate::git::command::git(&root, &merge).is_err());
     fs::write(root.join("index.html"), "both\n").unwrap();
     fs::write(root.join("added"), "new page\n").unwrap();
+    make_shareable(root.join("added"));
     run(&root, &["add", "added"]);
     let workspace = Workspace::Project(root);
     assert!(capture_with_additions(&workspace, &[], &["added".into()]).is_err());

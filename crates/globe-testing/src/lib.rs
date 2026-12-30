@@ -6,7 +6,7 @@ use std::{
     fs::{self, Permissions},
     io::Write,
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -14,6 +14,21 @@ use std::{
 pub fn make_private(path: impl AsRef<Path>) {
     let mode = if path.as_ref().is_dir() { 0o700 } else { 0o600 };
     fs::set_permissions(path, Permissions::from_mode(mode)).expect("make fixture private");
+}
+
+/// Handoffs reject owner-only additions. Model a normal project file even under umask 077.
+pub fn make_shareable(path: impl AsRef<Path>) {
+    fs::set_permissions(path, Permissions::from_mode(0o644)).expect("set fixture file mode");
+}
+
+/// The optional protocol checks use the fork's own scripts and TypeScript dependencies.
+pub fn t3_script(name: &str) -> PathBuf {
+    let scripts = std::env::var_os("T3_NATIVE_SCRIPTS")
+        .expect("Set T3_NATIVE_SCRIPTS to the fork's apps/native/scripts directory");
+    Path::new(&scripts)
+        .join(name)
+        .canonicalize()
+        .expect("T3 verification script")
 }
 
 /// Writes a shell script that can be run at `path`, replacing the one before it.

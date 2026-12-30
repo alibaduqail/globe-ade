@@ -164,7 +164,14 @@ fn verdict(pending: Pending) -> Verdict {
 }
 
 fn uploaded() -> SupervisedImage {
-    let bytes: &[u8] = include_bytes!("../../../assets/icons/sage.png");
+    let image = image::RgbImage::new(2, 2);
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
     SupervisedImage {
         receipt: ImageReceipt {
             kind: "image".into(),
@@ -173,8 +180,8 @@ fn uploaded() -> SupervisedImage {
             mime_type: "image/png".into(),
             size_bytes: bytes.len(),
         },
-        width: 256,
-        height: 256,
+        width: image.width(),
+        height: image.height(),
         data: bytes.into(),
     }
 }

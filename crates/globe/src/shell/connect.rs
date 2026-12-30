@@ -97,9 +97,13 @@ impl OpenComputer {
     }
 
     fn current(&self, status: &Status) -> bool {
-        status.devices.iter().find(|d| d.id == self.device)
+        status
+            .devices
+            .iter()
+            .find(|d| d.id == self.device)
             .and_then(|d| Self::new(status, d))
-            .as_ref() == Some(self)
+            .as_ref()
+            == Some(self)
     }
 }
 
@@ -203,9 +207,13 @@ impl Shell {
         {
             return;
         }
-        let Some(address) = self.host.share_address() else { return };
+        let Some(address) = self.host.share_address() else {
+            return;
+        };
         let status = source.read(cx).status().clone();
-        if !choice.current(&status) { return; }
+        if !choice.current(&status) {
+            return;
+        }
         let Some(peer) = PeerComputer::open(address, &status, &choice.device, window, cx) else {
             return;
         };
@@ -215,7 +223,8 @@ impl Shell {
                 shell.focus_page(w, cx);
                 cx.notify();
             }
-        }).detach();
+        })
+        .detach();
         self.peer_computer = Some(peer);
         cx.notify();
     }
@@ -706,7 +715,9 @@ impl GlobeConnect {
                 .acts_on(choice)
                 .on_click(cx.listener(|_, choice: &OpenComputer, _, cx| cx.emit(choice.clone())))
         });
-        one.child(about(name, status)).children(open).children(remove)
+        one.child(about(name, status))
+            .children(open)
+            .children(remove)
     }
 
     fn devices_view(&self, cx: &mut Context<Self>) -> Option<Div> {

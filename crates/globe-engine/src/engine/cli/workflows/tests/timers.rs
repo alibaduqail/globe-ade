@@ -293,7 +293,7 @@ fn a_daily_timer_moving_west_claims_only_the_local_morning_after_restart() {
     let mut host = Host::new(TEXT);
     host.request(define(CLOCK));
     host.request(schedule(Schedule::fixed("07:30", 127).unwrap()));
-    let zone = jiff::tz::TimeZone::get("Asia/Bangkok").unwrap();
+    let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(7));
     let shanghai: Timestamp = "2026-12-27T23:30Z".parse().unwrap();
     let bangkok: Timestamp = "2026-12-28T00:30Z".parse().unwrap();
     let next: Timestamp = "2026-12-29T00:30Z".parse().unwrap();

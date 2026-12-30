@@ -1,8 +1,8 @@
 //! Reducer rules that no recording exercises.
 
 use globe_core::session::{
-    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Diagnostics, Event, ItemContent,
-    Outcome, Picture, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
+    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Diagnostics, Event,
+    ItemContent, Outcome, Picture, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
 };
 use std::sync::Arc;
 

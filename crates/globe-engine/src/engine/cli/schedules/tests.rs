@@ -219,7 +219,7 @@ fn a_phone_can_only_run_a_visible_widget_task_and_preserves_the_next_due_time() 
 fn a_weekly_task_moving_east_runs_at_the_earlier_local_deadline_only() {
     let mut host = Host::new(TEXT);
     let ms = |utc: &str| utc.parse::<Timestamp>().unwrap().as_millisecond();
-    let zone = TimeZone::get("Asia/Shanghai").unwrap();
+    let zone = TimeZone::fixed(jiff::tz::offset(8));
     let bangkok = ms("2026-12-28T00:30Z");
     let shanghai = ms("2026-12-27T23:30Z");
     let mut spec = host.spec();

@@ -36,7 +36,10 @@ fn terminal_tabs_preserve_input_background_work_and_draft(cx: &mut TestAppContex
     let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
     command(
         w,
-        &format!("{}; printf %s $name > first", globe_testing::until("release")),
+        &format!(
+            "{}; printf %s $name > first",
+            globe_testing::until("release")
+        ),
     );
     click(w, "terminal-new");
     wait(&chat, w, |chat| !chat.thread.busy());

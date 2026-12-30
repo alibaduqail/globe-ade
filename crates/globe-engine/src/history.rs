@@ -725,7 +725,9 @@ impl Record {
     }
 
     pub fn local_only(&self) -> bool {
-        self.legacy_seat.is_some() || self.board_agent().is_some() || self.repository_fork().is_some()
+        self.legacy_seat.is_some()
+            || self.board_agent().is_some()
+            || self.repository_fork().is_some()
     }
 
     pub(crate) fn repository_fork(&self) -> Option<&RepositoryFork> {

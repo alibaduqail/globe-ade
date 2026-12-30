@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{
     accounts::Provider,
-    history::{ContextTransfer, Delivered, LaunchOutput, TransferCheckout, TransferState, Visibility},
+    history::{
+        ContextTransfer, Delivered, LaunchOutput, TransferCheckout, TransferState, Visibility,
+    },
     models::{Catalog, Model},
 };
 use globe_core::{
@@ -1037,7 +1039,10 @@ mod tests {
                 message.clone().then(newer)
             };
             assert_eq!(thread.record().draft_message(), expected);
-            assert_eq!(thread.record().session.turns()[0].pictures, [photo.clone()]);
+            assert_eq!(
+                thread.record().session.turns()[0].pictures,
+                std::slice::from_ref(&photo)
+            );
         }
     }
 

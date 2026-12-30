@@ -72,7 +72,7 @@ fn restoring_files_requires_the_extra_choice_and_rechecks_the_copy(cx: &mut Test
     use crate::chat::tests::worktrees::{git, project};
     use globe_core::git::{Stop, Target, create, keep};
     use globe_engine::history::Source;
-    use gpui::{Modifiers, MouseButton};
+    use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point, px};
     use std::fs;
 
     cx.update(crate::initialize);
@@ -114,7 +114,21 @@ fn restoring_files_requires_the_extra_choice_and_rechecks_the_copy(cx: &mut Test
     handle.engine().loaded(&project);
     handle.engine().test_owner().loaded(&project);
     for choice in ["Cancel", "change", "restore"] {
+        let viewport = w.debug_bounds("live-transcript").unwrap();
+        if choice == "restore" {
+            // The stale checkout warning can push the prompt above the viewport.
+            w.simulate_event(ScrollEvent {
+                position: viewport.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), viewport.size.height)),
+                ..Default::default()
+            });
+            w.run_until_parked();
+        }
         let bubble = w.debug_bounds("live-prompt").unwrap().center();
+        assert!(
+            viewport.contains(&bubble),
+            "{choice}: {bubble:?} outside {viewport:?}"
+        );
         w.simulate_mouse_down(bubble, MouseButton::Right, Modifiers::default());
         w.simulate_mouse_up(bubble, MouseButton::Right, Modifiers::default());
         w.run_until_parked();
@@ -143,6 +157,8 @@ fn restoring_files_requires_the_extra_choice_and_rechecks_the_copy(cx: &mut Test
             .detach();
         }
         w.run_until_parked();
+        assert_eq!(w.debug_bounds("thread-error").is_some(), choice == "change");
+        assert!(!handle.read(|thread| thread.shares_history()));
         let expected = match choice {
             "change" => "outside edit",
             "restore" => "base",

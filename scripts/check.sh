@@ -2,6 +2,10 @@
 # Every check a change must pass. CI runs this same script.
 set -eu
 cd "$(dirname "$0")/.."
+if [ "$(id -u)" = 0 ]; then
+    echo "Globe's permission tests need a regular user. On a cloud VM run scripts/check-cloud.sh." >&2
+    exit 2
+fi
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 # One run names every test that fails, not only those of the first crate.

@@ -21,13 +21,34 @@ The build folder grows with every change. `scripts/clean.sh` frees most of it an
 Start the work in a cloud session so you can edit and test before you push.
 Check the branch and commit with `git status -sb` and `git log -1 --oneline`.
 
-- In [Codex Cloud](https://learn.chatgpt.com/docs/environments/cloud-environments), create a private environment for this repository. Use Ubuntu with Rustup. Run `scripts/cloud-setup.sh --warm` in the repository as the install step. Publish the private environment after the build finishes so new tasks can reuse the compiled libraries.
-- In [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web), select the repository and branch or run `claude --cloud "Run scripts/check.sh and report failures"` from a clean, pushed branch. The startup hook installs the Linux packages. Keep working in the same session to reuse builds.
+### Claude Code
 
-Run a focused test there, for example `cargo test --locked -p globe-core --test check_on_github`.
-Run `scripts/check.sh` for the full Rust checks. These commands need no GitHub token.
-A cloud session does not set the required GitHub status.
+Choose the repository and branch in [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web).
+Ask Claude to start Docker on the cloud VM if it is stopped.
+Run these commands in the cloud session.
 
+```sh
+scripts/check-cloud.sh cargo test --locked -p globe-core --test check_on_github
+scripts/check-cloud.sh
+```
+
+The first command runs one test file. The second runs the full Rust checks.
+Both mount the checkout read-only and reuse a Docker volume for Cargo in that checkout.
+Keep using the same session to reuse the build.
+The image runs as an ordinary user with a recent Git. A root process can write to
+a folder the tests need to make unwritable.
+
+### Codex Cloud
+
+Create a [private environment](https://learn.chatgpt.com/docs/environments/cloud-environments)
+with Rustup. On Ubuntu 26.04 as a regular user, run `scripts/cloud-setup.sh --warm`
+as the install step. Publish the environment after the build finishes.
+Run `scripts/check.sh` as a regular user. If the environment runs as root, use
+the Docker commands above.
+
+### GitHub checks
+
+Cloud sessions do not set the required GitHub status.
 For a clean branch already on GitHub, run `scripts/check-on-github.py` with the GitHub CLI signed in.
 It never pushes. It links to the run if macOS is still testing when Linux and mobile finish.
 

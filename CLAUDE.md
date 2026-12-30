@@ -48,7 +48,7 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `scripts/soak.sh <seconds>` runs ten fake agents through the host and prints the memory of both processes.
 - `cargo test --locked` runs the headless views, session model and CLI simulations. `cargo test --locked -p globe-core` runs the model and runtime tests without GPUI.
 - `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
-- In a [cloud environment](CONTRIBUTING.md#run-tests-in-the-cloud), run focused tests there and `scripts/check.sh` before handing off. This works without GitHub Actions or a push.
+- In a [cloud environment](CONTRIBUTING.md#run-tests-in-the-cloud), use `scripts/check-cloud.sh` for the full suite under Docker. Append a command for focused tests. This works without GitHub Actions or a push.
 - On a pushed branch, `scripts/check-on-github.py` runs CI or reuses the existing run. It reports failures and returns when Linux and mobile pass, even if the Mac is still running. Follow the printed link for the Mac result.
 - `scripts/build-queue install` lets two Rust builds run at a time on a computer, whatever project they belong to. The owner's Mac has it. A build that waits shows nothing after its first `Compiling` line, so look with `~/.cargo/build-queue/queue` before you take it for stuck, and don't start it again.
 - `scripts/perf.sh` prints the UI thread cost of startup, streaming, the waiting globe, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.

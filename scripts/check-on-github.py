@@ -119,8 +119,9 @@ def wait(number):
                 if now["conclusion"] != "success" or pending:
                     stop("The run ended without a complete result.")
                 return jobs, failed
-            running = now["status"] == "in_progress" and not now["conclusion"]
-            if linux and running and len(pending) == 1:
+            # GitHub reports the whole run as queued when only the Mac is queued.
+            active = now["status"] in ("queued", "in_progress") and not now["conclusion"]
+            if linux and active and len(pending) == 1:
                 job = pending[0]
                 if (
                     job["name"] == "check"

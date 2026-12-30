@@ -77,8 +77,8 @@ esac
         self.write("run", &run);
     }
 
-    fn first_poll(&self, jobs: &[&str]) {
-        self.answer("in_progress", "", jobs);
+    fn first_poll(&self, status: &str, jobs: &[&str]) {
+        self.answer(status, "", jobs);
         fs::rename(self.path("run"), self.path("first")).expect("save first response");
     }
 
@@ -146,7 +146,7 @@ fn work_that_github_does_not_have_is_neither_checked_nor_pushed() {
 #[test]
 fn a_branch_without_a_run_gets_one_and_a_missing_mac_is_named() {
     let project = Project::new();
-    project.first_poll(&[PASSED, NO_MAC]);
+    project.first_poll("queued", &[PASSED, NO_MAC]);
     project.answer("completed", "cancelled", &[]);
     let (code, printed) = project.check();
     assert_eq!(code, Some(0), "{printed}");
@@ -161,7 +161,7 @@ fn a_branch_without_a_run_gets_one_and_a_missing_mac_is_named() {
 #[test]
 fn a_running_mac_is_pending_after_linux_passes() {
     let project = Project::new();
-    project.first_poll(&[PASSED, RUNNING_MAC]);
+    project.first_poll("in_progress", &[PASSED, RUNNING_MAC]);
     project.answer("completed", "cancelled", &[]);
     let (code, printed) = project.check();
     assert_eq!(code, Some(0), "{printed}");
@@ -178,7 +178,7 @@ fn queued_and_running_mobile_jobs_still_have_to_finish() {
     for status in ["queued", "in_progress"] {
         let project = Project::new();
         let mobile = NO_MAC.replace("check", "mobile").replace("queued", status);
-        project.first_poll(&[PASSED, NO_MAC, &mobile]);
+        project.first_poll("in_progress", &[PASSED, NO_MAC, &mobile]);
         project.answer("completed", "failure", &[PASSED, NO_MAC, &failed]);
         let (code, printed) = project.check();
         assert_eq!(code, Some(1), "{printed}");

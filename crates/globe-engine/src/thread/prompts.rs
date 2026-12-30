@@ -147,8 +147,8 @@ impl Thread {
             };
             let resume = self.record.resume(&model);
             let started = match &self.archive {
-                Some(archive) => archive.note_agent(),
-                None => Box::new(|_| ()),
+                Some(archive) => archive.note_agent().map_err(|why| self.fail_folder(why))?,
+                None => Box::new(|_| Ok(())),
             };
             let (runtime, updates) = match model.provider {
                 Provider::Claude => runtime::start_claude(

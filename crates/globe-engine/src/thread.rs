@@ -427,6 +427,18 @@ const _: fn() = || {
     send::<Thread>();
 };
 
+impl Record {
+    pub(crate) fn unused_picture(&self, picture: &Picture) -> bool {
+        let queued = self
+            .queue
+            .prompts()
+            .flat_map(|(_, message)| &message.pictures);
+        let sent = self.session.turns().iter().flat_map(|turn| &turn.pictures);
+        let mut kept = queued.chain(sent).chain(&self.draft_pictures);
+        self.opened() && self.valid_id() && !kept.any(|other| other.file == picture.file)
+    }
+}
+
 impl Thread {
     /// Costs nothing: no disk, no process. Every saved thread is one of these.
     pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
@@ -942,22 +954,22 @@ impl Thread {
         Some(self.pictures_folder()?.with_file_name("pasted"))
     }
 
-    /// Deletes the file of a picture that the user took out again, unless a
-    /// message still shows it.
+    /// Removing a picture can precede the draft's autosave.
     pub fn discard(&mut self, picture: &Picture) {
-        let record = &self.record;
-        let queued = record.queue.prompts().map(|(_, message)| &message.pictures);
-        let sent = record.session.turns().iter().map(|turn| &turn.pictures);
-        let mut kept = queued.chain(sent).chain([&record.draft_pictures]);
-        // One on its way is in none of these, and a transcript that isn't here can't say.
-        let known = record.opened() && self.preparing.is_none() && self.pending.is_none();
-        if known
-            && !kept.any(|pictures| pictures.contains(picture))
-            && let Some(archive) = &self.archive
-            && let Some(file) = picture.path(&archive.pictures_folder(record))
-        {
-            archive.delete(file);
+        if self.discard_on_save(picture) {
+            self.save();
         }
+    }
+
+    fn discard_on_save(&self, picture: &Picture) -> bool {
+        // The record can't account for a picture still on its way.
+        self.preparing.is_none()
+            && self.pending.is_none()
+            && self.record.unused_picture(picture)
+            && self
+                .archive
+                .as_ref()
+                .is_some_and(|archive| archive.discard_on_save(&self.record, picture))
     }
 
     /// New threads have no history entry until the first save. A persistent
@@ -1046,9 +1058,18 @@ impl Thread {
             if self.record.unsent() && self.record.untitled() {
                 self.record.name_after(text);
             }
-            // What was written since then is still unsent.
-            if let Some(since) = self.prompt(text).since(&self.record.draft_message()) {
-                self.record.set_draft(since);
+            let prompt = self.prompt(text);
+            // Enqueue already took its draft. A remote client supplies a draft
+            // only when it starts a new thread.
+            if !self.acknowledge_queued(&prompt) {
+                let owns_draft = self
+                    .flight
+                    .as_ref()
+                    .is_none_or(|flight| flight.asked == Delivered::Thread);
+                if owns_draft && let Some(since) = prompt.since(&self.record.draft_message()) {
+                    self.record.set_draft(since);
+                }
+                self.effects.push(Effect::Sent(prompt));
             }
         }
         if matches!(
@@ -1311,11 +1332,7 @@ impl Thread {
                 self.begin_after_plan(matches!(decision, Decision::AllowForSession { .. }));
             }
             match &event {
-                Event::Sent(Command::Prompt(text)) => {
-                    let prompt = self.prompt(text);
-                    if !self.acknowledge_queued(&prompt) {
-                        self.effects.push(Effect::Sent(prompt));
-                    }
+                Event::Sent(Command::Prompt(_)) => {
                     self.pending = None;
                     checkpoint = true;
                 }
@@ -1471,10 +1488,6 @@ impl Thread {
                 } else if let Update::Reached(place) = update {
                     self.reached(place);
                 } else if let Update::Event(event) = update {
-                    if let Event::Sent(Command::Prompt(text)) = &event {
-                        let prompt = self.prompt(text);
-                        self.acknowledge_queued(&prompt);
-                    }
                     self.record_event(event, &agent.model);
                 }
             }

@@ -90,7 +90,7 @@ fn an_agent_and_a_git_hook_find_the_tools_of_the_users_shell() {
         .check()
         .expect("a folder");
     let settings = Settings::default();
-    let started = Box::new(|_| ());
+    let started = Box::new(|_| Ok(()));
     let session = Session::new();
     let (_runtime, updates) = start_claude(program, cwd, &session, None, settings, started);
     while let Ok(update) = updates.recv_blocking() {

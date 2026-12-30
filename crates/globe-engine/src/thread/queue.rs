@@ -248,8 +248,8 @@ impl Thread {
         if self.record.queue.messages.is_empty() {
             self.record.queue.paused = false;
         }
-        // The same save takes the message out of the draft.
-        if self.record.draft == message.text {
+        // Only the desktop takes its message out of the draft.
+        if id.is_none() && self.record.draft == message.text {
             self.record.draft.clear();
             let sent = |picture: &Picture| message.pictures.contains(picture);
             self.record.draft_pictures.retain(|picture| !sent(picture));
@@ -658,10 +658,10 @@ impl Thread {
         }
         let queue = &mut self.record.queue;
         queue.held.take_if(|held| *held == number);
-        self.save();
         for picture in gone.iter().flat_map(|gone| &gone.prompt.entry().1.pictures) {
-            self.discard(picture);
+            self.discard_on_save(picture);
         }
+        self.save();
         let _ = self.go_on(catalog);
         Ok(())
     }

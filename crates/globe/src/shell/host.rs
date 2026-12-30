@@ -108,10 +108,20 @@ enum Step {
 /// Starts a host if none answers, and greets it. Runs on a thread of its own,
 /// since a host can take seconds to read every space.
 fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
+    reach_with_clock(at, spaces, tell, Instant::now, thread::sleep);
+}
+
+fn reach_with_clock(
+    at: At,
+    spaces: Vec<Space>,
+    tell: Sender<Step>,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) {
     let _ = fs::create_dir_all(&at.data);
     let mut started: Option<Instant> = None;
-    let mut retiring = false;
-    let deadline = Instant::now() + REACH;
+    // Only the old host's running turns can take as long as they like.
+    let mut deadline = Some(now() + REACH);
     while !tell.is_closed() {
         match globe_host::connect(&at.data) {
             Ok(stream) => match greet(stream, &at.build, spaces.clone()) {
@@ -125,8 +135,8 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
                     let _ = tell.try_send(Step::Outdated);
                     return;
                 }
-                Err(LinkError::Build { .. }) if !retiring => {
-                    retiring = true;
+                Err(LinkError::Build { .. }) if deadline.is_some() => {
+                    deadline = None;
                     let _ = tell.try_send(Step::Updating);
                     if let Ok(stream) = globe_host::connect(&at.data) {
                         let _ = globe_engine::engine::end(stream, false);
@@ -137,20 +147,22 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
                 Err(_) => {}
             },
             Err(_) => {
+                // Once the old host stops answering, give its replacement a full try.
+                deadline.get_or_insert_with(|| now() + REACH);
                 if let Some(program) = &at.program
-                    && started.is_none_or(|at| at.elapsed() > Duration::from_secs(1))
+                    && started.is_none_or(|at| now() - at > Duration::from_secs(1))
                 {
                     let _ = globe_host::spawn(program, &at.data);
-                    started = Some(Instant::now());
+                    started = Some(now());
                 }
             }
         }
-        // An old host's turns can take as long as they like.
-        if !retiring && Instant::now() > deadline {
+        if deadline.is_some_and(|at| now() >= at) {
             let _ = tell.try_send(Step::Failed);
             return;
         }
-        thread::sleep(Duration::from_millis(if retiring { 250 } else { 20 }));
+        let retry_ms = if deadline.is_some() { 20 } else { 250 };
+        sleep(Duration::from_millis(retry_ms));
     }
 }
 
@@ -340,7 +352,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{At, Says, Step, reach};
+    use super::{At, REACH, Says, Step, reach, reach_with_clock};
     use crate::{
         chat::Chat,
         shell::{Panel, Quit, Shell, Startup, StopAndQuit},
@@ -356,6 +368,7 @@ mod tests {
     };
     use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
     use std::{
+        cell::Cell,
         net::Shutdown,
         os::unix::net::{UnixListener, UnixStream},
         sync::{Arc, Mutex, mpsc},
@@ -582,6 +595,39 @@ mod tests {
         assert!(!asks(cx));
         cx.dispatch_action(Quit);
         assert!(asks(cx));
+    }
+
+    #[test]
+    fn a_replacement_gets_its_own_deadline_after_the_old_host_finishes() {
+        let served = Served::new();
+        let data = served.dir.path().to_owned();
+        let socket = globe_host::socket_path(&data).unwrap();
+        let at = At {
+            program: Some(data.join("missing")),
+            data,
+            build: "new".into(),
+        };
+        let (tell, heard) = async_channel::unbounded();
+        let now = Cell::new(Instant::now());
+        let finished = now.get() + REACH * 2;
+        reach_with_clock(
+            at,
+            Vec::new(),
+            tell,
+            || now.get(),
+            |_| {
+                now.set(now.get() + REACH / 2);
+                assert!(now.get() < finished + REACH * 2, "still retrying");
+                if now.get() == finished {
+                    assert_eq!(served.left(), Left::End { now: false });
+                    std::fs::remove_file(&socket).unwrap();
+                }
+            },
+        );
+        assert!(now.get() >= finished + REACH, "gave up too soon");
+        assert!(matches!(heard.try_recv(), Ok(Step::Updating)));
+        assert!(matches!(heard.try_recv(), Ok(Step::Failed)));
+        assert!(heard.is_empty());
     }
 
     /// An update replaced the program under an open window, and then the host

@@ -41,7 +41,7 @@ fn real_codex_answers_in_a_temporary_project() {
         None,
         None,
         Settings::default(),
-        Box::new(|_| ()),
+        Box::new(|_| Ok(())),
     );
     runtime
         .send(Command::Prompt(
@@ -138,7 +138,7 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
         session.info().map(|i| i.id.clone()),
         Some("local".into()),
         settings,
-        Box::new(|_| ()),
+        Box::new(|_| Ok(())),
     );
     runtime
         .send(Command::Prompt("prompt\nwith newline".into()))
@@ -605,7 +605,7 @@ echo '{"id":1,"error":{"code":-32600,"message":"no rollout found"}}'
         Some(globe_core::session::SessionId::new("gone")),
         None,
         Settings::default(),
-        Box::new(|_| ()),
+        Box::new(|_| Ok(())),
     );
     let mut lost = false;
     while let Ok(update) = block_on(updates.recv()) {

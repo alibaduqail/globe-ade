@@ -54,6 +54,7 @@ const CAUGHT_UP: u64 = u64::MAX - 1;
 pub struct Greeted {
     stream: UnixStream,
     input: BufReader<UnixStream>,
+    early_host: Vec<serde_json::Value>,
     run: String,
     working: usize,
     crashed: bool,
@@ -93,11 +94,13 @@ pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Gree
     };
     link::write(&mut &stream, &Up::Spaces(spaces))?;
     link::write(&mut &stream, &Up::Ping { ask: READY })?;
-    // A thread that another client starts meanwhile is offered again once the
-    // window says which ones it holds.
+    // The engine offers new threads again when the window says which it holds.
+    // The host sends a notification click only once.
+    let mut early_host = Vec::new();
     loop {
         match link::read::<Down>(&mut input)? {
             Some(Down::Acted { ask: READY, .. }) => break,
+            Some(Down::Host(value)) => early_host.push(value),
             Some(_) => {}
             None => return Err(broken()),
         }
@@ -105,6 +108,7 @@ pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Gree
     Ok(Greeted {
         stream,
         input,
+        early_host,
         run,
         working,
         crashed,
@@ -200,7 +204,11 @@ impl Engine {
         };
         self.unlink();
         let Greeted {
-            stream, input, run, ..
+            stream,
+            input,
+            early_host,
+            run,
+            ..
         } = greeted;
         stream.set_read_timeout(None)?;
         let (wire, writer) = Wire::new(&stream, BACKLOG)?;
@@ -214,7 +222,12 @@ impl Engine {
         });
         *lock(&linked.conn) = Some(conn.clone());
         let (engine, follower) = (self.clone(), conn.clone());
-        thread::spawn(move || engine.follow(&follower, input));
+        thread::spawn(move || {
+            for value in early_host {
+                engine.tell_desk(Feed::Host(value));
+            }
+            engine.follow(&follower, input);
+        });
 
         conn.wire.push(Up::Models(self.models()));
         let (spaces, loaded) = {
@@ -729,13 +742,13 @@ pub(super) mod test_pair {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::super::Heard;
-    use super::{Down, Engine, Update, link};
+    use super::{Down, Engine, Feed, Update, link};
     use crate::{history::Record, models::Model};
     use globe_core::session::{Command, Event};
-    use std::{os::unix::net::UnixStream, path::PathBuf};
+    use std::{net::Shutdown, os::unix::net::UnixStream, path::PathBuf};
 
     /// Links to an engine that only greets.
-    fn greeted(window: &Engine) -> UnixStream {
+    fn greeted(window: &Engine, before_ready: &[Down]) -> UnixStream {
         let (near, far) = UnixStream::pair().unwrap();
         let run = "one".into();
         link::write(
@@ -747,10 +760,29 @@ mod tests {
             },
         )
         .unwrap();
+        for line in before_ready {
+            link::write(&mut &far, line).unwrap();
+        }
         let (ask, acted) = (super::READY, None);
         link::write(&mut &far, &Down::Acted { ask, acted }).unwrap();
         window.connect(near, "test").unwrap();
         far
+    }
+
+    #[test]
+    fn notification_clicks_during_linking_arrive_once_in_order() {
+        let window = Engine::linked(None);
+        let feed = window.feed();
+        let click = |id: &str| serde_json::json!({ "Open": id });
+        let early = ["one", "two"].map(|id| Down::Host(click(id)));
+        let far = greeted(&window, &early);
+        link::write(&mut &far, &Down::Host(click("three"))).unwrap();
+        far.shutdown(Shutdown::Write).unwrap();
+
+        for id in ["one", "two", "three"] {
+            assert!(matches!(feed.recv_blocking(), Ok(Feed::Host(value)) if value == click(id)));
+        }
+        assert!(matches!(feed.recv_blocking(), Ok(Feed::Lost)));
     }
 
     /// The next link starts from what the copy held, so an event from the last
@@ -775,12 +807,12 @@ mod tests {
         };
         let count = || copy.read(|thread| thread.record().session.event_count());
 
-        let _engine = greeted(&window);
+        let _engine = greeted(&window, &[]);
         let earlier = window.conn().unwrap();
         window.apply(&earlier, update());
         assert_eq!(count(), 1);
 
-        let _engine = greeted(&window);
+        let _engine = greeted(&window, &[]);
         window.apply(&earlier, update());
         assert_eq!(count(), 1, "the event was applied again");
         window.apply(&window.conn().unwrap(), update());

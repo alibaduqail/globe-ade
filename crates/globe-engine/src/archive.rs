@@ -6,8 +6,12 @@ use crate::{
     usage::{self, Entry, Ledger},
 };
 use async_channel::{Receiver, Sender, TryRecvError};
-use globe_core::{runtime::Started, session::Session};
+use globe_core::{
+    runtime::Started,
+    session::{Picture, Session},
+};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     thread,
 };
@@ -20,7 +24,7 @@ enum Job {
     Opened(Opened),
     /// The events are the ones since the last save.
     Save(Box<Record>, Vec<Row>, Reply<()>),
-    Delete(PathBuf),
+    DiscardOnSave(String, Picture),
     Spent(Entry),
     Usage(Reply<Ledger>),
 }
@@ -31,7 +35,7 @@ pub struct Archive {
     root: PathBuf,
     /// For a copy of a thread, which must write nothing.
     reads_only: bool,
-    /// Missing when its file couldn't be made. Agents then run unlisted.
+    /// Without a registry the archive can still save drafts, but cannot launch agents.
     roster: Option<Roster>,
 }
 
@@ -65,6 +69,7 @@ impl Worker {
         let history = History::new(root.clone());
         let folder = root.clone();
         let handle = thread::spawn(move || {
+            let mut discarded = HashMap::<String, Vec<Picture>>::new();
             loop {
                 let job = match rx.try_recv() {
                     Ok(job) => job,
@@ -91,12 +96,25 @@ impl Worker {
                     }
                     Job::Opened(opened) => history.opened(opened),
                     Job::Save(record, rows, reply) => {
-                        let _ = reply.try_send(history.append(&record, &rows));
-                    }
-                    Job::Delete(file) => {
-                        if let Err(error) = std::fs::remove_file(&file) {
-                            eprintln!("Couldn’t delete {}: {error}", file.display());
+                        let result = history.append(&record, &rows);
+                        // A retry can put the picture back in the draft or queue.
+                        if result.is_ok()
+                            && let Some(pictures) = discarded.remove(&record.id)
+                        {
+                            let folder = history.pictures_folder(&record);
+                            for picture in pictures {
+                                if record.unused_picture(&picture)
+                                    && let Some(file) = picture.path(&folder)
+                                    && let Err(error) = std::fs::remove_file(&file)
+                                {
+                                    eprintln!("Couldn’t delete {}: {error}", file.display());
+                                }
+                            }
                         }
+                        let _ = reply.try_send(result);
+                    }
+                    Job::DiscardOnSave(id, picture) => {
+                        discarded.entry(id).or_default().push(picture);
                     }
                     Job::Spent(entry) => {
                         if let Err(error) = usage::append(&folder, &entry) {
@@ -152,8 +170,13 @@ impl Archive {
     }
 
     /// Lists an agent that starts, until Globe quits.
-    pub(crate) fn note_agent(&self) -> Started {
-        roster::note(self.roster.clone())
+    pub(crate) fn note_agent(&self) -> Result<Started, String> {
+        self.roster.clone().map(Roster::note).ok_or_else(|| {
+            format!(
+                "Globe couldn’t create the agent registry in {}. Check the folder and restart Globe. Nothing was sent.",
+                self.root.join("running").display()
+            )
+        })
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -201,12 +224,13 @@ impl Archive {
         History::new(self.root.clone()).pictures_folder(record)
     }
 
-    /// Deletes a file that no record names any more, once every save before this
-    /// has said so.
-    pub(crate) fn delete(&self, file: PathBuf) {
-        if !self.reads_only {
-            let _ = self.queue.try_send(Job::Delete(file));
-        }
+    /// Keep the file until this thread's next successful save.
+    pub(crate) fn discard_on_save(&self, record: &Record, picture: &Picture) -> bool {
+        !self.reads_only
+            && self
+                .queue
+                .try_send(Job::DiscardOnSave(record.id.clone(), picture.clone()))
+                .is_ok()
     }
 
     /// Counts what a turn used, for good. Nobody waits for it, and a disk that is

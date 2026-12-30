@@ -8,8 +8,8 @@ use globe_core::{
     claude::{self, Decoder},
     runtime::Permissions,
     session::{
-        BlockContent, BlockState, Command, Event, ItemContent, Outcome, Process, Session, Status,
-        ToolCallId, TurnState,
+        BlockContent, BlockKind, BlockState, Command, Event, ItemContent, Outcome, Process,
+        Session, Status, ToolCallId, TurnState,
     },
 };
 use serde_json::Value;
@@ -243,6 +243,64 @@ fn a_log_that_something_else_changed_is_not_continued() {
             &disk.only(&writer.record).session,
             &restarted(&writer.record.session),
         );
+    }
+}
+
+#[test]
+fn an_equal_length_edit_is_kept_and_never_mixed_into_a_reply() {
+    for name in [EVENTS, SNAPSHOT] {
+        for atomic in [false, true] {
+            let disk = Disk::new();
+            let mut writer = Writer::new(&disk);
+            if name == EVENTS {
+                writer.apply(&[]);
+            }
+            let block = serde_json::from_str("1").unwrap();
+            let delta = |text: &str| Event::BlockDelta {
+                block,
+                text: text.into(),
+            };
+            writer.apply(&[
+                prompt("Say AC"),
+                Event::BlockStarted {
+                    block,
+                    kind: BlockKind::Text,
+                },
+                delta("A"),
+            ]);
+            // Keep the writer alive during both kinds of restore. Reopening
+            // the thread here would finish the reply before its last delta.
+            let path = disk.file(&writer.record, name);
+            let before = fs::read_to_string(&path).unwrap();
+            let other = before.replace(r#""A""#, r#""B""#);
+            assert_ne!(before, other);
+            assert_eq!(before.len(), other.len());
+            let kept = path.with_file_name(format!("{name}.kept-1"));
+            fs::write(&kept, "earlier backup").unwrap();
+            if atomic {
+                let time = fs::metadata(&path).unwrap().modified().unwrap();
+                let replacement = path.with_file_name("restored");
+                fs::write(&replacement, &other).unwrap();
+                set_time(&replacement, time);
+                fs::rename(replacement, &path).unwrap();
+            } else {
+                fs::write(&path, &other).unwrap();
+                // Two writes can fall in the same tick on a coarse filesystem.
+                set_time(&path, SystemTime::UNIX_EPOCH);
+            }
+            writer.apply(&[delta("C")]);
+            let reopened = disk.only(&writer.record);
+            assert_eq!(
+                reopened.session.turns()[0].items[0].content,
+                ItemContent::Text("AC".into())
+            );
+            same(&reopened.session, &restarted(&writer.record.session));
+            assert_eq!(fs::read_to_string(kept).unwrap(), "earlier backup");
+            assert_eq!(
+                fs::read_to_string(path.with_file_name(format!("{name}.kept-2"))).unwrap(),
+                other
+            );
+        }
     }
 }
 
@@ -604,7 +662,7 @@ fn a_failed_save_leaves_the_last_one_and_only_the_owner_can_read_it() {
         std::ffi::OsString::from_vec(vec![0xff]).into(),
     );
     let row = writer.row(&events[5]);
-    let written = writer.history.write(&folder, &writer.record, &[row], None);
+    let written = writer.history.write(&folder, &writer.record, &[row]);
     assert!(written.is_err());
     assert_eq!(files(), before);
     writer.record.project = project;
@@ -943,18 +1001,30 @@ fn a_thread_without_an_outline_is_not_taken_for_an_empty_one() {
 
 #[test]
 fn a_new_thread_is_listed_when_only_its_first_events_were_saved() {
-    let disk = Disk::new();
-    let history = disk.open();
-    let mut record = Record::new("/a".into());
-    // Choosing a model saves an empty thread, which no list shows.
-    record.model = Some(Model::default());
-    history.save(&record).unwrap();
-    let meta = fs::read(disk.file(&record, META)).unwrap();
-    say(&history, &mut record, "first");
-    fs::write(disk.file(&record, META), meta).unwrap();
-    let listed = disk.open().list(&record.project).unwrap().records.remove(0);
-    assert!(!listed.vacant());
-    assert_eq!(prompts(&listed), ["first"]);
+    for first in [
+        "first".to_owned(),
+        "x".repeat(64 << 10),
+        "y".repeat(65 << 10),
+    ] {
+        let disk = Disk::new();
+        let history = disk.open();
+        let mut record = Record::new("/a".into());
+        // Choosing a model saves an empty thread, which no list shows.
+        record.model = Some(Model::default());
+        history.save(&record).unwrap();
+        let list = || disk.open().list(Path::new("/a")).unwrap().records.remove(0);
+        let empty = list();
+        assert!(empty.vacant());
+        assert!(!empty.opened());
+        let meta = fs::read(disk.file(&record, META)).unwrap();
+        say(&history, &mut record, &first);
+        assert!(!list().opened());
+        // The transcript made it to disk, but the new outline didn't.
+        fs::write(disk.file(&record, META), meta).unwrap();
+        let listed = list();
+        assert!(!listed.vacant());
+        assert_eq!(prompts(&listed), [first]);
+    }
 }
 
 #[test]
@@ -1035,6 +1105,11 @@ fn a_crash_at_any_point_of_a_save_loses_only_that_save() {
         writer.apply(&[]);
         let folder = writer.history.folder(&writer.record);
         let read = || NAMES.map(|name| fs::read(folder.join(name)).ok());
+        // Restoring a crash point over the writer's files would itself be an
+        // external change and force every later save to replace the snapshot.
+        let crashed = Disk::new();
+        let copy = crashed.open().folder(&writer.record);
+        fs::create_dir_all(&copy).unwrap();
         for _ in 0..12 {
             let before = read();
             let turns = writer.record.session.turns().len();
@@ -1069,8 +1144,8 @@ fn a_crash_at_any_point_of_a_save_loses_only_that_save() {
                 }
             }
             for point in points {
-                put(&folder, &point);
-                let next = disk.open();
+                put(&copy, &point);
+                let next = crashed.open();
                 let mut found = next.load(&writer.record.project).unwrap().remove(0);
                 let saved = restarted(&writer.record.session);
                 assert_eq!(found.session.diagnostics().unrecognized, 0);
@@ -1080,8 +1155,7 @@ fn a_crash_at_any_point_of_a_save_loses_only_that_save() {
                 }
                 // It goes on from there.
                 say(&next, &mut found, "after the crash");
-                assert_eq!(disk.only(&found).session.turns(), found.session.turns());
-                put(&folder, &after);
+                assert_eq!(crashed.only(&found).session.turns(), found.session.turns());
             }
         }
     }

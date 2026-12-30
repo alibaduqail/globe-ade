@@ -288,7 +288,7 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool, set
         own: setup,
         ..Settings::default()
     };
-    let started = Box::new(|_| ());
+    let started = Box::new(|_| Ok(()));
     let (runtime, updates) = match name {
         "claude" => start_claude(program, folder, &session, None, settings, started),
         _ => start_codex(program, folder, &session, None, None, settings, started),

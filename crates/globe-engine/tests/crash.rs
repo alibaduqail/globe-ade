@@ -27,6 +27,7 @@ use std::{
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
 const FOLDER: &str = "GLOBE_TEST_CRASH_FOLDER";
+const PROMPT: &str = "What is a git worktree?";
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -63,7 +64,7 @@ fn begin(folder: &Path) -> (Engine, ThreadHandle) {
 }
 
 fn submit(thread: &ThreadHandle) {
-    let _ = thread.desk(Action::Submit("What is a git worktree?".into()));
+    let _ = thread.desk(Action::Submit(PROMPT.into()));
 }
 
 fn agent(folder: &Path) -> Option<u32> {
@@ -145,6 +146,37 @@ fn the_next_globe_ends_what_a_killed_one_left_running() {
 
     // That one quit, so there is nothing to clean up.
     assert!(!Worker::start(support(dir.path())).crashed);
+}
+
+#[test]
+fn a_missing_agent_registry_leaves_the_prompt_unsent_and_the_draft_intact() {
+    for lost_after_open in [false, true] {
+        let dir = folder(&replay(TEXT, &[]));
+        let root = support(dir.path());
+        let running = root.join("running");
+        if !lost_after_open {
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&running, "not a directory").unwrap();
+        }
+        let engine = Engine::new(Some(Worker::start(root.clone())));
+        if lost_after_open {
+            // An open file still accepts writes after recovery has lost its path.
+            fs::rename(&running, root.join("moved")).unwrap();
+        }
+        engine.use_program(dir.path().join("cli"));
+        let thread = engine.adopt(Record::new(project(dir.path())), Model::default());
+        thread.desk(Action::KeepDraft(PROMPT.into())).unwrap();
+        submit(&thread);
+        wait_until("the launch ended", || !thread.busy());
+        assert_eq!(thread.state(), State::Error);
+        assert!(thread.error().unwrap().contains(running.to_str().unwrap()));
+        assert!(!project(dir.path()).join("received").exists());
+        assert!(agent(dir.path()).is_none_or(|pid| birth(pid).is_none()));
+        engine.shutdown();
+        let record = saved(dir.path()).unwrap();
+        assert_eq!(record.draft, PROMPT);
+        assert!(record.session.turns().is_empty());
+    }
 }
 
 #[test]

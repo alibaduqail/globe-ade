@@ -166,9 +166,9 @@ enum Protocol {
     Codex(CodexLaunch),
 }
 
-/// Told the process id of an agent as soon as it runs, on the agent's own OS
-/// thread. Write it down there, so that a crash can't leave it unknown.
-pub type Started = Box<dyn FnOnce(u32) + Send>;
+/// Registers the agent on its worker thread before any provider traffic.
+/// On failure the worker reaps the process without sending the prompt.
+pub type Started = Box<dyn FnOnce(u32) -> io::Result<()> + Send>;
 
 /// A command on its way to an agent.
 pub struct Order {
@@ -382,8 +382,10 @@ async fn run(
     let result = match launch(executable, cwd, &protocol) {
         Ok(child) => {
             let agent = Agent(child);
-            started(agent.0.id());
-            drive(agent, protocol, told, input, output, stop).await
+            match started(agent.0.id()) {
+                Ok(()) => drive(agent, protocol, told, input, output, stop).await,
+                Err(error) => Err(error),
+            }
         }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",

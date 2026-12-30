@@ -18,14 +18,28 @@ pub fn hold(file: &str) -> String {
 /// A CLI that says what the recorded one said, and waits where it waited. Each
 /// of `holds` names a file to wait for, before the first later line that has
 /// its text.
-pub fn replay(fixture: &str, mut holds: &[(&str, &str)]) -> String {
+pub fn replay(fixture: &str, holds: &[(&str, &str)]) -> String {
+    playback(fixture, holds, "")
+}
+
+/// Even a failing provider must read the prompt before it changes files or exits.
+pub fn on_prompt(fixture: &str, work: &str) -> String {
+    playback(fixture, &[], work)
+}
+
+fn playback(fixture: &str, mut holds: &[(&str, &str)], work: &str) -> String {
     let mut script = String::from("#!/bin/sh\nset -eu\n");
     for line in fixture.lines() {
         let step: serde_json::Value = serde_json::from_str(line).unwrap();
         let message = &step["msg"];
         match step["dir"].as_str() {
             Some("in") => {
-                script.push_str("IFS= read -r line\nprintf '%s\\n' \"$line\" >> received\n");
+                script.push_str("IFS= read -r line\n");
+                if message["type"] == "user" && !work.is_empty() {
+                    script.push_str(work);
+                    script.push('\n');
+                }
+                script.push_str("printf '%s\\n' \"$line\" >> received\n");
             }
             Some("out") => {
                 let message = message.to_string();

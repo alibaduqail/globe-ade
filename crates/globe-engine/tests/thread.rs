@@ -147,6 +147,21 @@ impl Owner {
         self.thread.drain_saves();
     }
 
+    /// Prevent the metadata rename while leaving the pictures folder writable.
+    fn fail_save(&mut self, edit: impl FnOnce(&mut Owner)) {
+        let folder = self.thread.pictures_folder().unwrap();
+        let meta = folder.with_file_name("meta.json");
+        let backup = folder.with_file_name("previous");
+        fs::rename(&meta, &backup).unwrap();
+        fs::create_dir(&meta).unwrap();
+        edit(self);
+        self.carry_out();
+        self.thread.drain_saves();
+        assert!(self.thread.save_error().is_some());
+        fs::remove_dir(&meta).unwrap();
+        fs::rename(&backup, &meta).unwrap();
+    }
+
     /// The lines the CLI was sent.
     fn received(&self) -> Vec<Command> {
         fs::read_to_string(self.dir.path().join("received"))
@@ -205,6 +220,34 @@ fn a_queued_prompt_goes_out_when_the_reply_ends() {
     // Only a prompt that never waited is reported as sent.
     assert_eq!(owner.sent, ["Reply with only the word: one."]);
     assert_eq!(owner.thread.state(), State::Done);
+}
+
+#[test]
+fn delivering_a_queued_prompt_preserves_a_new_draft_with_the_same_words() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    for draft in ["Next", "Next\n\nNew details", "Next topic"] {
+        let mut owner = Owner::new(&replay(two, &[RESULT]));
+        owner.submit("First");
+        owner.run_until(replying);
+        owner.thread.keep_draft("Next");
+        owner.submit("Next");
+        assert!(owner.thread.record().draft.is_empty());
+        owner.thread.keep_draft(draft);
+        owner.thread.save();
+        owner.carry_out();
+        assert_eq!(read_back(&owner).record().draft, draft);
+
+        fs::write(owner.dir.path().join("release"), "").unwrap();
+        owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+        owner.restart();
+        owner.open();
+        assert!(owner.thread.queue().is_empty());
+        assert_eq!(
+            owner.thread.record().session.turns()[1].prompt.as_deref(),
+            Some("Next")
+        );
+        assert_eq!(owner.thread.record().draft, draft);
+    }
 }
 
 /// What a new process finds on disk of the thread.
@@ -365,6 +408,79 @@ fn a_picture_goes_with_its_prompt_and_its_file_stays_while_a_message_shows_it() 
 }
 
 #[test]
+fn a_removed_picture_stays_until_the_draft_without_it_is_saved() {
+    for failed_save in [false, true] {
+        let mut owner = Owner::new(&replay(TEXT, &[]));
+        let folder = owner.thread.pictures_folder().unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let picture = Picture {
+            file: "a.png".into(),
+            width: 2,
+            height: 1,
+        };
+        let path = folder.join(&picture.file);
+        fs::write(&path, "a picture").unwrap();
+        let mut draft = Message::from("Please inspect");
+        draft.pictures.push(picture.clone());
+        owner.thread.keep_draft(draft.clone());
+        owner.thread.save();
+        owner.carry_out();
+        assert_eq!(read_back(&owner).record().draft_message(), draft);
+
+        owner.thread.keep_draft("Please inspect");
+        if failed_save {
+            owner.fail_save(|owner| {
+                owner.thread.save();
+                owner.discard(&picture);
+            });
+            assert_eq!(read_back(&owner).record().draft_message(), draft);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "a picture");
+            owner.thread.save_if_dirty();
+        } else {
+            owner.discard(&picture);
+        }
+        owner.carry_out();
+        assert_eq!(
+            read_back(&owner).record().draft_message(),
+            Message::from("Please inspect")
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn retrying_a_queue_removal_keeps_a_picture_reused_in_the_draft() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("First");
+    owner.run_until(replying);
+    let folder = owner.thread.pictures_folder().unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("second.png");
+    fs::write(&path, "a picture").unwrap();
+    let message = Message {
+        text: "Second".into(),
+        pictures: vec![Picture {
+            file: "second.png".into(),
+            width: 2,
+            height: 1,
+        }],
+    };
+    owner.submit(message.clone());
+    owner.restart();
+    owner.open();
+    owner.fail_save(|owner| owner.thread.remove_queued(&owner.catalog, 0).unwrap());
+    assert_eq!(read_back(&owner).queue().message(0), Some(&message));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a picture");
+    owner.thread.keep_draft(message.clone());
+    owner.thread.save_if_dirty();
+    owner.carry_out();
+    let saved = read_back(&owner);
+    assert!(saved.queue().is_empty());
+    assert_eq!(saved.record().draft_message(), message);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a picture");
+}
+
+#[test]
 fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
     let once = replay(TEXT, &[RESULT]);
     let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
@@ -494,6 +610,8 @@ fn a_queued_prompt_that_went_out_as_globe_quit_does_not_wait_too() {
     owner.submit("Reply with only the word: one.");
     owner.run_until(replying);
     owner.submit("Reply with only the word: two.");
+    let draft = "Reply with only the word: two.\n\nNew details";
+    owner.thread.keep_draft(draft);
     owner.run_until(|thread| thread.queue().sending() || thread.queue().is_empty());
     assert!(
         owner.thread.queue().sending(),
@@ -508,6 +626,7 @@ fn a_queued_prompt_that_went_out_as_globe_quit_does_not_wait_too() {
     owner.open();
     assert_eq!(owner.thread.record().session.turns().len(), 2);
     assert!(owner.thread.queue().is_empty());
+    assert_eq!(owner.thread.record().draft, draft);
 }
 
 #[test]

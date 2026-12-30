@@ -198,7 +198,11 @@ pub(super) fn program(dir: &Path) -> std::path::PathBuf {
 fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
-    for pause in [false, true] {
+    for (pause, draft) in [
+        (false, "second"),
+        (false, "second\n\nNew details"),
+        (true, "second topic"),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let worker = Worker::start(tmp.path().join("support"));
         let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
@@ -217,12 +221,12 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
             w.simulate_input("third");
             w.simulate_keystrokes("enter");
         }
-        w.simulate_input("unsent");
+        w.simulate_input(draft);
         fs::write(tmp.path().join("release"), "").unwrap();
         wait(&chat, w, |c| !c.thread.busy());
         let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
         chat.read_with(w, |c, cx| {
-            assert_eq!(c.draft_field().unwrap().read(cx).value().as_ref(), "unsent")
+            assert_eq!(c.draft_field().unwrap().read(cx).value().as_ref(), draft)
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
@@ -236,6 +240,11 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
             assert!(lines.lines().nth(2).unwrap().contains("third"));
         }
         assert!(w.debug_bounds("queue-bar").is_none());
+        chat.read_with(w, |c, _| c.thread.drain_saves());
+        let saved = History::new(tmp.path().join("support"))
+            .load(tmp.path())
+            .unwrap();
+        assert_eq!(saved[0].draft, draft);
         chat.update(w, |c, _| c.shutdown());
     }
 }

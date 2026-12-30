@@ -22,6 +22,7 @@ use std::{
     fs,
     hash::{DefaultHasher, Hasher},
     io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -66,29 +67,66 @@ impl<'a> Meta<'a> {
     }
 }
 
+/// A restore can keep the length and modification time. A rename changes
+/// the inode, and an in-place edit changes the file's status time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn at(path: &Path) -> io::Result<Self> {
+        let file = fs::symlink_metadata(path)?;
+        if !file.is_file() {
+            return Err(invalid("Expected a regular file"));
+        }
+        Ok(Self::of(&file))
+    }
+
+    fn of(file: &fs::Metadata) -> Self {
+        Self {
+            device: file.dev(),
+            inode: file.ino(),
+            length: file.len(),
+            modified: (file.mtime(), file.mtime_nsec()),
+            changed: (file.ctime(), file.ctime_nsec()),
+        }
+    }
+}
+
 /// What this left on disk for a thread.
 #[derive(Clone, Copy)]
 struct Stored {
     /// What `meta.json` holds, in short. Streamed text doesn't change it.
     meta: Option<u64>,
-    /// The length of each file of the transcript.
-    snapshot: u64,
-    log: u64,
+    snapshot: Stamp,
+    log: Option<Stamp>,
     /// The number of the first event that isn't there.
     next: u64,
 }
 
-impl Stored {
-    /// Whether the files are as long as they were left. Another Globe, or a
-    /// person, may have changed them.
-    fn untouched(&self, folder: &Path) -> bool {
-        let length = |name| match fs::symlink_metadata(folder.join(name)) {
-            Ok(file) => Some(file.len()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
-            Err(_) => None,
-        };
-        length(SNAPSHOT) == Some(self.snapshot) && length(EVENTS) == Some(self.log)
+/// Keep an unexpected file under a second name. The original must stay in
+/// place until the new snapshot has been synced and renamed over the old one.
+fn keep_if_changed(folder: &Path, name: &str, expected: Option<Stamp>) -> io::Result<bool> {
+    let path = folder.join(name);
+    match Stamp::at(&path) {
+        Ok(stamp) if Some(stamp) == expected => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(expected.is_some()),
+        Err(error) => return Err(error),
     }
+    for n in 1..=u64::MAX {
+        match fs::hard_link(&path, folder.join(format!("{name}.kept-{n}"))) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 fn digest(bytes: &[u8]) -> u64 {
@@ -109,11 +147,12 @@ enum Place {
 
 /// Reads a transcript. Slow for a long one.
 fn read_transcript(folder: &Path) -> io::Result<(Session, Place)> {
-    let snapshot = read(&folder.join(SNAPSHOT))?;
+    let (snapshot, snapshot_stamp) = read_stamped(&folder.join(SNAPSHOT))?;
     let mut session: Session = serde_json::from_slice(&snapshot)?;
-    let log = match read(&folder.join(EVENTS)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        log => log?,
+    let (log, log_stamp) = match read_stamped(&folder.join(EVENTS)) {
+        Ok((bytes, stamp)) => (bytes, Some(stamp)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+        Err(error) => return Err(error),
     };
     let found = log::replay(&mut session, &log);
     let place = if found.damaged {
@@ -124,8 +163,8 @@ fn read_transcript(folder: &Path) -> io::Result<(Session, Place)> {
     } else {
         Place::At(Stored {
             meta: None,
-            snapshot: snapshot.len() as u64,
-            log: log.len() as u64,
+            snapshot: snapshot_stamp,
+            log: log_stamp,
             next: session.event_count(),
         })
     };
@@ -230,10 +269,12 @@ fn ready(
 
 /// Follows no link, so that a file here can't stand for one elsewhere.
 fn read(path: &Path) -> io::Result<Vec<u8>> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(invalid("Expected a regular file"));
-    }
-    fs::read(path)
+    read_stamped(path).map(|(bytes, _)| bytes)
+}
+
+fn read_stamped(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
+    let stamp = Stamp::at(path)?;
+    Ok((fs::read(path)?, stamp))
 }
 
 impl History {
@@ -304,11 +345,8 @@ impl History {
             return Err("Invalid thread id".into());
         }
         let folder = self.folder(record);
-        // Until this succeeds, nobody knows what is there, and the next save
-        // writes everything.
-        let stored = self.stored.borrow_mut().remove(&record.id);
         let stored = self
-            .write(&folder, record, rows, stored)
+            .write(&folder, record, rows)
             .map_err(|error| format!("Couldn’t save thread at {}: {error}", folder.display()))?;
         if let Some(stored) = stored {
             self.stored.borrow_mut().insert(record.id.clone(), stored);
@@ -316,13 +354,7 @@ impl History {
         Ok(())
     }
 
-    fn write(
-        &self,
-        folder: &Path,
-        record: &Record,
-        rows: &[Row],
-        stored: Option<Stored>,
-    ) -> io::Result<Option<Stored>> {
+    fn write(&self, folder: &Path, record: &Record, rows: &[Row]) -> io::Result<Option<Stored>> {
         // An earlier build wrote this thread after it was copied, and the record
         // comes from what it wrote. A thread that was open before stays as it is.
         if let Some(old) = self.old.borrow_mut().remove(&record.id)
@@ -332,6 +364,19 @@ impl History {
         {
             saved_file::set_aside(folder)?;
         }
+        // If keeping a file fails, a retry still needs to know what changed.
+        let mut stored = self.stored.borrow().get(&record.id).copied();
+        if record.opened()
+            && let Some(previous) = stored
+        {
+            let snapshot = keep_if_changed(folder, SNAPSHOT, Some(previous.snapshot))?;
+            let log = keep_if_changed(folder, EVENTS, previous.log)?;
+            if snapshot || log {
+                stored = None;
+            }
+        }
+        // Once a write starts, a failure must force the next save to write everything.
+        self.stored.borrow_mut().remove(&record.id);
         let next = record.session.event_count();
         // Ready before the transcript changes, so that only a rename comes
         // between a turn and what goes with it, such as the queue it left.
@@ -349,8 +394,7 @@ impl History {
             }
             return Ok(None);
         }
-        let known = stored.filter(|stored| stored.untouched(folder));
-        let stored = match known {
+        let stored = match stored {
             Some(stored) if stored.next == next => stored,
             Some(stored) => match self.extend(folder, rows, next, stored)? {
                 Some(longer) => longer,
@@ -380,13 +424,14 @@ impl History {
             return Ok(None);
         }
         let lines = log::lines(rows)?;
-        let length = stored.log + lines.len() as u64;
-        if length > stored.snapshot.max(LOG) {
+        let length = stored.log.map_or(0, |log| log.length) + lines.len() as u64;
+        if length > stored.snapshot.length.max(LOG) {
             return Ok(None);
         }
-        saved_file::append(&folder.join(EVENTS), &lines)?;
+        let path = folder.join(EVENTS);
+        saved_file::append(&path, &lines)?;
         Ok(Some(Stored {
-            log: length,
+            log: Some(Stamp::at(&path)?),
             next,
             ..stored
         }))
@@ -399,8 +444,7 @@ impl History {
         let file = ready(&path, |file| {
             Ok(serde_json::to_writer(file, &record.session)?)
         })?;
-        let snapshot = file.as_file().metadata()?.len();
-        file.persist(path)?;
+        let snapshot = Stamp::of(&file.persist(path)?.metadata()?);
         let log = folder.join(EVENTS);
         if self.damaged.borrow().contains(&record.id) && log.exists() {
             // Nothing else has what couldn't be read.
@@ -414,7 +458,7 @@ impl History {
         Ok(Stored {
             meta: None,
             snapshot,
-            log: 0,
+            log: None,
             next: record.session.event_count(),
         })
     }
@@ -441,8 +485,8 @@ impl History {
         }
     }
 
-    /// Finds every thread of a project, and counts what it left out. It reads
-    /// no transcript, so its cost doesn't depend on how long they are.
+    /// Finds every thread of a project, and counts what it left out. Only a
+    /// thread whose first turn might be missing from its outline needs opening.
     pub fn list(&self, project: &Path) -> Result<Listing, String> {
         let directory = self.directory("v2", project);
         let mut listing = Listing {
@@ -542,9 +586,13 @@ impl History {
         // Nobody has seen how that ended.
         record.unread |= outline.cut_off();
         record.outline = Some(outline.settled());
-        // A new thread has no events. A crash can leave it with its first ones
-        // before `meta.json` says so, and an empty thread is not listed.
-        if record.unsent() && folder.join(EVENTS).exists() {
+        // A crash can leave a first turn on disk before the outline says so.
+        // A large turn goes straight into the snapshot, leaving no log.
+        if record.unsent()
+            && (folder.join(EVENTS).exists()
+                || folder.join(SNAPSHOT).symlink_metadata()?.len()
+                    > serde_json::to_vec(&Session::new())?.len() as u64)
+        {
             self.open(&mut record).map_err(io::Error::other)?;
         }
         Ok(record)

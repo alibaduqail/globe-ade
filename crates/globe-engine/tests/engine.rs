@@ -267,6 +267,29 @@ fn request(client: &mut Client) -> RequestId {
 }
 
 #[test]
+fn a_clients_prompts_leave_the_desktop_draft_alone() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut host = Host::new(&replay(two, &[RESULT]));
+    let thread = host.thread();
+    thread.desk(Action::KeepDraft("Next".into())).unwrap();
+    assert_eq!(
+        verdict(send(&host, "a", &thread, "Next")),
+        Ok(Accepted::Started)
+    );
+    until(&thread, |t| t.record().session.turn_open());
+    assert_eq!(thread.record().draft, "Next");
+    assert_eq!(
+        verdict(send(&host, "b", &thread, "Next")),
+        Ok(Accepted::Queued)
+    );
+    assert_eq!(thread.record().draft, "Next");
+    host.release("release");
+    replied(&thread, 2);
+    host.restart();
+    assert_eq!(host.saved()[0].draft, "Next");
+}
+
+#[test]
 fn the_same_prompt_id_sends_once_even_after_a_restart() {
     let mut host = Host::new(&replay(TEXT, &[RESULT]));
     let thread = host.thread();
@@ -667,6 +690,7 @@ fn a_thread_one_client_starts_is_there_for_all() {
             _ => {}
         }
     }
+    assert!(thread.record().draft.is_empty());
     // A Git project gives it a folder of its own, where the agent ran.
     let tree = thread.record().worktree().cloned().expect("a worktree");
     assert!(!host.project().join("received").exists());
@@ -1226,10 +1250,26 @@ fn git(path: &Path, args: &[&str]) {
 }
 
 /// Waits until this holds for a thread that the desktop follows.
+#[track_caller]
 fn until(thread: &ThreadHandle, done: impl Fn(&Thread) -> bool) {
+    use futures_lite::FutureExt;
     let wake = thread.wake();
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !thread.read(&done) {
-        wake.recv_blocking().unwrap();
+        let changed = async_io::block_on(async { wake.recv().await.is_ok() }.or(async {
+            async_io::Timer::at(deadline).await;
+            false
+        }));
+        if !changed || Instant::now() >= deadline {
+            assert!(
+                thread.read(&done),
+                "still waiting at {:?} after {} turns, last error {:?}",
+                thread.state(),
+                thread.read(|t| t.record().session.turns().len()),
+                thread.read(|t| t.error().map(str::to_owned))
+            );
+            return;
+        }
     }
 }
 
@@ -1246,10 +1286,9 @@ fn branch(thread: &ThreadHandle) -> String {
     thread.read(|t| t.branch_name().unwrap().to_owned())
 }
 
-/// A project in Git, and an agent that first runs `work` in its folder.
+/// A project in Git, and an agent that runs `work` after reading the prompt.
 fn in_git(work: &str) -> Host {
-    let first = format!("#!/bin/sh\nset -eu\n{work}\n");
-    let host = Host::new(&replay(TEXT, &[]).replacen("#!/bin/sh\nset -eu\n", &first, 1));
+    let host = Host::new(&common::on_prompt(TEXT, work));
     git(&host.project(), &["init", "-b", "main"]);
     git(&host.project(), &["config", "user.name", "Globe"]);
     git(
@@ -1617,6 +1656,8 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
     for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
         submit(&old, prompt);
         replied(&old, i + 1);
+        // This recording answers once. The next prompt needs a fresh process.
+        until(&old, |t| t.agent().is_none());
     }
     let (id, session) = (old.id().to_owned(), old.record().session);
     drop(old);
@@ -1645,6 +1686,7 @@ fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
     assert!(new.record().only_inherited());
     submit(&new, "Something else");
     replied(&new, 2);
+    until(&new, |t| t.agent().is_none());
     assert!(!new.record().only_inherited());
     // Its history names files in the other copy.
     let told = |thread: &ThreadHandle| {
@@ -2512,14 +2554,6 @@ fn reading_goes_on_from_the_last_message_whose_answer_was_whole_and_changed_some
         &["commit", "-m", "Leave the notes of the test out"],
     );
     let thread = host.thread();
-    let say = |thread: &ThreadHandle, text: &str| {
-        let turns = |t: &Thread| t.record().session.turns().len();
-        let before = thread.read(turns);
-        submit(thread, text);
-        until(thread, |t| {
-            turns(t) == before + 1 && !t.busy() && t.kept_last_reply()
-        });
-    };
     let since = |thread: &ThreadHandle| thread.read(|t| t.look_back().map(|then| then.said));
     for text in ["First", "Second", "Third"] {
         say(&thread, text);
@@ -2605,12 +2639,13 @@ fn leave_out_the_notes_of_the_test(host: &Host) {
 }
 
 /// Sends this, and waits until the files are kept after the answer.
+#[track_caller]
 fn say(thread: &ThreadHandle, text: &str) {
     let turns = |t: &Thread| t.record().session.turns().len();
     let before = thread.read(turns);
     submit(thread, text);
     until(thread, |t| {
-        turns(t) == before + 1 && !t.busy() && t.kept_last_reply()
+        turns(t) == before + 1 && !t.busy() && t.agent().is_none() && t.kept_last_reply()
     });
 }
 
@@ -2673,7 +2708,7 @@ fn work_that_the_project_has_counts_no_more_once_its_folder_is_gone() {
         }
         fs::rename(&target.root, target.root.with_extension("gone")).unwrap();
         thread.desk(Action::LookForRepository).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(thread.read(Thread::outside), 0, "{squash}");
+        // Repository discovery counts on a worker. A squash needs its new result.
+        until(&thread, |t| t.outside() == 0);
     }
 }

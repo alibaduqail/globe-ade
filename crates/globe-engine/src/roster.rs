@@ -12,6 +12,7 @@ use rustix::fs::{FlockOperation, flock};
 use std::{
     fs::{self, File},
     io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -45,31 +46,37 @@ impl Roster {
         })
     }
 
-    /// Writes an agent down.
-    fn add(&self, id: u32) {
-        let Some(birth) = process::birth(id) else {
-            return;
-        };
+    pub fn note(self) -> Started {
+        Box::new(move |id| {
+            self.add(id).map_err(|error| {
+                io::Error::other(format!(
+                    "Globe couldn’t register the agent in {}. Nothing was sent. {error}",
+                    self.path.display()
+                ))
+            })
+        })
+    }
+
+    fn add(&self, id: u32) -> io::Result<()> {
+        let birth = process::birth(id)
+            .ok_or_else(|| io::Error::other("Couldn’t read the agent’s start time."))?;
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        // In one write, so that a crash can't leave half of another agent's line.
-        if let Err(error) = file.write_all(format!("{id} {birth}\n").as_bytes()) {
-            eprintln!("Couldn’t note agent {id}: {error}");
+        // A short write must not swallow the next agent’s record.
+        file.write_all(format!("\n{id} {birth}").as_bytes())?;
+        file.sync_data()?;
+        // An open file can still accept writes after it has been moved or unlinked.
+        let saved = fs::metadata(&self.path)?;
+        let open = file.metadata()?;
+        if (saved.dev(), saved.ino()) != (open.dev(), open.ino()) {
+            return Err(io::Error::other("The agent registry was replaced."));
         }
+        Ok(())
     }
 
     /// Every agent has ended, so there is nothing to clean up after this Globe.
     pub fn close(&self) {
         let _ = fs::remove_file(&self.path);
     }
-}
-
-/// What to do with the process id of a new agent.
-pub(crate) fn note(roster: Option<Roster>) -> Started {
-    Box::new(move |id| {
-        if let Some(roster) = roster {
-            roster.add(id);
-        }
-    })
 }
 
 /// Ends every agent whose Globe is gone, and waits until it is. Returns whether there was such a Globe.
@@ -115,4 +122,19 @@ pub(crate) fn end_leftovers(root: &Path) -> bool {
         }
     }
     crashed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{File, Roster};
+
+    #[test]
+    fn a_failed_pid_write_refuses_registration() {
+        let root = tempfile::tempdir().unwrap();
+        let roster = Roster::open(root.path()).unwrap();
+        // Reopen read-only so the write itself fails even when running as root.
+        *roster.file.lock().unwrap() = File::open(&roster.path).unwrap();
+        let error = roster.note()(std::process::id()).unwrap_err();
+        assert!(error.to_string().contains(root.path().to_str().unwrap()));
+    }
 }

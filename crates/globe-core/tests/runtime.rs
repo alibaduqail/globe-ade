@@ -16,7 +16,7 @@ use globe_core::claude::{self, Image};
 use globe_core::git::{Checked, Workspace};
 use globe_core::process::{birth, end_leftover};
 use globe_core::runtime::{
-    Order, PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
+    Order, PANIC, Permissions, Runtime, Settings, Started, Update, start_claude, start_codex,
 };
 use globe_core::session::{
     Command, Diagnostics, Event, Outcome, Picture, Process, Session, Status,
@@ -39,7 +39,7 @@ fn start(program: PathBuf, cwd: Checked, session: &Session) -> (Runtime, Receive
         session,
         resume.map(Into::into),
         Settings::default(),
-        Box::new(|_| ()),
+        Box::new(|_| Ok(())),
     )
 }
 
@@ -158,7 +158,7 @@ fn claude_receives_the_selected_settings() {
                 permissions,
                 ..Settings::default()
             },
-            Box::new(|_| ()),
+            Box::new(|_| Ok(())),
         );
         assert_eq!(event(&updates), Event::ProcessStarted);
         assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
@@ -181,7 +181,7 @@ fn instructed(dir: &Path, instructions: bool, reply: &str) -> (Runtime, Receiver
         ..Settings::default()
     };
     let program = executable(dir, &script);
-    let started = Box::new(|_| ());
+    let started = Box::new(|_| Ok(()));
     let (runtime, updates) = start_claude(
         program,
         checked(dir),
@@ -725,12 +725,39 @@ fn shutdown_with_a_full_output_queue_does_not_need_a_reader() {
 }
 
 #[test]
+fn failed_registration_reaps_the_cli_before_any_provider_traffic() {
+    for codex in [false, true] {
+        let dir = tempdir().unwrap();
+        let program = executable(dir.path(), "read -r line\necho received > received");
+        let pid = dir.path().join("pid");
+        let (queued, wait) = std::sync::mpsc::channel();
+        let register: Started = Box::new(move |id| {
+            fs::write(pid, id.to_string())?;
+            wait.recv_timeout(PATIENCE).unwrap();
+            Err(std::io::Error::other("registry full"))
+        });
+        let (cwd, session, settings) = (checked(dir.path()), Session::new(), Settings::default());
+        let (runtime, updates) = if codex {
+            start_codex(program, cwd, &session, None, None, settings, register)
+        } else {
+            start_claude(program, cwd, &session, None, settings, register)
+        };
+        runtime.send(Command::Prompt("hello".into())).unwrap();
+        queued.send(()).unwrap();
+        assert!(matches!(next(&updates), Update::Error(error) if error.contains("registry full")));
+        assert_eq!(event(&updates), Event::ProcessExited { code: None });
+        wait_for_reap(dir.path());
+        assert!(!dir.path().join("received").exists());
+    }
+}
+
+#[test]
 fn a_worker_that_panics_ends_the_cli_and_says_so() {
     type Start = fn(PathBuf, Checked) -> (Runtime, Receiver<Update>);
     let claude: Start = |program, cwd| start(program, cwd, &Session::new());
     let codex: Start = |program, cwd| {
         let (new, plain) = (Session::new(), Settings::default());
-        start_codex(program, cwd, &new, None, None, plain, Box::new(|_| ()))
+        start_codex(program, cwd, &new, None, None, plain, Box::new(|_| Ok(())))
     };
     for start in [claude, codex] {
         let dir = tempdir().expect("project");
@@ -796,7 +823,7 @@ fn told(scenario: &str) -> Vec<Update> {
         &Session::new(),
         None,
         Settings::default(),
-        Box::new(|_| ()),
+        Box::new(|_| Ok(())),
     );
     std::iter::from_fn(|| updates.recv_blocking().ok()).collect()
 }

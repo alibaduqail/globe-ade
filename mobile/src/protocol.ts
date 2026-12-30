@@ -301,6 +301,8 @@ export const PROTOCOL = { min: 1, max: 1 };
 
 export const LIMITS = {
   messageBytes: 1024 * 1024,
+  /** The list and individual threads share one allowance per connection. */
+  watches: 16,
   /** A prompt, or the text that goes with a denial. */
   textBytes: 200 * 1024,
   deviceNameChars: 64,

@@ -74,6 +74,8 @@ export type ConnectionEvents = {
   state(state: ConnectionState): void;
   /** Sign-in worked, so watches can be opened again. */
   connected(): void;
+  /** A regular ping got a reply. */
+  pong(): void;
   paired(device: string, key: string): void;
   push(push: Push): void;
   /** The computer sent something this app can't read. */
@@ -120,6 +122,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
   let online = true;
   let leftAt = 0;
   let connectedAt = 0;
+  let lastReceivedAt = 0;
   let probing = false;
   /** How far up the backoff ladder the next delay is. */
   let rung = 0;
@@ -259,7 +262,9 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     after('ping', TIMINGS.ping, function ping() {
       // Scheduled first, so that a send that fails cancels it with the rest.
       after('ping', TIMINGS.ping, ping);
-      send(deps.newId(), { op: 'ping' });
+      send(deps.newId(), { op: 'ping' }, (reply) => {
+        if (reply.kind === 'result' && foreground) events.pong();
+      });
     });
   }
 
@@ -315,6 +320,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     handshake = { step: 'done' };
     cancel('open');
     connectedAt = clock.now();
+    lastReceivedAt = connectedAt;
     setState({ phase: 'connected' });
     if (foreground) keepAlive();
     events.connected();
@@ -337,8 +343,9 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       lose();
       return;
     }
-    if (handshake.step === 'done' && foreground && !probing) {
-      after('silence', TIMINGS.silence, () => lose());
+    if (handshake.step === 'done') {
+      lastReceivedAt = clock.now();
+      if (foreground && !probing) after('silence', TIMINGS.silence, () => lose());
     }
     if (message === 'unknown') return;
     if (message.type === 'error') {
@@ -388,6 +395,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
 
   return {
     state: () => state,
+    lastReceivedAt: () => lastReceivedAt,
     send,
     connect(next: Target) {
       target = next;

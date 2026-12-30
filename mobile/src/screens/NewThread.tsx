@@ -15,14 +15,20 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
+  editStart,
+  finishStart,
+  newThreadDraft,
+  newThreadTarget,
+  startDraftKey,
+} from '../drafts.ts';
+import {
   PERMISSIONS,
   newThreadRows,
   visible,
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
-import type { Permissions, Settings } from '../protocol.ts';
-import { newThreadSettings } from '../threads.ts';
+import type { Permissions } from '../protocol.ts';
 import { ChipFace, ConnectionStrip, Notice, SpaceBadge } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
 import { Icon } from '../ui/Icon.tsx';
@@ -38,9 +44,8 @@ export function NewThreadScreen({
 }: NativeStackScreenProps<Routes, 'NewThread'>) {
   const state = useClient();
   const connected = state.connection.phase === 'connected';
-  const { space: spaceId, chosen } = route.params ?? {};
-  const space = state.spaces.find((s) => s.id === spaceId) ?? state.spaces[0];
-  const [text, setText] = useState(() => client.draft('new'));
+  const replacing = route.params?.replacing;
+  const [text, setText] = useState(() => newThreadDraft(client, replacing));
   /** The field's text now. A press handler can be older than what the field shows. */
   const typed = useRef(text);
   const [permissions, setPermissions] = useState<Permissions>('manual');
@@ -61,9 +66,8 @@ export function NewThreadScreen({
   // For the list behind, which is where a thread started elsewhere shows up.
   useEffect(() => client.openList(), []);
 
-  const settings: Settings | null = space
-    ? { ...(chosen ?? newThreadSettings(space.model)), permissions }
-    : null;
+  const { space, settings } = newThreadTarget(state.spaces, route.params, permissions);
+  const missing = !space && route.params?.space !== undefined;
   const item = state.outbox.find((other) => other.id === sent);
   const waiting = item?.state === 'sending';
   const bypass = permissions === 'bypass';
@@ -75,16 +79,21 @@ export function NewThreadScreen({
   function write(next: string) {
     typed.current = next;
     setText(next);
-    client.setDraft('new', next);
+    client.setDraft(startDraftKey(replacing), next);
   }
 
   function start() {
     if (!space || !settings || !typed.current.trim()) return;
     const send = () => {
+      // The space can disappear while the Bypass confirmation is open.
+      if (!client.getState().spaces.some((s) => s.id === space.id)) return;
       setProblem(null);
       try {
-        setSent(client.startThread(space.id, typed.current, settings));
+        const id = client.startThread(space.id, typed.current, settings, replacing);
+        if (!id) return;
+        setSent(id);
         write('');
+        if (replacing) navigation.setParams({ replacing: undefined });
       } catch {
         setProblem('This phone couldn’t save the prompt, so it wasn’t sent.');
       }
@@ -101,10 +110,9 @@ export function NewThreadScreen({
   }
 
   function act(action: PromptAction, row: PromptRow) {
-    if (action === 'again') return void setSent(client.sendAgain(row.id));
-    if (action === 'edit') write([typed.current, row.text].filter(Boolean).join('\n'));
-    client.discard(row.id);
-    setSent(null);
+    if (action !== 'edit') return setSent(finishStart(client, row.id, action));
+    const edit = editStart(client, row.id);
+    if (edit) navigation.replace('NewThread', edit);
   }
 
   // Shown here while this screen waits; the list shows any that are left.
@@ -130,11 +138,17 @@ export function NewThreadScreen({
               maxFontSizeMultiplier={CHROME_SCALE}
               style={[type.title, styles.ask]}
             >
-              {space ? `What should happen in\n${visible(space.name)}?` : 'No spaces yet'}
+              {space
+                ? `What should happen in\n${visible(space.name)}?`
+                : missing
+                  ? 'Space no longer available'
+                  : 'No spaces yet'}
             </Text>
             {space ? null : (
               <Text style={[type.small, styles.center]}>
-                Add a project in Globe on your computer.
+                {state.spaces.length
+                  ? 'Choose another space below.'
+                  : 'Add a project in Globe on your computer.'}
               </Text>
             )}
           </View>
@@ -142,22 +156,22 @@ export function NewThreadScreen({
       </ScrollView>
       <View style={[styles.bottom, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
         {problem ? <Notice text={problem} tone="warning" /> : null}
-        {space ? (
+        {state.spaces.length ? (
           <View style={styles.chips}>
             <Menu
-              label={`Space, ${visible(space.name)}`}
+              label={space ? `Space, ${visible(space.name)}` : 'Choose a space'}
               style={styles.chip}
               items={state.spaces.map((s) => ({
                 label: visible(s.name),
-                on: s.id === space.id,
+                on: s.id === space?.id,
                 mark: <SpaceBadge space={s} />,
                 // Another space starts with its own model.
                 onPress: () => navigation.setParams({ space: s.id, chosen: undefined }),
               }))}
             >
               <ChipFace
-                mark={<SpaceBadge space={space} size={18} />}
-                label={visible(space.name)}
+                mark={space && <SpaceBadge space={space} size={18} />}
+                label={space ? visible(space.name) : 'Choose a space'}
                 color={colors.text}
               />
             </Menu>

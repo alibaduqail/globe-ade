@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createThreadDraft } from '../src/drafts.ts';
 import { lostNotice, replyNotice } from '../src/present.ts';
 import { STATUS, openWithSnapshot, rig, type Rig } from './support.ts';
 
@@ -33,6 +34,61 @@ function reconnect(r: Rig) {
   r.clock.advance(1_000);
   return r.signIn();
 }
+
+for (const { outcome, edits, expected } of [
+  { outcome: 'success', edits: [], expected: '' },
+  { outcome: 'success', edits: ['Next prompt'], expected: 'Next prompt' },
+  { outcome: 'success', edits: ['', 'Wait'], expected: 'Wait' },
+  { outcome: 'refused', edits: [], expected: 'Wait' },
+  { outcome: 'refused', edits: ['Next prompt'], expected: 'Next prompt' },
+  { outcome: 'reconnect', edits: [], expected: '' },
+  { outcome: 'reconnect', edits: ['Next prompt'], expected: 'Next prompt' },
+]) {
+  const change = edits.length === 0 ? 'no edits' : edits.length === 1 ? 'new text' : 'retyped text';
+  test(`a denial clears only the sent draft (${outcome}, ${change})`, async () => {
+    const r = asked();
+    const draft = createThreadDraft(r.client, 'thread-1');
+    draft.write('Wait');
+    const sent = draft.answer(REQUEST.id, { kind: 'deny', message: 'Wai' });
+    assert.equal(r.socket().last('answer').answer.message, 'Wait');
+    if (outcome === 'reconnect') r.socket().fail();
+    for (const edit of edits) draft.write(edit);
+    if (outcome === 'reconnect') {
+      reconnect(r).reply('outcome', { kind: 'outcome', result: { kind: 'done' } });
+    } else if (outcome === 'refused') r.socket().refuse('answer', 'busy');
+    else r.socket().reply('answer');
+    await sent;
+    assert.equal(answers(r).length, 1);
+    assert.equal(draft.read(), expected);
+    assert.equal(rig({ data: r.data }).client.draft('thread-1'), expected);
+  });
+}
+
+test('a denial from a closed screen cannot erase the reopened thread’s draft', async () => {
+  const r = asked();
+  const first = createThreadDraft(r.client, 'thread-1');
+  const close = first.subscribe(() => {});
+  first.write('Wait');
+  const sent = first.answer(REQUEST.id, { kind: 'deny', message: 'Wait' });
+  close();
+  const second = createThreadDraft(r.client, 'thread-1');
+  second.write('New prompt');
+  r.socket().reply('answer');
+  await sent;
+  assert.equal(r.client.draft('thread-1'), 'New prompt');
+});
+
+test('an offline denial leaves its reason in the field and on the phone', async () => {
+  const r = asked();
+  const draft = createThreadDraft(r.client, 'thread-1');
+  draft.write('Wait');
+  r.socket().fail();
+  const reply = await draft.answer(REQUEST.id, { kind: 'deny', message: 'Wait' });
+  assert.equal(reply?.kind, 'not_sent');
+  assert.equal(draft.read(), 'Wait');
+  assert.equal(r.client.draft('thread-1'), 'Wait');
+  assert.equal(answers(r).length, 0);
+});
 
 test('a second tap sends nothing while the first is on its way', async () => {
   const r = asked();

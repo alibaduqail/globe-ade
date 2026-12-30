@@ -3,6 +3,14 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import {
+  editStart,
+  finishStart,
+  newThreadDraft,
+  newThreadTarget,
+  startDraftKey,
+} from '../src/drafts.ts';
+import { newThreadRows } from '../src/present.ts';
 import { memoryStore } from '../src/storage.ts';
 import { SETTINGS, openWithSnapshot, rig, type Rig, type Options } from './support.ts';
 
@@ -156,6 +164,91 @@ test('a new thread knows its id once the computer replies', () => {
   r.socket().reply('start_thread', { kind: 'thread_started', thread: 'thread-4' });
   assert.equal(r.client.getState().outbox[0]?.thread, 'thread-4');
   assert.equal(r.client.getState().outbox[0]?.state, 'started');
+});
+
+const spaces = ['alpha', 'beta'].map((id) => ({
+  id,
+  name: id,
+  symbol: 'star',
+  colors: [],
+  model: { provider: 'codex' },
+}));
+
+function failedStart(r: Rig) {
+  const id = r.client.startThread('beta', 'Check the build', SETTINGS)!;
+  r.socket().refuse('start_thread', 'busy');
+  const [row] = newThreadRows(r.client.getState().outbox, true);
+  assert.ok(row && row.actions.includes('edit'));
+  const edit = editStart(r.client, row.id);
+  assert.ok(edit);
+  assert.equal(edit.replacing, id);
+  return edit;
+}
+
+test('Edit restores the failed start’s space and model and keeps other drafts separate', () => {
+  const r = connected();
+  r.client.setDraft('new', 'A different project');
+  const edit = failedStart(r);
+  const { space, settings } = newThreadTarget(spaces, edit, 'manual');
+  assert.equal(space?.id, 'beta');
+  assert.deepEqual(settings, SETTINGS);
+  assert.equal(newThreadDraft(r.client, edit.replacing), 'Check the build');
+  r.client.setDraft(startDraftKey(edit.replacing), 'Check the tests');
+  const restored = rig({ data: r.data });
+  assert.equal(newThreadDraft(restored.client, edit.replacing), 'Check the tests');
+  assert.equal(restored.client.draft('new'), 'A different project');
+  assert.deepEqual(items(restored), [['Check the build', 'not_sent']]);
+  assert.equal(r.socket().sent.filter((m) => m.op === 'start_thread').length, 1);
+});
+
+test('Send again uses the original start even after an edit was saved', () => {
+  const r = connected();
+  const { replacing } = failedStart(r);
+  r.client.setDraft(startDraftKey(replacing), 'Changed text');
+  const sent = finishStart(r.client, replacing, 'again');
+  assert.ok(sent && sent !== replacing);
+  assert.equal(r.socket().last('start_thread').text, 'Check the build');
+  assert.equal(r.client.draft(startDraftKey(replacing)), '');
+});
+
+test('a removed space requires an explicit choice before starting the edited thread', () => {
+  const edit = failedStart(connected());
+  const remaining = spaces.slice(0, 1);
+  const missing = newThreadTarget(remaining, edit, 'manual');
+  assert.equal(missing.space, undefined);
+  assert.equal(missing.settings, null);
+  const chosen = newThreadTarget(remaining, { space: 'alpha' }, 'manual');
+  assert.equal(chosen.space?.id, 'alpha');
+  assert.deepEqual(chosen.settings?.model, { provider: 'codex' });
+  assert.equal(newThreadTarget(remaining, undefined, 'manual').space?.id, 'alpha');
+});
+
+test('an edited start replaces the original only when the phone saves it', () => {
+  const data = new Map<string, string>();
+  const store = memoryStore(data);
+  let full = false;
+  const r = connected({
+    dataStore: {
+      ...store,
+      set(key, value) {
+        if (full) throw new Error('disk full');
+        store.set(key, value);
+      },
+    },
+  });
+  const edit = failedStart(r);
+  const start = () => r.client.startThread(edit.space, 'Run tests', edit.chosen, edit.replacing);
+  full = true;
+  assert.throws(start);
+  assert.deepEqual(items(r), [['Check the build', 'not_sent']]);
+  assert.deepEqual(items(rig({ data })), items(r));
+  assert.equal(r.socket().last('start_thread').id, edit.replacing);
+  full = false;
+  assert.notEqual(start(), edit.replacing);
+  assert.deepEqual(items(r), [['Run tests', 'sending']]);
+  assert.deepEqual(items(rig({ data })), [['Run tests', 'unknown']]);
+  assert.equal(r.socket().last('start_thread').space, 'beta');
+  assert.deepEqual(r.socket().last('start_thread').settings, SETTINGS);
 });
 
 test('a new thread\'s first prompt survives a restart until a turn shows it', () => {

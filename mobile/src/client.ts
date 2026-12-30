@@ -83,6 +83,8 @@ export type HostFound = { id: string; name: string };
 
 type Open = { refs: number; watch: string | null; view: ThreadView; savedAt: number };
 
+const busy = (error: HostError) => error.code === 'busy';
+
 /** How often a streaming reply is written to the cache. */
 const SAVE_EVERY = 2_000;
 
@@ -109,6 +111,7 @@ export function createClient(deps: ClientDeps) {
   let listLive = false;
   let listRefs = 0;
   let listWatch: string | null = null;
+  let listError: HostError | null = null;
   const open = new Map<string, Open>();
   const listeners = new Set<() => void>();
   const outbox = createOutbox(data, changed);
@@ -121,9 +124,8 @@ export function createClient(deps: ClientDeps) {
     thread.view = { ...thread.view, status: { ...status, requests } };
   });
 
-  /** Remembers now as the last time the computer was known to be there. */
-  function touch() {
-    lastContact = clock.now();
+  function saveContact() {
+    lastContact = connection.lastReceivedAt();
     try {
       data.set(CONTACT_KEY, JSON.stringify(lastContact));
     } catch {}
@@ -132,12 +134,13 @@ export function createClient(deps: ClientDeps) {
   const connection = createConnection(deps, {
     state(next) {
       if (next.phase !== 'connected') {
-        if (state.connection.phase === 'connected') touch();
+        if (state.connection.phase === 'connected') saveContact();
         listLive = false;
         listWatch = null;
+        listError = null;
         for (const thread of open.values()) {
           thread.watch = null;
-          thread.view = { ...thread.view, live: false, statusLive: false };
+          thread.view = { ...thread.view, live: false, statusLive: false, error: null };
         }
       }
       if (next.phase === 'refused') {
@@ -155,16 +158,17 @@ export function createClient(deps: ClientDeps) {
           acts.outcome(id, reply),
         );
       }
-      // A listener may have opened a watch already, on hearing of the connection.
-      for (const [id, thread] of open) if (!thread.watch) watchThread(id, thread);
       for (const item of outbox.items()) {
         if (item.state !== 'queued' && item.state !== 'unknown') continue;
         connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) =>
           outbox.answered(item.id, reply),
         );
       }
-      // Last, because it can be long and what someone looks at must not wait for it.
-      if (listRefs > 0 && !listWatch) watchList();
+      syncWatches();
+    },
+    pong() {
+      // A busy computer may finish loading without sending a list change.
+      if (syncWatches(busy)) changed();
     },
     paired(device, key) {
       if (!pairingWith) return;
@@ -266,13 +270,43 @@ export function createClient(deps: ClientDeps) {
     connection.send(deps.newId(), { op: 'unwatch', watch });
   }
 
+  /** Keep the newest chats and reserve a slot for the list. Returns whether a view changed. */
+  function syncWatches(retry?: (error: HostError, id: string | null) => boolean) {
+    if (connection.state().phase !== 'connected') return false;
+    let updated = false;
+    const room = LIMITS.watches - (listRefs > 0 ? 1 : 0);
+    let remaining = open.size;
+    for (const [id, thread] of open) {
+      if (remaining-- > room) {
+        if (!thread.watch) continue;
+        unwatch(thread.watch);
+        thread.watch = null;
+        thread.view = { ...thread.view, live: false, statusLive: false };
+        updated = true;
+      } else if (!thread.watch && (!thread.view.error || retry?.(thread.view.error, id))) {
+        watchThread(id, thread);
+        updated = true;
+      }
+    }
+    // The thread on screen gets its requests before the potentially long list.
+    if (listRefs > 0 && !listWatch && (!listError || retry?.(listError, null))) watchList();
+    return updated;
+  }
+
   function watchList() {
+    if (connection.state().phase !== 'connected') return;
     const watch = deps.newId();
     listWatch = watch;
-    connection.send(watch, { op: 'watch_threads' });
+    listError = null;
+    connection.send(watch, { op: 'watch_threads' }, (reply) => {
+      if (reply.kind !== 'error' || listWatch !== watch) return;
+      listWatch = null;
+      listError = reply.error;
+    });
   }
 
   function watchThread(id: string, thread: Open) {
+    if (connection.state().phase !== 'connected') return;
     const watch = deps.newId();
     thread.watch = watch;
     thread.view = { ...thread.view, live: false, statusLive: false, error: null };
@@ -301,6 +335,7 @@ export function createClient(deps: ClientDeps) {
   function applyToList(push: ListPush) {
     const next = applyListPush(list, push);
     if (!next) return;
+    const previous = list;
     list = next;
     if (push.type === 'list') {
       listLive = true;
@@ -308,6 +343,13 @@ export function createClient(deps: ClientDeps) {
     }
     if (push.type === 'remove_thread') cache.deleteThread(push.thread);
     cache.writeList(next);
+    if (push.type === 'list' || push.type === 'put_thread') {
+      syncWatches((error, id) => {
+        if (id === null || (!busy(error) && error.code !== 'not_found')) return false;
+        if (push.type === 'list') return push.threads.some((thread) => thread.id === id);
+        return push.thread.id === id && !previous?.threads.some((thread) => thread.id === id);
+      });
+    }
     changed();
   }
 
@@ -358,13 +400,19 @@ export function createClient(deps: ClientDeps) {
       connection.setForeground(active);
       if (active) return;
       if (state.connection.phase === 'connected') {
-        touch();
+        saveContact();
         changed();
       }
       for (const [id, thread] of open) save(id, thread);
     },
     setOnline: (online: boolean) => connection.setOnline(online),
-    retry: () => connection.retry(),
+    retry() {
+      if (state.connection.phase !== 'connected') connection.retry();
+      else if (syncWatches(() => true)) changed();
+    },
+    reloadThread(id: string) {
+      if (syncWatches((_, thread) => thread === id)) changed();
+    },
 
     /** Reads who answers at an address, for the user to confirm. Sends nothing. */
     readHost(url: string): Promise<{ host: HostFound } | { refusal: Refusal }> {
@@ -439,16 +487,18 @@ export function createClient(deps: ClientDeps) {
     /** Watches the thread list until the returned function is called. */
     openList(): () => void {
       listRefs += 1;
-      if (listRefs === 1 && state.connection.phase === 'connected') watchList();
+      if (listRefs === 1 && syncWatches()) changed();
       let closed = false;
       return () => {
         if (closed) return;
         closed = true;
         listRefs -= 1;
-        if (listRefs > 0 || !listWatch) return;
-        unwatch(listWatch);
+        if (listRefs > 0) return;
+        if (listWatch) unwatch(listWatch);
         listWatch = null;
+        listError = null;
         listLive = false;
+        syncWatches(busy);
         changed();
       };
     },
@@ -463,12 +513,15 @@ export function createClient(deps: ClientDeps) {
           savedAt: 0,
           view: { ...cached, live: false, statusLive: false, error: null },
         };
-        open.set(id, thread);
-        if (state.connection.phase === 'connected') watchThread(id, thread);
-        seen(cached.turns);
+      } else {
+        // A retained screen that comes back goes to the end, with the newest chats.
+        open.delete(id);
       }
+      open.set(id, thread);
       const opened = thread;
       opened.refs += 1;
+      syncWatches();
+      if (opened.refs === 1) seen(opened.view.turns);
       changed();
       let closed = false;
       return () => {
@@ -478,7 +531,9 @@ export function createClient(deps: ClientDeps) {
         if (opened.refs > 0) return;
         open.delete(id);
         if (opened.watch) unwatch(opened.watch);
+        opened.watch = null;
         save(id, opened);
+        syncWatches(busy);
         changed();
       };
     },
@@ -497,8 +552,8 @@ export function createClient(deps: ClientDeps) {
     /** `seen` is what the thread showed when the user pressed send. */
     sendPrompt: (thread: string, text: string, settings: Settings, seen: Settings) =>
       submit({ op: 'send_prompt', thread, text, settings, seen }),
-    startThread: (space: string, text: string, settings: Settings) =>
-      submit({ op: 'start_thread', space, text, settings }),
+    startThread: (space: string, text: string, settings: Settings, replacing?: string) =>
+      submit({ op: 'start_thread', space, text, settings }, undefined, replacing),
     /**
      * Only the user calls this. While the computer may have the message, it
      * goes again unchanged under the same id. A refused message is new, so it

@@ -13,6 +13,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { editStart, finishStart } from '../drafts.ts';
 import {
   STATE_COLORS,
   ago,
@@ -122,11 +123,9 @@ export function ThreadsScreen({ navigation, route }: Props) {
   }
 
   function act(action: PromptAction, row: PromptRow) {
-    if (action === 'discard') return client.discard(row.id);
-    if (action === 'again') return void client.sendAgain(row.id);
-    client.setDraft('new', [client.draft('new'), row.text].filter(Boolean).join('\n'));
-    client.discard(row.id);
-    navigation.navigate('NewThread');
+    if (action !== 'edit') return void finishStart(client, row.id, action);
+    const edit = editStart(client, row.id);
+    if (edit) navigation.navigate('NewThread', edit);
   }
 
   return (

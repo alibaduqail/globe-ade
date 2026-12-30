@@ -166,6 +166,35 @@ test('the time of the last contact is kept', () => {
   assert.equal(rig({ data }).client.getState().lastContact, lost);
 });
 
+test('a failed reconnect after an hour away keeps the last reply time across restarts', () => {
+  const r = rig();
+  r.client.start();
+  r.signIn();
+  r.live(5_000);
+  const heard = r.clock.now();
+  r.clock.advance(1_750);
+  r.client.setForeground(false);
+  assert.equal(rig({ data: r.data }).client.getState().lastContact, heard);
+  r.clock.sleep(3_600_000);
+  r.client.setForeground(true);
+  r.clock.advance(15_000);
+  assert.equal(r.connection().phase, 'waiting');
+  assert.equal(rig({ data: r.data }).client.getState().lastContact, heard);
+  assert.equal(r.client.getState().lastContact, heard);
+});
+
+test('silence after a status update is not contact', () => {
+  const r = rig();
+  r.client.start();
+  r.signIn();
+  r.clock.advance(2_000);
+  openWithSnapshot(r);
+  const heard = r.clock.now();
+  r.clock.advance(15_000);
+  assert.equal(r.connection().phase, 'waiting');
+  assert.equal(rig({ data: r.data }).client.getState().lastContact, heard);
+});
+
 test('the main list puts what needs the user first', () => {
   const thread = (id: string, fields: Partial<Thread>): Thread => ({
     id,

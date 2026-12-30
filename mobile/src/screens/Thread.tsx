@@ -14,6 +14,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import {
   AccessibilityInfo,
@@ -54,6 +55,7 @@ import {
   type PromptRow,
 } from '../present.ts';
 import type { ActReply } from '../acts.ts';
+import { createThreadDraft } from '../drafts.ts';
 import type { Answer, Item, Settings, Turn } from '../protocol.ts';
 import { createRows, replyText, type Row } from '../rows.ts';
 import { stateLabel } from '../threads.ts';
@@ -88,7 +90,10 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const turns = view?.turns ?? NO_TURNS;
   const live = view?.live ?? false;
 
-  useEffect(() => client.openThread(id), [id]);
+  const focused = useIsFocused();
+  useEffect(() => {
+    if (focused) return client.openThread(id);
+  }, [id, focused]);
 
   // ----- the list -----
 
@@ -180,7 +185,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
 
   // The computer counts the thread as read once its end has been on screen.
   const saw = sawEnd({
-    focused: useIsFocused(),
+    focused,
     active: useAppActive(),
     atEnd,
     live,
@@ -192,17 +197,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
 
   // ----- the composer -----
 
-  const [draft, setDraftText] = useState(() => client.draft(id));
-  /** The field's text now. A press handler can be older than what the field shows. */
-  const typed = useRef(draft);
-  const setDraft = useCallback(
-    (text: string) => {
-      typed.current = text;
-      setDraftText(text);
-      client.setDraft(id, text);
-    },
-    [id],
-  );
+  const field = useMemo(() => createThreadDraft(client, id), [id]);
+  const draft = useSyncExternalStore(field.subscribe, field.read);
   const { chosen } = route.params;
   const [notice, setNotice] = useState<{ text: string; good?: boolean } | null>(null);
   const { groups, refresh } = useModels();
@@ -233,13 +229,13 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const sentAt = useRef(0);
 
   function send() {
-    const text = typed.current;
+    const text = field.read();
     if (!status || !settings || !text.trim()) return;
     setNotice(null);
     try {
       client.sendPrompt(id, text, settings, status.settings);
       sentAt.current = Date.now();
-      setDraft('');
+      field.write('');
       // The reply and the prompt's state need the room.
       Keyboard.dismiss();
       follow();
@@ -258,10 +254,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       });
       return;
     }
-    if (value.kind === 'deny' && value.message !== undefined) {
-      value = { kind: 'deny', message: typed.current };
-    }
-    const sent = client.answer(id, requestId, value);
+    const sent = field.answer(requestId, value);
     // A second tap, from before the button could show the first.
     if (!sent) return;
     setNotice(null);
@@ -272,7 +265,6 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     report(reply, 'answer');
     if (reply.kind !== 'result') return;
     if (!reply.dropped) AccessibilityInfo.announceForAccessibility(TAKEN[value.kind]);
-    if (value.kind === 'deny' && value.message) setDraft('');
   }
 
   async function stop(turn: string) {
@@ -294,7 +286,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       if (!status || !settings) return;
       return void client.sendAgain(row.id, { settings, seen: status.settings });
     }
-    setDraft([typed.current, row.text].filter(Boolean).join('\n'));
+    field.write([field.read(), row.text].filter(Boolean).join('\n'));
     client.discard(row.id);
   }
 
@@ -373,7 +365,11 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           <Notice
             text={gone.code === 'not_found' ? 'This thread is gone.' : visible(gone.message)}
             tone="warning"
-          />
+          >
+            {connected ? (
+              <Button label="Reload" tone="quiet" onPress={() => client.reloadThread(id)} />
+            ) : null}
+          </Notice>
         ) : null}
       </View>
 
@@ -531,7 +527,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             ) : null}
             <Composer
               text={draft}
-              write={setDraft}
+              write={field.write}
               placeholder={running ? 'Queue a prompt' : 'Ask the agent'}
               groups={groups}
               settings={settings}

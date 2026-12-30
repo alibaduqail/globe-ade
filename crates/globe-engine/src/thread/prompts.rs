@@ -3,13 +3,17 @@
 use super::{
     Agent, Effect, Message, Refusal, Thread,
     checkout::{Preparation, Purpose},
-    submission::{Confirmed, Submission},
+    submission::{Confirmed, Submission, comparison_model},
 };
-use crate::{accounts::Provider, history::Delivered, models::Catalog};
+use crate::{
+    accounts::Provider,
+    history::Delivered,
+    models::{Catalog, Model},
+};
 use globe_core::{
-    git::Checked,
+    git::{Checked, Pin},
     login_shell,
-    runtime::{self, ACCOUNTS, Order},
+    runtime::{self, ACCOUNTS, Order, Permissions},
     session::Command,
 };
 
@@ -22,7 +26,71 @@ fn not_installed(provider: Provider) -> String {
     format!("{name} isn’t installed. You can set it up under {ACCOUNTS}.")
 }
 
+impl Message {
+    /// Globe stores long pastes in the original thread. A sibling can't read them.
+    pub fn comparison_text(&self) -> bool {
+        let pasted = self.text.split("/pasted/pasted-").skip(1).any(|tail| {
+            tail.split_once(".txt").is_some_and(|(number, _)| {
+                !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())
+            })
+        });
+        !self.is_blank() && self.pictures.is_empty() && !pasted
+    }
+}
+
 impl Thread {
+    /// The comparison picker also checks Git and any tools running in the window.
+    pub fn can_compare(&self) -> bool {
+        self.open()
+            && !self.at_work()
+            && self.agent.is_none()
+            && self.record.opened()
+            && self.record.unsent()
+            && self.record.worktree().is_none()
+            && self.record.comparison.is_none()
+            && self.record.origin.is_none()
+            && self.record.parent().is_none()
+            && self.queue().is_empty()
+    }
+
+    /// A failed or interrupted first send keeps its base for an individual retry.
+    pub fn comparison_pin(&self) -> Option<&Pin> {
+        self.record.comparison.as_ref()
+    }
+
+    pub(super) fn submit_comparison(
+        &mut self,
+        catalog: &Catalog,
+        message: Message,
+        model: Model,
+        effort: Option<String>,
+        pin: Pin,
+    ) -> Result<(), Refusal> {
+        if self.held() {
+            return Err(Refusal::Held);
+        }
+        if !self.can_compare() || self.record.has_draft() && self.record.draft_message() != message
+        {
+            return Err(Refusal::Outdated);
+        }
+        if !message.comparison_text() {
+            return Err(self.fail_folder(
+                "Compare models with text only. Remove pictures and pasted files.".into(),
+            ));
+        }
+        if self.record.permissions == Permissions::Bypass
+            || comparison_model(catalog, &model, effort.as_deref()).is_none()
+        {
+            return Err(Refusal::SettingsChanged);
+        }
+        self.forget_lost_permissions();
+        self.record.permissions = Permissions::Manual;
+        self.record.model = Some(model);
+        self.record.effort = effort;
+        self.record.comparison = Some(pin);
+        self.begin_submission(catalog, message, None)
+    }
+
     /// What pressing Send means. During a reply the text joins the queue.
     /// Otherwise it goes to the model, effort and permissions selected now.
     pub fn submit(
@@ -53,13 +121,42 @@ impl Thread {
         if message.is_blank() {
             return Err(Refusal::Empty);
         }
+        if self.comparison_pin().is_some() {
+            if !message.comparison_text() {
+                return Err(self.fail_folder(
+                    "Remove pictures and pasted files to retry this comparison.".into(),
+                ));
+            }
+            if self.record.permissions != Permissions::Manual
+                || comparison_model(catalog, self.choice(), self.record.effort.as_deref()).is_none()
+            {
+                return Err(self.fail_folder(
+                    "Choose a listed model and Manual permissions to retry this comparison.".into(),
+                ));
+            }
+        }
+        self.begin_submission(catalog, message, id)
+    }
+
+    fn begin_submission(
+        &mut self,
+        catalog: &Catalog,
+        message: Message,
+        id: Option<(String, Delivered)>,
+    ) -> Result<(), Refusal> {
         self.clear_error();
         let model = self.model(catalog);
         if let Err(error) = model.validate() {
             self.error = Some(error.clone());
             return Err(Refusal::Failed(error));
         }
+        if self.comparison_pin().is_some() {
+            self.keep_draft(message.clone());
+        }
         if !self.can_launch(model.provider) {
+            if self.comparison_pin().is_some() {
+                self.save();
+            }
             return Err(self.missing_provider());
         }
         // The model on the button must not move under a prompt that is already on its way.
@@ -91,7 +188,7 @@ impl Thread {
         }
         // On disk before the agent has it, or a crash would make Resume send it
         // twice without a word.
-        if self.record.queue.sending && self.archive.is_some() {
+        if self.comparison_pin().is_some() || self.record.queue.sending && self.archive.is_some() {
             return self.record_first(Purpose::Prompt(submission));
         }
         match self.in_workspace(Purpose::Prompt(submission))? {

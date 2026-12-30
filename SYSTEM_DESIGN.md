@@ -109,6 +109,7 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F12 | developer | read a project's message board, post, reply and mention an agent | Must | Target only, see §4.5 |
 | F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
 | F14 | developer | triage agents across projects without opening unread chats | Should | `shell/inbox.rs` |
+| F15 | developer | compare two models on the same prompt and committed files | Should | `chat/compare.rs`, `shell/compare.rs`, `thread/prompts.rs` |
 
 ### 2.2 Nonfunctional requirements
 
@@ -397,8 +398,9 @@ Model(provider: Claude | Codex, id?, backend?)
 Record(id PK UUIDv4 or imported UUIDv5, project FK -> Project.root, title, archived (always false), pinned,  folder: threads/v2/<UUIDv5 of project path>/<id>/
        settled, unread, outside?, pull?, updated_ms, draft?,
        model?, effort?, permissions: Plan | Manual | Edits | Auto | Bypass, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
-       deliveries: [Delivery], queue: [Queued], copied_ms?, fork?: Fork,
+       comparison?: Pin, deliveries: [Delivery], queue: [Queued], copied_ms?, fork?: Fork,
        outline: (turns, last?: TurnState, reason?))                                        file: meta.json
+Pin(project, repository, branch, commit)           reviewed project path, Git directory identity and base for an unsent comparison
 Queued(text, model, effort?, permissions, id?)      a prompt that waits for a reply to end. The queue is paused when it loads,
                                                      and goes on by itself only at `goes_on_ms`, if that is still to come (D47).
 Delivery(id, turn?, asked: Prompt | Queued | Thread)          a change from another client, saved before its prompt goes out
@@ -757,6 +759,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D63 | 2026-12-30 | A comparison starts two ordinary threads at one reviewed commit. Each host submission saves its draft and pin before creating a private copy. Only an accepted first prompt clears that pin. | Resolve the same branch twice | A branch can move between starts. A failed attempt must remain retryable without repeating the other. | Two provider runs, both Manual. First sends accept text only and skip project Setup. A replaced Git directory invalidates the saved pin. |
 | D62 | 2026-12-30 | The optional All projects sidebar orders thread summaries and saves snoozed IDs with each space. Questions and failures wake a thread. | Build a second transcript list | Listing summaries preserves unread state and lazy loading. | Snoozes survive a restart. The choice to show the inbox lasts for the current window. |
 | D61 | 2026-12-29 | A phone receives optional desktop permission details for the running reply and next prompt. | Add two new writable permission modes | The phone can distinguish **Plan first** and **Allow edits** without gaining the ability to set them. | Older clients still see the Manual fallback. |
 | D60 | 2026-12-29 | Derive T3 thread UUIDs from both the project path and source ID. Read a closed SQLite backup as immutable only if it stays unchanged and has no journal or sidecars. | Use global source IDs and open every import as immutable | Open projects share an engine. They need distinct handles, and live databases may have newer messages in the WAL. | Reimports recognize previous IDs inside their own project. Existing files keep their IDs and local edits. |

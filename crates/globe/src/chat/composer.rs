@@ -1,5 +1,5 @@
 //! The row under the draft: the model and effort on the left, and one round button on the right.
-use super::{Chat, requests::Verdict};
+use super::{Chat, Picker, requests::Verdict};
 use crate::{
     glyph,
     motion::reduce_motion,
@@ -36,6 +36,9 @@ fn round(id: &'static str, name: &'static str, size: Rems) -> Stateful<Div> {
 
 impl Chat {
     pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(Picker::Compare(review)) = &self.picker {
+            return self.comparison_view(review, cx);
+        }
         let busy = self.thread.busy();
         let typed = !self.draft_message(cx).is_blank();
         let (id, name) = if self.replying_to(cx).is_some() {

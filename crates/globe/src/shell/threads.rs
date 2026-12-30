@@ -9,6 +9,7 @@ use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Settled, Summary,
         again::{BranchOff, OpenParent, Published, ReviewNext, SettleOthers},
+        compare::Comparison,
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         usage::OpenUsage,
@@ -400,6 +401,10 @@ impl Shell {
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, BranchOff(turn), window, cx| {
             shell.branch_off(chat, *turn, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, pair: &Comparison, w, cx| {
+            shell.compare_models(chat, pair, w, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &OpenParent, window, cx| {

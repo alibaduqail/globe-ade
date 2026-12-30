@@ -5,7 +5,7 @@ use crate::{
     thread::{Message, Queue, opening},
 };
 use globe_core::{
-    git::{Kept, Worktree, github::PullRequest},
+    git::{Kept, Pin, Worktree, github::PullRequest},
     runtime::{Permissions, Resume},
     session::{Outcome, Picture, Session, SessionId, TurnState},
 };
@@ -279,6 +279,9 @@ pub struct Record {
     pub project: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
+    /// Until the agent accepts the first comparison prompt, a retry needs this same copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comparison: Option<Pin>,
     pub title: String,
     /// Only earlier versions set this. See [`Record::settle_archived`]. They
     /// can't read a thread without it, so it is still written.
@@ -358,12 +361,33 @@ pub struct Record {
 }
 
 impl Record {
+    /// The second pane can reach the host after the first send, even across
+    /// a reconnect. Its unsent draft must already name the reviewed copy.
+    pub fn comparison_draft(
+        project: PathBuf,
+        draft: String,
+        model: Model,
+        effort: Option<String>,
+        pin: Pin,
+    ) -> Self {
+        Self {
+            draft,
+            model: Some(model),
+            effort,
+            comparison: Some(pin),
+            permissions: Permissions::Manual,
+            started_on: Permissions::Manual,
+            ..Self::new(project)
+        }
+    }
+
     pub fn new(project: PathBuf) -> Self {
         Self {
             origin: None,
             id: Uuid::new_v4().to_string(),
             project,
             worktree: None,
+            comparison: None,
             title: UNTITLED.into(),
             archived: false,
             pinned: false,
@@ -538,6 +562,7 @@ impl Record {
             && self.queue.is_empty()
             && self.untitled()
             && self.origin.is_none()
+            && self.comparison.is_none()
             && !self.pinned
             && self.permissions == self.started_on
     }
@@ -622,6 +647,7 @@ impl Record {
             id,
             project,
             worktree,
+            comparison,
             title,
             archived,
             pinned,
@@ -653,6 +679,7 @@ impl Record {
             && *id == other.id
             && *project == other.project
             && *worktree == other.worktree
+            && *comparison == other.comparison
             && *title == other.title
             && *archived == other.archived
             && *pinned == other.pinned

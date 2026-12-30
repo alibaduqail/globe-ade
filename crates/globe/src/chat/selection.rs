@@ -1,7 +1,7 @@
 use super::{Chat, Model, ModelPicker, Page, Picker, scratch::OpenAccounts};
 use crate::{
     effort::{self, Gauge},
-    logo,
+    glyph, logo,
     model_picker::{Picked, popover},
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
@@ -104,6 +104,7 @@ impl Chat {
             _ => None,
         };
         let permissions = self.permissions_button(cx);
+        let compare = self.compare_button(cx);
         let enabled = self.thread.preparing().is_none();
         let chat = cx.entity();
         container_query(move |room, window, _| {
@@ -114,7 +115,12 @@ impl Chat {
             // The level's name is the first thing to go. The small slider still shows it.
             let rem = window.rem_size();
             let sized = |size: f32| ui::pt(size).to_pixels(rem);
-            let named = level.filter(|_| room.width >= sized(420.));
+            let compact = room.width < sized(530.);
+            let available = match &compare {
+                Some(_) => room.width - sized(if compact { 30. } else { 140. }) - GAP,
+                None => room.width,
+            };
+            let named = level.filter(|_| available >= sized(420.));
             let pill = div()
                 .id("choose-model")
                 .debug_selector(|| "choose-model".into())
@@ -175,13 +181,17 @@ impl Chat {
                 });
             // Whether an agent asks is worth a word for longer. The model keeps its room, so
             // in a narrow pane the icon is alone.
-            let permissions = permissions(room.width >= sized(290.), window);
+            let permissions = permissions(available >= sized(290.), window);
             div()
                 .size_full()
                 .flex()
+                .items_center()
                 .gap(GAP)
                 .child(pill)
                 .child(permissions)
+                .when_some(compare, |row, compare| {
+                    row.child(compare.when(compact, |button| button.icon(glyph::SPLIT)))
+                })
         })
     }
 

@@ -4,7 +4,7 @@ use super::{Message, Thread};
 use crate::{
     accounts::Provider,
     history::Delivered,
-    models::{Catalog, Model},
+    models::{Catalog, Model, State},
 };
 use globe_core::runtime::{Own, Permissions, Settings};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ pub(super) struct Submission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeats: Option<u32>,
     /// The level the user picked, if any. `effort` is the one that runs.
-    chosen: Option<String>,
+    chosen: Option<Box<str>>,
     #[serde(flatten)]
     message: Message,
     model: Model,
@@ -37,6 +37,30 @@ pub(super) struct Submission {
     /// without a question, so it counts like the permissions.
     #[serde(default)]
     own: Own,
+    /// Only a first comparison send needs the exact model behind a provider alias.
+    /// Such sends never enter the queue.
+    #[serde(skip)]
+    comparison: Option<Box<Comparison>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Comparison {
+    resolved: String,
+    instructions: Option<bool>,
+}
+
+/// The current model behind a choice, when its explicit ID and effort can still run.
+pub fn comparison_model<'a>(
+    catalog: &'a Catalog,
+    model: &Model,
+    effort: Option<&str>,
+) -> Option<&'a str> {
+    let (group, entry) = catalog.listed(model)?;
+    (model.id.is_some()
+        && model.validate().is_ok()
+        && group.state == State::Ready
+        && catalog.level(model, effort).as_deref() == effort)
+        .then_some(entry.resolved.as_str())
 }
 
 /// A prompt that still goes to the model, effort and permissions shown when it was submitted.
@@ -48,14 +72,22 @@ pub(super) struct Confirmed {
 
 impl Submission {
     pub fn new(thread: &Thread, catalog: &Catalog, message: Message) -> Self {
+        let model = thread.model(catalog);
+        let comparison = thread.comparison_pin().and_then(|_| {
+            Some(Box::new(Comparison {
+                resolved: catalog.find(&model)?.resolved.clone(),
+                instructions: thread.instructions,
+            }))
+        });
         Self {
             leaving: false,
             again: false,
             repeats: None,
             id: None,
             message,
-            model: thread.model(catalog),
-            chosen: thread.record.effort.clone(),
+            model,
+            comparison,
+            chosen: thread.record.effort.as_deref().map(Box::from),
             effort: thread.level(catalog),
             permissions: thread.record.permissions,
             own: catalog.own(),
@@ -79,7 +111,8 @@ impl Submission {
     // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
     pub fn matches(&self, thread: &Thread, catalog: &Catalog) -> bool {
         (self.model == *thread.choice() || self.model == thread.model(catalog))
-            && (self.chosen == thread.record.effort || self.effort == thread.level(catalog))
+            && (self.chosen.as_deref() == thread.record.effort.as_deref()
+                || self.effort == thread.level(catalog))
             && self.permissions == thread.record.permissions
             && (self.own == catalog.own() || self.model.provider == Provider::Codex)
     }
@@ -94,6 +127,16 @@ impl Submission {
     }
 
     pub(super) fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {
+        if thread.comparison_pin().is_some() {
+            let captured = self.comparison.as_ref()?;
+            let resolved = comparison_model(catalog, &self.model, self.effort.as_deref())?;
+            if self.permissions != Permissions::Manual
+                || captured.resolved != resolved
+                || captured.instructions != thread.instructions
+            {
+                return None;
+            }
+        }
         self.matches(thread, catalog).then_some(Confirmed {
             message: self.message,
             settings: Settings {

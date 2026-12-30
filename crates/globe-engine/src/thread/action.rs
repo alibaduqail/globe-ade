@@ -5,7 +5,7 @@
 use super::{Effect, Message, Refusal, Reply, Thread};
 use crate::models::{Catalog, Model};
 use globe_core::{
-    git::github::PullRequest,
+    git::{Pin, github::PullRequest},
     runtime::Permissions,
     session::{Picture, RequestId},
 };
@@ -41,6 +41,13 @@ pub enum Action {
         in_use: bool,
     },
     Submit(Message),
+    /// One of two independent Manual first prompts, from the same commit.
+    SubmitComparison {
+        message: Message,
+        model: Model,
+        effort: Option<String>,
+        pin: Pin,
+    },
     Enqueue(Message),
     Stop,
     Answer {
@@ -200,6 +207,16 @@ impl Thread {
             Action::Rename(name) => return self.rename(&name).map(done),
             Action::ToggleSettled => return self.toggle_settled().map(done),
             Action::Submit(message) => return self.submit(catalog, message).map(done),
+            Action::SubmitComparison {
+                message,
+                model,
+                effort,
+                pin,
+            } => {
+                return self
+                    .submit_comparison(catalog, message, model, effort, pin)
+                    .map(done);
+            }
             Action::Enqueue(message) => return self.enqueue(catalog, message).map(done),
             Action::Stop => return self.stop().map(done),
             Action::Answer { request, reply } => {

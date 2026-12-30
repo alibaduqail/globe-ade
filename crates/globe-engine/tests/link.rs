@@ -8,6 +8,7 @@ mod common;
 use async_channel::Receiver;
 use common::{HALF, limited, offering, replay, talker};
 use globe_core::{
+    git::comparison_pin,
     runtime::{Permissions, Update},
     session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
     usage::{Limit, Limits, Spent, Tokens},
@@ -1386,6 +1387,32 @@ fn every_action_does_the_same_to_a_copy() {
         };
         let acted = copy.desk(branch);
         until(&copy, |t| !t.busy());
+        settle(&copy, &owner);
+        told.push(format!("{acted:?}\n{}", copy.read(alike)));
+
+        let (copy, owner) = make();
+        copy.engine().set_models(Catalog::sample());
+        let pin = comparison_pin(&host.project()).unwrap();
+        let steps = host.engine.hold_steps();
+        let acted = copy.desk(Action::SubmitComparison {
+            message: "Compare".into(),
+            model: Model {
+                id: Some("opus".into()),
+                ..Model::default()
+            },
+            effort: Some("high".into()),
+            pin: pin.clone(),
+        });
+        assert_eq!(acted, Ok(Done::Yes));
+        for thread in [&copy, &owner] {
+            assert!(thread.read(|t| t.comparison_pin() == Some(&pin)));
+            assert_eq!(thread.record().draft, "Compare");
+        }
+        steps.close();
+        until(&copy, |t| !t.busy());
+        assert!(copy.read(done));
+        assert!(copy.read(|t| t.comparison_pin().is_none()));
+        assert_eq!(copy.record().worktree().unwrap().start, pin.commit);
         settle(&copy, &owner);
         told.push(format!("{acted:?}\n{}", copy.read(alike)));
 

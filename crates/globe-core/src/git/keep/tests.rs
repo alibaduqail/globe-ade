@@ -1,5 +1,5 @@
 use super::{
-    super::worktree::{create, recreate, validate},
+    super::worktree::{Restore, create, recreate, validate},
     Kept, create_from,
 };
 use crate::git::{Stop, Target, Unusable, changes, command::text};
@@ -159,7 +159,7 @@ fn a_deleted_copy_is_made_again_with_the_files_that_were_kept() {
     let stores = stores(&task);
     let again = |kept: &Kept| {
         fs::remove_dir_all(&task.root).expect("delete");
-        let again = recreate(&task, Some((kept, &stores)), &Stop::default());
+        let again = recreate(&task, Some(Restore::Kept(kept, &stores)), &Stop::default());
         again.expect("recreate").without
     };
     assert_eq!(again(&kept), None);
@@ -222,7 +222,7 @@ fn a_deleted_copy_is_made_again_with_the_files_that_were_kept() {
     let stop = Stop::default();
     stop.now();
     fs::remove_dir_all(&task.root).expect("delete");
-    assert!(recreate(&task, Some((&kept, &stores)), &stop).is_err());
+    assert!(recreate(&task, Some(Restore::Kept(&kept, &stores)), &stop).is_err());
     assert!(!task.root.exists());
     recreate(&task, None, &Stop::default()).expect("recreate");
     assert_eq!(read(&task.root, "page").as_deref(), Some("committed"));

@@ -1,4 +1,4 @@
-use super::{Stop, Target, Unusable, Worktree, discover, recreate, text};
+use super::{Start, Stop, Target, Unusable, Worktree, comparison_pin, discover, recreate, text};
 use crate::git::{Merged, Workspace, changes, has_commit};
 use std::{
     ffi::OsStr,
@@ -118,6 +118,94 @@ fn threads_edit_the_same_path_without_touching_the_dirty_original() {
             expected
         );
     }
+}
+
+#[test]
+fn comparison_copies_keep_the_reviewed_commit_and_subfolder_when_the_branch_moves() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let folder = original.join("src");
+    let pin = comparison_pin(&folder).expect("pin");
+    let copy = |name: &str| {
+        let root = original.with_file_name(name);
+        let tree = super::create(&folder, &root, name, Start::Pinned(&pin), &Stop::default())
+            .expect("copy");
+        Target {
+            project: folder.clone(),
+            root,
+            tree,
+        }
+    };
+    let first = copy("one");
+    commit(&original, "src/file", "newer");
+    fs::write(folder.join("file"), "unsaved").expect("edit");
+    let second = copy("two");
+    assert_ne!(pin.commit, git(&original, &["rev-parse", "HEAD"]));
+    for target in [&first, &second] {
+        assert_eq!(target.tree.base.as_deref(), Some("main"));
+        assert_eq!(target.tree.start, pin.commit);
+        assert_eq!(git(&target.root, &["rev-parse", "HEAD"]), pin.commit);
+        let cwd = pin
+            .check(&Workspace::from(target))
+            .expect("verified")
+            .into_path();
+        assert_eq!(cwd, target.root.join("src"));
+        assert_eq!(
+            fs::read_to_string(cwd.join("file")).expect("read"),
+            "initial"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(folder.join("file")).expect("original"),
+        "unsaved"
+    );
+    assert!(pin.check(&Workspace::Project(folder)).is_err());
+    fs::write(first.root.join("changed"), "edited").expect("edit");
+    assert!(pin.check(&Workspace::from(&first)).is_err());
+    git(&second.root, &["merge", "--ff-only", "main"]);
+    assert!(pin.check(&Workspace::from(&second)).is_err());
+}
+
+#[test]
+fn comparison_refuses_a_replaced_repository_and_damaged_commit_before_creating_a_copy() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let pin = comparison_pin(&original).expect("pin");
+    let root = original.with_file_name("copy");
+    let attempt = |pin: &super::Pin| {
+        super::create(
+            &original,
+            &root,
+            "attempt",
+            Start::Pinned(pin),
+            &Stop::default(),
+        )
+    };
+    for commit in [
+        "HEAD".to_owned(),
+        git(&original, &["rev-parse", "HEAD^{tree}"]),
+    ] {
+        assert!(
+            attempt(&super::Pin {
+                commit,
+                ..pin.clone()
+            })
+            .is_err()
+        );
+    }
+    git(&original, &["switch", "--detach"]);
+    assert!(comparison_pin(&original).is_err());
+    git(&original, &["switch", "main"]);
+    // A second checkout at the same path can even have the same commit.
+    let moved = original.with_file_name("moved");
+    fs::rename(&original, &moved).expect("move");
+    git(
+        &moved,
+        &["clone", "--local", ".", original.to_str().expect("path")],
+    );
+    assert_eq!(git(&original, &["rev-parse", "HEAD"]), pin.commit);
+    assert!(attempt(&pin).is_err());
+    assert!(!root.exists());
 }
 
 #[test]
@@ -571,6 +659,35 @@ fn a_hook_that_refuses_a_merge_leaves_the_project_as_it_was() {
     assert_eq!(state(&original), before);
     let own = fs::read_to_string(original.join("own")).expect("own file");
     assert_eq!(own, "mine");
+}
+
+#[test]
+fn comparison_recovery_never_adopts_another_commit_or_overwrites_a_moved_branch() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let pin = comparison_pin(&original).expect("pin");
+    let task = start(&original, "attempt");
+    git(
+        &original,
+        &["worktree", "remove", task.root.to_str().expect("path")],
+    );
+    commit(&original, "src/file", "newer");
+    git(&original, &["branch", "-f", "attempt", "main"]);
+    let restore = Some(super::Restore::Pinned(&pin));
+    assert!(recreate(&task, restore, &Stop::default()).is_err());
+    assert!(!task.root.exists());
+    assert_eq!(
+        git(&original, &["rev-parse", "attempt"]),
+        git(&original, &["rev-parse", "main"])
+    );
+    git(&original, &["branch", "-d", "attempt"]);
+    let again = recreate(&task, restore, &Stop::default()).expect("pinned copy");
+    assert_eq!(again.tree, task.tree);
+    pin.check(&Workspace::from(&task)).expect("same commit");
+    assert_eq!(
+        fs::read_to_string(task.root.join("src/file")).expect("file"),
+        "initial"
+    );
 }
 
 #[test]

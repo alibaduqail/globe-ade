@@ -16,7 +16,7 @@ use crate::{
 use checkout::Purpose;
 use globe_core::{
     git::{
-        Again, Checked, Kept, Stop, Target, Workspace,
+        Again, Checked, Kept, Pin, Stop, Target, Workspace,
         github::{Checks, PullRequest, Stage},
     },
     readable,
@@ -62,6 +62,7 @@ pub use queue::Queue;
 pub(crate) use requests::denial;
 pub use requests::{Reply, said_against};
 use submission::Submission;
+pub use submission::comparison_model;
 
 /// The longest that text an agent sent stays only in memory. It leaves time for
 /// the save, so that a crash loses at most 2 s of it.
@@ -301,11 +302,11 @@ pub enum Effect {
     /// The transcript is here now, or an error says why not.
     Opened,
     /// Off the owner's thread, run [`git::keep`] with these stores if there are any, and
-    /// then [`Workspace::check`], because a program starts there next. Then call
-    /// [`Thread::checked`].
+    /// then [`Workspace::check`] or the stricter [`Pin::check`], because a program starts
+    /// there next. Then call [`Thread::checked`].
     ///
     /// [`git::keep`]: globe_core::git::keep
-    Check(Workspace, Option<(PathBuf, Stop)>),
+    Check(Workspace, Option<(PathBuf, Stop)>, Option<Pin>),
     /// Off the owner's thread, run [`git::keep`] with these stores, and then call
     /// [`Thread::kept_after`] for this turn.
     ///
@@ -441,7 +442,11 @@ impl Record {
 
 impl Thread {
     /// Costs nothing: no disk, no process. Every saved thread is one of these.
-    pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
+    pub fn new(mut record: Record, archive: Option<Archive>, default_model: Model) -> Self {
+        // A crash can leave the first Sent event on disk ahead of the metadata.
+        if !record.unsent() {
+            record.comparison = None;
+        }
         let mut thread = Self {
             repository: record.worktree().is_some(),
             record,
@@ -1056,6 +1061,7 @@ impl Thread {
             );
         }
         if let Event::Sent(Command::Prompt(text)) = &event {
+            self.record.comparison = None;
             if self.record.unsent() && self.record.untitled() {
                 self.record.name_after(text);
             }

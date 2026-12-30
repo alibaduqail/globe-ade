@@ -1,9 +1,10 @@
 use super::{
-    Area, Change, Changes, Repository, Stop, Target, Unusable, Worktree,
+    Area, Change, Changes, Checked, Repository, Stop, Target, Unusable, Workspace, Worktree,
     changes::status,
     command::{LONG, Store, error, git, git_long, git_with, run, text},
     keep::Kept,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
@@ -182,21 +183,126 @@ pub fn discover(project: &Path) -> Result<Option<Repository>, String> {
     }))
 }
 
+/// The commit both comparison threads start at, even when the branch moves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Pin {
+    pub branch: String,
+    pub commit: String,
+    project: PathBuf,
+    repository: (u64, u64),
+}
+
+fn repository_id(common: &Path) -> Result<(u64, u64), String> {
+    let dir = fs::metadata(common).map_err(|error| error.to_string())?;
+    Ok((dir.dev(), dir.ino()))
+}
+
+/// Reads the project and the branch and commit to show before the two sends.
+pub fn comparison_pin(project: &Path) -> Result<Pin, String> {
+    let checkout = Checkout::open(project)?;
+    Ok(Pin {
+        commit: checkout.head()?,
+        branch: checkout
+            .branch
+            .ok_or("Switch to a local branch to compare models.")?,
+        project: checkout.root.join(checkout.subdir),
+        repository: repository_id(&checkout.common)?,
+    })
+}
+
+impl Pin {
+    fn verify(&self, project: &Path, checkout: &Checkout) -> Result<(), String> {
+        let commit = commit_id(&self.commit)?;
+        if self.project != checkout.root.join(&checkout.subdir)
+            || self.repository != repository_id(&checkout.common)?
+        {
+            return Err(
+                "The project changed since you chose the comparison. Nothing was sent.".into(),
+            );
+        }
+        if tip(project, &self.branch)?.is_none() {
+            return Err("The comparison’s base branch is gone. Nothing was sent.".into());
+        }
+        if commit.len() != checkout.head()?.len()
+            || text(project, &["cat-file", "-t", commit].map(OsStr::new)).as_deref() != Ok("commit")
+        {
+            return Err("The comparison’s commit is no longer available. Nothing was sent.".into());
+        }
+        Ok(())
+    }
+
+    fn verify_target(&self, target: &Target) -> Result<(), String> {
+        let checkout = Checkout::open(&target.project)?;
+        self.verify(&target.project, &checkout)?;
+        if target.tree.start != self.commit
+            || target.tree.base.as_ref() != Some(&self.branch)
+            || target.tree.branch == self.branch
+            || target.tree.subdir != checkout.subdir
+        {
+            return Err("This copy no longer matches the comparison you reviewed.".into());
+        }
+        Ok(())
+    }
+
+    /// Unlike a later prompt, the first must still see the exact, clean copy.
+    pub fn check(&self, workspace: &Workspace) -> Result<Checked, Unusable> {
+        let Workspace::Worktree(target) = workspace else {
+            return Err(Unusable::Other(
+                "A comparison needs a separate copy.".into(),
+            ));
+        };
+        self.verify_target(target)?;
+        let place = validate(target).map_err(|why| match why {
+            Unusable::Gone(_) => Unusable::Gone(format!(
+                "The comparison’s copy is missing. If you moved it, put it back at {}. Otherwise recreate it at {}.",
+                target.root.display(), self.commit
+            )),
+            other => other,
+        })?;
+        if place.head.as_ref() != Some(&self.commit)
+            || place.branch.as_ref() != Some(&target.tree.branch)
+            || place.cwd != place.root.join(&target.tree.subdir)
+            || dirty(&place.root)?
+        {
+            return Err(Unusable::Other(
+                "This copy changed before the comparison started. Restore it to the selected commit and try again.".into(),
+            ));
+        }
+        Ok(place.checked())
+    }
+}
+
+/// A normal thread follows the branch tip. A comparison starts at the commit shown.
+pub enum Start<'a> {
+    Branch(Option<&'a str>),
+    Pinned(&'a Pin),
+}
+
+impl<'a> From<Option<&'a str>> for Start<'a> {
+    fn from(branch: Option<&'a str>) -> Self {
+        Self::Branch(branch)
+    }
+}
+
 /// Makes the folder of a thread, on a new branch.
-pub fn create(
+pub fn create<'a>(
     project: &Path,
     root: &Path,
     branch_name: &str,
-    base: Option<&str>,
+    base: impl Into<Start<'a>>,
     stop: &Stop,
 ) -> Result<Worktree, String> {
     let checkout = Checkout::open(project)?;
-    let (base, start) = match base {
-        Some(name) => {
+    let (base, start) = match base.into() {
+        Start::Branch(Some(name)) => {
             let start = tip(project, name)?.ok_or("Select an existing local base branch.")?;
             (Some(name.to_owned()), start)
         }
-        None => (checkout.branch.clone(), checkout.head()?),
+        Start::Branch(None) => (checkout.branch.clone(), checkout.head()?),
+        Start::Pinned(pin) => {
+            pin.verify(project, &checkout)?;
+            (Some(pin.branch.clone()), pin.commit.clone())
+        }
     };
     let tree = Worktree {
         branch: branch_name.to_owned(),
@@ -364,17 +470,24 @@ pub struct Again {
     pub without: Option<String>,
 }
 
+/// A missing copy can resume with saved files, or start a pending comparison.
+#[derive(Clone, Copy)]
+pub enum Restore<'a> {
+    Kept(&'a Kept, &'a Path),
+    Pinned(&'a Pin),
+}
+
 /// Makes the folder of a thread again after somebody deleted it, on the branch
 /// it had last. What was never committed is lost, and so says [`Unusable::Gone`].
 ///
 /// Without that branch, it starts from the base as it is now. People delete a
 /// branch once it is merged, and the commit the thread began at lacks its work.
 ///
-/// With `kept`, how the copy was the last time and where the stores are, the files are
-/// as they were then, if the branch hasn't moved since.
+/// Restore kept files when the branch hasn't moved since. A comparison that hasn't
+/// started yet always uses its pinned commit, including when its branch was deleted.
 pub fn recreate(
     target: &Target,
-    kept: Option<(&Kept, &Path)>,
+    restore: Option<Restore<'_>>,
     stop: &Stop,
 ) -> Result<Again, String> {
     let Target {
@@ -391,9 +504,23 @@ pub fn recreate(
     }
     let start = commit_id(&tree.start)?;
     let branch = last_branch(target);
+    let tip = tip(project, &branch)?;
+    let kept = match restore {
+        Some(Restore::Pinned(pin)) => {
+            pin.verify_target(target)?;
+            if branch != tree.branch || tip.as_ref().is_some_and(|head| *head != pin.commit) {
+                return Err(
+                    "The comparison’s private branch changed. Restore it before trying again."
+                        .into(),
+                );
+            }
+            None
+        }
+        Some(Restore::Kept(kept, stores)) => Some((kept, stores)),
+        None => None,
+    };
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
-    let tip = tip(project, &branch)?;
     // They take the place of a checkout. On top of one, a file that the thread had
     // deleted would be there again.
     let files = match kept.map(|(kept, stores)| (kept.open(stores, project, stop), kept)) {
@@ -415,7 +542,10 @@ pub fn recreate(
         };
         (add(project, root, empty, &branch, stop), start.to_owned())
     } else {
-        let start = base_now(project, tree)?.unwrap_or(start.to_owned());
+        let start = match restore {
+            Some(Restore::Pinned(pin)) => pin.commit.clone(),
+            _ => base_now(project, tree)?.unwrap_or(start.to_owned()),
+        };
         // Git makes the branch first, and one left behind would be taken for the
         // thread's own the next time.
         let made = add(project, root, &["--no-track", "-b", &branch], &start, stop)
@@ -668,6 +798,13 @@ pub(super) struct Place {
 }
 
 impl Place {
+    pub(super) fn checked(self) -> Checked {
+        Checked {
+            folder: self.cwd,
+            branch: self.branch,
+        }
+    }
+
     pub fn head(&self) -> Result<String, String> {
         self.head
             .clone()

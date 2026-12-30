@@ -11,7 +11,10 @@ use gpui_component::input::Input;
 impl Chat {
     /// Where the thread works, in one quiet line under the composer.
     pub(in crate::chat) fn checkout_line(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.thread.repository() {
+        let pin = self.thread.read(|thread| thread.comparison_pin().cloned());
+        if matches!(self.picker, Some(crate::chat::Picker::Compare(_)))
+            || (pin.is_none() && !self.thread.repository())
+        {
             return None;
         }
         let line = div()
@@ -30,7 +33,14 @@ impl Chat {
         let branch = self
             .thread
             .read(|thread| thread.record().worktree().map(|tree| tree.branch.clone()));
-        let line = if let Some(branch) = branch {
+        let line = if let Some(pin) = pin {
+            let title = if can_edit {
+                "Retry this run at"
+            } else {
+                "Copy at"
+            };
+            line.child(crate::chat::compare::base_line(&pin, title).min_w_0())
+        } else if let Some(branch) = branch {
             line.child(name(branch))
         } else if self.thread.read(Thread::can_branch) {
             let branch = self.thread.read(Thread::default_branch);

@@ -11,7 +11,7 @@ use globe_core::{
         github::{Checks, PullRequest, Stage},
     },
     runtime::{ACCOUNTS, Own, Permissions, Update},
-    session::{self, BlockState, Event, Item, ItemContent, Outcome, RequestId, TurnState},
+    session::{self, BlockState, Event, Item, ItemContent, Outcome, Picture, RequestId, TurnState},
 };
 use globe_engine::{
     accounts::Provider,
@@ -23,7 +23,7 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record, millis},
     models::{Catalog, Model},
-    thread::{Action, Alert, Change, Done, Effect, Refusal, Reply, State, Thread},
+    thread::{Action, Alert, Change, Done, Effect, Message, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
@@ -1297,6 +1297,255 @@ fn in_git(work: &str) -> Host {
     );
     git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
     host
+}
+
+#[test]
+fn comparison_retries_only_the_failed_draft_on_the_reviewed_commit_after_restart() {
+    let mut host = in_git(
+        r#"git rev-parse HEAD > launched-at
+printf '%s\n' "$*" >> launches"#,
+    );
+    host.engine.set_models(Catalog::sample());
+    let pin = git::comparison_pin(&host.project()).unwrap();
+    let first = host.thread();
+    let second = host.thread();
+    let blocker = host.dir.path().join("support/worktrees").join(second.id());
+    fs::create_dir_all(&blocker).unwrap();
+    fs::write(blocker.join("keep"), "occupied").unwrap();
+    first
+        .desk(Action::ChangePermissionsAtTheComputer(Permissions::Auto))
+        .unwrap();
+    first
+        .desk(comparison(&pin, "opus", "Compare this"))
+        .unwrap();
+    second
+        .desk(comparison(&pin, "sonnet", "Compare this"))
+        .unwrap();
+    replied(&first, 1);
+    until(&second, |t| !t.busy());
+    assert!(second.error().is_some());
+    assert!(second.record().unsent());
+    assert_eq!(second.record().draft, "Compare this");
+    assert_eq!(
+        fs::read_to_string(blocker.join("keep")).unwrap(),
+        "occupied"
+    );
+    assert!(second.read(|t| t.workspace().is_none()));
+    assert!(second.desk(Action::OpenFolder).is_err());
+    assert!(
+        second
+            .desk(Action::CreateWorktree {
+                branch: "elsewhere".into(),
+                base: None
+            })
+            .is_err()
+    );
+    let first_root = first.read(Thread::working_directory);
+    let second_id = second.id().to_owned();
+    drop((first, second));
+    host.restart();
+    host.engine.set_models(Catalog::sample());
+    let second = host.engine.thread(&second_id).unwrap();
+    assert!(second.read(|t| t.comparison_pin() == Some(&pin)));
+    assert_eq!(second.record().draft, "Compare this");
+    assert_eq!(second.choice().id.as_deref(), Some("sonnet"));
+    assert_eq!(second.record().permissions, Permissions::Manual);
+    let seen = Settings {
+        model: second.choice(),
+        effort: Some("high".into()),
+        permissions: Permissions::Manual,
+    };
+    let changed = Settings {
+        permissions: Permissions::Auto,
+        ..seen.clone()
+    };
+    let remote = host
+        .engine
+        .send_prompt("remote", &second_id, "different", changed, &seen);
+    assert_eq!(verdict(remote), Err(Rejection::Busy));
+    assert_eq!(second.record().permissions, Permissions::Manual);
+    assert_eq!(second.record().draft, "Compare this");
+    fs::rename(&blocker, blocker.with_extension("moved")).unwrap();
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Newer"]);
+    submit(&second, "Compare this");
+    replied(&second, 1);
+    let second_root = second.read(Thread::working_directory);
+    assert_ne!(first_root, second_root);
+    assert!(second.read(|t| t.comparison_pin().is_none()));
+    assert!(second.record().draft.is_empty());
+    for (root, model) in [(&first_root, "opus"), (&second_root, "sonnet")] {
+        assert_ne!(root, &host.project());
+        assert_eq!(
+            fs::read_to_string(root.join("launched-at")).unwrap().trim(),
+            pin.commit
+        );
+        let launches = fs::read_to_string(root.join("launches")).unwrap();
+        assert_eq!(launches.lines().count(), 1);
+        assert!(launches.contains(&format!("--model {model}")));
+        assert!(launches.contains("--effort high"));
+        assert!(launches.contains("--permission-mode manual"));
+        assert!(
+            fs::read_to_string(root.join("received"))
+                .unwrap()
+                .contains("Compare this")
+        );
+    }
+    assert!(!host.project().join("received").exists());
+}
+
+fn comparison(pin: &git::Pin, model: &str, message: impl Into<Message>) -> Action {
+    Action::SubmitComparison {
+        message: message.into(),
+        model: Model {
+            provider: Provider::Claude,
+            id: Some(model.into()),
+            backend: None,
+        },
+        effort: Some("high".into()),
+        pin: pin.clone(),
+    }
+}
+
+#[test]
+fn comparison_refuses_attachments_stale_choices_and_a_second_launch() {
+    let host = in_git("");
+    host.engine.set_models(Catalog::sample());
+    let pin = git::comparison_pin(&host.project()).unwrap();
+    let thread = host.thread();
+    let picture = Picture {
+        file: "photo.png".into(),
+        width: 1,
+        height: 1,
+    };
+    let with_picture = Message {
+        text: "See this".into(),
+        pictures: vec![picture],
+    };
+    for invalid in [
+        with_picture,
+        "See @\"/my thread/pasted/pasted-1.txt\"".into(),
+        "  ".into(),
+    ] {
+        assert!(thread.desk(comparison(&pin, "opus", invalid)).is_err());
+    }
+    assert_eq!(
+        thread.desk(comparison(&pin, "unlisted", "Review")),
+        Err(Refusal::SettingsChanged)
+    );
+    thread
+        .desk(Action::ChangePermissionsAtTheComputer(Permissions::Bypass))
+        .unwrap();
+    assert_eq!(
+        thread.desk(comparison(&pin, "opus", "Review")),
+        Err(Refusal::SettingsChanged)
+    );
+    thread
+        .desk(Action::ChangePermissionsAtTheComputer(Permissions::Manual))
+        .unwrap();
+    thread.desk(Action::KeepDraft("Updated".into())).unwrap();
+    assert_eq!(
+        thread.desk(comparison(&pin, "opus", "Earlier")),
+        Err(Refusal::Outdated)
+    );
+    assert!(thread.read(Thread::can_compare));
+    assert!(thread.record().worktree().is_none());
+    let steps = host.engine.hold_steps();
+    let action = comparison(&pin, "opus", "Updated");
+    thread.desk(action.clone()).unwrap();
+    assert!(thread.desk(action.clone()).is_err());
+    assert!(thread.desk(Action::Enqueue("Duplicate".into())).is_err());
+    assert!(!thread.can_queue());
+    // The alias still exists and the effort still fits, but it runs another model.
+    let mut models = host.engine.models();
+    let model = thread.choice();
+    let (group, _) = models.listed(&model).unwrap();
+    let mut changed = group.clone();
+    let opus = changed
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == "opus")
+        .unwrap();
+    opus.resolved = "another-version".into();
+    models.accept(Provider::Claude, Ok(vec![changed]));
+    host.engine.set_models(models);
+    steps.close();
+    until(&thread, |t| !t.busy());
+    assert!(thread.error().is_some());
+    assert!(thread.record().unsent());
+    assert_eq!(thread.record().draft, "Updated");
+    assert!(thread.record().worktree().is_some());
+    assert!(thread.read(|t| t.comparison_pin() == Some(&pin)));
+    host.engine.set_models(Catalog::sample());
+    thread
+        .desk(Action::ChangePermissionsAtTheComputer(Permissions::Bypass))
+        .unwrap();
+    assert!(thread.desk(Action::Submit("Updated".into())).is_err());
+    thread
+        .desk(Action::ChangePermissionsAtTheComputer(Permissions::Manual))
+        .unwrap();
+    let root = thread.read(Thread::working_directory);
+    git(&root, &["commit", "--allow-empty", "-m", "Moved"]);
+    submit(&thread, "Updated");
+    until(&thread, |t| !t.busy());
+    assert!(thread.error().is_some());
+    assert!(!root.join("received").exists());
+    assert!(!host.project().join("received").exists());
+    assert!(thread.desk(action).is_err());
+}
+
+#[test]
+fn comparison_waits_for_its_draft_to_be_saved_and_never_retries_by_itself() {
+    let host = in_git("");
+    host.engine.set_models(Catalog::sample());
+    let pin = git::comparison_pin(&host.project()).unwrap();
+    let thread = host.thread();
+    let pictures = thread.read(Thread::pictures_folder).unwrap();
+    let folder = pictures.parent().unwrap();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    fs::write(folder, "occupied").unwrap();
+    thread.desk(comparison(&pin, "opus", "Review")).unwrap();
+    until(&thread, |t| !t.busy());
+    assert!(thread.read(|t| t.save_error().is_some()));
+    assert_eq!(thread.record().draft, "Review");
+    assert!(thread.read(|t| t.comparison_pin() == Some(&pin)));
+    fs::rename(folder, host.dir.path().join("moved")).unwrap();
+    until(&thread, |t| t.save_error().is_none());
+    assert_eq!(host.saved().remove(0).draft, "Review");
+    assert!(thread.record().worktree().is_none());
+    assert!(
+        !host
+            .dir
+            .path()
+            .join("support/worktrees")
+            .join(thread.id())
+            .exists()
+    );
+    assert!(!host.project().join("received").exists());
+    submit(&thread, "Review");
+    replied(&thread, 1);
+}
+
+#[test]
+fn comparison_never_falls_back_to_the_project_when_git_disappears() {
+    let host = in_git("");
+    host.engine.set_models(Catalog::sample());
+    let pin = git::comparison_pin(&host.project()).unwrap();
+    let thread = host.thread();
+    fs::rename(host.project().join(".git"), host.project().join("missing")).unwrap();
+    thread.desk(comparison(&pin, "opus", "Review")).unwrap();
+    until(&thread, |t| !t.busy());
+    assert!(thread.error().is_some());
+    assert!(thread.read(|t| t.workspace().is_none()));
+    assert_eq!(thread.record().draft, "Review");
+    assert!(!host.project().join("received").exists());
+    fs::rename(host.project().join("missing"), host.project().join(".git")).unwrap();
+    submit(&thread, "Review");
+    replied(&thread, 1);
+    assert!(!host.project().join("received").exists());
+    assert_eq!(
+        thread.desk(comparison(&pin, "opus", "Another")),
+        Err(Refusal::Outdated)
+    );
 }
 
 #[test]

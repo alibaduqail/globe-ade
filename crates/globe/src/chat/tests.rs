@@ -93,7 +93,7 @@ fn begun(chat: &Chat) -> bool {
 }
 
 /// Waits for something outside the chat, such as a file that a shell writes.
-fn wait_for(
+pub(crate) fn wait_for(
     cx: &mut VisualTestContext,
     what: &str,
     mut ready: impl FnMut(&mut VisualTestContext) -> bool,
@@ -453,7 +453,7 @@ mod questions;
 mod readable;
 mod replies;
 mod typing;
-mod worktrees;
+pub(crate) mod worktrees;
 
 #[gpui::test]
 fn a_repository_created_later_offers_github_when_the_user_returns(cx: &mut TestAppContext) {

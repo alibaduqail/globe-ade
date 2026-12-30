@@ -191,6 +191,9 @@ impl Thread {
         let step = self.preparing.as_ref();
         if self.stopping {
             Some(Refusal::Stopping)
+        } else if self.comparison_pin().is_some() {
+            // Until the comparison starts, Send belongs to this draft alone.
+            Some(Refusal::Busy)
         } else if self.record.queue.sending {
             Some(Refusal::Sending)
         } else if step.is_some_and(Preparation::has_prompt)

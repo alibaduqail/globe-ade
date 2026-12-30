@@ -189,6 +189,12 @@ The button under the composer names the model and how hard it works. Click it to
 
 You can switch between Claude Code and Codex in a thread. The new agent starts without the earlier messages. **Insert last exchange** puts the last one into your draft, and nothing goes out until you send it.
 
+### Compare two models
+
+Start a new thread in a Git project on a local branch. Type a text prompt, click **Compare two models**, and choose two different models and their effort levels. Review the branch and commit. Both runs start from that commit in separate copies. Uncommitted changes, attached pictures and pasted files stay out of the comparison.
+
+Click **Start 2 runs** to confirm. Both runs use Manual permissions, and each counts toward provider usage. The two threads open side by side. Use **Changes** to inspect either result and **Add to project…** on the one you want. If a run fails to start, check its saved draft and base commit, then retry just that pane.
+
 ### See how much is used
 
 - **Context** under the composer says how full the thread is. An agent shortens a long conversation by itself, and can lose details then. A new thread starts empty.

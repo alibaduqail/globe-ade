@@ -18,6 +18,8 @@ const SOON: Duration = Duration::from_millis(250);
 /// A prompt between the composer and the agent. A new worktree can take a while.
 pub(super) struct Outgoing {
     pub prompt: Message,
+    /// The host may have cleared the pin by the time the window hears of the move.
+    pub comparison: bool,
     late: bool,
     /// The prompt that was on its way when this one was sent, until it is known
     /// that this one waits in the queue.
@@ -26,7 +28,12 @@ pub(super) struct Outgoing {
 }
 
 impl Outgoing {
-    pub fn new(prompt: Message, before: Option<Self>, cx: &mut Context<Chat>) -> Self {
+    pub fn new(
+        prompt: Message,
+        before: Option<Self>,
+        comparison: bool,
+        cx: &mut Context<Chat>,
+    ) -> Self {
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SOON).await;
             let _ = this.update(cx, |chat, cx| {
@@ -38,6 +45,7 @@ impl Outgoing {
         });
         Self {
             prompt,
+            comparison,
             late: false,
             before: before.map(Box::new),
             _timer: timer,
@@ -286,7 +294,7 @@ impl Chat {
         };
         self.expect_same_models(cx);
         match self.thread.desk(Action::Submit(prompt.clone())) {
-            Ok(_) => self.outgoing = Some(Outgoing::new(prompt, None, cx)),
+            Ok(_) => self.outgoing = Some(Outgoing::new(prompt, None, false, cx)),
             Err(Refusal::Failed(_)) => cx.notify(),
             Err(_) => {}
         }

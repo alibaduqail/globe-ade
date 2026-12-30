@@ -277,7 +277,8 @@ impl Thread {
 
     /// The result of an [`Effect::Look`].
     pub fn looked(&mut self, place: &Checked) {
-        if let Some(branch) = place.branch()
+        if self.comparison_pin().is_none()
+            && let Some(branch) = place.branch()
             && self.record.follow_branch(branch)
         {
             self.save();
@@ -304,7 +305,9 @@ impl Thread {
     /// call it to draw.
     pub fn needs_worktree(&self) -> bool {
         self.can_branch()
-            && (self.repository || find_repository(&self.record.project) == Found::Repository)
+            && (self.comparison_pin().is_some()
+                || self.repository
+                || find_repository(&self.record.project) == Found::Repository)
     }
 
     /// Whether the thread may still move to its own worktree, if it is in Git.
@@ -333,7 +336,7 @@ impl Thread {
     pub fn workspace(&self) -> Option<Workspace> {
         match self.target() {
             Some(target) => Some(Workspace::Worktree(target)),
-            None if self.record.worktree().is_some() => None,
+            None if self.record.worktree().is_some() || self.comparison_pin().is_some() => None,
             None => Some(Workspace::Project(self.record.project.clone())),
         }
     }
@@ -384,6 +387,11 @@ impl Thread {
         if self.preparing.is_some() {
             return Err(Refusal::Busy);
         }
+        if self.comparison_pin().is_some() {
+            return Err(self.fail_folder(
+                "Send the comparison draft before opening tools in this copy.".into(),
+            ));
+        }
         self.clear_error();
         if let Some((cwd, _)) = self.in_workspace(Purpose::Folder)? {
             self.effects.push(Effect::Ready(cwd));
@@ -397,7 +405,15 @@ impl Thread {
         purpose: Purpose,
     ) -> Result<Option<(Checked, Purpose)>, Refusal> {
         // The check also waits for the user's PATH, off this thread.
-        if self.record.worktree().is_some() || login_shell::asking() && !self.needs_worktree() {
+        if self.comparison_pin().is_some() && self.record.worktree().is_none() {
+            self.create_checkout(
+                format!("globe/compare-{}", self.record.id),
+                None,
+                Some(purpose),
+            )?;
+        } else if self.record.worktree().is_some()
+            || login_shell::asking() && !self.needs_worktree()
+        {
             self.check_workspace(purpose)?;
         } else if self.needs_worktree() {
             let branch = match &purpose {
@@ -417,6 +433,11 @@ impl Thread {
 
     /// Moves the thread to a new branch in its own folder, and sends nothing.
     pub fn create_worktree(&mut self, branch: String, base: Option<String>) -> Result<(), Refusal> {
+        if self.comparison_pin().is_some() {
+            return Err(
+                self.fail_folder("Send the comparison draft to make its pinned copy.".into())
+            );
+        }
         self.create_checkout(branch, base, None)
     }
 
@@ -441,8 +462,13 @@ impl Thread {
             self.record.project.clone(),
             archive.worktree_root(&self.record),
         );
+        let pin = self.record.comparison.clone();
         self.make(purpose, move |stop| {
-            let tree = git::create(&project, &root, &branch, base.as_deref(), stop)?;
+            let start = match &pin {
+                Some(pin) => git::Start::Pinned(pin),
+                None => git::Start::Branch(base.as_deref()),
+            };
+            let tree = git::create(&project, &root, &branch, start, stop)?;
             Ok(Again {
                 tree,
                 without: None,
@@ -572,9 +598,15 @@ impl Thread {
         let kept = self
             .last_kept()
             .zip(self.archive.as_ref().map(Archive::kept_folder));
+        let pin = self.record.comparison.clone();
         self.make(None, move |stop| {
-            let kept = kept.as_ref().map(|(kept, stores)| (kept, stores.as_path()));
-            git::recreate(&target, kept, stop)
+            let restore = match &pin {
+                Some(pin) => Some(git::Restore::Pinned(pin)),
+                None => kept
+                    .as_ref()
+                    .map(|(kept, stores)| git::Restore::Kept(kept, stores)),
+            };
+            git::recreate(&target, restore, stop)
         });
         Ok(())
     }
@@ -662,7 +694,11 @@ impl Thread {
         self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));
         self.preparing = Some(Preparation::Checking(Some(purpose), stop));
         self.changed();
-        self.effects.push(Effect::Check(workspace, keep));
+        self.effects.push(Effect::Check(
+            workspace,
+            keep,
+            self.record.comparison.clone(),
+        ));
         Ok(())
     }
 

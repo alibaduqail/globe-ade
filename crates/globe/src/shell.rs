@@ -1531,6 +1531,7 @@ impl Shell {
 mod answer_keys;
 mod branch;
 mod commands;
+mod compare;
 mod dial;
 mod finder;
 mod github_account;

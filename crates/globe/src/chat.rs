@@ -31,6 +31,7 @@ mod attach;
 mod background;
 mod bring;
 mod checkout;
+pub(crate) mod compare;
 mod composer;
 mod going_in;
 pub(crate) mod instructions;
@@ -93,6 +94,7 @@ pub(crate) fn color(state: State) -> u32 {
 /// The menu or panel that is open over the conversation.
 enum Picker {
     Model(Entity<ModelPicker>),
+    Compare(Box<compare::Review>),
     Permissions(Entity<PopupMenu>),
     /// What the thread's name opens.
     Thread(Entity<PopupMenu>),
@@ -441,6 +443,10 @@ impl Chat {
         if let Some(picker) = &self.picker {
             match picker {
                 Picker::Model(picker) => picker.read(cx).focus_handle(cx),
+                Picker::Compare(review) => match review.picker_focus(cx) {
+                    Some(focus) => focus,
+                    None => self.draft(window, cx).focus_handle(cx),
+                },
                 Picker::Permissions(menu) | Picker::Thread(menu) => menu.focus_handle(cx),
             }
         } else if let Page::Loading(focus) = &self.page {
@@ -518,6 +524,10 @@ impl Chat {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter in the draft must never confirm a pair of paid runs or send just one.
+        if matches!(self.picker, Some(Picker::Compare(_))) {
+            return;
+        }
         if !self.hold()
             && let Some(request) = self.replying_to(cx)
         {
@@ -543,18 +553,36 @@ impl Chat {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        send: fn(Message) -> Action,
+        send: impl Fn(Message) -> Action,
     ) -> Acted {
+        let retry = self.thread.read(|thread| thread.comparison_pin().cloned());
         loop {
             let field = self.draft(window, cx);
             let prompt = self.draft_message(cx);
             self.expect_same_models(cx);
-            let sent = self.thread.desk_if_heard(send(prompt.clone()));
+            let action = send(prompt.clone());
+            let comparison = match &action {
+                Action::SubmitComparison { message, .. } if *message != prompt => {
+                    return Err(Refusal::Outdated);
+                }
+                Action::SubmitComparison { .. } => true,
+                Action::Submit(_) if retry.is_some() => {
+                    if self
+                        .thread
+                        .read(|thread| thread.comparison_pin() != retry.as_ref())
+                    {
+                        return Err(Refusal::Outdated);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            let sent = self.thread.desk_if_heard(action);
             if matches!(sent, Some(Ok(_))) {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
                 self.pictures.leave();
                 let before = self.outgoing.take();
-                self.outgoing = Some(resend::Outgoing::new(prompt, before, cx));
+                self.outgoing = Some(resend::Outgoing::new(prompt, before, comparison, cx));
             }
             self.hear(window, cx);
             if let Some(sent) = sent {
@@ -685,7 +713,12 @@ impl Chat {
                 }
                 Notice::Moved => {
                     self.leave_folder(window, cx);
-                    self.set_up_worktree(window, cx);
+                    // A saved Setup command could change the files before the agent sees them.
+                    if !self.outgoing.as_ref().is_some_and(|out| out.comparison)
+                        && self.thread.read(|thread| thread.comparison_pin().is_none())
+                    {
+                        self.set_up_worktree(window, cx);
+                    }
                 }
                 Notice::Ready(cwd) => {
                     if let Some(opening) = self.opening.take() {
@@ -792,4 +825,4 @@ impl Chat {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

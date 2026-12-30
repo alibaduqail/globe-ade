@@ -83,6 +83,7 @@ impl Chat {
             .children(self.queue_bar(cx))
             .children(self.pictures_bar(cx));
         let root = self.with_recall(root, cx);
+        let root = self.with_comparison_keys(root, cx);
         let chat = cx.entity().downgrade();
         Self::choice_keys(self.with_mentions(root, window, cx), cx)
             .child(

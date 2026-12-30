@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-fn git(path: &Path, args: &[&str]) -> String {
+pub(crate) fn git(path: &Path, args: &[&str]) -> String {
     let mut command = Command::new("/usr/bin/git");
     command
         .current_dir(path)
@@ -47,7 +47,7 @@ fn git(path: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
-pub(super) fn project(temp: &Path) -> PathBuf {
+pub(crate) fn project(temp: &Path) -> PathBuf {
     let root = temp.join("sample project");
     fs::create_dir(&root).expect("project");
     let root = root.canonicalize().expect("project path");
@@ -60,7 +60,7 @@ pub(super) fn project(temp: &Path) -> PathBuf {
     root
 }
 
-fn agent(temp: &Path) -> PathBuf {
+pub(crate) fn agent(temp: &Path) -> PathBuf {
     replay_agent(
         temp,
         include_str!("../../../../../fixtures/claude-code/text.jsonl"),
@@ -397,7 +397,7 @@ fn cancelling_a_prompt_during_its_checkout_never_starts_the_agent(cx: &mut TestA
 }
 
 /// A Codex that answers one prompt in `cwd` and keeps what it was sent in `codex-input`.
-pub(super) fn codex(dir: &Path, cwd: &Path, model: &str) -> PathBuf {
+pub(crate) fn codex(dir: &Path, cwd: &Path, model: &str) -> PathBuf {
     let program = dir.join("mock codex");
     let result = serde_json::json!({"model":model,"modelProvider":"openai","thread":{"id":"thread"},"cwd":cwd,
         "sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":"user"});

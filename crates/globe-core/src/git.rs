@@ -27,8 +27,8 @@ pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Brought, Standing, bring_home, init, installed, standing};
 pub use since::since;
 pub use worktree::{
-    Again, Merged, checkout_root, create, discover, has_commit, linked_target, merge, recreate,
-    take_back,
+    Again, Merged, Pin, Restore, Start, checkout_root, comparison_pin, create, discover,
+    has_commit, linked_target, merge, recreate, take_back,
 };
 use worktree::{Place, validate};
 
@@ -150,13 +150,7 @@ impl Workspace {
                 folder: path.clone(),
                 branch: None,
             },
-            Self::Worktree(target) => {
-                let place = validate(target)?;
-                Checked {
-                    folder: place.cwd,
-                    branch: place.branch,
-                }
-            }
+            Self::Worktree(target) => validate(target)?.checked(),
         })
     }
 }

@@ -902,4 +902,82 @@ mod tests {
             assert!(thread.read(|t| t.repository()));
         }
     }
+
+    #[gpui::test]
+    fn losing_the_host_does_not_turn_reviewed_runs_into_ordinary_drafts(cx: &mut TestAppContext) {
+        use crate::{chat::tests::worktrees::git, shell::tests::click};
+        use gpui::{px, size};
+
+        let served = Served::new();
+        let root = served.dir.path().join("project").canonicalize().unwrap();
+        git(&root, &["init", "-b", "main"]);
+        git(&root, &["commit", "--allow-empty", "-m", "Reviewed"]);
+        let pin = globe_core::git::comparison_pin(&root).unwrap();
+        let (shell, w) = served.open(cx);
+        w.simulate_resize(size(px(1320.), px(840.)));
+        w.update(|window, cx| {
+            window.activate_window();
+            cx.set_reduce_motion(true);
+            shell.update(cx, |shell, cx| shell.focus_page(window, cx));
+        });
+        until(w, |w| w.debug_bounds("compare-models").is_some());
+        w.simulate_input("One reviewed prompt");
+        click(w, "compare-models");
+        until(w, |w| w.debug_bounds("comparison-base").is_some());
+        click(w, "compare-right");
+        click(w, "model-opus");
+        click(w, "effort-low");
+        w.simulate_keystrokes("escape");
+        w.run_until_parked();
+        assert!(w.debug_bounds("compare-start").is_some());
+        for count in 1..=3 {
+            until(w, |w| w.read(|cx| shell.read(cx).host.links == count));
+            served.cut();
+        }
+        until(w, |w| w.read(|cx| shell.read(cx).host.says == Says::Gone));
+        until(w, |_| !served.engine.has_window());
+        if w.debug_bounds("compare-start").is_some() {
+            click(w, "compare-start");
+        }
+        w.run_until_parked();
+        let original = w.read(|cx| {
+            let chats = &shell.read(cx).spaces[0].threads;
+            assert_eq!(chats.len(), 1, "a disconnected review cannot start a pair");
+            chats[0].read(cx).id().to_owned()
+        });
+
+        // Losing the link between the two sends must not turn the prepared
+        // second attempt into a new run on whatever branch happens to be current.
+        let model = globe_engine::models::Model {
+            id: Some("opus".into()),
+            ..Default::default()
+        };
+        let second = Record::comparison_draft(
+            root.clone(),
+            "Other attempt".into(),
+            model.clone(),
+            Some("low".into()),
+            pin.clone(),
+        );
+        let sibling = w.read(|cx| shell.read(cx).engine.adopt(second, Default::default()));
+        sibling
+            .desk(Action::KeepDraft("Other attempt".into()))
+            .unwrap();
+        assert!(
+            sibling
+                .desk(Action::Submit("Other attempt".into()))
+                .is_err()
+        );
+        git(&root, &["commit", "--allow-empty", "-m", "Later"]);
+        w.update(|window, cx| shell.update(cx, |s, cx| s.try_again(window, cx)));
+        until(w, |w| w.read(|cx| shell.read(cx).engine.caught_up()));
+        let original = served.engine.thread(&original).unwrap();
+        assert_eq!(original.record().draft, "One reviewed prompt");
+        let restored = served.engine.thread(sibling.id()).unwrap();
+        assert!(restored.record().unsent());
+        assert_eq!(restored.record().draft, "Other attempt");
+        assert!(restored.read(|t| t.comparison_pin() == Some(&pin)));
+        assert_eq!(restored.choice(), model);
+        assert_eq!(restored.record().effort.as_deref(), Some("low"));
+    }
 }

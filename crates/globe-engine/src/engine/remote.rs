@@ -361,6 +361,10 @@ fn prompt(
     seen: &Settings,
 ) -> Result<Option<Accepted>, Rejection> {
     let thread = &mut inner.thread;
+    // A pending comparison is retried from its own composer, with its reviewed base.
+    if thread.comparison_pin().is_some() {
+        return Err(Rejection::Busy);
+    }
     let queued = thread.can_queue();
     // Refuse before the settings change for a prompt that would not go.
     if inner.closed || thread.held() || (!queued && thread.busy()) {

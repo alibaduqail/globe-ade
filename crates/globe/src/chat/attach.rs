@@ -36,6 +36,10 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
+    pub(super) fn pending(&self) -> bool {
+        self.adding != 0
+    }
+
     #[cfg(test)]
     pub fn note(&self) -> Option<&str> {
         self.note.as_deref()

@@ -1005,9 +1005,9 @@ impl ThreadHandle {
                     inner.pump = Some(thread::spawn(move || handle.follow(agent, updates)));
                     continue;
                 }
-                Effect::Check(workspace, keep) => {
+                Effect::Check(workspace, keep, pin) => {
                     let handle = self.clone();
-                    thread::spawn(move || handle.check(workspace, keep));
+                    thread::spawn(move || handle.check(workspace, keep, pin));
                     continue;
                 }
                 Effect::Keep(target, stores, turn, stop) => {
@@ -1226,7 +1226,7 @@ impl ThreadHandle {
         git::keep(target, stores, &self.slot.id, before, stop)
     }
 
-    fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {
+    fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>, pin: Option<git::Pin>) {
         self.engine.wait_while_held();
         // The agent may be in a folder that only the user's shell knows.
         login_shell::wait();
@@ -1237,7 +1237,10 @@ impl ThreadHandle {
             }
             _ => None,
         };
-        let result = workspace.check();
+        let result = match pin {
+            Some(pin) => pin.check(&workspace),
+            None => workspace.check(),
+        };
         self.act(By::Engine, |inner| {
             inner.thread.checked(&self.engine.catalog(), result, kept)
         });

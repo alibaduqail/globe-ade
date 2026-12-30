@@ -11,6 +11,12 @@ impl Chat {
     ///
     /// Hiding a tool keeps its view, so what was typed in it is still there.
     pub(crate) fn escape_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(&self.picker, Some(super::Picker::Compare(review)) if review.picker_focus(cx).is_none())
+        {
+            self.close_picker(cx);
+            self.focus_draft(window, cx);
+            return true;
+        }
         if let Page::Review(review) = &self.page {
             // It has questions and a filter that close first, and stays while Git writes.
             if !review.update(cx, |review, cx| review.escape(window, cx)) {

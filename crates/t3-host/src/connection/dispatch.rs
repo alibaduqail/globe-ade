@@ -169,6 +169,8 @@ mod tests {
             "orbit.workflow.",
             "orbit.copy.",
             "orbit.transfer.",
+            "orbit.clone.",
+            "orbit.issue.",
         ] {
             let private = format!("{prefix}reserved");
             for (launch, body) in [

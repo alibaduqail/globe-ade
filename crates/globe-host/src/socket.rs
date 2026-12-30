@@ -157,3 +157,33 @@ pub(crate) fn read<T: DeserializeOwned>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_socket_keeps_complete_frames_and_rejects_a_truncated_one() -> io::Result<()> {
+        let (client, mut host) = UnixStream::pair()?;
+        host.write_all(b"1\n2\n3")?;
+        drop(host);
+        let mut input = BufReader::new(client);
+        assert_eq!(next::<u8>(&mut input)?, 1);
+        assert_eq!(next::<u8>(&mut input)?, 2);
+        assert!(matches!(next::<u8>(&mut input),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_socket_still_times_out_on_a_partial_frame() -> io::Result<()> {
+        let (client, mut host) = UnixStream::pair()?;
+        host.write_all(b"1\n2")?;
+        let mut input = BufReader::new(client);
+        assert_eq!(read::<u8>(&mut input, HANDSHAKE)?, 1);
+        let reply = read::<u8>(&mut input, Duration::from_millis(20));
+        assert!(matches!(reply,
+            Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+        Ok(())
+    }
+}

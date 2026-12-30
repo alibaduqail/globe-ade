@@ -566,6 +566,22 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_can_read_status_after_the_old_host_closes_the_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let server = idle_server();
+        let connect = offline(&server, root.path());
+        let (client, host) = UnixStream::pair().unwrap();
+        let mut replies = request(client, "replacement", &Ask::Status).unwrap();
+        // The host can reply and close before the command starts reading.
+        server.serve(host, &connect);
+        let answer = replies.next();
+        connect.shutdown();
+        server.engine.shutdown();
+        assert!(matches!(answer, Some(Answer::Status(s))
+            if s.build.as_deref() == Some("test") && s.working == 0));
+    }
+
+    #[test]
     fn a_replacement_can_check_the_build_but_cannot_join_or_change_projects() {
         let root = tempfile::tempdir().unwrap();
         let mut server = idle_server();

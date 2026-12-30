@@ -49,20 +49,54 @@ fn feed(chat: &Entity<Chat>, w: &mut VisualTestContext, events: Vec<Event>) {
     settle(w);
 }
 
+fn opening(ask: Ask) -> Vec<Event> {
+    vec![
+        Event::Sent(Command::Prompt("Configure".into())),
+        Event::TurnStarted {
+            session: SessionId::new("test"),
+            model: "test".into(),
+            cwd: "/project".into(),
+        },
+        request("first", ask),
+    ]
+}
+
 fn begin(chat: &Entity<Chat>, w: &mut VisualTestContext, ask: Ask) {
-    feed(
-        chat,
-        w,
-        vec![
-            Event::Sent(Command::Prompt("Configure".into())),
-            Event::TurnStarted {
-                session: SessionId::new("test"),
-                model: "test".into(),
-                cwd: "/project".into(),
-            },
-            request("first", ask),
-        ],
+    feed(chat, w, opening(ask));
+}
+
+#[gpui::test]
+fn a_form_drawn_before_its_notification_still_accepts_choices(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let (chat, w, _worker) = chat(cx, project.path());
+    let ask = question(
+        json!({"label": {"type":"string"}, "preview": {"type":"boolean"}}),
+        &["label", "preview"],
     );
+    w.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.thread.feed(
+                opening(ask)
+                    .into_iter()
+                    .map(globe_core::runtime::Update::Event),
+            );
+            // A render can observe the engine's request before the window receives its news.
+            chat.prepare_card(window, cx);
+            chat.hear(window, cx);
+        });
+    });
+    settle(w);
+    w.simulate_input("Keep my draft");
+    click(w, "acp-field-0");
+    w.simulate_input("Release");
+    click(w, "choice-1-1");
+    assert!(w.debug_bounds("acp-error").is_none());
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.typed(cx), "Keep my draft");
+        let answers = chat.form().unwrap().answers(&chat.choices, cx).unwrap();
+        assert_eq!(answers[0], ["Release"]);
+        assert_eq!(answers[1], ["No"]);
+    });
 }
 
 #[gpui::test]

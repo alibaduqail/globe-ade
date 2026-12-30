@@ -309,6 +309,14 @@ fn issue_writes_require_exact_desktop_consent_and_replay_only_the_receipt() {
         saved.records[0].issue_writes,
         host.parent.read(|t| t.record().issue_writes.clone())
     );
+    // A retry from a protocol 2 client must still find the original issue receipt.
+    let key = json!([host.parent.id(), "create_issue"]).to_string();
+    let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
+    assert!(
+        saved.records[0]
+            .issue_writes
+            .contains_key(&format!("orbit.issue.{id}"))
+    );
     assert!(
         host.call(
             "comment_on_issue",

@@ -1,6 +1,9 @@
 //! Where a window and its host meet, and the checks on who is there.
 
-use rustix::net::{RecvFlags, recv};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    net::{RecvFlags, recv},
+};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, Permissions},
@@ -109,9 +112,26 @@ pub(crate) fn first_byte(stream: &UnixStream) -> Option<u8> {
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(5);
 const LIMIT: usize = 64 << 10;
 
+fn read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    let Err(error) = stream.set_read_timeout(timeout) else {
+        return Ok(());
+    };
+    // macOS rejects SO_RCVTIMEO after the peer closes. A queued reply is
+    // still readable, and a hangup guarantees that reading it cannot block.
+    if error.kind() == io::ErrorKind::InvalidInput {
+        let mut fds = [PollFd::new(stream, PollFlags::IN)];
+        rustix::io::retry_on_intr(|| poll(&mut fds, Some(&Timespec::default())))?;
+        let [fd] = fds;
+        if fd.revents().contains(PollFlags::HUP) {
+            return Ok(());
+        }
+    }
+    Err(error)
+}
+
 /// Wait indefinitely between frames. Bound both the size and duration of a partial frame.
 pub(crate) fn next<T: DeserializeOwned>(input: &mut BufReader<UnixStream>) -> io::Result<T> {
-    input.get_ref().set_read_timeout(None)?;
+    read_timeout(input.get_ref(), None)?;
     if input.fill_buf()?.is_empty() {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -137,7 +157,7 @@ pub(crate) fn read<T: DeserializeOwned>(
         let left = until
             .checked_duration_since(Instant::now())
             .ok_or(io::ErrorKind::TimedOut)?;
-        input.get_ref().set_read_timeout(Some(left))?;
+        read_timeout(input.get_ref(), Some(left))?;
         let bytes = match input.fill_buf() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,

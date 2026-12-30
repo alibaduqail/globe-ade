@@ -10,8 +10,8 @@ use crate::{Fault, Shared, ids, projection, vcs};
 use globe_core::{runtime::InteractionMode, thread_group::ThreadGroup};
 use globe_engine::{
     engine::{
-        Accepted, Engine, ImageReceipt, LaunchGrants, Pending, Rejection, Space, SupervisedAction, SupervisedId,
-        SupervisedImage, SupervisedLaunch,
+        Accepted, Engine, ImageReceipt, LaunchGrants, Pending, Rejection, Space, SupervisedAction,
+        SupervisedId, SupervisedImage, SupervisedLaunch,
     },
     history::{Record, WorkspaceChoice},
     models::Catalog,
@@ -244,6 +244,8 @@ pub(crate) fn reserved(id: &str) -> bool {
         "orbit.workflow.",
         "orbit.copy.",
         "orbit.transfer.",
+        "orbit.clone.",
+        "orbit.issue.",
     ]
     .iter()
     .any(|prefix| id.starts_with(prefix))
@@ -550,7 +552,7 @@ pub(crate) async fn launch_with(
     // to transfer context. A paired desktop has no outside operator.
     let history_owner = (shared.gateway.context_transfers
         && !matches!(&source, LaunchSource::Paired(_)))
-        .then(|| shared.gateway.owner().to_owned());
+    .then(|| shared.gateway.owner().to_owned());
     let registration = match (input.thread_id.as_ref(), attachments.is_empty()) {
         (_, true) => None,
         (Some(thread), false) if id.message.is_some() => Some(Registration {
@@ -594,7 +596,10 @@ pub(crate) async fn launch_with(
                 images,
                 input.thread_id.as_deref(),
                 base.as_deref(),
-                LaunchGrants { history_owner: history_owner.as_deref(), output },
+                LaunchGrants {
+                    history_owner: history_owner.as_deref(),
+                    output,
+                },
             )
         },
     )

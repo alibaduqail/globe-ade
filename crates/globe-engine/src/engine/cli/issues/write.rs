@@ -154,7 +154,7 @@ impl Write {
         Ok(SupervisedId {
             project: parent.slot.space.clone(),
             command: format!(
-                "globe.issue.{}",
+                "orbit.issue.{}",
                 Uuid::new_v5(&Uuid::NAMESPACE_OID, key.to_string().as_bytes())
             ),
             fingerprint,

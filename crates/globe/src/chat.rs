@@ -914,9 +914,17 @@ impl Chat {
             if self.asked.is_some() {
                 self.keys.request_left = Some(cx.background_executor().now());
             }
+            // A render can prepare this request before its notification arrives.
+            // Keep that card's selections and the first question with choices.
+            if self
+                .card
+                .as_ref()
+                .is_none_or(|card| Some(&card.request) != request.as_ref())
+            {
+                self.choices.clear();
+                self.at = Default::default();
+            }
             self.asked = request;
-            self.choices.clear();
-            self.at = Default::default();
             let hint = self.placeholder();
             if let Some(draft) = self.draft_field() {
                 draft.update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));

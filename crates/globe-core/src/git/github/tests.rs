@@ -42,15 +42,16 @@ test "$3" = --hostname
 test "$4" = github.com
 case "$2" in
   graphql)
-    case "$6" in *fragment*)
-      printf '%s\n' "$@" > "$dir/asked"
-      cat "$dir/response"
-      exit
+    case "$6" in
+      *fragment*) printf '%s\n' "$@" > "$dir/asked" ;;
+      *viewer*)
+        test "$8" = owner=team
+        test "${10}" = name=app
+        test "${12}" = branch=globe/task
+        test "${14}" = qualified=refs/heads/globe/task
+        ;;
+      *) exit 1 ;;
     esac
-    test "$8" = owner=team
-    test "${10}" = name=app
-    test "${12}" = branch=globe/task
-    test "${14}" = qualified=refs/heads/globe/task
     cat "$dir/response"
     ;;
   *)
@@ -72,7 +73,11 @@ esac
 }
 
 fn respond(dir: &TempDir, sha: &str, pulls: Value) {
-    let value = json!({"data":{"repository":{
+    respond_as(dir, sha, pulls, "reviewer");
+}
+
+fn respond_as(dir: &TempDir, sha: &str, pulls: Value, viewer: &str) {
+    let value = json!({"data":{"viewer":{"login":viewer},"repository":{
         "nameWithOwner":"Team/App",
         "ref":{"target":{"oid":sha}},
         "pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":pulls}
@@ -164,6 +169,8 @@ fn creation_requires_pushed_head_and_an_unchanged_branch_without_an_open_pull() 
     assert!(create().is_err());
     respond(&dir, &reviewed.head, json!([pull()]));
     assert!(create().is_err());
+    respond_as(&dir, &reviewed.head, json!([]), "someone_else");
+    assert!(create().is_err());
     respond(&dir, &reviewed.head, json!([]));
     assert!(!dir.path().join("writes").exists());
     assert_eq!(
@@ -196,6 +203,8 @@ fn comments_target_only_the_reviewed_open_pull_and_keep_user_text_literal() {
     }
     respond(&dir, "abc", json!([]));
     assert!(comment().is_err());
+    respond_as(&dir, "abc", json!([pull()]), "someone_else");
+    assert!(comment().is_err());
     respond(&dir, "abc", json!([pull()]));
     assert!(!dir.path().join("writes").exists());
     comment().expect("post comment");
@@ -213,6 +222,18 @@ fn comments_target_only_the_reviewed_open_pull_and_keep_user_text_literal() {
         fs::read_to_string(dir.path().join("writes")).expect("one comment"),
         "api\0repos/team/app/issues/19/comments\0--hostname\0github.com\0-X\0POST\0-f\0body=@file \n $(false)\0"
     );
+}
+
+#[test]
+fn a_review_requires_an_identifiable_github_account() {
+    let (dir, target, gh) = fixture();
+    for name in ["", "two names"] {
+        respond_as(&dir, &target.tree.start, json!([]), name);
+        assert!(gh.inspect(&target, None).is_err());
+    }
+    respond_as(&dir, &target.tree.start, json!([]), "mona_acme");
+    let (reviewed, _) = gh.inspect(&target, None).expect("signed in");
+    assert_eq!(reviewed.viewer, "mona_acme");
 }
 
 #[test]

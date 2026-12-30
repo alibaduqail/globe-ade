@@ -320,7 +320,13 @@ impl GitHub {
     fn confirm(&self, s: &Snapshot, review: &Publication, cx: &mut Context<Self>) -> Div {
         let mut form = column()
             .debug_selector(|| "pr-confirmation".into())
-            .child(heading("Review before publishing"));
+            .child(heading("Review before publishing"))
+            .child(
+                div()
+                    .debug_selector(|| "pr-viewer".into())
+                    .text_color(ui::MUTED)
+                    .child(format!("Publish as @{}", s.viewer)),
+            );
         match review {
             Publication::Create {
                 base, title, body, ..
@@ -635,6 +641,7 @@ mod tests {
         };
         let snapshot = Snapshot {
             repo: "example/app".into(),
+            viewer: "reviewer".into(),
             head: "a".repeat(40),
             branch: target.tree.branch.clone(),
             pr: existing.then(|| Pull {
@@ -687,6 +694,7 @@ mod tests {
     fn reviewing_a_draft_pr_does_not_publish_it(cx: &mut TestAppContext) {
         let (view, w) = panel(cx, false);
         click(w, "pr-draft");
+        assert!(w.debug_bounds("pr-viewer").is_some());
         assert!(w.debug_bounds("pr-confirm").is_some());
         view.read_with(w,|v,_|{
             assert!(matches!(&v.review,Some(Publication::Create{draft:true,base,title,..}) if base=="main" && title=="Restore sidebar"));
@@ -716,6 +724,7 @@ mod tests {
         click(w, "pr-comment");
         w.simulate_input("Added a regression test.");
         click(w, "pr-comment-review");
+        assert!(w.debug_bounds("pr-viewer").is_some());
         view.read_with(w,|v,_|{
             assert!(matches!(&v.review,Some(Publication::Comment(body)) if body=="Added a regression test."));
             assert!(!v.publishing);

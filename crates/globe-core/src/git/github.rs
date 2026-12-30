@@ -19,6 +19,7 @@ mod tests;
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub repo: String,
+    pub viewer: String,
     pub head: String,
     pub branch: String,
     pub pr: Option<Pull>,
@@ -116,6 +117,7 @@ fn local(target: &Target) -> Result<Snapshot, String> {
     .map_err(|_| ORIGIN)?;
     Ok(Snapshot {
         repo: repository(&url)?,
+        viewer: String::new(),
         head: place.head()?,
         branch: place.on_branch()?.to_owned(),
         pr: None,
@@ -123,6 +125,7 @@ fn local(target: &Target) -> Result<Snapshot, String> {
 }
 
 const QUERY: &str = r#"query($owner:String!, $name:String!, $branch:String!, $qualified:String!) {
+  viewer { login }
   repository(owner:$owner, name:$name) {
     nameWithOwner
     ref(qualifiedName:$qualified) { target { oid } }
@@ -228,6 +231,11 @@ impl Gh {
         {
             return Err(INVALID.into());
         }
+        let viewer = account::public_login(&response["data"]["viewer"]).ok_or(INVALID)?;
+        if reviewed.is_some_and(|old| old.viewer != viewer) {
+            return Err("The GitHub account changed. Refresh before publishing.".into());
+        }
+        snapshot.viewer = viewer.to_owned();
         let prs = &repo["pullRequests"];
         if prs["pageInfo"]["hasNextPage"] != false {
             return Err("Too many open pull requests for this branch. Check GitHub.".into());

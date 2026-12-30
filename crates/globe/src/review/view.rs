@@ -21,7 +21,7 @@ use std::{collections::HashSet, ops::Range};
 
 /// The height of every row of the list, also of a heading.
 const ROW: f32 = 42.;
-/// A shorter list is seen at a glance and needs no filter.
+/// A shorter list shows the filter only when the user asks for it.
 const FILTERED: usize = 12;
 
 fn bar() -> Div {
@@ -381,8 +381,10 @@ impl Review {
             })
     }
 
-    fn list(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
-        let filter = snapshot.changes.files.len() > FILTERED || !self.words(cx).is_empty();
+    fn list(&self, snapshot: &Snapshot, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
+        let filter = snapshot.changes.files.len() > FILTERED
+            || self.filter.focus_handle(cx).is_focused(window)
+            || !self.words(cx).is_empty();
         let rows = uniform_list(
             "git-files",
             self.rows.len(),
@@ -489,7 +491,7 @@ impl Review {
         }
     }
 
-    fn body(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
+    fn body(&self, snapshot: &Snapshot, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let body = div().flex().flex_1().min_h_0().overflow_hidden();
         if snapshot.changes.files.is_empty() {
             return body
@@ -503,9 +505,10 @@ impl Review {
                     None => "Everything in your project is committed.".into(),
                 });
         }
-        let body = body
-            .when(narrow, |s| s.flex_col())
-            .child(self.list(snapshot, narrow, cx).track_focus(&self.focus));
+        let body = body.when(narrow, |s| s.flex_col()).child(
+            self.list(snapshot, narrow, window, cx)
+                .track_focus(&self.focus),
+        );
         let Some(file) = snapshot.file() else {
             return body.child(
                 div()
@@ -728,7 +731,7 @@ impl Review {
                             if changes.has_origin {
                                 nothing
                             } else {
-                                Some("This project has no remote repository named origin")
+                                Some("Set one push URL for origin before pushing")
                             },
                             Job::Push(changes.clone()),
                             cx,
@@ -898,7 +901,7 @@ impl Render for Review {
             .when(empty, |card| card.child(div().track_focus(&self.focus)));
         if let Some(snapshot) = &self.snapshot {
             let narrow = window.viewport_size().width < px(960.) * text_size::scale(cx);
-            card = card.child(ui::reading(self.body(snapshot, narrow, cx)));
+            card = card.child(ui::reading(self.body(snapshot, narrow, window, cx)));
         }
         if let Some(notice) = &self.notice {
             let (id, color, message) = match notice {

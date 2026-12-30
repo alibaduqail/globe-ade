@@ -33,8 +33,14 @@ pub use worktree::{
 use worktree::{Place, validate};
 
 // An origin URL can include credentials. Callers only need equality.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RemoteOrigin(String);
+
+impl fmt::Debug for RemoteOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RemoteOrigin(…)")
+    }
+}
 
 pub fn local_origin(root: &Path) -> Option<RemoteOrigin> {
     if !root.join(".git").is_dir() {
@@ -246,6 +252,24 @@ pub struct Lines {
 /// discards something newer than what was on screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
+    /// The file and the index entries it was compared against. An untracked
+    /// file has none, a tracked file has one, and a conflict has three stages.
+    Working(Disk, Vec<IndexEntry>),
+    Index(IndexEntry),
+    /// The two commits that differ.
+    Commits(Arc<(String, String)>),
+    /// The files at an earlier moment, and now.
+    Since(Arc<since::Since>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexEntry {
+    mode: String,
+    oid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Disk {
     /// The file on disk, as far as its size, times and identity tell.
     File {
         size: u64,
@@ -257,12 +281,6 @@ enum Seen {
     Missing,
     /// The commit a submodule is at.
     Module(String),
-    /// The mode and content in the index.
-    Index(String, String),
-    /// The two commits that differ.
-    Commits(Arc<(String, String)>),
-    /// The files at an earlier moment, and now.
-    Since(Arc<since::Since>),
 }
 
 /// A change as it is now, with its text.
@@ -285,6 +303,7 @@ pub struct Outside {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changes {
+    origin: Option<RemoteOrigin>,
     pub head: String,
     /// Nothing while the worktree is on no branch, as in a rebase.
     pub branch: Option<String>,

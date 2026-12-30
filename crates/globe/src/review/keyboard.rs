@@ -78,7 +78,10 @@ impl Review {
             "pageup" => self.turn_page(false, cx),
             "s" if !held => self.stage_selected(window, cx),
             "c" if !held && !self.recent => self.message.focus_handle(cx).focus(window, cx),
-            "/" if !held => self.filter.focus_handle(cx).focus(window, cx),
+            "/" if !held => {
+                self.filter.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
             // Pressed out of habit, it must not start a file that nobody read.
             "enter" if !held && !self.asks_for_a_look() => self.confirm(window, cx),
             _ => return,

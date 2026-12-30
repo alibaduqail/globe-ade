@@ -8,8 +8,8 @@ use globe_core::git::{
     Worktree,
     github::{Asked, Checks, PullRequest, Stage},
 };
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use std::{cell::RefCell, collections::BTreeMap, path::Path, time::Duration};
+use gpui::{BackgroundExecutor, Entity, Task, TestAppContext, VisualTestContext, px, size};
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, time::Duration};
 
 thread_local! {
     /// Each question, and what the next ones get.
@@ -17,9 +17,9 @@ thread_local! {
     static SAYS: RefCell<Option<Answer>> = const { RefCell::new(None) };
 }
 
-fn fake(_: &Path, branches: &[Asked]) -> Answer {
-    ASKED.with_borrow_mut(|asked| asked.push(branches.to_vec()));
-    SAYS.with_borrow(|says| says.clone().unwrap_or(Ok(BTreeMap::new())))
+fn fake(_: PathBuf, branches: Vec<Asked>, _: &BackgroundExecutor) -> Task<Answer> {
+    ASKED.with_borrow_mut(|asked| asked.push(branches));
+    Task::ready(SAYS.with_borrow(|says| says.clone().unwrap_or(Ok(BTreeMap::new()))))
 }
 
 fn questions() -> Vec<Vec<Asked>> {
@@ -133,6 +133,37 @@ fn an_answer_changes_only_what_was_asked_about(cx: &mut TestAppContext) {
     says(None);
     look(&shell, w, Why::Published);
     assert_eq!(known(&shell, w, "one"), None);
+}
+
+#[gpui::test]
+fn late_answers_cannot_replace_a_newer_pull_or_postpone_the_next_poll(cx: &mut TestAppContext) {
+    let (shell, w) = open(cx);
+    shell.update(w, |s, _| {
+        s.pulls.ask = |project, branches, executor| {
+            let answer = fake(project, branches, executor);
+            let delay = executor.timer(Duration::from_secs(1));
+            executor.spawn(async move {
+                delay.await;
+                answer.await
+            })
+        };
+    });
+    says(Some(pull(Stage::Open, Checks::Running)));
+    look(&shell, w, Why::Published);
+    SAYS.set(Some(Err("offline".into())));
+    look(&shell, w, Why::Published);
+
+    shell.update(w, |s, _| s.pulls.ask = fake);
+    let merged = pull(Stage::Merged, Checks::Passed);
+    says(Some(merged.clone()));
+    look(&shell, w, Why::Published);
+    assert_eq!(questions().len(), 3);
+    assert_eq!(known(&shell, w, "one"), Some(merged.clone()));
+    wait(w, 1);
+    assert_eq!(known(&shell, w, "one"), Some(merged));
+    wait(w, 19);
+    look(&shell, w, Why::Time);
+    assert_eq!(questions().len(), 1);
 }
 
 #[gpui::test]

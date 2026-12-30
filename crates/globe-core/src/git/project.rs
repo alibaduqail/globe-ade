@@ -4,7 +4,7 @@ use super::{
     Area, Change, Changes, Merged, Stop, Target, changes,
     changes::status,
     command::{STAND_IN, git, run, text},
-    commit, stage,
+    commit, stage, validate,
     worktree::{Checkout, in_the_way, merge_beside, name_files, would_overwrite},
 };
 use std::{
@@ -152,6 +152,12 @@ pub fn bring_home(
     if let Some(why) = standing(&target.project)?.refuses(target, reviewed) {
         return Err(why);
     }
+    let place = validate(target)?;
+    if place.branch != reviewed.branch || place.head()? != reviewed.head {
+        return Err(
+            "The thread’s branch or commits changed. Review the changes again first.".into(),
+        );
+    }
     let area = |of: &Changes, area| -> Vec<Change> {
         let files = of.files.iter().filter(|file| file.area == area);
         files.cloned().collect()
@@ -179,6 +185,7 @@ pub fn bring_home(
                 .any(|newer| newer == file.path)
     });
     if now.head != reviewed.head
+        || now.branch != reviewed.branch
         || !now.runs.known(&reviewed.runs)
         || !as_before
         || paths(&now) != paths(reviewed)
@@ -186,15 +193,23 @@ pub fn bring_home(
     {
         return Err("The files changed while you were deciding. Look at them again first.".into());
     }
-    let commits = !area(&now, Area::Staged).is_empty();
+    let commits = !staged.is_empty();
     if commits {
+        // A hook may stage more files or rewrite one that was already staged.
+        let tree = text(&target.root, &["write-tree".as_ref()])?;
         commit(target, message, &now, stop)?;
         now = changes(target)?;
-        // Nothing but that commit may come along.
-        let before = text(&target.root, &["rev-parse", "HEAD~1"].map(OsStr::new))?;
-        if before != reviewed.head {
+        let parents = format!("{}^@", now.head);
+        let committed = format!("{}^{{tree}}", now.head);
+        let actual = text(
+            &target.root,
+            &["rev-parse", &parents, &committed].map(OsStr::new),
+        )?;
+        if now.branch != reviewed.branch
+            || !actual.lines().eq([reviewed.head.as_str(), tree.as_str()])
+        {
             return Err(
-                "The thread got other commits meanwhile. Look at its changes again first.".into(),
+                "The thread’s branch or commit changed. Nothing was added to your project. Review the thread’s changes again.".into(),
             );
         }
     }

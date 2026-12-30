@@ -6,7 +6,7 @@ use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -23,26 +23,33 @@ const FRESH: usize = 3;
 /// What GitHub says about these branches of a project. Nothing without a repository there.
 type Answer = Result<BTreeMap<String, Option<PullRequest>>, String>;
 
-fn ask(project: &Path, branches: &[Asked]) -> Answer {
-    match github::hosts(project) {
-        true => github::requests(project, branches),
-        false => Ok(BTreeMap::new()),
-    }
+fn ask(project: PathBuf, branches: Vec<Asked>, executor: &BackgroundExecutor) -> Task<Answer> {
+    executor.spawn(async move {
+        match github::hosts(&project) {
+            true => github::requests(&project, &branches),
+            false => Ok(BTreeMap::new()),
+        }
+    })
+}
+
+struct Poll {
+    revision: u64,
+    rest_until: Instant,
 }
 
 pub(super) struct Pulls {
-    /// When each project may be asked about again.
-    rests: HashMap<PathBuf, Instant>,
-    /// Projects that somebody wanted to ask about before that.
+    /// Publishing can start another poll before the last one finishes.
+    latest: HashMap<PathBuf, Poll>,
+    /// Projects that somebody wanted to ask about during the rest period.
     postponed: HashSet<PathBuf>,
     fresh: usize,
-    ask: fn(&Path, &[Asked]) -> Answer,
+    ask: fn(PathBuf, Vec<Asked>, &BackgroundExecutor) -> Task<Answer>,
 }
 
 impl Default for Pulls {
     fn default() -> Self {
         Self {
-            rests: HashMap::new(),
+            latest: HashMap::new(),
             postponed: HashSet::new(),
             fresh: 0,
             ask,
@@ -125,10 +132,14 @@ impl Shell {
         if threads.is_empty() {
             return;
         }
-        let rests = self.pulls.rests.get(&project).copied();
-        if let Some(until) = rests.filter(|until| !at_once && now < *until) {
+        let poll = self.pulls.latest.entry(project.clone()).or_insert(Poll {
+            revision: 0,
+            rest_until: now,
+        });
+        if !at_once && now < poll.rest_until {
             // Once, however often it is wanted until then.
             if self.pulls.postponed.insert(project.clone()) {
+                let until = poll.rest_until;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(until - now).await;
                     let _ = this.update(cx, |shell, cx| {
@@ -144,29 +155,34 @@ impl Shell {
             }
             return;
         }
-        self.pulls.rests.insert(project.clone(), now + REST);
+        poll.revision += 1;
+        poll.rest_until = now + REST;
+        let revision = poll.revision;
         threads.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
         let branches: Vec<_> = threads.iter().map(|(.., asked)| asked.clone()).collect();
-        let (root, ask) = (project.clone(), self.pulls.ask);
-        let asked = cx.background_spawn(async move { ask(&root, &branches) });
+        let asked = (self.pulls.ask)(project.clone(), branches, cx.background_executor());
         cx.spawn(async move |this, cx| {
             let found = asked.await;
-            let _ = this.update(cx, |shell, cx| match found {
-                Ok(found) => {
-                    for (_, id, (branch, _)) in threads {
-                        // Nobody asked about a branch that isn't in the answer.
-                        if let Some(pull) = found.get(&branch)
-                            && let Some(thread) = shell.engine.thread(&id)
-                            && thread.read(|t| t.branch_name() == Some(&*branch))
-                        {
-                            let _ = thread.desk(Action::NotePull(pull.clone()));
-                        }
-                    }
+            let _ = this.update(cx, |shell, cx| {
+                let Some(latest) = shell.pulls.latest.get_mut(&project) else {
+                    return;
+                };
+                if latest.revision != revision {
+                    return;
                 }
-                // What was known stays. It is old, and better than nothing.
-                Err(_) => {
-                    let now = cx.background_executor().now();
-                    shell.pulls.rests.insert(project, now + FAILED);
+                let Ok(found) = found else {
+                    // What was known stays. It is old, and better than nothing.
+                    latest.rest_until = cx.background_executor().now() + FAILED;
+                    return;
+                };
+                for (_, id, (branch, _)) in threads {
+                    // Nobody asked about a branch that isn't in the answer.
+                    if let Some(pull) = found.get(&branch)
+                        && let Some(thread) = shell.engine.thread(&id)
+                        && thread.read(|t| t.branch_name() == Some(&*branch))
+                    {
+                        let _ = thread.desk(Action::NotePull(pull.clone()));
+                    }
                 }
             });
         })

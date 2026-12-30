@@ -155,6 +155,31 @@ fn the_project_folder_lists_what_is_not_committed_and_nobodys_commits() {
 }
 
 #[test]
+fn stage_and_discard_require_the_reviewed_index_content_and_mode() {
+    for (mode, source) in [("100644", "HEAD:project/code"), ("100755", "HEAD:shared")] {
+        let (_dir, target) = fixture();
+        let root = &target.root;
+        let file = root.join("shared");
+        fs::write(&file, "working edit\n").expect("edit");
+        let (change, patch) = shown(&target, Area::Working, "shared");
+        assert!(patch.expect("patch").contains("-start\n+working edit\n"));
+
+        let oid = git(root, &["rev-parse", source]);
+        git(root, &["update-index", "--cacheinfo", mode, &oid, "shared"]);
+        let index = || git(root, &["ls-files", "--stage", "--", "shared"]);
+        let staged = index();
+        assert!(stage(&target, std::slice::from_ref(&change)).is_err());
+        assert_eq!(index(), staged);
+        assert!(discard(&target, &change).is_err());
+        assert_eq!(
+            fs::read_to_string(&file).expect("kept edit"),
+            "working edit\n"
+        );
+        assert_eq!(index(), staged);
+    }
+}
+
+#[test]
 fn partial_staging_and_discard_keep_the_index_and_original_checkout_intact() {
     let (_dir, target) = fixture();
     let path = target.root.join("shared");
@@ -592,6 +617,24 @@ fn a_long_list_is_staged_in_parts() {
 }
 
 #[test]
+fn a_commit_requires_the_reviewed_branch_even_at_the_same_head() {
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    fs::write(root.join("shared"), "reviewed\n").expect("edit");
+    git(root, &["add", "shared"]);
+    let reviewed = changes(&target).expect("review");
+    let branch = reviewed.branch.as_deref().expect("branch");
+    git(root, &["switch", "-c", "other"]);
+    assert!(super::commit(&target, "Reviewed", &reviewed, &Stop::default()).is_err());
+    for name in [branch, "other"] {
+        assert_eq!(git(root, &["rev-parse", name]), reviewed.head);
+    }
+    git(root, &["switch", branch]);
+    super::commit(&target, "Reviewed", &reviewed, &Stop::default()).expect("original branch");
+    assert_eq!(git(root, &["log", "-1", "--format=%s"]), "Reviewed");
+}
+
+#[test]
 fn a_commit_takes_only_what_was_listed() {
     let (_dir, target) = fixture();
     let root = &target.root;
@@ -785,6 +828,54 @@ fn a_stopped_commit_or_push_says_what_became_of_it() {
     assert!(why.starts_with("Stopped."), "{why}");
     fs::remove_file(dir.path().join("hooks/pre-commit")).expect("no hook");
     super::commit(&target, "Again", &reviewed, &Stop::default()).expect("nothing is locked");
+}
+
+#[test]
+fn push_requires_the_single_reviewed_destination() {
+    let (dir, target) = fixture();
+    let head = ready_to_push(dir.path(), &target);
+    let root = &target.root;
+    let reviewed = changes(&target).expect("review");
+    assert!(!format!("{reviewed:?}").contains("origin.git"));
+    let original = dir.path().join("origin.git");
+    let other = dir.path().join("other.git");
+    git(dir.path(), &["init", "--bare", "other.git"]);
+    let refused = |work: &Changes| {
+        let why = push(&target, work).expect_err("destination not reviewed");
+        assert!(!why.contains("other.git") && !why.contains("origin.git"));
+        for remote in [&original, &other] {
+            assert_eq!(git(remote, &["for-each-ref"]), "");
+        }
+    };
+    let set = |url: &Path| {
+        git(
+            root,
+            &["config", "remote.origin.pushurl", url.to_str().unwrap()],
+        );
+    };
+    set(&other);
+    refused(&reviewed);
+    set(&original);
+    git(
+        root,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            other.to_str().unwrap(),
+        ],
+    );
+    refused(&reviewed);
+    let multiple = changes(&target).expect("several push URLs");
+    assert!(!multiple.has_origin);
+    refused(&multiple);
+    git(root, &["config", "--unset-all", "remote.origin.pushurl"]);
+    push(&target, &reviewed).expect("original destination");
+    assert_eq!(
+        git(&original, &["rev-parse", "refs/heads/globe/task"]),
+        head
+    );
+    assert_eq!(git(&other, &["for-each-ref"]), "");
 }
 
 #[test]

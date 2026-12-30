@@ -430,6 +430,23 @@ fn the_keyboard_reviews_stages_and_commits(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn slash_opens_the_filter_even_for_a_short_list(cx: &mut TestAppContext) {
+    let (_dir, _checkout, cx) = list(cx, &["a", "docs/b", "docs/c", "docs/d"]);
+    assert!(cx.debug_bounds("git-filter").is_none());
+    press(cx, "/");
+    assert!(cx.debug_bounds("git-filter").is_some());
+    cx.simulate_input("docs/c");
+    press(cx, "down");
+    assert!(cx.debug_bounds("git-file-0").is_none());
+    assert_eq!(selected(cx), "Not staged docs/c");
+    let review = page(cx);
+    assert!(cx.update(|window, cx| review.update(cx, |r, cx| r.escape(window, cx))));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("git-filter").is_none());
+    assert!(cx.debug_bounds("git-file-0").is_some());
+}
+
+#[gpui::test]
 fn a_filter_shows_the_files_that_match_and_the_arrows_choose_among_them(cx: &mut TestAppContext) {
     let names: Vec<_> = (0..20)
         .map(|i| format!("src/module-{i:02}/main.rs"))

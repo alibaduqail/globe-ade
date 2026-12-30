@@ -1,5 +1,6 @@
 use super::{
-    Area, Change, Changes, Lines, Outside, Preview, Seen, Stop, Target, Workspace,
+    Area, Change, Changes, Disk, IndexEntry, Lines, Outside, Preview, Seen, Stop, Target,
+    Workspace,
     command::{error, git, lines, run, run_hooked, succeeded, tail, text},
     hooks::{self, Hooks, Started},
     since::Since,
@@ -89,22 +90,27 @@ pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
             lines: None,
             seen,
         };
-        let working = |kind: u8, path: &[u8], module| {
-            let seen = on_disk(root, Path::new(OsStr::from_bytes(path)), module);
-            change(Area::Working, kind, path, seen)
+        let working = |kind: u8, path: &[u8], module, index| {
+            let disk = on_disk(root, Path::new(OsStr::from_bytes(path)), module);
+            change(Area::Working, kind, path, Seen::Working(disk, index))
         };
         let word = |word: &[u8]| String::from_utf8_lossy(word).into_owned();
+        let entry = |mode, oid| IndexEntry {
+            mode: word(mode),
+            oid: word(oid),
+        };
         match record[0] {
             b'#' => match words(3)[..] {
                 [_, b"branch.oid", oid] if oid != b"(initial)" => head = word(oid),
                 [_, b"branch.head", name] if name != b"(detached)" => branch = Some(word(name)),
                 _ => {}
             },
-            b'?' => files.push(working(b'?', &record[2..], false)),
+            b'?' => files.push(working(b'?', &record[2..], false, vec![])),
             // u XY sub m1 m2 m3 mW h1 h2 h3 path
             b'u' => match words(11)[..] {
-                [_, _, sub, .., path] => {
-                    files.push(working(b'U', path, sub.starts_with(b"S")));
+                [_, _, sub, m1, m2, m3, _, h1, h2, h3, path] => {
+                    let stages = vec![entry(m1, h1), entry(m2, h2), entry(m3, h3)];
+                    files.push(working(b'U', path, sub.starts_with(b"S"), stages));
                 }
                 _ => return Err(invalid()),
             },
@@ -123,7 +129,7 @@ pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
                 if x != b'.' {
                     // Nobody has to know what a new file was copied from.
                     let kind = if x == b'C' { b'A' } else { x };
-                    let seen = Seen::Index(word(mode), word(oid));
+                    let seen = Seen::Index(entry(mode, oid));
                     let old = old.filter(|_| x == b'R');
                     files.push(Change {
                         from: old.map(|old| OsStr::from_bytes(old).into()),
@@ -134,15 +140,16 @@ pub(super) fn status(root: &Path, only: &[&Path]) -> Result<Status, String> {
                     (b'.', _) => {}
                     // Only after git add --intent-to-add.
                     (b'R', Some(old)) => {
-                        files.push(working(b'A', path, false));
-                        files.push(working(b'D', old, false));
+                        files.push(working(b'A', path, false, vec![]));
+                        files.push(working(b'D', old, false, vec![entry(mode, oid)]));
                     }
-                    (b'C', Some(_)) => files.push(working(b'A', path, false)),
+                    (b'C', Some(_)) => files.push(working(b'A', path, false, vec![])),
                     _ => {
+                        let index = entry(mode, oid);
                         if y == b'D' {
-                            deleted.insert(OsStr::from_bytes(path), (word(mode), word(oid)));
+                            deleted.insert(OsStr::from_bytes(path), index.clone());
                         }
-                        files.push(working(y, path, sub.starts_with(b"S")));
+                        files.push(working(y, path, sub.starts_with(b"S"), vec![index]));
                     }
                 }
             }
@@ -170,13 +177,13 @@ fn sort(files: &mut [Change]) {
 
 /// Git sees a file that was moved and not staged yet as one that is gone and a
 /// new one. This makes one change of the two if the content is the same.
-fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, (String, String)>) {
+fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, IndexEntry>) {
     if deleted.is_empty() {
         return;
     }
     let new = files.iter().filter(|file| {
         // Every empty file has the same content.
-        file.kind == '?' && matches!(file.seen, Seen::File { size: 1.., .. })
+        file.kind == '?' && matches!(file.seen, Seen::Working(Disk::File { size: 1.., .. }, _))
     });
     let new: Vec<_> = new.map(|file| file.path.clone()).collect();
     if new.is_empty() || new.len() > FEW {
@@ -194,19 +201,23 @@ fn join_moved(root: &Path, files: &mut Vec<Change>, deleted: &HashMap<&OsStr, (S
         let Some(change) = files.iter().position(|f| f.kind == '?' && f.path == *path) else {
             continue;
         };
-        let Seen::File { mode, .. } = files[change].seen else {
+        let Seen::Working(Disk::File { mode, .. }, index) = &mut files[change].seen else {
             continue;
         };
-        let mode = match (mode & 0o170000, mode & 0o111) {
+        let mode = match (*mode & 0o170000, *mode & 0o111) {
             (0o100000, 0) => "100644",
             (0o100000, _) => "100755",
             _ => continue,
         };
-        let same = |(_, (was, had)): &(_, &(String, String))| was == mode && had == content;
-        let Some(old) = left.iter().position(same) else {
+        let Some(old) = left
+            .iter()
+            .position(|(_, was)| was.mode == mode && was.oid == content)
+        else {
             continue;
         };
-        let old = PathBuf::from(left.remove(old).0);
+        let (old, entry) = left.remove(old);
+        index.push(entry.clone());
+        let old = PathBuf::from(old);
         files[change].kind = 'R';
         files[change].from = Some(old.clone());
         files.retain(|f| f.area != Area::Working || f.kind != 'D' || f.path != old);
@@ -269,15 +280,15 @@ fn new_lines(file: &Path) -> Option<Lines> {
     (!text.contains(&0)).then_some(Lines { added, removed: 0 })
 }
 
-fn on_disk(root: &Path, path: &Path, module: bool) -> Seen {
+fn on_disk(root: &Path, path: &Path, module: bool) -> Disk {
     let file = root.join(path);
     match file.symlink_metadata() {
         // Git says why it can't use a file that nobody can read.
-        Err(_) => Seen::Missing,
+        Err(_) => Disk::Missing,
         Ok(meta) if meta.is_dir() && module => {
-            Seen::Module(text(&file, &["rev-parse", "HEAD"].map(OsStr::new)).unwrap_or_default())
+            Disk::Module(text(&file, &["rev-parse", "HEAD"].map(OsStr::new)).unwrap_or_default())
         }
-        Ok(meta) => Seen::File {
+        Ok(meta) => Disk::File {
             size: meta.size(),
             inode: meta.ino(),
             mode: meta.mode(),
@@ -481,10 +492,11 @@ fn holds_markers(text: &[u8]) -> bool {
     })
 }
 
-fn has_origin(root: &Path) -> Result<bool, String> {
-    Ok(git(root, &["remote".as_ref()])?
-        .split(|&b| b == b'\n')
-        .any(|name| name == b"origin"))
+fn push_origin(root: &Path) -> Option<super::RemoteOrigin> {
+    let args = ["remote", "get-url", "--push", "--all", "origin"].map(OsStr::new);
+    let urls = text(root, &args).ok()?;
+    // Never silently send one approved push to multiple destinations.
+    (!urls.is_empty() && !urls.contains(['\n', '\r'])).then_some(super::RemoteOrigin(urls))
 }
 
 /// Lists the changes of a copy, with the commits of its thread. In the project's own
@@ -521,6 +533,7 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
             markers.extend(committed.into_iter().map(|path| (Area::Committed, path)));
         }
     }
+    let origin = push_origin(root);
     let mut changes = Changes {
         head,
         branch,
@@ -529,7 +542,8 @@ pub fn changes(place: impl Into<Workspace>) -> Result<Changes, String> {
         commits,
         touched,
         newer,
-        has_origin: has_origin(root)?,
+        has_origin: origin.is_some(),
+        origin,
         markers,
         runs: Started::default(),
     };
@@ -823,7 +837,9 @@ fn supported(root: &Path, change: &Change) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         };
         let fits = if last {
-            meta.is_file() || meta.is_symlink() || matches!(change.seen, Seen::Module(_))
+            meta.is_file()
+                || meta.is_symlink()
+                || matches!(change.seen, Seen::Working(Disk::Module(_), _))
         } else {
             meta.is_dir()
         };
@@ -992,9 +1008,12 @@ pub fn stage(place: impl Into<Workspace>, files: &[Change]) -> Result<(), String
     }
     on_paths(root, &["add"], files)?;
     for file in files {
-        let module = matches!(file.seen, Seen::Module(_));
+        let Seen::Working(disk, _) = &file.seen else {
+            return Err("Only unstaged changes can be staged.".into());
+        };
+        let module = matches!(disk, Disk::Module(_));
         // Something wrote the file in the middle of that.
-        if on_disk(root, &file.path, module) != file.seen {
+        if on_disk(root, &file.path, module) != *disk {
             return Err(format!(
                 "{} changed while it was being staged. Review what is staged before you commit.",
                 file.path.display()
@@ -1051,7 +1070,7 @@ pub fn discard(place: impl Into<Workspace>, change: &Change) -> Result<(), Strin
     let now = current(root, change, Area::Working)?;
     unchanged(change, &now, "discarding it")?;
     let [change] = change else { unreachable!() };
-    if matches!(change.seen, Seen::Module(_)) {
+    if matches!(change.seen, Seen::Working(Disk::Module(_), _)) {
         return Err(format!(
             "{} is a submodule. Discard its changes in that folder.",
             change.path.display()
@@ -1105,6 +1124,11 @@ pub fn commit(
         let (path, from) = (file.path.clone(), file.from.clone());
         (path, from, file.kind, file.seen.clone())
     };
+    if now.branch != reviewed.branch {
+        return Err(
+            "The branch changed after review. Review the changes again before committing.".into(),
+        );
+    }
     if now.head != reviewed.head || !now.staged().map(content).eq(shown.map(content)) {
         return Err("What is staged changed after it was shown. Review it, then commit.".into());
     }
@@ -1148,10 +1172,11 @@ pub fn push(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Stri
     if place.head()? != reviewed.head || Some(name) != reviewed.branch.as_deref() {
         return Err("Thread commits changed. Review the updated diff before pushing.".into());
     }
-    if !has_origin(root)? {
-        return Err("This repository has no origin remote.".into());
+    let current = changes(target)?;
+    if current.origin.is_none() || current.origin != reviewed.origin {
+        return Err("The origin remote is missing, changed, or has several push URLs. Check origin before pushing.".into());
     }
-    let mut starts = changes(target)?.runs;
+    let mut starts = current.runs;
     // Nothing else of a copy's own runs there.
     starts.files.clear();
     if !starts.known(&reviewed.runs) {

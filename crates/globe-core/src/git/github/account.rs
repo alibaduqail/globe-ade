@@ -35,14 +35,18 @@ impl Gh {
     }
 }
 
-/// The name in GitHub's answer, if it can be part of an address. One that a
-/// company manages ends in `_` and the short name of the company.
 fn login(answer: &[u8]) -> Option<String> {
     let answer: serde_json::Value = serde_json::from_slice(answer).ok()?;
-    let name = answer["login"].as_str()?;
+    public_login(&answer).map(str::to_owned)
+}
+
+/// The name in GitHub's answer, if it can be part of an address. One that a
+/// company manages ends in `_` and the short name of the company.
+pub(super) fn public_login(user: &serde_json::Value) -> Option<&str> {
+    let name = user["login"].as_str()?;
     let fits = (1..=39).contains(&name.len());
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    (fits && name.bytes().all(plain)).then(|| name.to_owned())
+    (fits && name.bytes().all(plain)).then_some(name)
 }
 
 /// GitHub CLI prints the user code before waiting for approval. Keep the rest

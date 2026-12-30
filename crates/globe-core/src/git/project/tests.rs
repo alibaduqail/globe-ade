@@ -145,6 +145,24 @@ fn a_file_staged_behind_the_question_stays_out() {
 }
 
 #[test]
+fn changing_the_thread_branch_at_the_same_commit_stops_before_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    fs::write(target.root.join("index.html"), "reviewed").unwrap();
+    let work = changes(&target).unwrap();
+    run(&target.root, &["switch", "-c", "other"]);
+
+    assert!(bring_home(&target, &work, "New look", &Stop::default()).is_err());
+    let now = changes(&target).unwrap();
+    assert_eq!(now.head, work.head);
+    assert_eq!(now.files, work.files);
+    assert_eq!(
+        fs::read_to_string(project.join("index.html")).unwrap(),
+        "old"
+    );
+}
+
+#[test]
 fn work_that_changed_or_would_meet_the_users_own_edits_stays_out() {
     let temp = tempfile::tempdir().unwrap();
     let (project, target) = website(temp.path());
@@ -508,6 +526,48 @@ fn the_words_for_a_change_are_kept_when_the_agent_committed_already() {
     fs::write(target.root.join("about.html"), "x").unwrap();
     add(&target, "Log every order, too").unwrap();
     assert_eq!(last(), "Log every order, too");
+}
+
+#[test]
+fn a_hook_that_changes_the_committed_tree_or_branch_keeps_the_commit_in_the_thread() {
+    for (hook, script) in [
+        (
+            "pre-commit",
+            "echo built > report.txt && git add -- report.txt",
+        ),
+        (
+            "pre-commit",
+            "echo formatted > index.html && git add -- index.html",
+        ),
+        ("post-commit", "git switch -q -c other"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, target) = website(temp.path());
+        let hooks = project.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        globe_testing::script(&hooks.join(hook), &format!("#!/bin/sh\n{script}\n"));
+        fs::write(target.root.join("index.html"), "reviewed").unwrap();
+        let work = changes(&target).unwrap();
+        assert!(bring_home(&target, &work, "New look", &Stop::default()).is_err());
+        assert_eq!(
+            text(&project, &["rev-parse", "HEAD"].map(OsStr::new)).unwrap(),
+            work.head
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("index.html")).unwrap(),
+            "old"
+        );
+        assert!(!project.join("report.txt").exists());
+        let next = changes(&target).unwrap();
+        assert_ne!(next.head, work.head);
+        bring_home(&target, &next, "New look", &Stop::default()).expect("reviewed again");
+        for name in ["index.html", "report.txt"] {
+            assert_eq!(
+                fs::read(project.join(name)).ok(),
+                fs::read(target.root.join(name)).ok()
+            );
+        }
+    }
 }
 
 /// Such as a report of the tests, or a file that a formatter changed without staging it.

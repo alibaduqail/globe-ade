@@ -668,8 +668,9 @@ fn a_transcript_comes_when_the_window_wants_it_or_the_thread_goes_on() {
     copy.take_news();
     copy.desk(Action::OpenTranscript).unwrap();
     until_news(&copy, |notice| matches!(notice, Notice::Opened));
-    assert_eq!(copy.read(|t| t.record().session.turns().len()), 1);
+    // A notice from the other client's open can precede the transcript for this window.
     same(&copy, &owner);
+    assert_eq!(copy.read(|t| t.record().session.turns().len()), 1);
 
     // Another client goes on with a thread that this window only lists.
     host.engine.shutdown();

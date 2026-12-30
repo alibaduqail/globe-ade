@@ -52,7 +52,7 @@ Cloud sessions do not set the required GitHub status.
 For a clean branch already on GitHub, run `scripts/check-on-github.py` with the GitHub CLI signed in.
 It never pushes. It links to the run if macOS is still testing when Linux and mobile finish.
 When changing the container, you can also select the cloud check in **Run workflow**.
-It runs the suite and repeats the engine tests offline with the same cache.
+It runs the suite and repeats the engine and link tests offline with the same cache.
 
 ## What a change needs
 

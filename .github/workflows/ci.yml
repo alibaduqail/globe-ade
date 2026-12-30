@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/check-cloud.sh
-      - run: scripts/check-cloud.sh cargo test --offline --locked --test engine
+      - run: scripts/check-cloud.sh cargo test --offline --locked --test engine --test link
 
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:

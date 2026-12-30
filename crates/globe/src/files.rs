@@ -296,6 +296,10 @@ fn look(
             },
         }
     }
+    // Only a fresh scan can fill the places of files lost from a partial list.
+    if old.limited && below.iter().any(|path| !old.range(path).is_empty()) {
+        return whole();
+    }
     below = below
         .iter()
         .filter(|path| !path.ancestors().skip(1).any(|above| below.contains(above)))

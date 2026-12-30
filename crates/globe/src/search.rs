@@ -104,20 +104,20 @@ pub(crate) fn rank(query: &Key, name: &Key, around: &Key) -> Option<u8> {
 }
 
 /// Every place in `text` that holds the whole query, in the order of the text.
-/// The end of a line counts as a space. In `markdown`, the signs around bold
+/// Each whitespace character counts as a space. In `markdown`, the signs around bold
 /// words and code don't come between a word and the next, because nobody sees
 /// them.
 pub(crate) fn places(query: &Key, text: &str, markdown: bool) -> Vec<Range<usize>> {
     let Key(query) = query;
-    let query = query.trim();
+    let query = query.trim().replace(char::is_whitespace, " ");
     if query.is_empty() {
         return Vec::new();
     }
     let signs = ['*', '`'];
     let unseen = markdown && text.contains(signs) && !query.contains(signs);
     if text.is_ascii() && !unseen {
-        let text = text.to_ascii_lowercase().replace('\n', " ");
-        let found = text.match_indices(query);
+        let text = text.to_ascii_lowercase().replace(char::is_whitespace, " ");
+        let found = text.match_indices(&query);
         return found.map(|(at, _)| at..at + query.len()).collect();
     }
     // The text as it is compared, and which letter each of its bytes is from.
@@ -128,12 +128,10 @@ pub(crate) fn places(query: &Key, text: &str, markdown: bool) -> Vec<Range<usize
         if unseen && signs.contains(&c) {
             continue;
         }
-        if c.is_ascii() && rest.peek().is_none_or(|(_, next)| next.is_ascii()) {
-            compared.push(if c == '\n' {
-                ' '
-            } else {
-                c.to_ascii_lowercase()
-            });
+        if c.is_whitespace() {
+            compared.push(' ');
+        } else if c.is_ascii() && rest.peek().is_none_or(|(_, next)| next.is_ascii()) {
+            compared.push(c.to_ascii_lowercase());
         } else {
             // A letter goes with the marks that are stored after it.
             let mut letter = Key::new(&text[start..end]).0;
@@ -149,7 +147,7 @@ pub(crate) fn places(query: &Key, text: &str, markdown: bool) -> Vec<Range<usize
         }
         from.resize(compared.len(), (start, end));
     }
-    let found = compared.match_indices(query);
+    let found = compared.match_indices(&query);
     let found = found.map(|(at, _)| from[at].0..from[at + query.len() - 1].1);
     let mut found: Vec<_> = found.collect();
     // One sign can stand for several, such as `…` for three dots.
@@ -176,6 +174,12 @@ mod tests {
         assert_eq!(found("ガ", "カ\u{3099}ラス", false), ["カ\u{3099}"]);
         assert_eq!(found("k", "カ é k", false), ["k"]);
         assert_eq!(found("two lines", "on two\nlines", false), ["two\nlines"]);
+        assert_eq!(
+            found("test 日本語", "test\n日本語", false),
+            ["test\n日本語"]
+        );
+        assert_eq!(found("a b", "a\u{2028}b", false), ["a\u{2028}b"]);
+        assert_eq!(found("a\u{2028}b", "a\tb", false), ["a\tb"]);
         // Bold words read on into the next.
         assert_eq!(found("rye bread", "**rye** bread", true), ["rye** bread"]);
         assert_eq!(found("**rye", "**rye** bread", true), ["**rye"]);

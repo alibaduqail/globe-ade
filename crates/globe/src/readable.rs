@@ -166,7 +166,7 @@ pub(crate) struct Piece {
     pub text: SharedString,
     words: Vec<Range<usize>>,
     /// It starts in the middle of a line, whose sign is on the piece before.
-    goes_on: bool,
+    pub goes_on: bool,
     /// The text is this line of a plan.
     pub plan: Option<plan::Line>,
 }
@@ -178,7 +178,7 @@ impl Piece {
             name: None,
             text: line.source.clone(),
             words: Vec::new(),
-            goes_on: false,
+            goes_on: line.goes_on,
             plan: Some(line),
         }
     }

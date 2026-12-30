@@ -274,10 +274,13 @@ impl Graph {
     /// or a reply that a small globe waits for.
     pub fn follow(&mut self, root: PathBuf, working: bool, cx: &mut Context<Self>) {
         if self.root.as_ref() != Some(&root) {
-            self.root = Some(root);
-            (self.files, self.glance) = (None, None);
-            self.waited_for = false;
-            if self.drawn.strong_count() > 0 {
+            let drawn = self.drawn.strong_count() > 0;
+            // A press, a pending scan and every point belong to the old folder.
+            *self = Self {
+                root: Some(root),
+                ..Self::new(self.theme)
+            };
+            if drawn {
                 cx.notify();
             }
         }
@@ -1252,6 +1255,59 @@ mod tests {
         cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
         assert_ne!(graph.read_with(cx, |g, _| g.orbit.orientation), angles);
+    }
+
+    #[gpui::test]
+    fn changing_roots_clears_the_map_and_cancels_a_press(cx: &mut TestAppContext) {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for root in [first.path(), second.path()] {
+            std::fs::write(root.join("same.rs"), "").unwrap();
+        }
+        let (graph, cx) = cx.add_window_view(|_, cx| {
+            let mut graph = Graph::new(Theme::for_space(0));
+            graph.follow(first.path().to_owned(), false, cx);
+            graph
+        });
+        // Files may have finished listing the next folder before the map switches.
+        let _need = cx.update(|_, cx| {
+            let folder = crate::files::Folder::at(second.path(), cx);
+            folder.update(cx, |folder, cx| folder.need(cx))
+        });
+        cx.run_until_parked();
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let heard = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&graph, move |_, _: &OpenFile, _| heard.set(heard.get() + 1))
+                .detach();
+        });
+        let p = graph.read_with(cx, |g, _| g.screen(g.atlas.points[0]).0);
+        cx.simulate_mouse_move(p, None, Modifiers::default());
+        cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+        graph.update(cx, |graph, cx| {
+            graph.follow(second.path().to_owned(), false, cx);
+            assert_eq!(graph.small().len(), 0);
+            assert_eq!(graph.status, Some("Reading files…"));
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+        assert_eq!(opened.get(), 0);
+        assert_eq!(
+            graph.read_with(cx, |g, _| g.small().find(Path::new("same.rs"))),
+            Some(0)
+        );
+        cx.simulate_mouse_move(p, None, Modifiers::default());
+        cx.simulate_click(p, Modifiers::default());
+        assert_eq!(opened.get(), 1);
+
+        graph.update(cx, |graph, cx| {
+            graph.follow(second.path().join("missing"), false, cx);
+        });
+        cx.run_until_parked();
+        graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.status, Some("Folder unavailable"));
+            assert_eq!(graph.small().len(), 0);
+        });
     }
 
     /// Whoever turns the globe has a file under the pointer too.

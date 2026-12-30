@@ -31,6 +31,8 @@ pub(crate) enum Content {
 }
 
 pub(crate) struct Preview {
+    /// The file read through an in-project link, relative to the same folder.
+    pub target: Option<PathBuf>,
     pub content: Content,
     /// The size of the file, and how much of it is shown.
     pub note: String,
@@ -91,22 +93,25 @@ fn follow(root: &Path, link: &Path) -> Option<Result<PathBuf, String>> {
 }
 
 fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
-    match follow(root, relative) {
+    let target = match follow(root, relative) {
         Some(Err(why)) => {
             return Ok(Preview {
+                target: None,
                 content: Content::Nothing(why),
                 note: String::new(),
                 cut: false,
             });
         }
-        Some(Ok(target)) => return read(root, &target),
-        None => {}
-    }
+        Some(Ok(target)) => Some(target),
+        None => None,
+    };
+    let relative = target.as_deref().unwrap_or(relative);
     let mut file = open_relative(root, relative)?;
     let size = file.metadata()?.len();
     if let Some(format) = picture(relative) {
         if size > MAX_PICTURE {
             return Ok(Preview {
+                target,
                 content: Content::Nothing("This picture is too large to show here.".into()),
                 note: bytes(size),
                 cut: false,
@@ -116,11 +121,13 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
         file.read_to_end(&mut data)?;
         return Ok(match unpack(&data, format) {
             Ok((picture, [width, height])) => Preview {
+                target,
                 note: format!("{width} × {height}  ·  {}", bytes(size)),
                 content: picture,
                 cut: false,
             },
             Err(_) => Preview {
+                target,
                 content: Content::Nothing("This picture is damaged, or it isn’t a picture.".into()),
                 note: bytes(size),
                 cut: false,
@@ -131,6 +138,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
     file.take(MAX_TEXT as u64 + 1).read_to_end(&mut data)?;
     if data.contains(&0) {
         return Ok(Preview {
+            target,
             content: Content::Nothing(
                 "Globe shows text and pictures. This file is neither.".into(),
             ),
@@ -170,6 +178,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
         note.push_str("  ·  read as Latin-1");
     }
     Ok(Preview {
+        target,
         content: Content::Text(text),
         note,
         cut,

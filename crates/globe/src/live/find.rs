@@ -9,12 +9,13 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::{
-    readable::{Work, visible},
+    readable::visible,
     session::{ItemContent, Outcome, Session, Turn, TurnState},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::{
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     time::Duration,
@@ -39,6 +40,26 @@ struct Match {
     range: Range<usize>,
     /// About how far down the row it is, from 0 to 1.
     depth: f32,
+}
+
+/// A match has one destination, but can mark several rows.
+#[derive(Default)]
+struct Results {
+    matches: Vec<Match>,
+    rows: HashMap<(Key, usize), Marks>,
+}
+
+struct Marks {
+    text: SharedString,
+    ranges: Vec<(Range<usize>, usize)>,
+}
+
+/// The bytes of a passage that appear in one row. A repeated fence or
+/// table heading belongs to the displayed text only.
+struct Row {
+    part: usize,
+    source: Range<usize>,
+    text: SharedString,
 }
 
 /// Where something was said in a thread.
@@ -83,8 +104,9 @@ pub(crate) fn said(session: &Session) -> Vec<Passage> {
             let text = match &item.content {
                 ItemContent::Text(text) => text.clone(),
                 _ => {
-                    let parts = (0..section.len()).filter_map(|part| section.text(part));
-                    parts.collect::<Vec<_>>().join("\n")
+                    let mut parts = Vec::new();
+                    section.passages(|text, _| parts.push(text.to_owned()));
+                    parts.join("\n")
                 }
             };
             passages.push(Passage {
@@ -106,7 +128,7 @@ pub(super) struct Find {
     back: Option<FocusHandle>,
     /// What the matches are for.
     query: search::Key,
-    matches: Vec<Match>,
+    results: Results,
     at: Option<usize>,
     /// The section that was opened to show the match in it.
     opened: Option<(Key, Unfolded)>,
@@ -144,10 +166,10 @@ pub(super) fn notice(turn: &Turn) -> Option<String> {
 }
 
 /// Looks through the whole thread. It builds the rows of one section at a time.
-fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Vec<Match> {
+fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Results {
     let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
     let asking: Vec<_> = session.asking().cloned().collect();
-    let mut found = Vec::new();
+    let mut found = Results::default();
     let plain = |key, text: &str| {
         let mut section = Section::new(key);
         section.body = Body::plain(text);
@@ -155,7 +177,7 @@ fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Vec<Matc
     };
     for (i, turn) in session.turns().iter().enumerate() {
         if let Some(prompt) = &turn.prompt {
-            plain(Key::Prompt(i), prompt).search(query, &mut found);
+            plain(Key::Prompt(i), prompt.trim_end()).search(query, &mut found);
         }
         for item in &turn.items {
             let mut section = Section::new(Key::Item(item.block));
@@ -173,8 +195,7 @@ fn look(session: &Session, folders: &[PathBuf], query: &search::Key) -> Vec<Matc
         if let Some(text) = notice(turn) {
             plain(Key::Notice(i), &visible(&text)).search(query, &mut found);
         }
-        if found.len() >= MOST {
-            found.truncate(MOST);
+        if found.matches.len() >= MOST {
             break;
         }
     }
@@ -209,59 +230,84 @@ impl Section {
         })
     }
 
-    /// The places in a row that have the words.
-    fn places(&self, part: usize, query: &search::Key) -> Vec<Range<usize>> {
-        let Some(text) = self.text(part) else {
-            return Vec::new();
-        };
-        let markdown = matches!(self.key, Key::Item(_)) && self.details.is_none();
-        let mut places = search::places(query, &text, markdown);
-        if markdown && !places.is_empty() {
-            // The row before has these words too, and shows them.
-            let (_, repeated) = self.body.place(part);
-            places.retain(|place| place.start >= repeated);
-        }
-        places
-    }
-
-    fn search(&self, query: &search::Key, found: &mut Vec<Match>) {
-        let before = found.len();
+    /// Keep each message, plan or tool field together across display cuts.
+    fn passages(&self, mut read: impl FnMut(&str, &[Row])) {
+        let mut source = String::new();
+        let mut rows = Vec::new();
         for part in 0..self.len() {
-            let places = self.places(part, query);
-            if places.is_empty() {
+            let Some(text) = self.text(part) else {
                 continue;
-            }
-            let text = self.text(part).unwrap_or_default();
-            found.extend(places.into_iter().map(|range| Match {
-                key: self.key,
+            };
+            let repeated = if let Some(details) = &self.details {
+                let offset = part - 1;
+                let input = details.input.get(offset);
+                let starts = match input {
+                    Some(piece) => !piece.goes_on && piece.plan.is_none(),
+                    None => {
+                        offset == details.input.len()
+                            || offset == details.input.len() + self.body.len()
+                    }
+                };
+                if starts && !rows.is_empty() {
+                    read(&source, &rows);
+                    source.clear();
+                    rows.clear();
+                } else if !rows.is_empty() && input.is_some_and(|piece| !piece.goes_on) {
+                    source.push('\n');
+                }
+                0
+            } else {
+                text.len() - self.body.bytes(part)
+            };
+            let start = source.len();
+            source.push_str(&text[repeated..]);
+            rows.push(Row {
                 part,
-                depth: depth(&text, range.start),
-                range,
-            }));
+                source: start..source.len(),
+                text,
+            });
         }
-        self.search_across(query, found);
-        found[before..].sort_by_key(|found| (found.part, found.range.start));
+        if !rows.is_empty() {
+            read(&source, &rows);
+        }
     }
 
-    /// Finds words that go on in the next line of a plan, where each line is a row. The
-    /// first of the two shows where they begin.
-    fn search_across(&self, query: &search::Key, found: &mut Vec<Match>) {
-        let details = self.details.as_ref();
-        let Some(details) = details.filter(|d| d.work == Some(Work::Plan)) else {
-            return;
-        };
-        for (i, pair) in details.input.windows(2).enumerate() {
-            let (first, next) = (&pair[0].text, &pair[1].text);
-            let both = format!("{first}\n{next}");
-            let places = search::places(query, &both, false).into_iter();
-            let across = places.filter(|at| at.start < first.len() && at.end > first.len() + 1);
-            found.extend(across.map(|at| Match {
-                key: self.key,
-                part: i + 1,
-                depth: depth(first, at.start),
-                range: at.start..first.len(),
-            }));
-        }
+    fn search(&self, query: &search::Key, found: &mut Results) {
+        let markdown = matches!(self.key, Key::Item(_)) && self.details.is_none();
+        self.passages(|text, rows| {
+            let places = search::places(query, text, markdown);
+            for place in places.into_iter().take(MOST - found.matches.len()) {
+                let at = found.matches.len();
+                let first = rows.partition_point(|row| row.source.end <= place.start);
+                for row in rows[first..]
+                    .iter()
+                    .take_while(|row| row.source.start < place.end)
+                {
+                    if row.source.is_empty() {
+                        continue;
+                    }
+                    let repeated = row.text.len() - row.source.len();
+                    let start = repeated + place.start.saturating_sub(row.source.start);
+                    let end = repeated + place.end.min(row.source.end) - row.source.start;
+                    if at == found.matches.len() {
+                        found.matches.push(Match {
+                            key: self.key,
+                            part: row.part,
+                            depth: depth(&row.text, start),
+                            range: start..end,
+                        });
+                    }
+                    let marks = found
+                        .rows
+                        .entry((self.key, row.part))
+                        .or_insert_with(|| Marks {
+                            text: row.text.clone(),
+                            ranges: Vec::new(),
+                        });
+                    marks.ranges.push((start..end, at));
+                }
+            }
+        });
     }
 }
 
@@ -281,7 +327,7 @@ impl Live {
                 aim: None,
                 back: window.focused(cx),
                 query: search::Key::default(),
-                matches: Vec::new(),
+                results: Results::default(),
                 at: None,
                 opened: None,
                 looking: None,
@@ -352,7 +398,7 @@ impl Live {
         let again = query == find.query && !aimed;
         if query.is_empty() {
             (find.query, find.at, find.looking) = (query, None, None);
-            find.matches.clear();
+            find.results = Results::default();
             return cx.notify();
         }
         let folders = self.folders.clone();
@@ -382,23 +428,21 @@ impl Live {
 
     /// Takes the answer of a search. The thread was `empty` if its transcript was
     /// still to come.
-    fn found(
-        &mut self,
-        query: search::Key,
-        matches: Vec<Match>,
-        empty: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn found(&mut self, query: search::Key, results: Results, empty: bool, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else { return };
-        let old = find.at.and_then(|at| find.matches.get(at)).cloned();
+        let old = find.at.and_then(|at| find.results.matches.get(at)).cloned();
         let same = find.query == query;
         find.looking = None;
         if std::mem::take(&mut find.stale) {
             cx.emit(Look);
         }
-        (find.query, find.matches, find.at) = (query, matches, None);
+        (find.query, find.results, find.at) = (query, results, None);
         if let Some((key, words)) = &find.aim {
-            let there = find.matches.iter().position(|found| found.key == *key);
+            let there = find
+                .results
+                .matches
+                .iter()
+                .position(|found| found.key == *key);
             let over = !empty || *words != find.query;
             if over {
                 find.aim = None;
@@ -409,7 +453,7 @@ impl Live {
         }
         if same && let Some(old) = old {
             // New text moves nobody.
-            find.at = find.matches.iter().position(|found| *found == old);
+            find.at = find.results.matches.iter().position(|found| *found == old);
             if find.at.is_some() {
                 return cx.notify();
             }
@@ -435,7 +479,7 @@ impl Live {
 
     pub(super) fn step_match(&mut self, on: bool, cx: &mut Context<Self>) {
         let Some(find) = &self.find else { return };
-        let Some(last) = find.matches.len().checked_sub(1) else {
+        let Some(last) = find.results.matches.len().checked_sub(1) else {
             return;
         };
         let next = match find.at {
@@ -455,7 +499,7 @@ impl Live {
     /// opened for the last one close again.
     fn show_match(&mut self, next: usize, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else { return };
-        let Some(found) = find.matches.get(next).cloned() else {
+        let Some(found) = find.results.matches.get(next).cloned() else {
             return;
         };
         find.at = Some(next);
@@ -528,14 +572,20 @@ impl Live {
         let Some(find) = self.find.as_ref().filter(|find| !find.query.is_empty()) else {
             return Vec::new();
         };
-        let at = find.at.and_then(|at| find.matches.get(at));
-        let at = at.filter(|at| at.key == section.key && at.part == part);
-        let places = section.places(part, &find.query).into_iter();
-        places
-            .map(|place| {
-                let here = at.is_some_and(|at| at.range == place);
-                (place, here)
-            })
+        let Some(marks) = find.results.rows.get(&(section.key, part)) else {
+            return Vec::new();
+        };
+        // A completed reply can correct its streamed text before the next search finishes.
+        if !section
+            .text(part)
+            .is_some_and(|text| text.starts_with(marks.text.as_str()))
+        {
+            return Vec::new();
+        }
+        marks
+            .ranges
+            .iter()
+            .map(|(place, at)| (place.clone(), find.at == Some(*at)))
             .collect()
     }
 
@@ -545,10 +595,10 @@ impl Live {
         let Some(find) = &self.find else {
             return Vec::new();
         };
-        let mut rows = Vec::with_capacity(find.matches.len());
+        let mut rows = Vec::with_capacity(find.results.matches.len());
         // Both are in the order of the thread.
         let mut from = 0;
-        for (i, found) in find.matches.iter().enumerate() {
+        for (i, found) in find.results.matches.iter().enumerate() {
             let rest = self.sections[from..].iter();
             // One that is gone since the search is left out.
             let Some(on) = rest.into_iter().position(|s| s.key == found.key) else {
@@ -567,8 +617,8 @@ impl Live {
 
     pub(super) fn find_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let find = self.find.as_ref()?;
-        let none = find.matches.is_empty();
-        let count = match (find.at, find.matches.len()) {
+        let none = find.results.matches.is_empty();
+        let count = match (find.at, find.results.matches.len()) {
             _ if find.query.is_empty() && find.looking.is_some() => "Searching…".to_owned(),
             _ if find.query.is_empty() => String::new(),
             (_, 0) => "No matches".to_owned(),
@@ -655,6 +705,6 @@ impl Live {
     pub(crate) fn find_state(&self) -> (Option<usize>, usize) {
         let find = self.find.as_ref().expect("an open search");
         assert!(find.looking.is_none());
-        (find.at, find.matches.len())
+        (find.at, find.results.matches.len())
     }
 }

@@ -55,6 +55,7 @@ pub(crate) struct Explorer {
 /// The file on screen.
 struct Opened {
     path: PathBuf,
+    target: Option<PathBuf>,
     /// Loading again keeps what is shown until there is something newer.
     view: Option<View>,
     /// How large the file is and how much of it is shown.
@@ -66,6 +67,12 @@ struct Opened {
     // Opening something else drops it. A late result can no longer update the
     // view, even when reopening the same file.
     _task: Task<()>,
+}
+
+impl Opened {
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.path).chain(&self.target)
+    }
 }
 
 enum View {
@@ -134,7 +141,9 @@ impl Explorer {
         cx.observe(&folder, |this, _, cx| this.listed(cx)).detach();
         cx.subscribe(&folder, |this, _, Edited(paths), cx| {
             if let Some(opened) = &this.preview
-                && paths.as_ref().is_none_or(|p| p.contains(&opened.path))
+                && paths
+                    .as_ref()
+                    .is_none_or(|edited| opened.paths().any(|p| edited.contains(p)))
             {
                 this.reload(cx);
             }
@@ -199,8 +208,9 @@ impl Explorer {
             return;
         }
         if let (Some(opened), Some(had), Some(now)) = (&self.preview, had, &self.shown)
-            && had.paths.binary_search(&opened.path).is_ok()
-            && now.paths.binary_search(&opened.path).is_err()
+            && opened
+                .paths()
+                .any(|p| had.paths.binary_search(p).is_ok() && now.paths.binary_search(p).is_err())
         {
             // It is gone, and the text on screen should not look as if it weren't.
             self.reload(cx);
@@ -270,6 +280,7 @@ impl Explorer {
         self.preview = Some(Opened {
             wrap: is_prose(&path),
             path,
+            target: None,
             view: None,
             note: String::new(),
             cut: false,
@@ -294,6 +305,7 @@ impl Explorer {
         cx.notify();
         let (content, note) = match found {
             Ok(preview) => {
+                opened.target = preview.target;
                 opened.cut = preview.cut;
                 (preview.content, preview.note)
             }

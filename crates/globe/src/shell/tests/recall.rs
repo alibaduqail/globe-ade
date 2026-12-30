@@ -161,6 +161,21 @@ fn what_was_said_is_found_in_threads_that_were_not_opened(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_result_split_between_rows_opens_at_the_identifier(cx: &mut TestAppContext) {
+    let storage = tempfile::tempdir().unwrap();
+    let reply = format!("{}unique_identifier", "x".repeat(3065));
+    let (shell, w) = open(cx, storage.path(), |root| {
+        vec![saved(root, "Identifiers", 1_000, &[("Find it", &reply)])]
+    });
+    w.simulate_keystrokes(SEARCH);
+    w.simulate_input("unique_identifier");
+    rest(w);
+    assert!(rows(&shell, w)[1].contains("unique_identifier"));
+    w.simulate_keystrokes("enter");
+    assert_eq!(landed(&shell, w), ("Identifiers".to_owned(), Some(0), 1));
+}
+
+#[gpui::test]
 fn words_that_are_apart_find_the_place_too(cx: &mut TestAppContext) {
     let storage = tempfile::tempdir().unwrap();
     let (shell, w) = open(cx, storage.path(), |root| {

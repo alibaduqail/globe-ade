@@ -293,6 +293,40 @@ fn a_link_says_where_it_leads(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_link_preview_follows_edits_retargets_and_removal(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("rows")).unwrap();
+    fs::write(root.join("rows/a.csv"), "first").unwrap();
+    fs::write(root.join("rows/b.csv"), "second").unwrap();
+    let link = root.join("latest.csv");
+    symlink("rows/a.csv", &link).unwrap();
+    let (view, cx) = browser(cx, root);
+    view.update(cx, |view, cx| view.open("latest.csv".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), "first");
+
+    fs::write(root.join("rows/a.csv"), "edited").unwrap();
+    touch(&view, cx, &["rows/a.csv"]);
+    assert_eq!(text(&view, cx), "edited");
+
+    fs::remove_file(&link).unwrap();
+    symlink("rows/b.csv", &link).unwrap();
+    touch(&view, cx, &["latest.csv"]);
+    assert_eq!(text(&view, cx), "second");
+    fs::write(root.join("rows/b.csv"), "changed").unwrap();
+    touch(&view, cx, &["rows/b.csv"]);
+    assert_eq!(text(&view, cx), "changed");
+
+    fs::remove_file(root.join("rows/b.csv")).unwrap();
+    touch(&view, cx, &["rows/b.csv"]);
+    assert!(cx.debug_bounds("explorer-nothing").is_some());
+    fs::remove_file(link).unwrap();
+    touch(&view, cx, &["latest.csv"]);
+    assert!(cx.debug_bounds("explorer-error").is_some());
+}
+
+#[gpui::test]
 fn a_file_goes_to_the_program_that_shows_it(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
     let root = dir.path();

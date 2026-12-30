@@ -33,6 +33,8 @@ enum Look {
 pub(crate) struct Line {
     /// As the agent wrote it, which is also what a screen reader reads.
     pub source: SharedString,
+    /// A long line was split here for display, without a newline.
+    pub goes_on: bool,
     kind: Kind,
     indent: usize,
     /// The sign of a list item. Before a command it would be a part of that, so it
@@ -99,14 +101,14 @@ pub(crate) fn lines(plan: &str) -> Vec<Line> {
             list = is_item || far && list;
         }
         if source.len() <= LONGEST {
-            lines.push(Line::new(source, code));
+            lines.push(Line::new(source, code, false));
             continue;
         }
         let mut rest = source;
         while !rest.is_empty() {
             let end = rest.floor_char_boundary(LONGEST);
             let (piece, more) = rest.split_at(end);
-            lines.push(Line::new(piece, true));
+            lines.push(Line::new(piece, true, rest.len() < source.len()));
             rest = more;
         }
     }
@@ -178,9 +180,10 @@ fn words(line: &str) -> (String, Vec<(Range<usize>, Look)>) {
 }
 
 impl Line {
-    fn new(source: &str, code: bool) -> Self {
+    fn new(source: &str, code: bool, goes_on: bool) -> Self {
         let line = |kind, indent, bullet, (text, looks): (String, _)| Self {
             source: source.to_owned().into(),
+            goes_on,
             kind,
             indent,
             bullet,

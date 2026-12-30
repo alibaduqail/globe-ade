@@ -212,6 +212,25 @@ fn a_limit_never_hides_the_end_of_the_alphabet() {
     );
 }
 
+#[test]
+fn deleting_a_listed_file_makes_room_for_one_beyond_the_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(root, &["a", "b", "c"]);
+    let limited = Arc::new(Listing::of(root).unwrap().finish(2));
+    assert_eq!(names(&limited), ["a", "b"]);
+    assert!(limited.limit().is_some());
+
+    fs::write(root.join("a"), "updated").unwrap();
+    let edit = look(root, Some(&limited), paths(&["a"])).unwrap();
+    assert_eq!(edit.edited, Some(vec![PathBuf::from("a")]));
+
+    fs::remove_file(root.join("a")).unwrap();
+    let next = look(root, Some(&edit.listing), paths(&["a"])).unwrap();
+    assert_eq!(names(&next.listing), ["b", "c"]);
+    assert_eq!(next.listing.limit(), None);
+}
+
 /// Every step is made on disk and told by name. The result has to be the list
 /// that a fresh look gives.
 fn follows_changes(root: &Path) {

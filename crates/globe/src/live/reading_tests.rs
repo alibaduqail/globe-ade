@@ -228,6 +228,94 @@ fn the_words_that_are_marked_are_the_words_on_screen(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_split_identifier_is_one_match_with_a_mark_in_each_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Find it".into())));
+    let reply = format!("{}unique_identifier", "x".repeat(3065));
+    text(&mut session, 1, &reply);
+    finish(&mut session);
+    sync(&view, &session, cx);
+    find(&view, &session, cx, "unique_identifier");
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(0), 1));
+        let section = live.sections.last().unwrap();
+        assert_eq!(live.match_rows(), [(section.start, true)]);
+        assert_eq!(live.marks(section, 0), [(3065..3072, true)]);
+        assert_eq!(live.marks(section, 1), [(0..10, true)]);
+    });
+}
+
+#[gpui::test]
+fn a_repeated_code_fence_does_not_interrupt_or_receive_a_match(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Show code".into())));
+    let reply = format!("```rust\n{}test\n日本語\n```", "line\n".repeat(62));
+    text(&mut session, 1, &reply);
+    finish(&mut session);
+    sync(&view, &session, cx);
+    find(&view, &session, cx, "test 日本語");
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(0), 1));
+        let section = live.sections.last().unwrap();
+        for (part, expected) in ["test\n", "日本語"].into_iter().enumerate() {
+            let marks = live.marks(section, part);
+            assert_eq!(marks.len(), 1);
+            assert!(marks[0].1);
+            assert_eq!(&section.body.part(part)[marks[0].0.clone()], expected);
+        }
+    });
+}
+
+#[gpui::test]
+fn a_phrase_across_plan_lines_is_marked_as_one_match(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Make a plan".into())));
+    let plan = format!(
+        "prepare the\nreport\ncheck the report\n{}unique_identifier",
+        "x".repeat(3065)
+    );
+    session.apply(Event::BlockCompleted {
+        block: block(1),
+        content: BlockContent::ToolCall {
+            call: ToolCallId::new("plan"),
+            name: "ExitPlanMode".into(),
+            input: json!({
+                "plan": plan,
+                "planFilePath": "/plans/a.md"
+            }),
+        },
+        aborted: false,
+    });
+    finish(&mut session);
+    sync(&view, &session, cx);
+    assert_eq!(super::said(&session).last().unwrap().text, plan);
+    find(&view, &session, cx, "the report");
+    for selected in [0, 1] {
+        view.read_with(cx, |live, _| {
+            assert_eq!(live.find_state(), (Some(selected), 2));
+            let section = live.sections.last().unwrap();
+            assert_eq!(live.marks(section, 1), [(8..11, selected == 0)]);
+            assert_eq!(live.marks(section, 2), [(0..6, selected == 0)]);
+            assert_eq!(live.marks(section, 3), [(6..16, selected == 1)]);
+        });
+        if selected == 0 {
+            cx.simulate_keystrokes("enter");
+        }
+    }
+    find(&view, &session, cx, "the report check");
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.find_state(), (Some(0), 1));
+        let section = live.sections.last().unwrap();
+        assert_eq!(live.marks(section, 1), [(8..11, true)]);
+        assert_eq!(live.marks(section, 2), [(0..6, true)]);
+        assert_eq!(live.marks(section, 3), [(0..5, true)]);
+    });
+}
+
+#[gpui::test]
 fn news_moves_nobody_who_searches(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let mut session = with_steps();

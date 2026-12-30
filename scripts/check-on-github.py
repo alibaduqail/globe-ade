@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs every check on GitHub's computers, waits, and prints only what failed.
+"""Runs every check on GitHub's computers and prints failures and pending checks.
 
     scripts/check-on-github.py
 
@@ -8,7 +8,8 @@ pushed here, so push the branch first. If a pull request already started a run f
 commit, it waits for that one. Stop it at any time: the run goes on, and the next call
 finds it again.
 
-It ends with 0 if Linux passed and nothing failed, 1 if a job failed, and 2 if there is
+Once Linux and the other jobs pass, it leaves macOS running on GitHub. It ends
+with 0 if Linux passed and nothing failed, 1 if a job failed, and 2 if there is
 no result.
 """
 
@@ -83,13 +84,16 @@ def start_run(branch, commit):
     return find_run(commit, 60) or stop("GitHub took the request but shows no run. Try again.")
 
 
-def says_nothing(job):
-    """GitHub never gave it a computer, or ended it before it had a result."""
-    return job["conclusion"] == "cancelled" or job["status"] not in ("completed", "in_progress")
+def settled(job):
+    if job["status"] != "completed":
+        return False
+    return job["conclusion"] in ("success", "skipped") or (
+        job["name"] == "check" and job["conclusion"] == "cancelled"
+    )
 
 
 def wait(number):
-    """The jobs, once one has failed, or Linux has passed and no other is at work."""
+    """Return failures immediately. Only the macOS job can keep running after success."""
     end = time.monotonic() + LONGEST
     misses = 0
     while time.monotonic() < end:
@@ -103,14 +107,27 @@ def wait(number):
             failed = [
                 j for j in jobs if j["conclusion"] not in ("", "success", "skipped", "cancelled")
             ]
-            linux = any(j["name"] == "linux" and j["conclusion"] == "success" for j in jobs)
-            at_work = any(j["status"] == "in_progress" for j in jobs)
-            if failed or (linux and not at_work):
+            if failed:
                 return jobs, failed
             if now["conclusion"] == "cancelled":
                 stop("The run was cancelled. A newer push to the branch does that.")
+            linux = any(j["name"] == "linux" and j["conclusion"] == "success" for j in jobs)
+            pending = [j for j in jobs if not settled(j)]
             if now["status"] == "completed":
-                stop("The run ended without a result for Linux.")
+                if not linux:
+                    stop("The run ended without a result for Linux.")
+                if now["conclusion"] != "success" or pending:
+                    stop("The run ended without a complete result.")
+                return jobs, failed
+            running = now["status"] == "in_progress" and not now["conclusion"]
+            if linux and running and len(pending) == 1:
+                job = pending[0]
+                if (
+                    job["name"] == "check"
+                    and job["status"] in ("queued", "in_progress")
+                    and not job["conclusion"]
+                ):
+                    return jobs, failed
         time.sleep(POLL)
     stop("Still no result. Run this again to go on waiting.")
 
@@ -163,8 +180,11 @@ def main():
         print("\nIf GitHub is to blame and not the change: gh run rerun --failed", found["databaseId"])
         sys.exit(1)
     print("Passed:", ", ".join(j["name"] for j in jobs if j["conclusion"] == "success"))
-    if missing := [j["name"] for j in jobs if says_nothing(j)]:
-        print("No result, so nothing is known yet from:", ", ".join(missing))
+    if any(j["name"] == "check" and j["status"] == "in_progress" for j in jobs):
+        print(f"Pending: check (macOS). Follow the run at {found['url']}")
+    for job in jobs:
+        if job["status"] == "queued" or job["conclusion"] == "cancelled":
+            print("No result, so nothing is known yet from:", job["name"])
 
 
 if __name__ == "__main__":

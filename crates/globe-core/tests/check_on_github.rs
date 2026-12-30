@@ -17,6 +17,8 @@ const FAILED: &str =
     r#"{"name":"linux","conclusion":"failure","status":"completed","databaseId":1,"steps":[{}]}"#;
 const NO_MAC: &str =
     r#"{"name":"check","conclusion":"","status":"queued","databaseId":2,"steps":[]}"#;
+const RUNNING_MAC: &str =
+    r#"{"name":"check","conclusion":"","status":"in_progress","databaseId":2,"steps":[{}]}"#;
 
 /// A repository with one commit that its `origin` has too, on the branch `work`.
 struct Project {
@@ -48,7 +50,7 @@ case "$*" in
   "run list"*) if [ -e started ]; then echo '[{"databaseId":7,"conclusion":"","url":"the-run"}]'; else cat runs; fi ;;
   "pr list"*) echo '[]' ;;
   "workflow run"*) touch started ;;
-  "run view"*) cat run ;;
+  "run view"*) if [ -e first ]; then cat first; rm first; else cat run; fi ;;
   "api "*) cat log ;;
 esac
 "#,
@@ -75,6 +77,11 @@ esac
         self.write("run", &run);
     }
 
+    fn first_poll(&self, jobs: &[&str]) {
+        self.answer("in_progress", "", jobs);
+        fs::rename(self.path("run"), self.path("first")).expect("save first response");
+    }
+
     fn git(&self, args: &[&str]) {
         let who = ["-c", "user.name=Test", "-c", "user.email=test@localhost"];
         let status = Command::new("git")
@@ -94,6 +101,13 @@ esac
     fn check(&self) -> (Option<i32>, String) {
         let path = std::env::var("PATH").expect("PATH");
         let output = Command::new("python3")
+            // Move straight to the next answer without sleeping between polls.
+            .arg("-c")
+            .arg(
+                "import runpy, sys, time\n\
+                 time.sleep = lambda _: None\n\
+                 runpy.run_path(sys.argv[1], run_name='__main__')",
+            )
             .arg(self.repo().join(SCRIPT))
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
             .output()
@@ -132,7 +146,8 @@ fn work_that_github_does_not_have_is_neither_checked_nor_pushed() {
 #[test]
 fn a_branch_without_a_run_gets_one_and_a_missing_mac_is_named() {
     let project = Project::new();
-    project.answer("in_progress", "", &[PASSED, NO_MAC]);
+    project.first_poll(&[PASSED, NO_MAC]);
+    project.answer("completed", "cancelled", &[]);
     let (code, printed) = project.check();
     assert_eq!(code, Some(0), "{printed}");
     assert!(printed.contains("Passed: linux\n"), "{printed}");
@@ -141,6 +156,44 @@ fn a_branch_without_a_run_gets_one_and_a_missing_mac_is_named() {
         "{printed}"
     );
     assert!(project.asked().contains("workflow run ci.yml --ref work\n"));
+}
+
+#[test]
+fn a_running_mac_is_pending_after_linux_passes() {
+    let project = Project::new();
+    project.first_poll(&[PASSED, RUNNING_MAC]);
+    project.answer("completed", "cancelled", &[]);
+    let (code, printed) = project.check();
+    assert_eq!(code, Some(0), "{printed}");
+    assert!(printed.contains("Passed: linux\n"), "{printed}");
+    assert!(
+        printed.contains("Pending: check (macOS). Follow the run at the-run"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn queued_and_running_mobile_jobs_still_have_to_finish() {
+    let failed = FAILED.replace("linux", "mobile");
+    for status in ["queued", "in_progress"] {
+        let project = Project::new();
+        let mobile = NO_MAC.replace("check", "mobile").replace("queued", status);
+        project.first_poll(&[PASSED, NO_MAC, &mobile]);
+        project.answer("completed", "failure", &[PASSED, NO_MAC, &failed]);
+        let (code, printed) = project.check();
+        assert_eq!(code, Some(1), "{printed}");
+        assert!(printed.contains("mobile failed."), "{printed}");
+    }
+}
+
+#[test]
+fn a_known_mac_failure_still_fails_the_check() {
+    let project = Project::new();
+    let failed = FAILED.replace("linux", "check");
+    project.answer("completed", "failure", &[PASSED, &failed]);
+    let (code, printed) = project.check();
+    assert_eq!(code, Some(1), "{printed}");
+    assert!(printed.contains("check failed."), "{printed}");
 }
 
 #[test]
@@ -169,13 +222,16 @@ fn a_run_that_exists_is_used_and_only_its_failures_are_printed() {
 }
 
 #[test]
-fn a_run_without_a_result_for_linux_never_passes() {
+fn a_cancelled_or_incomplete_run_never_passes() {
     let mac = NO_MAC
         .replace("queued", "completed")
         .replace(r#""conclusion":"""#, r#""conclusion":"success""#);
     let ended = PASSED.replace("success", "cancelled");
     for (conclusion, jobs) in [
         ("cancelled", vec![ended.as_str(), &mac]),
+        ("cancelled", vec![PASSED, &mac]),
+        ("failure", vec![PASSED]),
+        ("success", vec![PASSED, RUNNING_MAC]),
         ("success", vec![mac.as_str()]),
         ("success", vec![]),
     ] {

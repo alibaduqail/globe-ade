@@ -16,6 +16,21 @@ For a security problem, follow [SECURITY.md](SECURITY.md) instead of opening an 
 
 The build folder grows with every change. `scripts/clean.sh` frees most of it and keeps the libraries.
 
+## Run tests in the cloud
+
+Start the work in a cloud session so you can edit and test before you push.
+Check the branch and commit with `git status -sb` and `git log -1 --oneline`.
+
+- In [Codex Cloud](https://learn.chatgpt.com/docs/environments/cloud-environments), create a private environment for this repository. Use Ubuntu with Rustup. Run `scripts/cloud-setup.sh --warm` in the repository as the install step. Publish the private environment after the build finishes so new tasks can reuse the compiled libraries.
+- In [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web), select the repository and branch or run `claude --cloud "Run scripts/check.sh and report failures"` from a clean, pushed branch. The startup hook installs the Linux packages. Keep working in the same session to reuse builds.
+
+Run a focused test there, for example `cargo test --locked -p globe-core --test check_on_github`.
+Run `scripts/check.sh` for the full Rust checks. These commands need no GitHub token.
+A cloud session does not set the required GitHub status.
+
+For a clean branch already on GitHub, run `scripts/check-on-github.py` with the GitHub CLI signed in.
+It never pushes. It links to the run if macOS is still testing when Linux and mobile finish.
+
 ## What a change needs
 
 - It works on macOS and Linux. The `linux` check has to be green. The Mac one can be cancelled when GitHub has no Mac free, and that is fine.

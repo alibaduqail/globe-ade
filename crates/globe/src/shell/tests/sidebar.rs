@@ -4,6 +4,7 @@ use crate::{
     chat::Chat,
     history::{Listing, Record, millis},
     shell::{Shell, status, thread_groups::DROP_HINT},
+    work::{Part, count},
 };
 use globe_core::session::{Ask, BlockContent, Command, Event, Outcome};
 use gpui::{
@@ -286,6 +287,32 @@ fn a_space_that_was_never_opened_ranks_by_its_newest_thread(cx: &mut TestAppCont
     // Opening a space makes it the newest, whatever the clock says.
     w.update(|window, cx| shell.update(cx, |s, cx| s.switch(2, window, cx)));
     assert!(used(w, 2) > used(w, 1));
+}
+
+#[gpui::test]
+fn the_space_picker_builds_only_visible_rows_and_scrolls_with_the_keys(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1100.), px(500.)));
+    w.update(|_, cx| cx.set_reduce_motion(true));
+    let spaces: Vec<_> = (1..=40).map(|i| format!("space-{i}")).collect();
+    let names: Vec<_> = spaces.iter().map(String::as_str).collect();
+    let _dir = add_spaces(&shell, w, &names);
+    click(w, "space-menu");
+    let rows = count(Part::SpaceRow, || {
+        w.update(|window, _| window.refresh());
+        w.run_until_parked();
+    });
+    assert!((1..=20).contains(&rows), "{rows} space rows");
+    assert!(w.debug_bounds("finder-0").is_some());
+    w.simulate_keystrokes("up");
+    assert!(w.debug_bounds("finder-0").is_none());
+    w.simulate_keystrokes("down");
+    assert!(w.debug_bounds("finder-0").is_some());
+    w.simulate_keystrokes("up");
+    w.simulate_input("space-37");
+    assert!(w.debug_bounds("finder-37").is_some());
+    w.simulate_keystrokes("enter");
+    assert_eq!(shell.read_with(w, |s, _| s.active), 37);
 }
 
 #[gpui::test]

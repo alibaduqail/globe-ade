@@ -17,7 +17,7 @@ pub(super) struct Finder {
     /// pointer when an agent finishes. A space goes by the id of its graph.
     order: Vec<EntityId>,
     cursor: usize,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
 }
 
 impl Shell {
@@ -38,7 +38,7 @@ impl Shell {
                 && let Some(finder) = &mut this.finder
             {
                 finder.cursor = 0;
-                finder.scroll.scroll_to_item(0);
+                finder.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
         })
@@ -48,7 +48,7 @@ impl Shell {
             search,
             order: order.into_iter().map(|i| self.spaces[i].id()).collect(),
             cursor: 0,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
         });
         cx.notify();
     }
@@ -60,8 +60,8 @@ impl Shell {
         }
     }
 
-    /// Indices of the spaces that match the search, in list order.
-    fn found(&self, finder: &Finder, cx: &App) -> Vec<usize> {
+    /// Spaces that match the search, in list order.
+    fn found(&self, finder: &Finder, cx: &App) -> Vec<EntityId> {
         let query = Key::new(&finder.search.read(cx).value());
         finder
             .order
@@ -73,6 +73,7 @@ impl Shell {
                 let texts = [&Key::new(&project.name()), &Key::new(&folder)];
                 search::matches(&query, &texts)
             })
+            .map(|i| self.spaces[i].id())
             .collect()
     }
 
@@ -84,7 +85,9 @@ impl Shell {
             && count > 0
         {
             finder.cursor = (finder.cursor + if forward { 1 } else { count - 1 }) % count;
-            finder.scroll.scroll_to_item(finder.cursor);
+            finder
+                .scroll
+                .scroll_to_item(finder.cursor, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -99,12 +102,23 @@ impl Shell {
     pub(super) fn finder_view(&self, finder: &Finder, cx: &mut Context<Self>) -> Div {
         let found = self.found(finder, cx);
         let cursor = finder.cursor.min(found.len().saturating_sub(1));
-        let chosen = found.get(cursor).map(|&i| self.spaces[i].id());
-        let rows: Vec<_> = found
-            .iter()
-            .enumerate()
-            .map(|(at, &i)| self.finder_row(i, at == cursor, cx))
-            .collect();
+        let chosen = found.get(cursor).copied();
+        let count = found.len();
+        let shell = cx.entity();
+        let rows = uniform_list("space-options", count, move |range, _, cx| {
+            shell.update(cx, |this, cx| {
+                range
+                    .map(|at| {
+                        let id = found[at];
+                        this.find(id)
+                            .map(|i| this.finder_row(i, at == cursor, cx))
+                            .unwrap_or_else(|| div().id(("removed-space", id)).h(px(34.)))
+                    })
+                    .collect()
+            })
+        })
+        .track_scroll(&finder.scroll)
+        .size_full();
         div()
             .debug_selector(|| "finder".into())
             .flex_1()
@@ -137,9 +151,8 @@ impl Shell {
                     .aria_label("Spaces")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&finder.scroll)
-                    .when(rows.is_empty(), |s| {
+                    .overflow_hidden()
+                    .when(count == 0, |s| {
                         s.child(
                             div()
                                 .px(px(10.))
@@ -148,7 +161,7 @@ impl Shell {
                                 .child("No spaces match"),
                         )
                     })
-                    .children(rows),
+                    .when(count > 0, |s| s.child(rows)),
             )
             .child(
                 div()
@@ -183,6 +196,7 @@ impl Shell {
     }
 
     fn finder_row(&self, i: usize, chosen: bool, cx: &Context<Self>) -> Stateful<Div> {
+        crate::work::drew(crate::work::Part::SpaceRow);
         let space = &self.spaces[i];
         let id = space.id();
         let active = self.active == i;

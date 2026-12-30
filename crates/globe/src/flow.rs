@@ -5,6 +5,7 @@ use gpui::{
     Bounds, Hsla, PathBuilder, Pixels, Window, fill, linear_color_stop, linear_gradient, point, px,
     rgb, size,
 };
+use std::cell::OnceCell;
 
 /// The closest two rows may come while they move, unless the layout already has them closer.
 const MIN_GAP: f32 = 3.;
@@ -51,6 +52,7 @@ struct Line {
 /// The lines of the map on a track of `track` pixels. They stay where they are as the conversation
 /// scrolls.
 fn lines(bands: &[Band], track: f32) -> Vec<Line> {
+    crate::work::drew(crate::work::Part::MapLines);
     let total = bands.last().map_or(0., Band::bottom);
     let mut lines = Vec::new();
     // In a long conversation the lines would pile up into a solid bar. Prompts are the landmarks,
@@ -135,6 +137,8 @@ struct Spring {
 /// The motion of the rows on screen, which follow each other from `first`.
 #[derive(Default)]
 pub(crate) struct Flow {
+    /// Only the bands and the height of the track determine the map's lines.
+    map: OnceCell<Vec<Line>>,
     first: usize,
     springs: Vec<Spring>,
     /// Smoothed scroll speed in pixels per millisecond.
@@ -142,6 +146,10 @@ pub(crate) struct Flow {
 }
 
 impl Flow {
+    pub fn invalidate_map(&mut self) {
+        self.map.take();
+    }
+
     /// Puts every row in its place.
     pub fn rest(&mut self) {
         self.springs.clear();
@@ -269,7 +277,7 @@ impl Flow {
         let glow = if hovered { 1. } else { energy };
         let line_x =
             |band: &Band, light: f32| edge - spread * (0.28 + 0.72 * band.density) - GROWTH * light;
-        for line in lines(bands, track) {
+        for line in self.map.get_or_init(|| lines(bands, track)) {
             let band = &bands[line.band];
             let light = lens.light(line.y);
             let dim = if band.density >= 1. { 0.5 } else { 0.22 };

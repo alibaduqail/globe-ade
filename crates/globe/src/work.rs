@@ -7,7 +7,10 @@ pub(crate) enum Part {
     /// The thread list or the space switcher.
     Sidebar,
     ThreadRow,
+    SpaceRow,
     MessageRow,
+    /// Rebuilding the lines of the conversation map.
+    MapLines,
     /// A line or block of a permission request.
     RequestRow,
     /// A look at the disk for a thread's repository. The engine counts these.
@@ -26,7 +29,8 @@ mod counting {
     use super::Part;
     use std::cell::Cell;
 
-    thread_local!(static DRAWN: Cell<[usize; 6]> = const { Cell::new([0; 6]) });
+    const PARTS: usize = Part::DiskLookup as usize + 1;
+    thread_local!(static DRAWN: Cell<[usize; PARTS]> = const { Cell::new([0; PARTS]) });
 
     pub(crate) fn drew(part: Part) {
         let mut drawn = DRAWN.get();

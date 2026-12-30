@@ -146,17 +146,29 @@ impl Pace {
             word.range.end = at + c.len_utf8();
         } else {
             self.complete(now);
+            // A hidden chat can keep taking text without advancing a frame.
+            if self.words.len() == CROWD {
+                self.words.pop_front();
+            }
+            let first = std::mem::take(&mut self.fresh);
             self.words.push_back(Word {
                 id: self.next_id,
                 range: at..at + c.len_utf8(),
                 lead: self.lead,
                 text: c.into(),
                 plain: self.line == Line::Plain,
-                first: std::mem::take(&mut self.fresh),
+                first,
                 complete: false,
                 ready: now + PARTIAL,
                 timing: None,
             });
+            if first {
+                let lines = self.words.iter().enumerate().rev();
+                let mut lines = lines.filter(|(_, word)| word.first);
+                if let Some((at, _)) = lines.nth(LINES - 1) {
+                    self.words.drain(..at);
+                }
+            }
             self.next_id += 1;
         }
         self.lead = at + c.len_utf8();
@@ -184,12 +196,6 @@ impl Pace {
         {
             self.words.pop_front();
         }
-        // So much text would hide what is on screen until it is all sharp.
-        let lines = self.words.iter().enumerate().rev();
-        let mut lines = lines.filter(|(_, word)| word.first);
-        let line = lines.nth(LINES - 1).map_or(0, |(at, _)| at);
-        let crowd = self.words.len().saturating_sub(CROWD).max(line);
-        self.words.drain(..crowd);
         let first = self.words.partition_point(|word| word.timing.is_some());
         let ids = self.words.get(first).map_or(self.next_id, |word| word.id);
         let mut end = ids;
@@ -319,6 +325,24 @@ mod tests {
         let starts = play(&[(0, &burst)], None, 4000);
         assert_eq!(starts.len(), CROWD);
         assert!(starts.last().unwrap().2 < 1300);
+    }
+
+    #[test]
+    fn only_the_end_of_a_burst_waits_for_the_first_frame() {
+        let now = Instant::now();
+        for (chunk, limit) in [("word ", CROWD), ("word\n", LINES)] {
+            let mut pace = Pace::new(0, None);
+            let mut reply = chunk.repeat(999);
+            reply.push_str("las");
+            pace.extend(&reply, now);
+            reply.push_str("t ");
+            pace.extend(&reply, now);
+            assert_eq!(pace.words().count(), limit);
+            assert_eq!(pace.words().next().unwrap().id, 1000 - limit as u64);
+            let last = pace.words().last().unwrap();
+            assert_eq!(last.text, "last");
+            assert_eq!(&reply[last.range.clone()], "last");
+        }
     }
 
     #[test]

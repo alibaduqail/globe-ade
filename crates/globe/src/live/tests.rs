@@ -451,6 +451,30 @@ fn a_moving_row_opens_where_it_is_drawn(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_map_reuses_its_lines_until_rows_or_height_change(cx: &mut TestAppContext) {
+    let (view, mut session, cx) = long(cx);
+    let map = cx.debug_bounds("map").unwrap();
+    // Lay out the rows either side of this small scroll first.
+    scroll(cx, 30.);
+    scroll(cx, -30.);
+    let rebuilt = count(Part::MapLines, || {
+        let at = point(map.right() - px(12.), map.top() + px(20.));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("map-hint").is_some());
+        scroll(cx, 20.);
+    });
+    assert_eq!(rebuilt, 0);
+    let resized = count(Part::MapLines, || {
+        cx.simulate_resize(size(px(820.), px(580.)));
+        cx.run_until_parked();
+    });
+    assert!(resized > 0);
+    session.apply(Event::Sent(Command::Prompt("Another question".into())));
+    assert!(count(Part::MapLines, || sync(&view, &session, cx)) > 0);
+}
+
+#[gpui::test]
 fn the_map_shows_prompts_and_scrolls(cx: &mut TestAppContext) {
     let (view, _, cx) = long(cx);
     let map = cx.debug_bounds("map").unwrap();
@@ -1241,6 +1265,44 @@ fn tags_and_hidden_characters_can_be_read_and_copied(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_mouse_up(row.bottom_right(), MouseButton::Left, Modifiers::default());
     assert_eq!(copy(cx), shown);
+}
+
+#[gpui::test]
+fn a_hidden_reply_keeps_all_its_text_but_only_the_tail_to_animate(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx);
+    // Only the other transcript is in the window. This one still receives deltas.
+    let hidden = cx.update(|_, cx| {
+        let graph = empty_graph(cx);
+        cx.new(|cx| Live::new(graph, cx))
+    });
+    let mut session = Session::new();
+    let block = serde_json::from_str("5").unwrap();
+    session.apply(Event::Sent(Command::Prompt("Go".into())));
+    session.apply(Event::BlockStarted {
+        block,
+        kind: BlockKind::Text,
+    });
+    session.apply(Event::BlockDelta {
+        block,
+        text: "First. ".into(),
+    });
+    sync(&hidden, &session, cx);
+    for _ in 0..10 {
+        session.apply(Event::BlockDelta {
+            block,
+            text: "word ".repeat(100),
+        });
+        assert!(hidden.update(cx, |live, cx| live.stream(&session, block, cx)));
+        cx.run_until_parked();
+    }
+    hidden.read_with(cx, |live, _| {
+        assert_eq!(live.reveal.unfinished(), 120);
+        let body = &live.sections.last().unwrap().body;
+        assert_eq!(
+            body.source_text(),
+            format!("First. {}", "word ".repeat(1000))
+        );
+    });
 }
 
 #[gpui::test]

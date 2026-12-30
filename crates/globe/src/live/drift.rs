@@ -105,6 +105,10 @@ impl Drift {
     }
 
     fn place(&mut self) {
+        if self.stale == usize::MAX {
+            return;
+        }
+        self.flow.invalidate_map();
         let start = self.stale.min(self.bands.len());
         let mut bottom = start.checked_sub(1).map_or(0., |i| self.bands[i].bottom());
         for band in &mut self.bands[start..] {
@@ -116,6 +120,9 @@ impl Drift {
 
     /// Prepares for a frame, before the list lays its rows out.
     pub fn begin(&mut self, viewport: Bounds<Pixels>, frame: Frame) {
+        if self.viewport.size.height != viewport.size.height {
+            self.flow.invalidate_map();
+        }
         self.viewport = viewport;
         self.laid_out.clear();
         self.due = Some(frame);

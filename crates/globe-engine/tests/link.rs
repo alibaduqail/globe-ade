@@ -271,6 +271,12 @@ fn done(thread: &Thread) -> bool {
     !thread.busy() && thread.state() == State::Done
 }
 
+/// Git can finish after the last turn. The summary shows zero even before
+/// the first count, so check whether the record has received one.
+fn outside_count(thread: &Thread) -> Option<u64> {
+    serde_json::to_value(thread.record()).unwrap()["outside"].as_u64()
+}
+
 /// Everything a window can see of a thread.
 fn view(thread: &Thread) -> String {
     format!(
@@ -1425,12 +1431,8 @@ fn a_prompt_joins_the_queue_while_the_first_is_on_its_way() {
     assert_eq!(copy.queue().len(), 1);
     drop(held);
     host.release("go");
-    // The first worktree count arrives independently of the final turn. The
-    // summary displays zero even before the owner has reported a count.
     until(&copy, |t| {
-        t.record().session.turns().len() == 2
-            && done(t)
-            && serde_json::to_value(t.record()).unwrap()["outside"].is_number()
+        t.record().session.turns().len() == 2 && done(t) && outside_count(t).is_some()
     });
     same(&copy, &owner);
     assert_ne!(copy.read(Thread::working_directory), host.project());
@@ -1933,6 +1935,7 @@ fn every_action_does_the_same_to_a_copy() {
         steps.close();
         until(&copy, |t| !t.busy() && t.saving_reply().is_none());
         assert!(copy.read(done));
+        assert_eq!(copy.read(outside_count), Some(0));
         assert!(copy.read(|t| t.comparison_pin().is_none()));
         assert_eq!(copy.record().worktree().unwrap().start, pin.commit);
         settle(&copy, &owner);

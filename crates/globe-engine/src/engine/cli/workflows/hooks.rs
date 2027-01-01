@@ -104,12 +104,14 @@ pub struct WebhookRequest {
 }
 
 impl WebhookRequest {
+    // A saved run's request passes too, whichever id header its hook keyed on.
     fn valid(&self) -> bool {
         matches!(self.method.as_str(), "GET" | "POST" | "PUT" | "PATCH")
             && self.query.len() <= 16 << 10
             && self.body.len() <= WEBHOOK_BODY_LIMIT
             && self.headers.iter().all(|(name, value)| {
-                Self::allowed_header(name) && !value.chars().any(char::is_control)
+                (Self::allowed_header(name) || Self::key_header(name))
+                    && !value.chars().any(char::is_control)
             })
             && self
                 .headers
@@ -131,11 +133,34 @@ impl WebhookRequest {
             )
     }
 
-    fn key(&self, id: &str) -> String {
+    /// Allow specific delivery identifiers, never arbitrary request headers.
+    /// The extra names are forwarded to a run only if its definition selected one.
+    pub fn key_header(name: &str) -> bool {
+        DELIVERY_HEADERS.contains(&name)
+            || matches!(
+                name,
+                "x-delivery-id"
+                    | "x-request-id"
+                    | "x-event-id"
+                    | "x-event-uuid"
+                    | "x-webhook-id"
+                    | "x-webhook-delivery"
+                    | "x-webhook-delivery-id"
+                    | "x-idempotency-key"
+            )
+    }
+    fn admit(&mut self, key: Option<&str>) {
+        self.headers.retain(|name, _| {
+            Self::allowed_header(name) || key == Some(name.as_str()) || !Self::key_header(name)
+        });
+    }
+
+    fn key(&self, id: &str, declared: Option<&str>) -> String {
         // A sender's id may contain private fields. Keep a fixed-width key in run lists.
-        let key = DELIVERY_HEADERS
-            .iter()
-            .find_map(|&header| {
+        let key = declared
+            .into_iter()
+            .chain(DELIVERY_HEADERS)
+            .find_map(|header| {
                 let value = self.headers.get(header)?.trim();
                 (!value.is_empty()).then(|| format!("{header}:{value}"))
             })
@@ -173,7 +198,7 @@ impl Book {
                     && definition::identifier(&h.name)
                     && self
                         .definition(&h.workflow, Some(h.version))
-                        .is_ok_and(|d| !d.requires_loop_review())
+                        .is_ok_and(|d| !d.requires_loop_review() && d.webhook_key(&h.name).is_ok())
                     && entry.token.0.len() == 64
                     && entry.token.0.bytes().all(|b| b.is_ascii_hexdigit())
                     && entry.recent.len() <= PER_MINUTE
@@ -231,6 +256,7 @@ impl Book {
             );
         }
         let definition = self.definition(&workflow, version)?;
+        definition.webhook_key(&name)?;
         if definition.requires_loop_review() {
             return Err("A webhook cannot approve agent or child calls in a payload loop.".into());
         }
@@ -319,7 +345,7 @@ impl Engine {
         project: &str,
         id: &str,
         token: &str,
-        request: WebhookRequest,
+        mut request: WebhookRequest,
         now: Timestamp,
     ) -> Result<String, WebhookError> {
         use WebhookError::*;
@@ -348,10 +374,15 @@ impl Engine {
         if !book.enabled {
             return Err(Disabled);
         }
+        let def = book
+            .definition(&entry.hook.workflow, Some(entry.hook.version))
+            .map_err(|_| Unavailable)?;
+        let declared = def.webhook_key(&entry.hook.name).map_err(|_| Unavailable)?;
+        request.admit(declared);
         if !request.valid() {
             return Err(Invalid);
         }
-        let key = request.key(id);
+        let key = request.key(id, declared);
         if let Some(run) = book
             .runs
             .iter()
@@ -367,9 +398,6 @@ impl Engine {
             return Err(RateLimited);
         }
         book.can_start().map_err(|_| Unavailable)?;
-        let def = book
-            .definition(&entry.hook.workflow, Some(entry.hook.version))
-            .map_err(|_| Unavailable)?;
         let run = Entry::new(
             book,
             def,

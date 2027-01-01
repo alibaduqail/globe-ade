@@ -71,7 +71,7 @@ impl Request<'_> {
         let mut headers = BTreeMap::new();
         for header in self.headers {
             let name = header.name.to_ascii_lowercase();
-            if WebhookRequest::allowed_header(&name) {
+            if WebhookRequest::allowed_header(&name) || WebhookRequest::key_header(&name) {
                 let value = std::str::from_utf8(header.value).map_err(|_| Error::Bad)?;
                 if headers.insert(name, value.to_owned()).is_some() {
                     return Err(Error::Bad);

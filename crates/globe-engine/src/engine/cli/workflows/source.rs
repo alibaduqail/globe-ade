@@ -26,6 +26,7 @@ pub(super) use expression::{Expr, Text};
 use schema::Schema;
 use serde_json::Value;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use triggers::Webhook;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -48,6 +49,7 @@ pub(super) struct Program {
     outputs: BTreeMap<String, Schema>,
     project: Option<String>,
     input_loops: InputLoops,
+    webhooks: Vec<Webhook>,
 }
 
 impl Definition {
@@ -55,6 +57,29 @@ impl Definition {
         self.program
             .as_ref()
             .map_or(&[], |p| p.schedules.as_slice())
+    }
+
+    /// The header that names a run of the hook `name`, when the definition gives one.
+    /// A definition that declares webhooks answers only those names.
+    pub(super) fn webhook_key(&self, name: &str) -> Result<Option<&str>> {
+        let hooks = self
+            .program
+            .as_ref()
+            .map_or(&[][..], |p| p.webhooks.as_slice());
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        hooks
+            .iter()
+            .find(|hook| hook.name == name)
+            .map(|hook| hook.key.as_deref())
+            .ok_or_else(|| {
+                let names: Vec<_> = hooks.iter().map(|hook| hook.name.as_str()).collect();
+                format!(
+                    "Name the webhook as the workflow declares it: {}.",
+                    names.join(", ")
+                )
+            })
     }
 
     pub(super) fn has_input_loops(&self) -> bool {
@@ -358,6 +383,7 @@ impl Parser<'_> {
                         | "store"
                         | "every"
                         | "daily"
+                        | "webhook"
                         | "Tick"
                         | "WebhookRequest"
                 ) {
@@ -394,6 +420,7 @@ impl Parser<'_> {
         self.expect("(")?;
         let name = self.string()?;
         self.expect(",")?;
+        let mut webhooks = Vec::new();
         let mut version = None;
         let mut returns = None;
         let mut schedules = Vec::new();
@@ -408,7 +435,7 @@ impl Parser<'_> {
                     version = Some((number, start..p.at));
                 }
                 "payload" => p.payload = Some(p.schema(0)?),
-                "triggers" => schedules = p.schedules()?,
+                "triggers" => (schedules, webhooks) = p.triggers()?,
                 "returns" => returns = Some(p.schema(0)?),
                 "resumeAfter" => resume_after = p.resume_delays()?,
                 "concurrency" => concurrency = Some(p.places()?),
@@ -427,6 +454,11 @@ impl Parser<'_> {
         let (version, range) = version.ok_or("Declare the workflow version.")?;
         if !schedules.is_empty() && self.payload.as_ref() != Some(&Schema::tick()) {
             return Err("Use T3.Tick as the payload for a scheduled workflow.".into());
+        }
+        if !webhooks.is_empty() && self.payload.as_ref() != Some(&Schema::webhook_request()) {
+            return Err(
+                "Use T3.WebhookRequest as the payload for a workflow with a webhook.".into(),
+            );
         }
         self.expect(",")?;
         if let Some(limit) = concurrency {
@@ -490,6 +522,7 @@ impl Parser<'_> {
                 outputs: std::mem::take(&mut self.outputs),
                 project: self.project.take(),
                 input_loops: std::mem::take(&mut self.input_loops),
+                webhooks,
             })),
         })
     }

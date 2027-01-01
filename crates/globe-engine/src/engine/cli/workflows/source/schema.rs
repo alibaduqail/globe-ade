@@ -38,6 +38,15 @@ impl Schema {
         Self::Struct(BTreeMap::from([("scheduledAt".into(), Self::String)]))
     }
 
+    pub(super) fn webhook_request() -> Self {
+        Self::Struct(BTreeMap::from([
+            ("method".into(), Self::String),
+            ("body".into(), Self::String),
+            ("query".into(), Self::String),
+            ("headers".into(), Self::Record(Box::new(Self::String))),
+        ]))
+    }
+
     // The outcome of step.try and agent.try.
     pub(super) fn attempt(value: Self) -> Self {
         let outcome = |name: &str| Self::Literals(vec![Value::from(name)]);
@@ -266,12 +275,7 @@ impl Parser<'_> {
             let schema = self.t3()?;
             return match schema.as_str() {
                 "Tick" => Ok(Schema::tick()),
-                "WebhookRequest" => Ok(Schema::Struct(BTreeMap::from([
-                    ("method".into(), Schema::String),
-                    ("body".into(), Schema::String),
-                    ("query".into(), Schema::String),
-                    ("headers".into(), Schema::Record(Box::new(Schema::String))),
-                ]))),
+                "WebhookRequest" => Ok(Schema::webhook_request()),
                 _ => Err(format!("Unsupported schema {schema}.")),
             };
         }

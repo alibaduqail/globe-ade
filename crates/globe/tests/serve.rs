@@ -1283,4 +1283,39 @@ fn workflow_webhooks_are_scoped_to_the_operating_share_and_acknowledge_only_save
     assert_eq!(workflow(&["list"]).as_array().unwrap().len(), 1);
     workflow(&["hook", "remove", id]);
     assert_eq!(send(current, "", 2, "{}").0, 404);
+
+    // A declared delivery key wins over the sender's standard GitHub header.
+    // The listener forwards it exactly once and drops unrelated headers.
+    fs::write(
+        fixture.project.join("deploy.ts"),
+        r#"const { workflow, webhook, WebhookRequest } = T3;
+        export default [
+          workflow("deploy", {
+            version: 1, payload: WebhookRequest,
+            triggers: [webhook("events", { key: (r) => r.headers["x-delivery-id"] })],
+          }, Effect.fn(function* (event) { return event.body; })),
+        ];"#,
+    )
+    .unwrap();
+    workflow(&["define", "deploy.ts"]);
+    workflow(&["hook", "create", "deploy", "events"]);
+    let hooks = workflow(&["hooks"]);
+    let path = hooks[0]["path"].as_str().unwrap();
+    let key = "X-Delivery-Id: deploy-1\r\nX-Request-Id: private\r\n";
+    assert_eq!(
+        send(path, &format!("{key}X-Delivery-Id: duplicate\r\n"), 2, "{}").0,
+        400
+    );
+    let first = send(path, key, 2, "{}");
+    assert_eq!(first.0, 202);
+    assert_eq!(send(path, key, 2, "[]"), first);
+    let other = send(path, "X-Delivery-Id: deploy-2\r\n", 2, "{}");
+    assert_eq!(other.0, 202);
+    assert_ne!(first, other);
+    let run = serde_json::from_str::<Value>(&first.1).unwrap();
+    let detail = workflow(&["show", run["runId"].as_str().unwrap()]);
+    assert_eq!(detail["input"]["headers"]["x-delivery-id"], "deploy-1");
+    assert_eq!(detail["input"]["body"], "{}");
+    assert!(!detail.to_string().contains("private"));
+    assert_eq!(workflow(&["list"]).as_array().unwrap().len(), 3);
 }

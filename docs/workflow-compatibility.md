@@ -39,7 +39,7 @@ workflow(
 | Steps | `step`, `step.try`, `agent`, `agent.try`, `ask`, `wait`, `sleep`, `invoke`, `within`, `title`, `tags`, `subject`, `stop`, `skip` |
 | Limits | `concurrency` on the workflow, `within(pool, { limit }, …)` around one step, an `Effect.all`, another `within` or an `Effect.gen` |
 | Recovery | `retry` on a step, with optional `Schedule.spaced` or `Schedule.exponential` delays. Explicit `resumeAfter` on the workflow for failed calculations and store operations. |
-| Triggers | `every`, `daily`. Create webhooks in Globe instead of in the file. |
+| Triggers | `every`, `daily` or `webhook` with an optional delivery key |
 | Control flow | `if`, `else if` and `else` with steps inside, early `return`, `for…of` over a literal, constant or payload array, `Effect.all` with an array or an object |
 | Names | `const` for values, schemas and store entries, in the workflow body or above it. Object and array destructuring. |
 | Operators | `+ - * / %`, `< <= > >=`, `=== !==`, `== null`, `!= null`, `&& \|\| ??`, `!`, `? :`, `?.`, template text, spread |
@@ -72,6 +72,14 @@ const started = yield* step("read-time", { returns: Schema.Number }, Effect.sync
 ```
 
 `Date.now()` gives the start of that step attempt in milliseconds since the Unix epoch. A later wait or restart keeps the recorded value. Use `Effect.sync` or `Effect.try` inside `step` or `step.try`. Reading the clock in the workflow body or in `Effect.succeed` fails validation.
+
+## Receive one run per webhook delivery
+
+Use `payload: T3.WebhookRequest` and a trigger such as `triggers: [T3.webhook("deploys", { key: (r) => r.headers["x-delivery-id"] })]`. Declaring the trigger creates no listener. Register the declared name with `globe workflow hook create NAME deploys --project PATH`. Keep its secret URL private.
+
+When that sender retries a delivery, the same ID returns the same saved run even after a restart or a change in the body. Removing the run also removes its delivery record. A missing or empty header falls back to the standard delivery headers. With no ID at all, each delivery starts a new run.
+
+The key can read one lower-case header. Globe accepts `x-github-delivery`, `x-gitea-delivery`, `x-gitlab-event-uuid`, `linear-delivery`, `webhook-id` and `idempotency-key`. A definition can also select `x-delivery-id`, `x-request-id`, `x-event-id`, `x-event-uuid`, `x-webhook-id`, `x-webhook-delivery`, `x-webhook-delivery-id` or `x-idempotency-key`. Only the selected extra header reaches that run. Put a delivery identifier in this header and keep credentials out of it.
 
 ## Retry a failed step
 
@@ -141,7 +149,7 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 - Node modules, commands, `fetch`, and any other access to the computer
 - `thread`, `quiet`, `environment` and `issue` on an agent, model options, and every `runtimeMode` except `approval-required`
 - `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `entries` and `transaction` on the store
-- `webhook` triggers, more than one workflow in a file, and passing a workflow value to `invoke`. Name a registered child with `{ name, version }`.
+- Mixing schedules and webhook triggers, exporting multiple workflows from a file, and passing a workflow value to `invoke`. Name a registered child with `{ name, version }`.
 - Type annotations other than `as const`
 - Importing a schema or a store entry from another file
 

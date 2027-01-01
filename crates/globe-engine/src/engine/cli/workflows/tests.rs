@@ -1038,6 +1038,7 @@ mod retry;
 mod returns;
 mod timers;
 mod updates;
+mod webhooks;
 
 fn webhook_host() -> (Host, String, Hook) {
     let host = Host::new(TEXT);

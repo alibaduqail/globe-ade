@@ -1,8 +1,11 @@
 #!/bin/sh
 # Builds the archive that people download, for the system this runs on, and prints its path.
 # Needs cargo-about, which collects the license of every library in the program.
+# On a Mac, GLOBE_SIGNING=developer-id signs and notarizes it. See docs/macos-release.md.
 set -eu
 cd "$(dirname "$0")/.."
+# Wrong settings fail here, before the long build.
+[ "$(uname -s)" != Darwin ] || signing=$(scripts/sign-macos.sh check)
 version=$(cargo pkgid --locked -p globe | sed 's/.*[#@]//')
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 out="$target/dist"
@@ -14,9 +17,18 @@ cargo about generate --locked --fail -m crates/globe/Cargo.toml -o "$licenses" a
 case $(uname -s) in
 Darwin)
     archive="$out/globe-$version-macos-$(uname -m).zip"
-    app=$(PROFILE=release LICENSES="$licenses" scripts/bundle.sh)
+    # The build runs the code of other people's libraries, so it gets no signing settings.
+    app=$(
+        unset GLOBE_SIGNING GLOBE_SIGN_IDENTITY GLOBE_SIGN_KEYCHAIN GLOBE_NOTARY_PROFILE \
+            GLOBE_NOTARY_KEY GLOBE_NOTARY_KEY_ID GLOBE_NOTARY_ISSUER
+        PROFILE=release LICENSES="$licenses" scripts/bundle.sh
+    )
     codesign --verify --strict "$app"
-    ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+    if [ "$signing" = developer-id ]; then
+        scripts/sign-macos.sh release "$app" "$archive" >&2
+    else
+        ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+    fi
     ;;
 Linux)
     name="globe-$version-linux-$(uname -m)"

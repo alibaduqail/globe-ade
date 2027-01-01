@@ -39,7 +39,7 @@ jobs:
               echo "Everything is built."
               exit 0
             fi
-            mac=$(ask '.jobs[] | select(.name == "macos") | "\(.conclusion) \(.steps | length)"')
+            mac=$(ask '[.jobs[] | select((.name == "macos" or .name == "macos-sign") and .conclusion != "success" and .conclusion != "skipped") | "\(.conclusion) \(.steps | length)"] | unique | join(",")')
             if [ "$mac" != "cancelled 0" ]; then
               echo "The Mac was not what was missing: $mac"
               exit 1

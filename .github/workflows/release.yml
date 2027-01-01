@@ -24,6 +24,8 @@ on:
       - scripts/build-*.sh
       - scripts/bundle.sh
       - scripts/package.sh
+      - scripts/sign-macos.sh
+      - scripts/entitlements/**
       - vendor/**
   pull_request:
     paths:
@@ -41,6 +43,8 @@ on:
       - scripts/build-*.sh
       - scripts/bundle.sh
       - scripts/package.sh
+      - scripts/sign-macos.sh
+      - scripts/entitlements/**
       - vendor/**
   workflow_dispatch:
 
@@ -75,6 +79,66 @@ jobs:
         with:
           name: globe-macos
           path: target/dist/globe-*.zip
+          if-no-files-found: error
+
+  macos-sign:
+    needs: macos
+    if: >-
+      vars.MACOS_SIGNING == 'developer-id' && (github.ref_type == 'tag' ||
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: macos-latest
+    timeout-minutes: 50
+    environment: macos-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: globe-macos
+          path: unsigned
+      - name: Sign and notarize
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          GLOBE_SIGNING: developer-id
+          GLOBE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          GLOBE_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          GLOBE_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          : "${P12:?MACOS_CERTIFICATE_P12 is missing}"
+          : "${P12_PASSWORD:?MACOS_CERTIFICATE_PASSWORD is missing}"
+          : "${P8:?MACOS_NOTARY_KEY_P8 is missing}"
+          umask 077
+          secrets="$RUNNER_TEMP/signing"
+          export GLOBE_SIGN_KEYCHAIN="$secrets/release.keychain-db"
+          export GLOBE_NOTARY_KEY="$secrets/notary.p8"
+          mkdir "$secrets"
+          trap 'security delete-keychain "$GLOBE_SIGN_KEYCHAIN" 2>/dev/null || true; rm -rf "$secrets"' EXIT
+          printf %s "$P12" | base64 --decode > "$secrets/certificate.p12"
+          printf %s "$P8" | base64 --decode > "$GLOBE_NOTARY_KEY"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$GLOBE_SIGN_KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$GLOBE_SIGN_KEYCHAIN"
+          security unlock-keychain -p "$password" "$GLOBE_SIGN_KEYCHAIN"
+          security import "$secrets/certificate.p12" -k "$GLOBE_SIGN_KEYCHAIN" -f pkcs12 \
+            -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$GLOBE_SIGN_KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$GLOBE_SIGN_KEYCHAIN" login.keychain-db
+          unset P12 P8 P12_PASSWORD password
+          unsigned=(unsigned/globe-*-macos-arm64.zip)
+          test "${#unsigned[@]}" = 1
+          scripts/sign-macos.sh release "${unsigned[0]}" "target/dist/$(basename "${unsigned[0]}")"
+      - name: The signed app starts
+        run: |
+          ditto -x -k target/dist/globe-*.zip "$RUNNER_TEMP/started"
+          GLOBE_PERF_LAUNCH=1 perl -e 'alarm 60; exec {$ARGV[0]} @ARGV' "$RUNNER_TEMP/started/Globe ADE.app/Contents/MacOS/globe" | grep launch_frame_ms
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: globe-macos
+          path: target/dist/globe-*.zip
+          overwrite: true
           if-no-files-found: error
 
   # Built on the oldest Ubuntu that GitHub offers, because the program needs at
@@ -216,6 +280,17 @@ jobs:
           name: globe-windows
           path: target/dist/globe-*-windows-x86_64.zip
           if-no-files-found: error
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Test and package the native Windows workspace
+        shell: pwsh
+        run: ./windows/native/build.ps1 -Test -Package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: globe-windows-native
+          path: target/dist/globe-*-windows-native-x86_64.zip
+          if-no-files-found: error
 
   web:
     runs-on: ubuntu-latest
@@ -234,8 +309,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: [macos, linux, linux-start, server, relay-licenses, windows, web]
+    needs: [macos, macos-sign, linux, linux-start, server, relay-licenses, windows, web]
+    if: >-
+      ${{ !cancelled() && github.ref_type == 'tag'
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      && (needs.macos-sign.result == 'success' || vars.MACOS_SIGNING == '' || vars.MACOS_SIGNING == 'adhoc') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -252,6 +330,7 @@ jobs:
       - run: |
           version=${GITHUB_REF_NAME#v}
           ls dist/globe-"$version"-macos-arm64.zip dist/globe-"$version"-linux-x86_64.tar.xz
+          ls dist/globe-"$version"-windows-x86_64.zip dist/globe-"$version"-windows-native-x86_64.zip
           (cd dist && sha256sum --check ./*.sha256 && sha256sum -- *.zip *.tar.xz *.tar.gz > SHA256SUMS)
           awk -v v="## $version" '$0 ~ /^## /{on = index($0, v) == 1; next} on' CHANGELOG.md > notes.md
           grep -q . notes.md

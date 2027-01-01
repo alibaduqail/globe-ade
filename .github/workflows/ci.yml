@@ -66,6 +66,8 @@ jobs:
         run: GLOBE_WEB_BINARY="$PWD/target/debug/globe" node --test web/test/*.test.mjs
       - name: Test archive installation for WSL
         run: python3 -B windows/test_wsl.py
+      - name: Test the Mac release steps with temporary credentials and fake tools
+        run: sh scripts/test-sign-macos.sh
       - name: Exercise the server and desktop through a local test relay
         env:
           WRANGLER_SEND_METRICS: "false"
@@ -130,6 +132,19 @@ jobs:
         with:
           name: globe-windows-launcher
           path: target/dist/globe-*-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Test and package the native Windows workspace
+        shell: pwsh
+        run: ./windows/native/build.ps1 -Test -Package
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: globe-windows-native
+          path: target/dist/globe-*-windows-native-x86_64.zip
           if-no-files-found: error
           retention-days: 7
 

@@ -1,4 +1,6 @@
 target/
+windows/native/**/bin/
+windows/native/**/obj/
 node_modules/
 .verify/
 .DS_Store

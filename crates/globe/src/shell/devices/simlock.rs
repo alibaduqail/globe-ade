@@ -1,0 +1,561 @@
+//! A client for a Simlock gateway the owner runs. It lists the pool, leases a
+//! device through `agent-device`, renews the lease and returns it. Nothing here
+//! runs until the owner presses a button, and every call is time limited.
+//!
+//! The agent token stays in memory. It reaches `curl` on standard input and
+//! `agent-device` in its environment, never on a command line.
+use super::service::{Frame, output, safe_id, sdk_command, shown};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::Write,
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, atomic::AtomicBool},
+};
+use uuid::Uuid;
+
+/// The variables Simlock tells its clients to set for `agent-device`.
+const URL_VARIABLE: &str = "AGENT_DEVICE_DAEMON_BASE_URL";
+const TOKEN_VARIABLE: &str = "AGENT_DEVICE_DAEMON_AUTH_TOKEN";
+const AGENT_PATH: &str = "/v1/agent-device";
+/// The gateway queues a lease request for up to five minutes when the pool is busy.
+const OPEN_SECONDS: u64 = 7 * 60;
+const COMMAND_SECONDS: u64 = 2 * 60;
+const REQUEST_SECONDS: u64 = 15;
+const ANSWER: usize = 1 << 20;
+const MOST_OFFERS: usize = 64;
+const OWNER_ONLY: u32 = 0o700;
+
+const NOT_SET: &str = "Set AGENT_DEVICE_DAEMON_BASE_URL and AGENT_DEVICE_DAEMON_AUTH_TOKEN in your shell, as Simlock describes, then restart Globe.";
+const BAD_URL: &str =
+    "AGENT_DEVICE_DAEMON_BASE_URL must be an HTTPS Simlock address ending in /v1/agent-device.";
+const BAD_TOKEN: &str = "AGENT_DEVICE_DAEMON_AUTH_TOKEN is not a usable token.";
+const UNREACHABLE: &str = "Could not reach the Simlock gateway.";
+const REFUSED: &str = "The Simlock gateway refused the agent token.";
+const UNREADABLE: &str = "The Simlock gateway sent an answer Globe could not read.";
+pub(super) const GONE: &str = "The pool no longer offers that device. Find pool devices again.";
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Gateway {
+    base: String,
+    token: String,
+}
+
+impl Gateway {
+    pub fn parse(daemon: &str, token: &str) -> Result<Self, &'static str> {
+        let url = url::Url::parse(daemon.trim().trim_end_matches('/')).map_err(|_| BAD_URL)?;
+        // Plain HTTP would send the token in the clear, so only this computer may use it.
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(url.scheme() == "https" || url.scheme() == "http" && local)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(BAD_URL);
+        }
+        let base = url.as_str().strip_suffix(AGENT_PATH).ok_or(BAD_URL)?;
+        let token = token.trim();
+        if token.is_empty()
+            || token.len() > 4096
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        {
+            return Err(BAD_TOKEN);
+        }
+        Ok(Self {
+            base: base.into(),
+            token: token.into(),
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.base
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Platform {
+    Ios,
+    Android,
+}
+
+impl Platform {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ios" => Some(Self::Ios),
+            "android" => Some(Self::Android),
+            _ => None,
+        }
+    }
+
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ios => "iOS",
+            Self::Android => "Android",
+        }
+    }
+}
+
+/// A kind of device the pool can lease now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Offer {
+    pub platform: Platform,
+    pub model: String,
+    pub version: String,
+    /// An enrolled phone or tablet, which keeps its data between leases.
+    pub physical: bool,
+}
+
+impl Offer {
+    pub fn id(&self) -> String {
+        let Self {
+            platform,
+            model,
+            version,
+            physical,
+        } = self;
+        format!("{}:{physical}:{version}:{model}", platform.argument())
+    }
+
+    pub fn detail(&self) -> String {
+        let kind = if self.physical {
+            "Physical device"
+        } else {
+            "Virtual device"
+        };
+        format!("{} {} · {kind}", self.platform.name(), self.version)
+    }
+}
+
+/// A value from the gateway that can be passed to `agent-device` and shown as it is.
+fn plain(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && !value.starts_with('-') && shown(value) == value
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    platforms: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    platform: String,
+    model_runtimes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    model_classes: BTreeMap<String, String>,
+    model_workers: Option<BTreeMap<String, Vec<String>>>,
+    virtual_devices: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct Status {
+    #[serde(default)]
+    devices: Vec<Phone>,
+    #[serde(default)]
+    workers: Vec<Worker>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Phone {
+    spec: Spec,
+    state: String,
+    physical: bool,
+    class: Option<String>,
+    worker_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Spec {
+    platform: String,
+    model: String,
+    os_version: String,
+}
+
+#[derive(Deserialize)]
+struct Worker {
+    id: String,
+    connection: String,
+    drained: bool,
+}
+
+fn handheld(class: Option<&str>) -> bool {
+    matches!(class, None | Some("phone" | "tablet"))
+}
+
+fn virtual_offers(catalog: Catalog) -> Vec<Offer> {
+    let mut offers = Vec::new();
+    for entry in catalog.platforms {
+        let Some(platform) = Platform::parse(&entry.platform) else {
+            continue;
+        };
+        if entry.virtual_devices == Some(false) {
+            continue;
+        }
+        for (model, runtimes) in entry.model_runtimes {
+            let staffed = entry
+                .model_workers
+                .as_ref()
+                .and_then(|workers| workers.get(&model))
+                .is_none_or(|workers| !workers.is_empty());
+            let Some(version) = runtimes.last().filter(|v| plain(v)) else {
+                continue;
+            };
+            if staffed
+                && plain(&model)
+                && handheld(entry.model_classes.get(&model).map(String::as_str))
+            {
+                offers.push(Offer {
+                    platform,
+                    version: version.clone(),
+                    model,
+                    physical: false,
+                });
+            }
+        }
+    }
+    offers
+}
+
+fn phone_offers(status: Status) -> Vec<Offer> {
+    let usable: HashSet<_> = status
+        .workers
+        .into_iter()
+        .filter(|w| w.connection == "connected" && !w.drained)
+        .map(|w| w.id)
+        .collect();
+    let mut offers: Vec<Offer> = Vec::new();
+    for phone in status.devices {
+        let Some(platform) = Platform::parse(&phone.spec.platform) else {
+            continue;
+        };
+        if !phone.physical
+            || !handheld(phone.class.as_deref())
+            || !matches!(phone.state.as_str(), "ready" | "leased" | "reclaiming")
+            || phone.worker_id.is_some_and(|id| !usable.contains(&id))
+            || !plain(&phone.spec.model)
+            || !plain(&phone.spec.os_version)
+        {
+            continue;
+        }
+        let offer = Offer {
+            platform,
+            model: phone.spec.model,
+            version: phone.spec.os_version,
+            physical: true,
+        };
+        if !offers.contains(&offer) {
+            offers.push(offer);
+        }
+    }
+    offers
+}
+
+#[derive(Default)]
+pub(super) struct Listing {
+    pub offers: Vec<Offer>,
+    pub partial: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Renewal {
+    Kept,
+    /// The gateway no longer knows the lease.
+    Ended,
+}
+
+#[derive(Clone)]
+pub(super) struct Client {
+    curl: PathBuf,
+    agent: PathBuf,
+    pub gateway: Gateway,
+}
+
+impl Client {
+    /// Reads the shell's variables and finds the tools. Run off the UI thread.
+    #[cfg(not(test))]
+    pub fn locate(projects: &[PathBuf]) -> Result<Self, &'static str> {
+        use globe_core::login_shell;
+        login_shell::wait();
+        let variables = login_shell::variables();
+        let value = |name: &str| {
+            variables
+                .as_ref()
+                .and_then(|all| all.iter().find(|(key, _)| key == name))
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var_os(name))
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty())
+        };
+        let (Some(url), Some(token)) = (value(URL_VARIABLE), value(TOKEN_VARIABLE)) else {
+            return Err(NOT_SET);
+        };
+        let gateway = Gateway::parse(&url, &token)?;
+        let agent = login_shell::find("agent-device")
+            .filter(|path| {
+                path.canonicalize()
+                    .is_ok_and(|real| !projects.iter().any(|root| real.starts_with(root)))
+            })
+            .ok_or("Install agent-device to lease pool devices.")?;
+        Ok(Self {
+            curl: PathBuf::from("/usr/bin/curl"),
+            agent,
+            gateway,
+        })
+    }
+
+    /// Tests never read the shell or find a real tool.
+    #[cfg(test)]
+    pub fn locate(_projects: &[PathBuf]) -> Result<Self, &'static str> {
+        Err(NOT_SET)
+    }
+
+    #[cfg(test)]
+    pub fn scripted(curl: PathBuf, agent: PathBuf, gateway: Gateway) -> Self {
+        Self {
+            curl,
+            agent,
+            gateway,
+        }
+    }
+
+    /// One request, without redirects or `.curlrc`. Returns the status and body.
+    fn request(
+        &self,
+        method: &str,
+        route: &str,
+        seconds: u64,
+        cancel: &AtomicBool,
+    ) -> Result<(u16, Vec<u8>), &'static str> {
+        let (input, mut config) = std::io::pipe().map_err(|_| UNREACHABLE)?;
+        // Far smaller than a pipe's buffer, so this does not wait for curl.
+        writeln!(
+            config,
+            "header = \"Authorization: Bearer {}\"",
+            self.gateway.token
+        )
+        .map_err(|_| UNREACHABLE)?;
+        drop(config);
+        let mut command = sdk_command(&self.curl);
+        command
+            .args(["-q", "--silent", "--proto", "=http,https", "--max-time"])
+            .arg(seconds.to_string())
+            .args(["--request", method, "--write-out", "\n%{http_code}"])
+            .args(["--config", "-", "--url"])
+            .arg(format!("{}{route}", self.gateway.base))
+            .stdin(input);
+        let mut body = output(&mut command, cancel, seconds + 2, ANSWER).ok_or(UNREACHABLE)?;
+        let split = body.iter().rposition(|b| *b == b'\n').ok_or(UNREADABLE)?;
+        let status = std::str::from_utf8(&body[split + 1..])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or(UNREADABLE)?;
+        body.truncate(split);
+        Ok((status, body))
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(
+        &self,
+        route: &str,
+        cancel: &AtomicBool,
+    ) -> Result<T, &'static str> {
+        match self.request("GET", route, REQUEST_SECONDS, cancel)? {
+            (200, body) => serde_json::from_slice(&body).map_err(|_| UNREADABLE),
+            (401 | 403, _) => Err(REFUSED),
+            _ => Err(UNREADABLE),
+        }
+    }
+
+    pub fn list(&self, cancel: &AtomicBool) -> Result<Listing, &'static str> {
+        let mut listing = Listing {
+            offers: virtual_offers(self.get("/v1/catalog", cancel)?),
+            partial: None,
+        };
+        match self.get("/v1/status", cancel) {
+            Ok(status) => listing.offers.extend(phone_offers(status)),
+            Err(_) => listing.partial = Some("The pool's phones could not be listed."),
+        }
+        listing.offers.truncate(MOST_OFFERS);
+        Ok(listing)
+    }
+
+    fn agent(&self, state: &std::path::Path, session: &str) -> Command {
+        let mut command = sdk_command(&self.agent);
+        command
+            .env(URL_VARIABLE, format!("{}{AGENT_PATH}", self.gateway.base))
+            .env(TOKEN_VARIABLE, &self.gateway.token)
+            .env("AGENT_DEVICE_STATE_DIR", state)
+            .env("AGENT_DEVICE_SESSION", session)
+            .env("AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1");
+        command
+    }
+
+    /// Leases one device of the offered kind, after checking that the pool still
+    /// offers exactly that. A failed or cancelled open closes its own session.
+    pub fn lease(&self, offer: &Offer, cancel: &AtomicBool) -> Result<Lease, &'static str> {
+        use std::os::unix::fs::PermissionsExt;
+        if !self.list(cancel)?.offers.contains(offer) {
+            return Err(GONE);
+        }
+        let state = tempfile::Builder::new()
+            .prefix("globe-simlock-")
+            .permissions(std::fs::Permissions::from_mode(OWNER_ONLY))
+            .tempdir()
+            .map_err(|_| "Could not make a private folder for the lease.")?;
+        let mut lease = Lease {
+            offer: offer.clone(),
+            session: format!("globe-{}", Uuid::new_v4().simple()),
+            id: String::new(),
+            state,
+            client: self.clone(),
+        };
+        match lease.open(cancel) {
+            Ok(id) => {
+                lease.id = id;
+                Ok(lease)
+            }
+            Err(why) => {
+                // Cancelling the open must not cancel its cleanup.
+                let _ = lease.close();
+                Err(why)
+            }
+        }
+    }
+}
+
+/// A device this Globe leased. It ends the lease with what opened it, even if
+/// the shell's variables have changed since.
+pub(super) struct Lease {
+    pub offer: Offer,
+    pub session: String,
+    id: String,
+    state: tempfile::TempDir,
+    client: Client,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    lease_id: String,
+}
+
+impl Lease {
+    fn run(&self, args: &[&str], seconds: u64, cancel: &AtomicBool) -> Option<Vec<u8>> {
+        let mut command = self.client.agent(self.state.path(), &self.session);
+        command
+            .args(args)
+            .args(["--session", &self.session, "--json"]);
+        output(&mut command, cancel, seconds, ANSWER)
+    }
+
+    fn open(&self, cancel: &AtomicBool) -> Result<String, &'static str> {
+        const FAILED: &str = "agent-device could not open a pool device. Check that the pool has one free and try again.";
+        let daemon = format!("{}{AGENT_PATH}", self.client.gateway.base);
+        self.run(
+            &["connect", "proxy", "--daemon-base-url", &daemon],
+            COMMAND_SECONDS,
+            cancel,
+        )
+        .ok_or(FAILED)?;
+        let offer = &self.offer;
+        let mut args = vec![
+            "open",
+            "--platform",
+            offer.platform.argument(),
+            "--device",
+            &offer.model,
+        ];
+        if offer.physical {
+            args.extend(["--physical", "--os", &offer.version]);
+        }
+        self.run(&args, OPEN_SECONDS, cancel).ok_or(FAILED)?;
+        let record = self
+            .state
+            .path()
+            .join("remote-connections")
+            .join(format!("{}.json", self.session));
+        std::fs::read(record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+            .map(|record| record.lease_id)
+            // It goes into a request path.
+            .filter(|id| safe_id(id) && !id.starts_with('.'))
+            .ok_or("agent-device recorded no Simlock lease.")
+    }
+
+    fn close(&self) -> Option<Vec<u8>> {
+        self.run(&["close"], REQUEST_SECONDS, &AtomicBool::new(false))
+    }
+
+    fn route(&self) -> String {
+        format!("/v1/leases/{}", self.id)
+    }
+
+    /// Ends the lease over HTTP. A lease the gateway already ended counts.
+    pub fn delete(&self, seconds: u64) -> Result<(), &'static str> {
+        const FAILED: &str = "Could not return the device. It stays leased until you try again or Simlock expires it.";
+        match self
+            .client
+            .request("DELETE", &self.route(), seconds, &AtomicBool::new(false))
+        {
+            Ok((200..=299 | 404, _)) => Ok(()),
+            _ => Err(FAILED),
+        }
+    }
+
+    /// Ends the lease through its session, or over HTTP when the session is gone.
+    pub fn release(&self) -> Result<(), &'static str> {
+        match self.close() {
+            Some(_) => Ok(()),
+            None => self.delete(REQUEST_SECONDS),
+        }
+    }
+
+    pub fn renew(&self) -> Result<Renewal, &'static str> {
+        const FAILED: &str = "Could not renew a pool lease. Simlock may end it.";
+        let route = format!("{}/renew", self.route());
+        match self
+            .client
+            .request("POST", &route, REQUEST_SECONDS, &AtomicBool::new(false))
+        {
+            Ok((200..=299, _)) => Ok(Renewal::Kept),
+            Ok((404, _)) => Ok(Renewal::Ended),
+            _ => Err(FAILED),
+        }
+    }
+
+    /// Removes the lease's folder now, for a process that is about to end.
+    pub fn discard(&self) {
+        let _ = std::fs::remove_dir_all(self.state.path());
+    }
+
+    pub fn screenshot(&self, cancel: &AtomicBool) -> Result<Frame, &'static str> {
+        const FAILED: &str = "Could not take a screenshot of the leased device.";
+        let scratch = tempfile::tempdir_in(self.state.path()).map_err(|_| FAILED)?;
+        let file = scratch.path().join("screen.png");
+        let path = file.to_str().ok_or(FAILED)?;
+        self.run(&["screenshot", path], COMMAND_SECONDS, cancel)
+            .ok_or(FAILED)?;
+        Frame::read(&file)
+    }
+}
+
+/// Shared with the jobs that use a lease off the UI thread.
+pub(super) type Shared = Arc<Lease>;
+
+#[cfg(test)]
+#[path = "simlock_tests.rs"]
+pub(super) mod tests;

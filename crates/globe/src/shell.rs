@@ -923,6 +923,7 @@ impl Shell {
         // Revoke the window's connections before the engine leaves.
         self.clear_handoff();
         self.close_devices(cx);
+        self.return_pool_leases();
         self.close_repositories();
         self.close_issues();
         self.secrets.clear();

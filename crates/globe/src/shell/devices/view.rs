@@ -188,7 +188,7 @@ impl Shell {
         if state.service.is_some() {
             page = page.child(list);
         }
-        page
+        page.child(self.pool_view(state, cx))
     }
 }
 
@@ -643,7 +643,11 @@ impl Session {
 }
 
 impl Screen {
-    fn display(&self, interactive: bool, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+    pub(super) fn display(
+        &self,
+        interactive: bool,
+        cx: &mut Context<Shell>,
+    ) -> impl IntoElement + use<> {
         let pixels = self.size;
         let scale = (330. / pixels.0 as f32).min(374. / pixels.1 as f32);
         let bounds = Rc::new(Cell::new(Bounds::default()));

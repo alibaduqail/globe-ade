@@ -3,7 +3,9 @@
 mod access;
 mod agent;
 mod pairing;
+mod pool;
 mod service;
+mod simlock;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -28,6 +30,8 @@ pub(super) struct Devices {
     choices: HashMap<String, Device>,
     session: Option<Session>,
     pairing: Option<pairing::Pairing>,
+    /// Leases outlive the panel, so this is not part of its session.
+    pool: pool::Pool,
 }
 
 struct Session {
@@ -41,6 +45,9 @@ struct Session {
     job: Option<Job>,
     movie: Option<Movie>,
     screen: Option<Screen>,
+    /// A leased device's screenshot, with the lease's session. Kept apart from
+    /// `screen` so that it never takes input meant for a local device.
+    pool_shot: Option<(String, Screen)>,
     drag: Option<Drag>,
     confirming: bool,
     message: Option<Result<String, &'static str>>,
@@ -159,6 +166,7 @@ impl Shell {
             job: None,
             movie: None,
             screen: None,
+            pool_shot: None,
             drag: None,
             confirming: false,
             message: None,
@@ -172,6 +180,7 @@ impl Shell {
             session.job = None;
             session.movie = None;
             session.clear_screen(cx);
+            session.clear_pool_shot(cx);
         }
     }
 
@@ -450,6 +459,23 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        let png = self
+            .devices
+            .session
+            .as_ref()
+            .and_then(|state| state.screen.as_ref())
+            .ok_or("Preview a screen first.")?
+            .png
+            .clone();
+        self.attach_screenshot(png, window, cx)
+    }
+
+    fn attach_screenshot(
+        &mut self,
+        png: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
         let state = self
             .devices
             .session
@@ -472,8 +498,6 @@ impl Shell {
         if !pictures::room_for_image(&draft.pictures) {
             return Err("Remove an attachment from the draft first.");
         }
-        let screen = state.screen.as_ref().ok_or("Preview a screen first.")?;
-        let png = screen.png.clone();
         self.close_settings(window, cx);
         chat.update(cx, |chat, cx| {
             chat.add_pictures(vec![pictures::Origin::Copied(png)], window, cx);

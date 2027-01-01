@@ -20,7 +20,7 @@ fn private_capture_dir(folder: &Path) -> std::io::Result<tempfile::TempDir> {
         .tempdir_in(folder)
 }
 
-fn sdk_command(program: &Path) -> Command {
+pub(super) fn sdk_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
     #[cfg(test)]
@@ -56,7 +56,7 @@ fn sdk_command(program: &Path) -> Command {
     cmd
 }
 
-fn output(
+pub(super) fn output(
     command: &mut Command,
     cancel: &AtomicBool,
     timeout: u64,
@@ -76,7 +76,7 @@ fn output(
     out.status.success().then_some(out.stdout)
 }
 
-fn safe_id(value: &str) -> bool {
+pub(super) fn safe_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 192
         && !value.starts_with('-')
@@ -85,7 +85,7 @@ fn safe_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:[]".contains(&b))
 }
 
-fn shown(s: &str) -> String {
+pub(super) fn shown(s: &str) -> String {
     s.chars()
         .filter(|c| {
             !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}'|'\u{2066}'..='\u{2069}')
@@ -372,6 +372,16 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub fn read(file: &Path) -> Result<Self, &'static str> {
+        use std::io::Read;
+        let mut png = Vec::new();
+        std::fs::File::open(file)
+            .and_then(|f| f.take((LIMIT + 1) as u64).read_to_end(&mut png))
+            .map_err(|_| FAILED)?;
+        let image = decode(&png)?;
+        Ok(Self::new(png, image))
+    }
+
     fn new(png: Vec<u8>, image: image::DynamicImage) -> Self {
         let size = (image.width(), image.height());
         let preview = if size.0.max(size.1) > 1024 {
@@ -471,11 +481,7 @@ impl Service {
         mut command: Command,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, image::DynamicImage), &'static str> {
-        use image::{ImageDecoder as _, ImageFormat, ImageReader, Limits};
-        use std::io::{Cursor, Read};
-        const LIMIT: usize = 32 << 20;
-        const FAILED: &str = "Could not capture the screen. Check the device is running and unlocked, then try again.";
-        const LARGE: &str = "This screen is too large to preview safely.";
+        use std::io::Read;
         let png = match id {
             Device::Android(_) => output(
                 command.args(["exec-out", "screencap", "-p"]),
@@ -499,30 +505,42 @@ impl Service {
             }
             Device::Avd(_) => return Err("Start the emulator and choose the running device."),
         };
-        if png.len() > LIMIT {
-            return Err(LARGE);
-        }
         if cancel.load(Ordering::Relaxed) {
             return Err(FAILED);
         }
-        let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(96 << 20);
-        reader.limits(limits);
-        let decoder = reader.into_decoder().map_err(|_| FAILED)?;
-        let size = decoder.dimensions();
-        if size.0 == 0
-            || size.1 == 0
-            || u64::from(size.0) * u64::from(size.1) > 16_000_000
-            || decoder.total_bytes() > 64 << 20
-        {
-            return Err(LARGE);
-        }
-        let image = image::DynamicImage::from_decoder(decoder).map_err(|_| FAILED)?;
+        let image = decode(&png)?;
         Ok((png, image))
     }
+}
+
+const LIMIT: usize = 32 << 20;
+const FAILED: &str =
+    "Could not capture the screen. Check the device is running and unlocked, then try again.";
+
+/// A screenshot from a device is untrusted, so its size is checked before it is decoded.
+fn decode(png: &[u8]) -> Result<image::DynamicImage, &'static str> {
+    use image::{ImageDecoder as _, ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+    const LARGE: &str = "This screen is too large to preview safely.";
+    if png.len() > LIMIT {
+        return Err(LARGE);
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(png), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 << 20);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|_| FAILED)?;
+    let size = decoder.dimensions();
+    if size.0 == 0
+        || size.1 == 0
+        || u64::from(size.0) * u64::from(size.1) > 16_000_000
+        || decoder.total_bytes() > 64 << 20
+    {
+        return Err(LARGE);
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(|_| FAILED)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Key {

@@ -4,7 +4,7 @@ Globe can take an idle conversation to another computer with its unpushed commit
 
 ## Before you start
 
-- Both computers have the project open in Globe as a Git repository, and run compatible builds.
+- Both computers run compatible builds of Globe. The first has the project open as a Git repository. The second has it open too, or you add it while importing. See [Import into a new project](#import-into-a-new-project) or [the CLI's way](#import-into-a-new-project-with-the-cli).
 - The second computer has the commit that the work is based on. Push or fetch it first. Import names a commit that is missing.
 - **Share history with providers and tools** is on above the composer. This setting also lets new provider sessions, side chats and tools read earlier messages. Managed policy allows linked environments on both computers.
 - Wait until the conversation has no active reply, question, queued message, goal or background task. No other conversation can be working in the same checkout.
@@ -17,7 +17,27 @@ Globe can take an idle conversation to another computer with its unpushed commit
 4. Check the destination and compare the fingerprint with the export receipt. Review the contents before selecting **Import conversation**. Select **Open conversation** to see the result.
 5. Delete the move file from both computers when you're done. Anyone with the file can read its contents.
 
-**Cancel** or **Escape** discards a pending review. An approved write continues if you close Settings. Reopen **Move conversation** for its receipt. If the file or destination folder changes before you approve, start again with a fresh review. Use the CLI to select individual files or send a package directly.
+**Cancel** or **Escape** discards a pending review. An approved write, send or clone continues if you close Settings. Reopen **Move conversation** for its receipt. If the file, the package or the destination folder changes before you approve, start again with a fresh review. Use the CLI to select individual files.
+
+### Send from the desktop
+
+Under **Export this conversation**, type the SSH host, such as `dev@work`, and a port if it isn't the configured one. Select **Send over SSH…**. The review names the receiving host with the messages, commits and working files. Select **Send conversation**. The receipt shows the fingerprint after the other computer confirms that exact package. The same SSH rules apply as for `globe move send` below.
+
+On the other computer, open the project and choose **Move conversation**. **Received over SSH** lists each package by fingerprint. Compare it with the sender's receipt, select **Review import** and continue as with a file.
+
+### Import into a new project
+
+Use this when the project isn't on the second computer yet.
+
+1. Open **Move conversation** in any project. Under **Import into a new project**, type the address of the repository. It must be an HTTPS address or the full path to a local repository.
+2. Select **Import file into a new project…** and choose the move file, or select **Into a new project…** beside a received package.
+3. Choose a new folder for the checkout.
+4. The first review shows the address, the folder, the fingerprint and the contents of the package. Select **Clone and add project**.
+5. Globe clones the repository and adds the folder to your projects. Select **Review import**. Globe brings the new project to the front and shows the import review. It needs the same fingerprint as the first review. Select **Import conversation**.
+
+You type the address. A move file names none, so a sender can't choose what your computer downloads. Globe clones without your saved sign-ins or SSH keys, runs no hooks or setup, and doesn't fetch submodules. It refuses a folder that already exists with files in it, and stops if the folder or the package changes before the clone finishes. For a private repository, clone it yourself, open the folder in Globe and import there.
+
+If adding the project fails after the clone, the checkout stays in the folder you chose. Open that folder as a project and import the move there. **Not now** after the clone keeps the project. Import the move into it later.
 
 ## Send over SSH
 
@@ -25,7 +45,9 @@ On the first computer run `globe move send THREAD --to name@host`. Use a host yo
 
 Review the destination, conversation and changed paths before typing `send`. Globe sends one package over SSH. The receiving command stores it under its fingerprint in the private Globe profile. It never starts an agent, applies files, or decides which project to use.
 
-On the other computer run `globe move inbox`. Compare the fingerprint with the receipt printed by the sender. Use `globe move accept FINGERPRINT --project /absolute/project/path`, read the review, and type `import` to continue. If the sender lost its connection before the receipt, check the inbox first. A retry of the same package stores one copy.
+On the other computer run `globe move inbox`, or look under **Received over SSH** in Globe. Compare the fingerprint with the receipt printed by the sender. Use `globe move accept FINGERPRINT --project /absolute/project/path`, read the review, and type `import` to continue. If the sender lost its connection before the receipt, check the inbox first. A retry of the same package stores one copy.
+
+If the project isn't on the other computer, see [Import into a new project with the CLI](#import-into-a-new-project-with-the-cli).
 
 The inbox holds at most 16 files. They are private and unencrypted on disk. Remove the corresponding `.globe-move` file from the folder shown by `globe move inbox` after importing.
 
@@ -39,6 +61,24 @@ The inbox holds at most 16 files. They are private and unencrypted on disk. Remo
 6. Delete the file from both computers.
 
 Use `--only PATH` once for each working file to take along, or `--commits-only` for none. Unpushed commits always go along, complete. Both commands need a terminal, because a person has to agree.
+
+## Import into a new project with the CLI
+
+Use this when the project isn't on the second computer yet. You type the address, as in the desktop.
+
+1. Run `globe move accept FINGERPRINT --clone URL --into /new/folder` for a received package, or `globe move import FILE --clone URL --into /new/folder` for a file. `URL` is an HTTPS address or the full path to a local repository. The folder must be new or empty.
+2. Check the address, the folder, the fingerprint and the contents. Type `clone`. Globe clones without your saved sign-ins or SSH keys, runs no hooks or setup and doesn't fetch submodules.
+3. In Globe ADE, choose **Open folder…** and pick the new folder.
+4. Run the same command again. It finds the project at exactly that folder, skips the clone and shows the import review. Type `import`.
+
+Only the Globe ADE window adds projects to its list. The CLI never changes the list, so step 3 always happens in the window:
+
+- With the window open, step 4 imports through the window's host.
+- A host that `globe serve` started by itself lists only the project it serves. Open Globe ADE before step 4.
+- With nothing running, the clone still works. The import needs the host that Globe ADE starts.
+- Globe Server keeps a list of its own, changed with `globe-server add`. It has no `globe` command, so it can't receive a move.
+
+Each run goes on from the last step that finished. A clone that fails or is cancelled doesn't create the folder, so run the command again. If the command was killed, a hidden `.globe-clone-` folder can stay in the parent folder. Delete it. Once the folder is there, the command never clones into it again. Until the folder is a project, the command refuses and changes nothing. A project that contains the folder doesn't count. After the import, the same command finds the first import and changes nothing. If you cloned the wrong address, delete the folder yourself and start again.
 
 ## What arrives
 

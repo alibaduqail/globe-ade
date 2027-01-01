@@ -1,8 +1,8 @@
 //! The terminal and the desktop must present the same move and confirm exactly
 //! that move. Reviewing has no side effects. Dropping a review cancels it.
 use super::{
-    Action, Arrival, Command, Imported, Package, Reply, Review, delivery, destination, incoming,
-    line, outgoing, read, send, write,
+    Action, Arrival, Command, Destination, Imported, Package, Reply, Review, delivery, destination,
+    incoming, line, outgoing, read, send, write,
 };
 use globe_engine::engine::cli::ProjectRef;
 use std::{
@@ -14,23 +14,38 @@ use std::{
 type Host<'a> = &'a dyn Fn(Command) -> Result<Reply, String>;
 
 const MOVED: &str = "The destination folder changed. Choose the file again. Nothing was written.";
-const REPLACED: &str = "The move file changed. Open it again to review the new contents.";
+pub(super) const REPLACED: &str =
+    "The move file changed. Open it again to review the new contents.";
 
 pub(crate) struct Receipt {
     pub text: String,
     pub thread_id: Option<String>,
 }
 
-pub(super) enum Source {
+/// Where a package waits on the receiving computer. It is read again at every
+/// step, so that no step acts on bytes that somebody else has replaced.
+#[derive(Clone)]
+pub(crate) enum Source {
     File(PathBuf),
-    Inbox(String),
+    /// A fingerprint in the private inbox of the Globe profile at `home`.
+    Inbox {
+        home: PathBuf,
+        id: String,
+    },
 }
 
 impl Source {
-    fn load(&self) -> Result<Package, String> {
+    pub(super) fn load(&self) -> Result<Package, String> {
         match self {
             Self::File(path) => read(path),
-            Self::Inbox(id) => delivery::load(id),
+            Self::Inbox { home, id } => delivery::load(home, id),
+        }
+    }
+
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::File(file) => line(&file.to_string_lossy()),
+            Self::Inbox { .. } => "Globe inbox".to_owned(),
         }
     }
 }
@@ -45,6 +60,11 @@ pub(super) enum Operation {
         review: Box<Review>,
         file: PathBuf,
         directory: File,
+    },
+    Send {
+        review: Box<Review>,
+        destination: Destination,
+        program: PathBuf,
     },
     Import {
         source: Source,
@@ -98,10 +118,34 @@ impl Prepared {
         })
     }
 
+    /// The host prepares the package only after the sender agrees. SSH then
+    /// carries exactly those bytes.
+    pub(super) fn send(
+        host: Host<'_>,
+        thread: String,
+        files: Option<Vec<String>>,
+        destination: Destination,
+        program: PathBuf,
+    ) -> Result<Self, String> {
+        delivery::permitted()?;
+        let review: Review = send(host, Action::Review { thread, files })?;
+        Ok(Self {
+            text: outgoing(&review, Some(&destination)),
+            operation: Operation::Send {
+                review: Box::new(review),
+                destination,
+                program,
+            },
+        })
+    }
+
+    /// `expected` holds a fingerprint that an earlier review of the same
+    /// package showed, such as the one that added the project.
     pub(super) fn import(
         host: Host<'_>,
         project: ProjectRef,
         source: Source,
+        expected: Option<&str>,
     ) -> Result<Self, String> {
         let package = Box::new(source.load()?);
         let arrival: Arrival = send(
@@ -111,12 +155,15 @@ impl Prepared {
                 package: package.clone(),
             },
         )?;
-        let from = match &source {
-            Source::File(file) => line(&file.to_string_lossy()),
-            Source::Inbox(_) => "Globe inbox".to_owned(),
-        };
+        if expected.is_some_and(|id| id != arrival.fingerprint) {
+            return Err(REPLACED.into());
+        }
         Ok(Self {
-            text: format!("From  {from}\n\n{}", incoming(&package, &arrival)),
+            text: format!(
+                "From  {}\n\n{}",
+                source.label(),
+                incoming(&package, &arrival)
+            ),
             operation: Operation::Import {
                 source,
                 approved: Box::new(arrival),
@@ -148,6 +195,18 @@ impl Operation {
                         "Wrote {}\nFingerprint  {fingerprint}\n\nCarry the file to the other computer and import it in Globe or run\n  globe move import FILE --project /absolute/project/path",
                         line(&file.to_string_lossy())
                     ),
+                    thread_id: None,
+                })
+            }
+            Self::Send {
+                review,
+                destination,
+                program,
+            } => {
+                let package: Package = send(host, Action::Export(review))?;
+                let text = delivery::deliver(&program, &destination, &package)?;
+                Ok(Receipt {
+                    text,
                     thread_id: None,
                 })
             }

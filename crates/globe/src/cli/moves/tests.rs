@@ -5,7 +5,7 @@ use globe_core::{git::Workspace, git::move_checkout, portable::Exchange};
 use std::{
     cell::RefCell,
     fs,
-    os::unix::fs::{PermissionsExt as _, symlink},
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink},
     process::{Command as Process, Stdio},
 };
 
@@ -350,6 +350,7 @@ fn a_move_review_is_bound_to_the_package_and_project_that_were_shown() {
             &host,
             ProjectRef::Id(id.clone()),
             file::Source::File(path.clone()),
+            None,
         )
         .unwrap()
     };
@@ -370,4 +371,432 @@ fn a_move_review_is_bound_to_the_package_and_project_that_were_shown() {
     assert_eq!(done.thread_id.as_deref(), Some(THREAD));
     assert!(done.text.contains("Imported"));
     assert_eq!(sent.get(), 1);
+}
+
+/// A stand-in for OpenSSH that keeps what it was given and answers like the
+/// receiving `globe`, with the fingerprint of the bytes that arrived.
+fn receiver(root: &Path) -> PathBuf {
+    let program = root.join("stand-in-ssh");
+    globe_testing::script(
+        &program,
+        r#"#!/bin/sh
+set -eu
+base="${0%/*}"
+printf '%s\n' "$@" > "$base/arguments"
+cat > "$base/payload"
+if [ -x /usr/bin/sha256sum ]; then sum=$(/usr/bin/sha256sum < "$base/payload"); else sum=$(/usr/bin/shasum -a 256 < "$base/payload"); fi
+printf 'received %s\n' "${sum%% *}"
+"#,
+    );
+    program
+}
+
+#[test]
+fn a_send_is_reviewed_with_its_host_and_carries_only_what_was_reviewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let review = review(&root);
+    let package = package(&review);
+    let id = package.fingerprint().unwrap();
+    let program = receiver(&root);
+    let remote = Destination::parse("dev@lab", "2222").unwrap();
+    let exported = std::cell::Cell::new(0);
+    let host = |command: Command| match command {
+        Command::Move(action) => match *action {
+            Action::Review { .. } => Ok(Reply::Tool(serde_json::to_value(&review).unwrap())),
+            Action::Export(reviewed) => {
+                assert!(*reviewed == review);
+                exported.set(exported.get() + 1);
+                Ok(Reply::Tool(serde_json::to_value(&package).unwrap()))
+            }
+            _ => panic!("a send neither inspects nor imports"),
+        },
+        _ => panic!("expected a move"),
+    };
+    let prepare = || {
+        file::Prepared::send(&host, THREAD.into(), None, remote.clone(), program.clone()).unwrap()
+    };
+
+    let shown = prepare();
+    assert!(shown.text.contains("Receiving host dev@lab · port 2222"));
+    assert!(shown.text.contains("c.txt  (new"));
+    drop(shown);
+    assert_eq!(exported.get(), 0);
+    assert!(!root.join("payload").exists());
+
+    let receipt = prepare().operation.finish(&host).unwrap();
+    assert_eq!(exported.get(), 1);
+    assert!(receipt.text.contains(&format!("Fingerprint  {id}")));
+    assert!(receipt.text.contains("Move conversation"));
+    assert_eq!(
+        fs::read(root.join("payload")).unwrap(),
+        serde_json::to_vec(&package).unwrap()
+    );
+    let arguments = fs::read_to_string(root.join("arguments")).unwrap();
+    assert!(arguments.contains("BatchMode=yes"));
+    assert!(arguments.ends_with("--\ndev@lab\nexec globe --ssh-receive-move\n"));
+
+    // Declining in the terminal sends nothing.
+    fs::remove_file(root.join("payload")).unwrap();
+    let request = Request::Send {
+        thread: THREAD.into(),
+        destination: remote.clone(),
+        files: None,
+    };
+    let decline = |text: &str, word: &str| {
+        assert_eq!(word, "send");
+        assert!(text.contains("Receiving host"));
+        Ok(false)
+    };
+    let answer = perform(request, &host, &decline).unwrap();
+    assert_eq!(answer, "Cancelled. Nothing was sent.");
+    assert_eq!(exported.get(), 1);
+    assert!(!root.join("payload").exists());
+}
+
+/// A private profile with one received package in its inbox.
+fn inbox(root: &Path, package: &Package) -> (PathBuf, String) {
+    let home = root.join("profile");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(home.join("Incoming"))
+        .unwrap();
+    let id = delivery::store(
+        &home.join("Incoming"),
+        &serde_json::to_vec(package).unwrap(),
+    )
+    .unwrap();
+    (home, id)
+}
+
+#[test]
+fn the_inbox_of_a_chosen_profile_lists_and_loads_only_checked_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let package = package(&review(&root));
+    let (home, id) = inbox(&root, &package);
+    let arrived = delivery::received(&home).unwrap().1;
+    assert_eq!(arrived.len(), 1);
+    assert_eq!(arrived[0].id, id);
+    let source = file::Source::Inbox {
+        home: home.clone(),
+        id: id.clone(),
+    };
+    assert_eq!(source.load().unwrap().fingerprint().unwrap(), id);
+    assert_eq!(source.label(), "Globe inbox");
+    // A package that changed under its name is refused.
+    let stored = home.join("Incoming").join(format!("{id}.globe-move"));
+    let mut changed = package.clone();
+    changed.title = "Another thread".into();
+    fs::remove_file(&stored).unwrap();
+    write(&stored, &changed).unwrap();
+    assert!(source.load().is_err());
+    // So is a folder that others can read.
+    fs::remove_file(&stored).unwrap();
+    let inbox = home.join("Incoming");
+    let mut permissions = fs::metadata(&inbox).unwrap().permissions();
+    permissions.set_mode(permissions.mode() | 0o004);
+    fs::set_permissions(inbox, permissions).unwrap();
+    assert!(delivery::received(&home).is_err());
+}
+
+#[test]
+fn only_https_or_a_local_path_can_be_cloned_for_a_move() {
+    for good in [
+        "https://example.invalid/team/project.git",
+        "/srv/git/project",
+    ] {
+        assert!(adopt::address(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "",
+        "git@example.invalid:team/project.git",
+        "ssh://example.invalid/team/project.git",
+        "http://example.invalid/team/project.git",
+        "https://token@example.invalid/team/project.git",
+        "https://example.invalid/team/project.git?ref=main",
+        "file:///srv/git/project",
+        "relative/project",
+        "/srv/../etc",
+        "-c core.hooksPath=/tmp/x",
+    ] {
+        assert!(adopt::address(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_new_project_is_cloned_only_as_reviewed_and_never_over_another_folder() {
+    use globe_engine::engine::cli::ProjectRef;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let review = review(&root);
+    let package = package(&review);
+    let (home, id) = inbox(&root, &package);
+    let origin = root.join("origin");
+    let address = origin.to_string_lossy().into_owned();
+    let folder = root.join("arrivals").join("project");
+    let source = || file::Source::Inbox {
+        home: home.clone(),
+        id: id.clone(),
+    };
+    let prepare = |folder: &Path| {
+        adopt::Adoption::prepare(source(), &address, folder, &home, adopt::After::Adding)
+    };
+
+    let shown = prepare(&folder).unwrap();
+    for part in [
+        format!("Clone from     {address}"),
+        format!("Into           {}", folder.display()),
+        format!("Fingerprint    {id}"),
+        "Commits        1 not pushed".to_owned(),
+        "The move file names none".to_owned(),
+    ] {
+        assert!(shown.text.contains(&part), "{part}\n{}", shown.text);
+    }
+    drop(shown);
+    assert!(!folder.exists());
+
+    // Nothing inside Globe's profile, and no address from anywhere but the person.
+    assert!(prepare(&home.join("project")).is_err());
+    let ssh = "git@host:a/b.git";
+    assert!(adopt::Adoption::prepare(source(), ssh, &folder, &home, adopt::After::Adding).is_err());
+
+    // A folder that somebody made during the review stays theirs.
+    let taken = prepare(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("mine.txt"), "mine").unwrap();
+    assert!(taken.finish().is_err());
+    assert_eq!(fs::read_to_string(folder.join("mine.txt")).unwrap(), "mine");
+    fs::remove_dir_all(root.join("arrivals")).unwrap();
+
+    // A package that changed during the review downloads nothing.
+    let replaced = prepare(&folder).unwrap();
+    let stored = home.join("Incoming").join(format!("{id}.globe-move"));
+    fs::remove_file(&stored).unwrap();
+    let mut changed = package.clone();
+    changed.title = "Another thread".into();
+    write(&stored, &changed).unwrap();
+    assert!(replaced.finish().is_err());
+    assert!(!folder.exists());
+    fs::remove_file(&stored).unwrap();
+    write(&stored, &package).unwrap();
+
+    let adopted = prepare(&folder).unwrap().finish().unwrap();
+    assert_eq!(adopted.root, folder);
+    assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "one\n");
+    assert!(folder.join(".git/HEAD").is_file());
+    let hooks = fs::read_dir(folder.join(".git/hooks"));
+    assert!(!hooks.is_ok_and(|mut hooks| hooks.next().is_some()));
+    // A retry finds the folder taken and clones nothing over it.
+    assert!(prepare(&folder).is_err());
+
+    // The import review that follows is bound to the same package.
+    let project = globe_engine::engine::space_id(&folder);
+    let destination = move_checkout::destination(&folder, &review.manifest).unwrap();
+    let inspect = |fingerprint: &str| {
+        let fingerprint = fingerprint.to_owned();
+        let project = project.clone();
+        let folder = folder.clone();
+        let destination = destination.clone();
+        move |command: Command| -> Result<Reply, String> {
+            let Command::Move(action) = command else {
+                panic!("expected a move")
+            };
+            assert!(matches!(*action, Action::Inspect { .. }));
+            Ok(Reply::Tool(json!({
+                "project":project, "name":"project", "root":folder,
+                "fingerprint":fingerprint, "destination":destination
+            })))
+        }
+    };
+    let later = file::Prepared::import(
+        &inspect(&"0".repeat(64)),
+        ProjectRef::Id(project.clone()),
+        adopted.source.clone(),
+        Some(adopted.fingerprint.as_str()),
+    );
+    assert_eq!(later.err().as_deref(), Some(file::REPLACED));
+    let next = file::Prepared::import(
+        &inspect(&id),
+        ProjectRef::Id(project),
+        adopted.source,
+        Some(adopted.fingerprint.as_str()),
+    )
+    .unwrap();
+    assert!(next.text.contains("From  Globe inbox"));
+    assert!(next.text.contains(&id));
+}
+
+#[test]
+fn a_clone_names_its_address_and_a_new_folder_and_nothing_else() {
+    let id = "a".repeat(64);
+    let address = "https://example.invalid/team/app.git";
+    assert_eq!(
+        parse(&args(&format!(
+            "accept {id} --clone {address} --into /work/app"
+        ))),
+        Ok(Request::Accept {
+            fingerprint: id.clone(),
+            target: Target::Clone {
+                address: address.into(),
+                folder: "/work/app".into(),
+            },
+        })
+    );
+    assert!(matches!(
+        parse(&args("import move.json --clone /srv/git/app --into app")),
+        Ok(Request::Import {
+            target: Target::Clone { .. },
+            ..
+        })
+    ));
+    for bad in [
+        format!("accept {id} --clone /srv/git/app"),
+        format!("accept {id} --into /work/app --clone /srv/git/app"),
+        format!("accept {id} --clone /srv/git/app --into /work/app --project /work"),
+        format!("accept {id} --project /work --clone /srv/git/app"),
+        format!("accept {id} --clone /srv/git/app --into -x"),
+        "import move.json --clone /srv/git/app".to_owned(),
+    ] {
+        assert!(parse(&args(&bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_clone_for_a_move_leaves_the_project_list_alone_and_goes_on_when_run_again() {
+    use globe_engine::engine::{
+        cli::{Project, ProjectRef},
+        space_id,
+    };
+    use serde_json::json;
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let review = review(&root);
+    let package = package(&review);
+    let (home, id) = inbox(&root, &package);
+    let address = root.join("origin").to_string_lossy().into_owned();
+    let around = root.join("arrivals");
+    let folder = around.join("project");
+    let project = space_id(&folder);
+    // The window's list. A project around the new folder must never receive it.
+    let projects = RefCell::new(vec![(space_id(&around), around.clone())]);
+    let (listed, imports) = (Cell::new(0), RefCell::new(Vec::new()));
+    let host = |command: Command| -> Result<Reply, String> {
+        let action = match command {
+            Command::Projects => {
+                listed.set(listed.get() + 1);
+                let projects = projects.borrow();
+                let rows = projects.iter().map(|(id, root)| Project {
+                    id: id.clone(),
+                    title: "Project".into(),
+                    workspace_root: root.clone(),
+                });
+                return Ok(Reply::Projects(rows.collect()));
+            }
+            Command::Move(action) => *action,
+            _ => panic!("unexpected command"),
+        };
+        match action {
+            Action::Inspect {
+                project: ProjectRef::Id(asked),
+                package,
+            } => {
+                assert_eq!(asked, project);
+                assert_eq!(package.fingerprint().unwrap(), id);
+                let destination = move_checkout::destination(&folder, &review.manifest).unwrap();
+                Ok(Reply::Tool(json!({
+                    "project":asked, "name":"project", "root":folder,
+                    "fingerprint":id, "destination":destination
+                })))
+            }
+            Action::Import { approved, package } => {
+                assert_eq!(approved.project, project);
+                assert_eq!(package.fingerprint().unwrap(), approved.fingerprint);
+                // Like the host, one package makes one conversation in a project.
+                let created = imports.borrow().is_empty();
+                imports.borrow_mut().push(approved.fingerprint.clone());
+                Ok(Reply::Tool(json!({
+                    "threadId":THREAD, "checkout":folder.join("copy"), "created":created
+                })))
+            }
+            _ => panic!("only reviews and imports"),
+        }
+    };
+    let (asked, answer) = (RefCell::new(Vec::new()), Cell::new(false));
+    let ask = |text: &str, word: &str| {
+        asked.borrow_mut().push((text.to_owned(), word.to_owned()));
+        Ok(answer.get())
+    };
+    let last = || asked.borrow().last().cloned().unwrap();
+    let source = || file::Source::Inbox {
+        home: home.clone(),
+        id: id.clone(),
+    };
+    let run = |address: &str| adopt::run(&host, &ask, source(), address, &folder, &home);
+
+    // An address that a clone for a move can't use stops before anything.
+    assert!(run("https://token@example.invalid/team/app.git").is_err());
+    assert!(asked.borrow().is_empty());
+
+    // A new folder needs no host. Declining downloads nothing.
+    assert_eq!(run(&address).unwrap(), "Cancelled. Nothing was downloaded.");
+    let (text, word) = last();
+    assert_eq!(word, "clone");
+    for part in [
+        format!("Clone from     {address}"),
+        format!("Into           {}", folder.display()),
+        format!("Fingerprint    {id}"),
+        "leaves your projects as they are".to_owned(),
+    ] {
+        assert!(text.contains(&part), "{part}\n{text}");
+    }
+    assert!(!text.contains("adds the new folder as a project"));
+    assert!(!around.exists());
+
+    answer.set(true);
+    let cloned = run(&address).unwrap();
+    assert!(cloned.contains(&format!("Cloned into {}", folder.display())));
+    assert!(cloned.contains(&id) && cloned.contains("Run the same command again"));
+    assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(listed.get(), 0);
+    let head = fs::read_to_string(folder.join(".git/HEAD")).unwrap();
+
+    // Run again before the window adds the folder: nothing is cloned over it,
+    // nothing is asked and nothing reaches the project around it.
+    let before = asked.borrow().len();
+    let error = run(&address).unwrap_err();
+    assert!(error.contains("run the same command again"), "{error}");
+    assert_eq!(asked.borrow().len(), before);
+    assert_eq!(listed.get(), 1);
+    assert_eq!(fs::read_to_string(folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(fs::read_dir(&around).unwrap().count(), 1);
+
+    // Once the folder is a project, the same command reviews the import there.
+    projects
+        .borrow_mut()
+        .push((project.clone(), folder.clone()));
+    answer.set(false);
+    assert_eq!(run(&address).unwrap(), "Cancelled. Nothing was imported.");
+    let (text, word) = last();
+    assert_eq!(word, "import");
+    let skipped = format!(
+        "{} is a project already. Nothing is cloned.",
+        folder.display()
+    );
+    assert!(text.starts_with(&skipped), "{text}");
+    assert!(text.contains(&id) && text.contains("From  Globe inbox"));
+    assert!(imports.borrow().is_empty());
+
+    answer.set(true);
+    assert!(run(&address).unwrap().starts_with("Imported"));
+    // A replay sends the same package to the same project and clones nothing.
+    assert!(run(&address).unwrap().contains("already imported"));
+    assert_eq!(*imports.borrow(), [id.clone(), id.clone()]);
+    assert_eq!(fs::read_dir(&around).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(folder.join(".git/HEAD")).unwrap(), head);
 }

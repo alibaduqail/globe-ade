@@ -42,21 +42,33 @@ pub(super) fn check_id(id: &str) -> Result<(), String> {
     }
 }
 
-fn folder() -> Result<PathBuf, String> {
+/// A package that waits in the inbox under its fingerprint.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Arrived {
+    pub id: String,
+    pub bytes: u64,
+}
+
+/// The Globe profile that the desktop uses too.
+pub(super) fn home() -> Result<PathBuf, String> {
     let mut home = Settings::path().ok_or(FAILED)?;
     home.pop();
+    Ok(home)
+}
+
+fn folder(home: &Path) -> Result<PathBuf, String> {
     let inbox = home.join("Incoming");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&inbox)
         .map_err(|_| FAILED)?;
-    for path in [&home, &inbox] {
+    for path in [home, inbox.as_path()] {
         let meta = path.symlink_metadata().map_err(|_| FAILED)?;
         if !meta.is_dir()
             || meta.uid() != rustix::process::getuid().as_raw()
             || meta.mode() & 0o022 != 0
-            || (path == &inbox && meta.mode() & 0o077 != 0)
+            || (path == inbox.as_path() && meta.mode() & 0o077 != 0)
         {
             return Err(FAILED.into());
         }
@@ -97,23 +109,34 @@ fn checked(folder: &Path, id: &str) -> Result<Package, String> {
     Ok(package)
 }
 
-pub(super) fn load(id: &str) -> Result<Package, String> {
-    checked(&folder()?, id)
+pub(super) fn load(home: &Path, id: &str) -> Result<Package, String> {
+    checked(&folder(home)?, id)
+}
+
+/// Names and sizes only. Each package is read and checked when it is reviewed.
+pub(super) fn received(home: &Path) -> Result<(PathBuf, Vec<Arrived>), String> {
+    let folder = folder(home)?;
+    let mut arrived = Vec::new();
+    for id in ids(&folder)? {
+        let path = folder.join(format!("{id}{EXT}"));
+        let bytes = path.symlink_metadata().map_err(|_| FAILED)?.len();
+        arrived.push(Arrived { id, bytes });
+    }
+    Ok((folder, arrived))
 }
 
 pub(super) fn list() -> Result<String, String> {
-    let folder = folder()?;
-    let mut text = format!("Received files in {}\n", line(&folder.to_string_lossy()));
-    let names = ids(&folder)?;
-    if names.is_empty() {
+    let (folder, arrived) = received(&home()?)?;
+    if arrived.is_empty() {
         return Ok("There are no received conversations.".into());
     }
-    for id in names {
-        let path = folder.join(format!("{id}{EXT}"));
-        let bytes = path.symlink_metadata().map_err(|_| FAILED)?.len();
+    let mut text = format!("Received files in {}\n", line(&folder.to_string_lossy()));
+    for Arrived { id, bytes } in arrived {
         let _ = writeln!(text, "{id}  {}", size(bytes as usize));
     }
-    text.push_str("\nReview one with globe move accept FINGERPRINT --project ID|PATH");
+    text.push_str(
+        "\nReview one with globe move accept FINGERPRINT --project ID|PATH\nFor a project that isn't here yet, use --clone URL --into FOLDER instead of --project.",
+    );
     Ok(text)
 }
 
@@ -158,7 +181,7 @@ pub(super) fn receive() -> Result<String, String> {
         let n = rustix::io::retry_on_intr(|| rustix::io::read(&input, &mut buffer))
             .map_err(|_| UNREADABLE)?;
         if n == 0 {
-            return store(&folder()?, &bytes);
+            return store(&folder(&home()?)?, &bytes);
         }
         bytes.extend_from_slice(&buffer[..n]);
     }
@@ -198,7 +221,7 @@ pub(super) fn deliver(
         ));
     }
     Ok(format!(
-        "Received in the private inbox on {}. To review there, run\n  globe move accept {id} --project ID|PATH\nNo files in the project or conversations have changed.",
+        "Received in the private inbox on {}\nFingerprint  {id}\n\nOn that computer, open Move conversation in Globe and review it under Received, or run\n  globe move accept {id} --project ID|PATH\nNo files in the project or conversations have changed.",
         destination.label()
     ))
 }

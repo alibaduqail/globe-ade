@@ -3,6 +3,7 @@
 
 use super::ssh::target::Destination;
 use super::threads::{execute, project, safe, thread};
+mod adopt;
 mod delivery;
 pub(crate) mod desktop;
 mod file;
@@ -31,9 +32,11 @@ const HELP: &str = "Take an idle conversation to another computer
 
   globe move export THREAD FILE [--only PATH]... [--commits-only]
   globe move import FILE --project ID|PATH
+  globe move import FILE --clone URL --into FOLDER
   globe move send THREAD --to USER@HOST [--port N] [--only PATH]... [--commits-only]
   globe move inbox
   globe move accept FINGERPRINT --project ID|PATH
+  globe move accept FINGERPRINT --clone URL --into FOLDER
 
 Export shows the messages, unpushed commits and working files, then asks. It
 writes them to FILE, which must not exist yet. All changed files go along,
@@ -53,8 +56,17 @@ on. No setup runs and no agent starts. Importing FILE again changes nothing.
 
 The original conversation and its checkout stay on the first computer. Both
 commands need the local Globe ADE host and a terminal to ask you in. Export
-requires “Share history with providers and tools” above the composer.";
+requires “Share history with providers and tools” above the composer.
+
+If the project isn't on the receiving computer, use --clone with its HTTPS
+address or the full path to a local repository, and --into with a new folder.
+The move file names no address. The first run reviews the clone, then asks.
+Only the Globe ADE window adds projects, so this command never does. Add the
+folder there with Open folder…, then run the same command again. It skips
+the clone and reviews the import into the project at exactly that folder.";
 const EXISTS: &str = "That file already exists. Choose a new name. Nothing was written.";
+/// The system's OpenSSH, never one found on PATH.
+pub(crate) const SSH: &str = "/usr/bin/ssh";
 const UNREADABLE: &str =
     "Expected a move file of up to 6 MiB from a compatible build of Globe ADE.";
 
@@ -68,7 +80,7 @@ enum Request {
     Inbox,
     Accept {
         fingerprint: String,
-        project: String,
+        target: Target,
     },
     Export {
         thread: String,
@@ -77,7 +89,18 @@ enum Request {
     },
     Import {
         file: PathBuf,
-        project: String,
+        target: Target,
+    },
+}
+
+/// Where a received conversation goes.
+#[derive(Debug, PartialEq)]
+enum Target {
+    Project(String),
+    /// A new folder for a clone of the address that the person typed.
+    Clone {
+        address: String,
+        folder: PathBuf,
     },
 }
 
@@ -85,12 +108,12 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
     let text = |value: &OsString| value.to_str().map(str::to_owned).ok_or(HELP);
     match args {
         [command] if command == "inbox" => Ok(Request::Inbox),
-        [command, id, option, project] if command == "accept" && option == "--project" => {
+        [command, id, rest @ ..] if command == "accept" => {
             let fingerprint = text(id)?;
             delivery::check_id(&fingerprint)?;
             Ok(Request::Accept {
                 fingerprint,
-                project: text(project)?,
+                target: target(rest)?,
             })
         }
         [command, id, file, flags @ ..]
@@ -135,12 +158,24 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
                 })
             }
         }
-        [command, file, option, target]
-            if command == "import" && !flag(file) && option == "--project" =>
+        [command, file, rest @ ..] if command == "import" && !flag(file) => Ok(Request::Import {
+            file: file.into(),
+            target: target(rest)?,
+        }),
+        _ => Err(HELP.into()),
+    }
+}
+
+fn target(args: &[OsString]) -> Result<Target, String> {
+    let text = |value: &OsString| value.to_str().map(str::to_owned).ok_or(HELP);
+    match args {
+        [option, project] if option == "--project" => Ok(Target::Project(text(project)?)),
+        [clone, address, into, folder]
+            if clone == "--clone" && into == "--into" && !flag(folder) =>
         {
-            Ok(Request::Import {
-                file: file.into(),
-                project: text(target)?,
+            Ok(Target::Clone {
+                address: text(address)?,
+                folder: folder.into(),
             })
         }
         _ => Err(HELP.into()),
@@ -371,37 +406,64 @@ fn perform(
     host: &dyn Fn(Command) -> Result<Reply, String>,
     ask: &dyn Fn(&str, &str) -> Result<bool, String>,
 ) -> Result<String, String> {
-    let prepared = match request {
-        Request::Inbox => return delivery::list(),
+    match request {
+        Request::Inbox => delivery::list(),
         Request::Send {
             thread,
             destination,
             files,
         } => {
-            delivery::permitted()?;
-            let review: Review = send(host, Action::Review { thread, files })?;
-            if !ask(&outgoing(&review, Some(&destination)), "send")? {
-                return Ok("Cancelled. Nothing was sent.".into());
-            }
-            let package: Package = send(host, Action::Export(Box::new(review)))?;
-            return delivery::deliver(Path::new("/usr/bin/ssh"), &destination, &package);
+            let prepared = file::Prepared::send(host, thread, files, destination, SSH.into())?;
+            confirm(prepared, host, ask)
         }
         Request::Export {
             thread,
             file,
             files,
-        } => file::Prepared::export(host, thread, files, file)?,
-        Request::Import {
-            file,
-            project: target,
-        } => file::Prepared::import(host, project(&target)?, file::Source::File(file))?,
+        } => confirm(
+            file::Prepared::export(host, thread, files, file)?,
+            host,
+            ask,
+        ),
+        Request::Import { file, target } => arrive(host, ask, file::Source::File(file), target),
         Request::Accept {
             fingerprint,
-            project: target,
-        } => file::Prepared::import(host, project(&target)?, file::Source::Inbox(fingerprint))?,
-    };
+            target,
+        } => {
+            let source = file::Source::Inbox {
+                home: delivery::home()?,
+                id: fingerprint,
+            };
+            arrive(host, ask, source, target)
+        }
+    }
+}
+
+fn arrive(
+    host: &dyn Fn(Command) -> Result<Reply, String>,
+    ask: &dyn Fn(&str, &str) -> Result<bool, String>,
+    source: file::Source,
+    target: Target,
+) -> Result<String, String> {
+    match target {
+        Target::Project(target) => {
+            let prepared = file::Prepared::import(host, project(&target)?, source, None)?;
+            confirm(prepared, host, ask)
+        }
+        Target::Clone { address, folder } => {
+            adopt::run(host, ask, source, &address, &folder, &delivery::home()?)
+        }
+    }
+}
+
+fn confirm(
+    prepared: file::Prepared,
+    host: &dyn Fn(Command) -> Result<Reply, String>,
+    ask: &dyn Fn(&str, &str) -> Result<bool, String>,
+) -> Result<String, String> {
     let (word, cancelled) = match &prepared.operation {
         file::Operation::Export { .. } => ("export", "Cancelled. Nothing was written."),
+        file::Operation::Send { .. } => ("send", "Cancelled. Nothing was sent."),
         file::Operation::Import { .. } => ("import", "Cancelled. Nothing was imported."),
     };
     if !ask(&prepared.text, word)? {

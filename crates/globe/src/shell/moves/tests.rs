@@ -1,12 +1,34 @@
-use super::{Step, Way, desktop, file_name};
-use crate::shell::{
-    Page, Shell,
-    host::tests::{Served, until},
-    reading::ToEnd,
-    tests::click,
+use super::{Fields, Step, Way, desktop, file_name};
+use crate::{
+    chat::tests::worktrees::git,
+    history::{History, Record},
+    shell::{
+        Page, Shell,
+        host::tests::{Served, until},
+        reading::ToEnd,
+        tests::click,
+    },
+    spaces::{Project, Settings},
 };
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use std::time::Duration;
+use gpui_component::input::InputState;
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
+
+/// Answers like a receiving `globe`, with the fingerprint of what arrived,
+/// and keeps the arguments and the bytes beside itself.
+const RECEIVER: &str = r#"#!/bin/sh
+set -eu
+base="${0%/*}"
+printf '%s\n' "$@" > "$base/arguments"
+cat > "$base/payload"
+if [ -x /usr/bin/sha256sum ]; then sum=$(/usr/bin/sha256sum < "$base/payload"); else sum=$(/usr/bin/shasum -a 256 < "$base/payload"); fi
+printf 'received %s\n' "${sum%% *}"
+"#;
 
 fn open(shell: &Entity<Shell>, view: &mut VisualTestContext) {
     view.update(|window, cx| shell.update(cx, |s, cx| s.open_moves(window, cx)));
@@ -21,6 +43,67 @@ fn prepare(shell: &Entity<Shell>, view: &mut VisualTestContext, way: Way, text: 
         })
     });
     view.run_until_parked();
+}
+
+/// Saves `projects` and an idle conversation in the first, with history sharing on.
+fn seed(served: &Served, projects: &[&Path]) -> String {
+    let archive = served.engine.archive().unwrap();
+    let path = archive.root().join("spaces.json");
+    let mut settings = Settings::load(&path).unwrap();
+    let template = settings.projects[0].clone();
+    settings.projects = projects
+        .iter()
+        .map(|root| Project {
+            root: root.to_path_buf(),
+            ..template.clone()
+        })
+        .collect();
+    settings.save(&path).unwrap();
+    let mut record = Record::new(projects[0].to_path_buf());
+    record.title = "A real move".into();
+    record
+        .session
+        .import_exchange("What changed?".into(), "An edit to note.txt".into());
+    let mut meta = serde_json::to_value(&record).unwrap();
+    meta["history_off"] = false.into();
+    let mut restored: Record = serde_json::from_value(meta).unwrap();
+    restored.session = record.session;
+    let thread = restored.id.clone();
+    History::new(archive.root().to_owned())
+        .save(&restored)
+        .unwrap();
+    thread
+}
+
+/// A repository with one commit, and a clone of it with an edit nobody saved.
+fn repositories(root: &Path, origin: &str, clone: &str) {
+    let origin = root.join(origin);
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "--template=", "-b", "main"]);
+    fs::write(origin.join("note.txt"), "base\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "Base"]);
+    git(root, &["clone", "-q", origin.to_str().unwrap(), clone]);
+    fs::write(root.join(clone).join("note.txt"), "for review\n").unwrap();
+}
+
+fn fill(
+    shell: &Entity<Shell>,
+    view: &mut VisualTestContext,
+    field: impl Fn(&Fields) -> Entity<InputState>,
+    text: &str,
+) {
+    view.update(|window, cx| {
+        let input = field(shell.read(cx).moves.fields.as_ref().unwrap());
+        input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+    });
+}
+
+fn failure(shell: &Entity<Shell>, view: &VisualTestContext) -> Option<String> {
+    shell.read_with(view, |s, _| match &s.moves.step {
+        Step::Failed(error) => Some(error.clone()),
+        _ => None,
+    })
 }
 
 fn tree(view: &mut VisualTestContext) -> String {
@@ -66,7 +149,7 @@ fn only_a_fully_read_review_of_the_same_conversation_can_be_confirmed(cx: &mut T
     let served = Served::new();
     let (shell, view) = served.open(cx);
     view.simulate_accessibility_activation();
-    view.simulate_resize(size(px(1140.), px(760.)));
+    view.simulate_resize(size(px(1140.), px(1200.)));
     open(&shell, view);
     for control in ["move-export", "move-import"] {
         assert!(view.debug_bounds(control).is_some(), "{control}");
@@ -101,14 +184,14 @@ fn only_a_fully_read_review_of_the_same_conversation_can_be_confirmed(cx: &mut T
     // Nothing is confirmed before the end of the text has been on screen.
     let serial = reviewing(&shell, view).unwrap();
     view.executor().advance_clock(Duration::from_secs(1));
-    view.update(|_, cx| shell.update(cx, |s, cx| s.confirm_move(serial, cx)));
+    view.update(|window, cx| shell.update(cx, |s, cx| s.confirm_move(serial, window, cx)));
     assert_eq!(reviewing(&shell, view), Some(serial));
     view.dispatch_action(ToEnd);
     view.update(|window, cx| window.simulate_next_frame(cx));
     view.run_until_parked();
     click(view, "move-confirm");
     // A second press of the same review finds nothing left to confirm.
-    view.update(|_, cx| shell.update(cx, |s, cx| s.confirm_move(serial, cx)));
+    view.update(|window, cx| shell.update(cx, |s, cx| s.confirm_move(serial, window, cx)));
     until(view, |view| view.debug_bounds("move-done").is_some());
     assert!(view.debug_bounds("move-confirm").is_none());
 
@@ -150,7 +233,7 @@ fn closing_or_cancelling_ends_a_review_and_a_pending_check(cx: &mut TestAppConte
     let served = Served::new();
     let (shell, view) = served.open(cx);
     view.simulate_accessibility_activation();
-    view.simulate_resize(size(px(1140.), px(760.)));
+    view.simulate_resize(size(px(1140.), px(1200.)));
     open(&shell, view);
 
     prepare(
@@ -201,50 +284,15 @@ fn closing_or_cancelling_ends_a_review_and_a_pending_check(cx: &mut TestAppConte
 fn both_file_pickers_move_a_real_conversation_without_changing_either_checkout(
     cx: &mut TestAppContext,
 ) {
-    use crate::{
-        chat::tests::worktrees::git,
-        history::{History, Record},
-        spaces::Settings,
-    };
-    use std::{fs, os::unix::fs::PermissionsExt};
-
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().canonicalize().unwrap();
+    repositories(&root, "receiver", "source");
     let (source, destination) = (root.join("source"), root.join("receiver"));
-    fs::create_dir(&destination).unwrap();
-    git(&destination, &["init", "-q", "--template=", "-b", "main"]);
-    fs::write(destination.join("note.txt"), "base\n").unwrap();
-    git(&destination, &["add", "."]);
-    git(&destination, &["commit", "-qm", "Base"]);
-    git(&root, &["clone", "-q", "receiver", "source"]);
-    fs::write(source.join("note.txt"), "for review\n").unwrap();
-
     let served = Served::new();
-    let archive = served.engine.archive().unwrap();
-    let path = archive.root().join("spaces.json");
-    let mut settings = Settings::load(&path).unwrap();
-    let mut first = settings.projects[0].clone();
-    first.root = source.clone();
-    let mut second = first.clone();
-    second.root = destination.clone();
-    settings.projects = vec![first, second];
-    settings.save(&path).unwrap();
-    let mut record = Record::new(source.clone());
-    record.title = "A real move".into();
-    record
-        .session
-        .import_exchange("What changed?".into(), "An edit to note.txt".into());
-    let mut meta = serde_json::to_value(&record).unwrap();
-    meta["history_off"] = false.into();
-    let mut restored: Record = serde_json::from_value(meta).unwrap();
-    restored.session = record.session;
-    let thread = restored.id.clone();
-    History::new(archive.root().to_owned())
-        .save(&restored)
-        .unwrap();
+    let thread = seed(&served, &[source.as_path(), destination.as_path()]);
 
     let (shell, view) = served.open(cx);
-    view.simulate_resize(size(px(1140.), px(760.)));
+    view.simulate_resize(size(px(1140.), px(1200.)));
     view.simulate_accessibility_activation();
     let show = |view: &mut VisualTestContext, folder: &std::path::Path| {
         let chat = shell.read_with(view, |s, _| {
@@ -331,4 +379,177 @@ fn both_file_pickers_move_a_real_conversation_without_changing_either_checkout(
         fs::read_to_string(checkout.join("note.txt")).unwrap(),
         "for review\n"
     );
+}
+
+#[gpui::test]
+fn a_bad_host_or_address_is_refused_before_anything_starts(cx: &mut TestAppContext) {
+    let served = Served::new();
+    let (shell, view) = served.open(cx);
+    view.simulate_accessibility_activation();
+    view.simulate_resize(size(px(1140.), px(1400.)));
+    open(&shell, view);
+    for control in ["move-send", "move-adopt"] {
+        assert!(view.debug_bounds(control).is_some(), "{control}");
+    }
+
+    fill(&shell, view, |f| f.host.clone(), "-oProxyCommand=touch");
+    click(view, "move-send");
+    assert!(failure(&shell, view).is_some_and(|e| e.starts_with("Enter an SSH host")));
+    assert!(reviewing(&shell, view).is_none());
+
+    // A clone for a move has no saved sign-in, so only HTTPS or a local path.
+    for address in ["", "git@example.invalid:team/project.git"] {
+        fill(&shell, view, |f| f.address.clone(), address);
+        click(view, "move-adopt");
+        assert!(
+            failure(&shell, view).is_some_and(|e| e.starts_with("Enter an HTTPS address")),
+            "{address}"
+        );
+        assert!(!view.did_prompt_for_paths());
+        assert!(!view.did_prompt_for_new_path());
+    }
+    assert!(tree(view).contains("Enter an HTTPS address"));
+}
+
+#[gpui::test]
+fn a_sent_conversation_arrives_in_a_new_project_cloned_from_a_typed_address(
+    cx: &mut TestAppContext,
+) {
+    use globe_core::runtime::Permissions;
+    use globe_engine::engine::cli::moves::Package;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap();
+    repositories(&root, "origin", "source");
+    let (origin, source, folder) = (
+        root.join("origin"),
+        root.join("source"),
+        root.join("adopted"),
+    );
+    let served = Served::new();
+    let thread = seed(&served, &[source.as_path()]);
+    let home = served.engine.archive().unwrap().root().to_owned();
+    let program = root.join("stand-in-ssh");
+    globe_testing::script(&program, RECEIVER);
+
+    let (shell, view) = served.open(cx);
+    view.simulate_resize(size(px(1140.), px(1400.)));
+    view.simulate_accessibility_activation();
+    let wait = |view: &mut VisualTestContext, selector: &'static str| {
+        until(view, |view| {
+            if let Some(error) = failure(&shell, view) {
+                panic!("Move failed before {selector}: {error}");
+            }
+            view.debug_bounds(selector).is_some()
+        });
+    };
+    let approve = |view: &mut VisualTestContext, then: &'static str| {
+        view.executor().advance_clock(Duration::from_secs(1));
+        view.dispatch_action(ToEnd);
+        view.update(|window, cx| window.simulate_next_frame(cx));
+        view.run_until_parked();
+        click(view, "move-confirm");
+        wait(view, then);
+    };
+    until(view, |_| served.engine.thread(&thread).is_some());
+    let chat = shell.read_with(view, |s, _| {
+        let space = &s.spaces[s.active];
+        space.threads[space.selected].clone()
+    });
+    view.update(|window, cx| shell.update(cx, |s, cx| s.open_thread(&chat, window, cx)));
+    view.run_until_parked();
+    open(&shell, view);
+    view.update(|_, cx| shell.update(cx, |s, _| s.moves.ssh = Some(program.clone())));
+
+    // The sender reviews the host along with the conversation.
+    fill(&shell, view, |f| f.host.clone(), "dev@lab");
+    click(view, "move-send");
+    wait(view, "move-confirm");
+    assert!(tree(view).contains("Receiving host dev@lab"));
+    assert!(!root.join("payload").exists());
+    approve(view, "move-done");
+    let payload = fs::read(root.join("payload")).unwrap();
+    let package: Package = serde_json::from_slice(&payload).unwrap();
+    let fingerprint = package.fingerprint().unwrap();
+    assert!(tree(view).contains(&fingerprint));
+    let arguments = fs::read_to_string(root.join("arguments")).unwrap();
+    assert!(arguments.contains("StrictHostKeyChecking=yes"));
+    assert!(arguments.ends_with("--\ndev@lab\nexec globe --ssh-receive-move\n"));
+    click(view, "move-done");
+
+    // What `globe --ssh-receive-move` stores on the other computer. Here the
+    // two share a profile, which the move treats as another project.
+    let incoming = home.join("Incoming");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&incoming)
+        .unwrap();
+    let stored = incoming.join(format!("{fingerprint}.globe-move"));
+    fs::write(&stored, &payload).unwrap();
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o600)).unwrap();
+    open(&shell, view);
+    wait(view, "move-received-new-0");
+    assert!(tree(view).contains(&fingerprint));
+
+    // The person supplies the address. The package has none to offer.
+    let address = origin.to_str().unwrap();
+    fill(&shell, view, |f| f.address.clone(), address);
+    click(view, "move-received-new-0");
+    view.run_until_parked();
+    assert!(view.did_prompt_for_new_path());
+    view.simulate_new_path_selection(|_| Some(folder.clone()));
+    wait(view, "move-confirm");
+    let text = tree(view);
+    assert!(text.contains(&format!("Clone from     {address}")));
+    assert!(text.contains(&fingerprint));
+    assert!(!folder.exists());
+    let spaces = served.engine.spaces().len();
+    approve(view, "move-review-import");
+    assert_eq!(
+        fs::read_to_string(folder.join("note.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(served.engine.spaces().iter().any(|s| s.root == folder));
+    assert_eq!(served.engine.spaces().len(), spaces + 1);
+
+    // The next step waits for the panel, and the import has its own review.
+    click(view, "done");
+    open(&shell, view);
+    click(view, "move-review-import");
+    wait(view, "move-confirm");
+    shell.read_with(view, |s, _| {
+        assert_eq!(s.spaces[s.active].project.root, folder);
+    });
+    assert!(tree(view).contains(&fingerprint));
+    approve(view, "move-done");
+    let imported = shell.read_with(view, |s, _| match &s.moves.step {
+        Step::Done(Way::Import, receipt) => receipt.thread_id.clone().unwrap(),
+        _ => panic!("missing import receipt"),
+    });
+    let moved = served.engine.thread(&imported).unwrap();
+    assert_eq!(moved.read(|t| t.record().permissions), Permissions::Manual);
+    let checkout = moved.read(|t| t.working_directory());
+    assert_ne!(checkout, folder);
+    assert_eq!(
+        fs::read_to_string(checkout.join("note.txt")).unwrap(),
+        "for review\n"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("note.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(
+        fs::read_to_string(source.join("note.txt")).unwrap(),
+        "for review\n"
+    );
+
+    // Adding the same folder again is refused before anything downloads.
+    click(view, "move-done");
+    open(&shell, view);
+    click(view, "move-received-new-0");
+    view.run_until_parked();
+    view.simulate_new_path_selection(|_| Some(folder.clone()));
+    until(view, |view| failure(&shell, view).is_some());
+    assert_eq!(served.engine.spaces().len(), spaces + 1);
 }

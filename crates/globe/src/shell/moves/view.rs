@@ -3,9 +3,13 @@ use crate::{
     press::Serial,
     ui::{self, button},
 };
+use gpui_component::input::Input;
 
 const EXPORT: &str = "After the reply finishes, enable “Share history with providers and tools” above the composer. Review the messages, unpushed commits and working files before saving. The file is unencrypted.";
+const SEND: &str = "Or send it over SSH to the private Globe inbox of another computer, using a host you already trust with key sign-in. Nothing changes there until someone imports it.";
 const IMPORT: &str = "Review a file from another computer. Globe creates a separate branch and checkout. No agent starts.";
+const RECEIVED: &str = "Conversations sent to this computer with Send over SSH. Compare the fingerprint with the sender’s receipt before you import.";
+const ADOPT: &str = "For a project that isn’t on this computer yet. Type the address of its repository and choose a new folder. Globe clones the committed files without saved sign-ins or SSH keys, adds the folder as a project, then shows the import review. A move file never chooses the address.";
 const READ_MORE: &str = "Scroll to the end to review all the text.";
 const NO_HOST: &str = "Waiting for the local Globe host.";
 
@@ -23,6 +27,21 @@ fn hint(text: impl Into<SharedString>) -> Div {
         .line_height(px(19.))
         .text_color(ui::MUTED)
         .child(text.into())
+}
+
+fn field(name: &'static str, input: &Entity<InputState>) -> Div {
+    div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+        .child(Input::new(input).aria_label(name).w_full())
+}
+
+fn kib(bytes: u64) -> String {
+    format!("{} KiB", bytes.div_ceil(1024))
 }
 
 fn card() -> Div {
@@ -61,13 +80,16 @@ impl Shell {
             Step::Finishing { way, .. } => {
                 let status = match way {
                     Way::Export => "Writing the move file…",
+                    Way::Send => "Sending over SSH…",
                     Way::Import => "Importing the conversation…",
+                    Way::Adopt => "Cloning the repository and adding the project…",
                 };
                 return column().child(
                     card().child(ui::said("move-status", Role::Status, status).child(status)),
                 );
             }
             Step::Done(way, receipt) => return self.move_receipt(*way, receipt, cx),
+            Step::Added(adopted) => return self.move_added(adopted, cx),
             _ => {}
         }
         let panel = column().gap(px(14.)).when_some(
@@ -108,6 +130,20 @@ impl Shell {
                     }
                 }))
         };
+        let off = |b: ui::Button| {
+            b.when(busy, |b| b.off("Another move is being checked."))
+                .when(!host, |b| b.off(NO_HOST))
+        };
+        let remote = policy::current().require(Capability::Remote).err();
+        let send = button("move-send", "Send over SSH…").when_some(remote, |b, why| b.off(why));
+        let send = off(send).acts_on(revision).on_click(cx.listener(
+            move |s, revision: &Serial, _, cx| {
+                if s.moves.serial == revision.0 {
+                    s.review_send(cx);
+                }
+            },
+        ));
+        let fields = self.moves.fields.as_ref();
         let export = match &target.chat {
             Some(chat) => card()
                 .child(heading("Export this conversation"))
@@ -117,7 +153,17 @@ impl Shell {
                     chat.title.clone()
                 }))
                 .child(hint(EXPORT))
-                .child(row().child(choose("move-export", "Export to file…", Way::Export))),
+                .child(row().child(choose("move-export", "Export to file…", Way::Export)))
+                .child(hint(SEND))
+                .when_some(fields, |d, fields| {
+                    d.child(
+                        row()
+                            .items_end()
+                            .child(field("SSH host", &fields.host))
+                            .child(field("Port", &fields.port).max_w(px(120.)))
+                            .child(send),
+                    )
+                }),
             None => card()
                 .child(heading("Export a conversation"))
                 .child(hint("Open the conversation in this project first.")),
@@ -127,6 +173,69 @@ impl Shell {
             .child(hint(ui::path(&target.root)))
             .child(hint(IMPORT))
             .child(row().child(choose("move-import", "Import file…", Way::Import)));
+        let received = card()
+            .child(heading("Received over SSH"))
+            .child(hint(RECEIVED))
+            .child(match &self.moves.received {
+                Received::Unread => {
+                    hint("Globe can’t find its profile, so it can’t read the inbox.")
+                }
+                Received::Reading { .. } => hint("Reading the inbox…"),
+                Received::Failed(error) => hint(error.clone()),
+                Received::Listed(arrived) if arrived.is_empty() => hint("Nothing has arrived yet."),
+                Received::Listed(arrived) => {
+                    let code = ui::code(cx);
+                    column().children(arrived.iter().enumerate().map(|(index, package)| {
+                        let subject = (revision, package.id.clone());
+                        let here = button(("move-received", index), "Review import")
+                            .name(format!("Review import of {}", package.id));
+                        let adopt = button(("move-received-new", index), "Into a new project…")
+                            .name(format!("Import {} into a new project", package.id));
+                        row()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .font_family(code.clone())
+                                    .text_size(px(13.))
+                                    .line_height(px(19.))
+                                    .whitespace_normal()
+                                    .child(format!("{}  {}", package.id, kib(package.bytes))),
+                            )
+                            .child(off(here).acts_on(subject.clone()).on_click(cx.listener(
+                                |s, (revision, id): &(Serial, String), _, cx| {
+                                    if s.moves.serial == revision.0 {
+                                        s.review_received(id.clone(), cx);
+                                    }
+                                },
+                            )))
+                            .child(off(adopt).acts_on(subject).on_click(cx.listener(
+                                |s, (revision, id): &(Serial, String), _, cx| {
+                                    if s.moves.serial == revision.0 {
+                                        s.choose_adoption(Some(id.clone()), cx);
+                                    }
+                                },
+                            )))
+                    }))
+                }
+            });
+        let adopt = card()
+            .child(heading("Import into a new project"))
+            .child(hint(ADOPT))
+            .when_some(fields, |d, fields| {
+                d.child(field("Repository address", &fields.address))
+            })
+            .child(
+                row().child(
+                    off(button("move-adopt", "Import file into a new project…"))
+                        .acts_on(revision)
+                        .on_click(cx.listener(move |s, revision: &Serial, _, cx| {
+                            if s.moves.serial == revision.0 {
+                                s.choose_adoption(None, cx);
+                            }
+                        })),
+                ),
+            );
         panel
             .when(busy, |d| {
                 let status = "Waiting for a file or the local Globe host…";
@@ -134,6 +243,8 @@ impl Shell {
             })
             .child(export)
             .child(import)
+            .child(received)
+            .child(adopt)
     }
 
     fn move_review(&self, review: &Review, cx: &mut Context<Self>) -> Div {
@@ -141,7 +252,9 @@ impl Shell {
         let read = review.read.clone();
         let (title, confirm) = match review.job.way {
             Way::Export => ("Review the export", "Write move file"),
+            Way::Send => ("Review the send", "Send conversation"),
             Way::Import => ("Review the import", "Import conversation"),
+            Way::Adopt => ("Review the new project", "Clone and add project"),
         };
         let done = review.read.get();
         column()
@@ -185,8 +298,8 @@ impl Shell {
                             .main()
                             .when(!done, |b| b.off(READ_MORE))
                             .acts_on(serial)
-                            .on_click(cx.listener(|s, serial: &Serial, _, cx| {
-                                s.confirm_move(serial.0, cx)
+                            .on_click(cx.listener(|s, serial: &Serial, window, cx| {
+                                s.confirm_move(serial.0, window, cx)
                             })),
                     ),
             )
@@ -196,7 +309,9 @@ impl Shell {
         let serial = Serial(self.moves.serial);
         let title = match way {
             Way::Export => "Move file written",
+            Way::Send => "Received on the other computer",
             Way::Import => "Conversation imported",
+            Way::Adopt => "Project added",
         };
         let text_copy = receipt.text.clone();
         column().gap(px(14.)).child(
@@ -232,6 +347,40 @@ impl Shell {
                         .child(button("move-done", "Done").main().acts_on(serial).on_click(
                             cx.listener(|s, serial: &Serial, _, cx| s.cancel_move(serial.0, cx)),
                         )),
+                ),
+        )
+    }
+
+    fn move_added(&self, adopted: &Adopted, cx: &mut Context<Self>) -> Div {
+        let serial = Serial(self.moves.serial);
+        let title = "Project added";
+        let message = format!(
+            "Cloned into {}\n\nReview the import into this project next. Nothing has been imported yet.",
+            ui::path(&adopted.root)
+        );
+        column().gap(px(14.)).child(
+            ui::said("move-added", Role::Group, title)
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(heading(title))
+                .child(text("move-added-text", &blocks(&message), cx))
+                .child(
+                    row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(button("move-later", "Not now").acts_on(serial).on_click(
+                            cx.listener(|s, serial: &Serial, _, cx| s.cancel_move(serial.0, cx)),
+                        ))
+                        .child(
+                            button("move-review-import", "Review import")
+                                .main()
+                                .acts_on(serial)
+                                .on_click(cx.listener(|s, serial: &Serial, window, cx| {
+                                    s.review_adopted(serial.0, window, cx)
+                                })),
+                        ),
                 ),
         )
     }

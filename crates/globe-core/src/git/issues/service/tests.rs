@@ -292,6 +292,11 @@ fn the_remote_only_suggests_a_place() {
             "https://acme.visualstudio.com/DefaultCollection/Web/_git/site",
             Some((Service::Azure, "acme", "Web")),
         ),
+        (
+            "https://acme.visualstudio.com/defaultcollection/Web/_git/site",
+            Some((Service::Azure, "acme", "Web")),
+        ),
+        ("https://acme.visualstudio.com/other/Web/_git/site", None),
         ("git@github.com:acme/app.git", None),
         ("https://bitbucket.org.evil.invalid/acme/app", None),
         ("https://dev.azure.com/acme/%2e%2e%2fother/_git/site", None),

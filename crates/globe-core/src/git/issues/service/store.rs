@@ -408,7 +408,18 @@ impl Connection {
             .filter(|p| !p.is_empty())
             .collect();
         let host = url.host_str()?;
-        let (service, site, scope) = match (host, parts.as_slice()) {
+        // Older Azure remotes can include the collection before the project.
+        let parts = match parts.as_slice() {
+            [collection, rest @ ..]
+                if rest.len() == 3
+                    && host.ends_with(".visualstudio.com")
+                    && collection.eq_ignore_ascii_case("defaultcollection") =>
+            {
+                rest
+            }
+            other => other,
+        };
+        let (service, site, scope) = match (host, parts) {
             ("bitbucket.org", [workspace, repository]) => (
                 Service::Bitbucket,
                 *workspace,
@@ -419,7 +430,7 @@ impl Connection {
             | ("dev.azure.com", [organization, "_git", project]) => {
                 (Service::Azure, *organization, *project)
             }
-            (host, [project, "_git", _] | ["DefaultCollection", project, "_git", _]) => (
+            (host, [project, "_git", _]) => (
                 Service::Azure,
                 host.strip_suffix(".visualstudio.com")?,
                 *project,

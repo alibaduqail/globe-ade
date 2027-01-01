@@ -12,15 +12,38 @@ pub(super) const NAME: &str = "Secret Service keyring";
 #[cfg(not(any(test, feature = "test-support")))]
 const SERVICE: &str = "Globe issue tracker";
 
+// Only a missing item means that there is no token. A locked or unavailable
+// keychain must never let us report a successful deletion.
+#[cfg(all(target_os = "macos", any(test, not(feature = "test-support"))))]
+fn mac_item<T>(result: security_framework::base::Result<T>) -> Result<Option<T>, ()> {
+    const NOT_FOUND: i32 = -25300; // errSecItemNotFound
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == NOT_FOUND => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_a_missing_keychain_item_counts_as_absent() {
+    use security_framework::base::Error;
+
+    assert_eq!(mac_item(Ok(vec![1, 2])), Ok(Some(vec![1, 2])));
+    assert_eq!(mac_item::<()>(Err(Error::from_code(-25300))), Ok(None));
+    // errSecInteractionNotAllowed and errSecAuthFailed.
+    for code in [-25308, -25293] {
+        assert_eq!(mac_item::<()>(Err(Error::from_code(code))), Err(()));
+    }
+}
+
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 mod keychain {
-    use super::SERVICE;
+    use super::{SERVICE, mac_item};
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
     };
     use zeroize::Zeroizing;
-
-    const NOT_FOUND: i32 = -25300; // errSecItemNotFound
 
     pub(in super::super) fn read(
         key: &str,
@@ -29,11 +52,7 @@ mod keychain {
         if cancelled() {
             return Err(());
         }
-        match get_generic_password(SERVICE, key) {
-            Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
-            Err(error) if error.code() == NOT_FOUND => Ok(None),
-            Err(_) => Err(()),
-        }
+        mac_item(get_generic_password(SERVICE, key)).map(|bytes| bytes.map(Zeroizing::new))
     }
 
     pub(in super::super) fn write(
@@ -48,11 +67,7 @@ mod keychain {
     }
 
     pub(in super::super) fn delete(key: &str) -> Result<(), ()> {
-        match delete_generic_password(SERVICE, key) {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == NOT_FOUND => Ok(()),
-            Err(_) => Err(()),
-        }
+        mac_item(delete_generic_password(SERVICE, key)).map(|_| ())
     }
 }
 

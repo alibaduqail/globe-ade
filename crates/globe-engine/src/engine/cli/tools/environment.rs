@@ -1,7 +1,7 @@
 mod host;
 mod peers;
 pub(super) use peers::transfer;
-pub use peers::{Handoff, Link, Routed, ThreadList, Unlink};
+pub use peers::{Handoff, Link, Routed, ThreadList, Unlink, balance};
 mod update;
 
 use super::{Reply, ThreadHandle, independent, is_plan, projects::Environment};

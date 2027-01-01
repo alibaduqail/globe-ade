@@ -19,6 +19,7 @@ mod tools;
 pub mod widgets;
 pub mod workflows;
 pub(in crate::engine) use tools::Tools;
+pub use tools::environment::balance;
 pub use tools::worktree_handoff::{BackgroundSetup, SetupReview};
 pub use tools::{
     DelegationRequest, DesktopAction, Isolation, Mode, Target, Tool, devices, environment,

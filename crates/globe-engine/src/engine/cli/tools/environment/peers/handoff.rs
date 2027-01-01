@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    balance::{Candidate, Health, Load, Plan, Preference, Settings},
+    *,
+};
 use crate::{
     engine::cli::tools::{independent, tasks},
     thread::Thread,
@@ -116,6 +119,18 @@ impl Changes {
     }
 }
 
+/// Threads that keep a computer busy, in the words of `t3_thread_list`.
+const BUSY: [&str; 4] = ["starting", "preparing", "running", "queued"];
+
+fn project_id(text: &str) -> bool {
+    Uuid::try_parse(text).is_ok_and(|id| !id.is_nil() && id.to_string() == text)
+}
+
+/// The id as it travels, which is also the key of its saved preference.
+fn environment(id: &PeerId) -> String {
+    json!(id).as_str().unwrap_or_default().to_owned()
+}
+
 #[derive(PartialEq, Eq)]
 struct Transcript {
     source: String,
@@ -154,27 +169,41 @@ impl Request<'_> {
         }
     }
 
-    fn destination(&self, expected: Option<&PeerId>) -> Result<Option<Arc<Peer>>, String> {
+    /// Also returns, for the review, how load balancing chose the destination.
+    fn destination(
+        &self,
+        expected: Option<&PeerId>,
+        source: &str,
+        project: Option<&str>,
+        draft_support: Option<(bool, bool)>,
+    ) -> Result<Option<(Arc<Peer>, Option<String>)>, String> {
         let now = Timestamp::now();
-        let mut linked = self.links()?;
-        linked.retain(|p| p.expires > now);
+        let linked = self.links()?;
         // A specified destination must never fall through to a different server.
         if let Some(id) = expected {
             return linked
                 .into_iter()
-                .find(|p| &p.id == id)
-                .map(Some)
+                .find(|p| &p.id == id && p.expires > now)
+                .map(|p| Some((p, None)))
                 .ok_or_else(|| MISSING.into());
         }
-        match linked.len() {
+        // Balancing only ranks servers this turn already linked. Linking one
+        // stays the user's separate choice below.
+        if linked.iter().any(|p| p.expires > now)
+            && let Some(settings) = self.balancing()
+        {
+            return self.balanced(linked, &settings, source, project, draft_support);
+        }
+        let mut linked: Vec<_> = linked.into_iter().filter(|p| p.expires > now).collect();
+        let peer = match linked.len() {
             0 => {
                 let servers = self.current(|peers| Ok(peers.destinations()))?;
                 let Some(name) = self.choose(servers)? else {
                     return Ok(None);
                 };
-                self.link(&name, None)
+                self.link(&name, None)?
             }
-            1 => Ok(linked.pop()),
+            1 => linked.pop(),
             _ => self.choose(
                 linked
                     .into_iter()
@@ -183,8 +212,132 @@ impl Request<'_> {
                         (p, label)
                     })
                     .collect(),
-            ),
+            )?,
+        };
+        Ok(peer.map(|p| (p, None)))
+    }
+
+    /// A file Globe can't read leaves the choice to the user.
+    fn balancing(&self) -> Option<Settings> {
+        let archive = self.parent.engine.archive()?;
+        Settings::read(archive.root())
+            .ok()
+            .filter(|settings| settings.enabled)
+    }
+
+    fn balanced(
+        &self,
+        linked: Vec<Arc<Peer>>,
+        settings: &Settings,
+        source: &str,
+        project: Option<&str>,
+        draft_support: Option<(bool, bool)>,
+    ) -> Result<Option<(Arc<Peer>, Option<String>)>, String> {
+        let now = Timestamp::now();
+        let mut candidates = Vec::new();
+        for peer in &linked {
+            let host = environment(&peer.id);
+            let preference = settings.environment(&host);
+            let mut candidate = Candidate {
+                label: peer.name().to_owned(),
+                host,
+                bound: false,
+                granted: false,
+                supported: true,
+                health: Health::Expired,
+                load: Load::Unknown,
+                preference,
+            };
+            // The user ruled this server out, so nothing contacts it.
+            if peer.expires > now && preference != Preference::Never {
+                candidate.health = Health::Unreachable;
+                if let Ok(target) = peer.read(ReadTool::Environment, json!({}), || self.live(peer))
+                {
+                    let scope = &target["handoff"];
+                    let granted = scope["projectId"].as_str().filter(|text| project_id(text));
+                    candidate.health = Health::Ready;
+                    candidate.granted = granted.is_some()
+                        && scope["sourceEnvironmentId"] == source
+                        && target["environmentId"] != source;
+                    candidate.bound =
+                        granted.is_some_and(|id| project.is_none_or(|wanted| wanted == id));
+                    if let Some((patch, multiple)) = draft_support
+                        && candidate.granted
+                        && candidate.bound
+                    {
+                        candidate.supported =
+                            Peer::check_draft_support(&target, patch, multiple).is_ok();
+                    }
+                    if let Some(id) = granted
+                        .filter(|_| candidate.granted && candidate.bound && candidate.supported)
+                    {
+                        candidate.load = self.load(peer, id);
+                    }
+                }
+            }
+            candidates.push(candidate);
         }
+        for peer in &linked {
+            self.live(peer)?;
+        }
+        let plan = Plan::new(candidates);
+        let summary = plan
+            .rows()
+            .iter()
+            .map(|row| format!("{}  {}", row.label, row.status()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let find = |host: &String| {
+            linked
+                .iter()
+                .find(|p| environment(&p.id) == *host)
+                .cloned()
+                .ok_or(CHANGED)
+        };
+        let eligible: Vec<_> = plan.eligible().collect();
+        let Some(first) = eligible.first() else {
+            return Err(format!(
+                "Load balancing found no linked server that can take this thread. No conversation was sent.\n{summary}"
+            ));
+        };
+        let recommended = find(&first.host)?;
+        let peer = if eligible.len() == 1 {
+            recommended.clone()
+        } else {
+            let choices = eligible
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let mark = if index == 0 { "Recommended · " } else { "" };
+                    let peer = find(&row.host)?;
+                    let label =
+                        format!("{mark}{} · {}\n{}", row.label, row.status(), peer.review());
+                    Ok((peer, label))
+                })
+                .collect::<Result<Vec<_>, &str>>()?;
+            let Some(peer) = self.choose(choices)? else {
+                return Ok(None);
+            };
+            peer
+        };
+        let how = if Arc::ptr_eq(&peer, &recommended) {
+            format!(
+                "Chosen by load balancing. {}",
+                plan.reason().unwrap_or_default()
+            )
+        } else {
+            "Chosen instead of the load balancing recommendation.".to_owned()
+        };
+        Ok(Some((peer, Some(format!("{how}\n{summary}")))))
+    }
+
+    fn load(&self, peer: &Arc<Peer>, project: &str) -> Load {
+        let args = json!({"projectId":project,"statuses":BUSY,"limit":1});
+        peer.read(ReadTool::ThreadList, args, || self.live(peer))
+            .ok()
+            .and_then(|reply| reply["total"].as_u64())
+            .and_then(|total| u32::try_from(total).ok())
+            .map_or(Load::Unknown, Load::Running)
     }
 
     fn check_child(
@@ -325,7 +478,15 @@ impl Handoff {
             let _ = handle.opened().recv_blocking();
         }
         let transcript = request.transcript(child.as_ref())?;
-        let Some(peer) = request.destination(self.environment_id.as_ref())? else {
+        let draft_support = (self.continuation_prompt.is_some() || has_patch)
+            .then_some((has_patch, !extra.is_empty()));
+        let Some((peer, balanced)) = request.destination(
+            self.environment_id.as_ref(),
+            &transcript.source,
+            self.project_id.as_deref(),
+            draft_support,
+        )?
+        else {
             return Ok(Reply::Tool(
                 json!({"status":"declined","message":"No conversation was sent."}),
             ));
@@ -342,9 +503,7 @@ impl Handoff {
         }
         let project = scope["projectId"]
             .as_str()
-            .filter(|text| {
-                Uuid::try_parse(text).is_ok_and(|id| !id.is_nil() && id.to_string() == *text)
-            })
+            .filter(|text| project_id(text))
             .ok_or(CHANGED)?;
         if self.project_id.as_deref().is_some_and(|id| id != project) {
             return Err("The linked grant does not cover this project.".into());
@@ -410,6 +569,10 @@ impl Handoff {
                 "\nSource repository  {}",
                 selection.repository.display()
             ));
+        }
+        if let Some(note) = &balanced {
+            destination.push_str("\n\n");
+            destination.push_str(note);
         }
         let answer = desktop::private(
             parent,

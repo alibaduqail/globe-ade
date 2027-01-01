@@ -12,6 +12,8 @@ use std::{os::unix::net::UnixStream, thread};
 
 const ID: &str = "orbit-12cd4567-4567-4567-8567-123456789abc";
 
+mod balance;
+
 #[test]
 fn peer_transfer_reads_status_and_requires_approval_for_each_pinned_fork() {
     use super::super::tests::with_history;

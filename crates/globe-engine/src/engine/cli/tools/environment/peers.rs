@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
 
+pub mod balance;
 mod handoff;
 pub use handoff::Handoff;
 

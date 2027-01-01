@@ -49,6 +49,18 @@ pub(super) enum Command {
         id: MessageId,
         op: Box<Op>,
     },
+    /// A new thread. Only a channel that watches no thread sends one.
+    Start {
+        id: MessageId,
+        op: Box<Op>,
+    },
+}
+
+/// The computer on screen, or a bound computer read for load balancing.
+#[derive(Clone)]
+pub(super) enum Route {
+    Main,
+    Probe(String, u64),
 }
 
 pub(super) enum Update {
@@ -77,7 +89,12 @@ impl Drop for Link {
 }
 
 impl Link {
-    pub fn new(carrier: Carrier, window: &Window, cx: &mut Context<PeerComputer>) -> Self {
+    pub fn new(
+        carrier: Carrier,
+        route: Route,
+        window: &Window,
+        cx: &mut Context<PeerComputer>,
+    ) -> Self {
         let (commands, requested) = async_channel::bounded(8);
         let (updates, received) = async_channel::bounded(2);
         let clock = cx.background_executor().clone();
@@ -101,20 +118,20 @@ impl Link {
         let reader = cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = received.recv().await {
                 let result = this.update_in(cx, |view, window, cx| {
-                    view.receive(update, window, cx);
-                    if view.link.is_some()
+                    view.route(&route, update, window, cx);
+                    if view.routed(&route)
                         && let Ok(next) = received.try_recv()
                     {
-                        view.receive(next, window, cx);
+                        view.route(&route, next, window, cx);
                     }
                     cx.notify();
-                    view.link.is_some()
+                    view.routed(&route)
                 });
                 if !matches!(result, Ok(true)) {
                     return;
                 }
             }
-            let _ = this.update_in(cx, |view, _, cx| view.disconnected(cx));
+            let _ = this.update_in(cx, |view, _, cx| view.lost(&route, cx));
         });
         Self {
             commands,
@@ -314,6 +331,26 @@ impl Driver {
                         if self.updates.send(Update::Read(token, why)).await.is_err() {
                             return;
                         }
+                    }
+                }
+                Event::Command(Command::Start { id, op }) => {
+                    if self.thread.is_some() || !allowed() || !matches!(*op, Op::StartThread { .. })
+                    {
+                        let failed = Told::Result {
+                            id,
+                            outcome: Outcome::NotSent,
+                        };
+                        if self
+                            .updates
+                            .send(Update::Said(self.seen, Box::new(failed)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else {
+                        changing = Some(now + timeout);
+                        self.client.change(id, *op);
                     }
                 }
                 Event::Command(Command::Change { seen, id, op }) => {

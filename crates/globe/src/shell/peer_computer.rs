@@ -2,6 +2,7 @@
 //! drafts here belong to this channel. Only the local host address reaches dial.
 
 mod actions;
+mod balance;
 mod changes;
 mod link;
 mod transcript;
@@ -12,6 +13,7 @@ mod tests;
 
 use crate::press::Subject;
 use actions::{Action, Controls, Pending, Review};
+use balance::{Dial, Launch, Probe, Saved};
 use globe_client::{Outcome, Reach, Told, Why};
 use globe_connect::list::Kind;
 use globe_core::{
@@ -25,8 +27,8 @@ use globe_host::{
 use globe_protocol::{self as wire, ErrorCode, RequestId, SpaceId, ThreadId, TurnId};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, TextareaState};
-use link::{Command, Link, Seen, Update};
-use std::{cmp::Reverse, collections::HashMap, path::PathBuf};
+use link::{Command, Link, Route, Seen, Update};
+use std::{cmp::Reverse, collections::HashMap, path::PathBuf, rc::Rc};
 use transcript::Transcript;
 
 const UNKNOWN: &str = "Globe couldn’t confirm the last action. Check the thread before trying again. Nothing will be sent again automatically.";
@@ -51,6 +53,25 @@ enum Place {
 }
 
 impl Subject for Place {}
+
+struct Space {
+    name: String,
+    /// What a new thread in it starts with.
+    model: wire::ModelRef,
+}
+
+impl Space {
+    fn entry(space: wire::Space) -> (SpaceId, Self) {
+        let name = title(&space.name, "Untitled space");
+        (
+            space.id,
+            Self {
+                name,
+                model: space.model,
+            },
+        )
+    }
+}
 
 struct Row {
     place: Place,
@@ -83,7 +104,7 @@ pub(super) struct PeerComputer {
     name: String,
     link: Option<Link>,
     stage: Stage,
-    spaces: HashMap<SpaceId, String>,
+    spaces: HashMap<SpaceId, Space>,
     threads: HashMap<ThreadId, wire::Thread>,
     space: Option<SpaceId>,
     rows: Vec<Row>,
@@ -91,9 +112,29 @@ pub(super) struct PeerComputer {
     view: u64,
     thread: Option<Conversation>,
     recovery: Option<SharedString>,
+    /// The latest membership, which decides which bound computers to read.
+    status: Status,
+    dial: Dial,
+    saved: Saved,
+    saved_epoch: u64,
+    saving: Option<Task<()>>,
+    launch: Option<Launch>,
+    probes: HashMap<String, Probe>,
+    probe: u64,
+    started: Option<SharedString>,
 }
 
 impl EventEmitter<DismissEvent> for PeerComputer {}
+
+impl Drop for PeerComputer {
+    fn drop(&mut self) {
+        // Persist changes the user already made even when the last panel
+        // closes while an earlier write is still in progress.
+        if let Some(saving) = self.saving.take() {
+            saving.detach();
+        }
+    }
+}
 
 impl Focusable for PeerComputer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -139,14 +180,21 @@ impl PeerComputer {
         if !Self::can_open(status, device) {
             return None;
         }
-        let carrier = globe_host::dial(data, build, device.id.clone())();
-        Some(cx.new(|cx| Self::new(device, status, carrier, window, cx)))
+        let carrier = globe_host::dial(data.clone(), build.clone(), device.id.clone())();
+        let dial = Dial {
+            data: data.clone(),
+            open: Rc::new(move |id: &str| {
+                globe_host::dial(data.clone(), build.clone(), id.into())()
+            }),
+        };
+        Some(cx.new(|cx| Self::new(device, status, carrier, dial, window, cx)))
     }
 
     fn new(
         device: &Device,
         status: &Status,
         carrier: Carrier,
+        dial: Dial,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -154,6 +202,8 @@ impl PeerComputer {
         cx.observe_window_activation(window, |peer, window, cx| {
             if !window.is_window_active() {
                 peer.pause_approval(cx);
+            } else if peer.launch.is_some() && peer.saving.is_none() {
+                peer.reload_settings(window, cx);
             }
         })
         .detach();
@@ -165,6 +215,7 @@ impl PeerComputer {
         } else {
             visible(&device.name).into_owned()
         };
+        balance::read_settings(dial.data.clone(), window, cx);
         Self {
             focus,
             device: device.id.clone(),
@@ -172,7 +223,7 @@ impl PeerComputer {
             kind: device.kind,
             who: status.who.clone(),
             name,
-            link: Some(Link::new(carrier, window, cx)),
+            link: Some(Link::new(carrier, Route::Main, window, cx)),
             stage: Stage::Connecting,
             spaces: HashMap::new(),
             threads: HashMap::new(),
@@ -182,6 +233,15 @@ impl PeerComputer {
             view: 0,
             thread: None,
             recovery: None,
+            status: status.clone(),
+            dial,
+            saved: Saved::Loading,
+            saved_epoch: 0,
+            saving: None,
+            launch: None,
+            probes: HashMap::new(),
+            probe: 0,
+            started: None,
         }
     }
 
@@ -196,6 +256,40 @@ impl PeerComputer {
             // A reachability update can beat the carrier close. Keep only
             // local unsent text in either order. Never reopen automatically.
             self.disconnected(cx);
+        } else {
+            // A computer that lost its approval is not read again, and a
+            // thread that was starting there is reported as unconfirmed.
+            self.status = status.clone();
+            let mut dropped = Vec::new();
+            self.probes.retain(|device, _| {
+                let keep = status
+                    .devices
+                    .iter()
+                    .find(|d| &d.id == device)
+                    .is_some_and(|d| Self::can_open(status, d));
+                if !keep {
+                    dropped.push(device.clone());
+                }
+                keep
+            });
+            for device in dropped {
+                self.unconfirm_start(&device);
+            }
+            if let Some(device) = self
+                .launch
+                .as_ref()
+                .and_then(|l| l.pending.as_ref())
+                .map(|p| p.device.clone())
+                .filter(|d| *d != self.device)
+                && !status
+                    .devices
+                    .iter()
+                    .find(|d| d.id == device)
+                    .is_some_and(|d| Self::can_open(status, d))
+            {
+                self.unconfirm_start(&device);
+            }
+            cx.notify();
         }
     }
 
@@ -212,6 +306,8 @@ impl PeerComputer {
     fn clear(&mut self) {
         self.link = None;
         self.thread = None;
+        self.launch = None;
+        self.probes.clear();
         self.space = None;
         self.spaces.clear();
         self.threads.clear();
@@ -240,11 +336,15 @@ impl PeerComputer {
         if self.link.is_none() {
             return;
         }
-        let unknown = self.thread.as_ref().is_some_and(|t| t.pending.is_some());
-        self.recovery = self
-            .thread
-            .as_ref()
-            .map(|t| t.draft.read(cx).value())
+        let unknown = self.thread.as_ref().is_some_and(|t| t.pending.is_some())
+            || self.launch.as_ref().is_some_and(|l| l.pending.is_some());
+        let draft = match (&self.thread, &self.launch) {
+            (Some(thread), _) => Some(&thread.draft),
+            (None, Some(launch)) => Some(&launch.draft),
+            (None, None) => None,
+        };
+        self.recovery = draft
+            .map(|draft| draft.read(cx).value())
             .filter(|s| !s.is_empty());
         self.clear();
         self.stage = Stage::Offline(if unknown { UNKNOWN } else { reason });
@@ -259,6 +359,18 @@ impl PeerComputer {
             .is_some_and(|s| !self.spaces.contains_key(s))
         {
             self.space = None;
+        }
+        if let Some(launch) = &self.launch
+            && self.space.as_ref() != Some(&launch.space)
+        {
+            if launch.pending.is_some() || !launch.draft.read(cx).value().is_empty() {
+                return self.offline(
+                    "The space is no longer available. You can copy your draft.",
+                    cx,
+                );
+            }
+            self.launch = None;
+            self.probes.clear();
         }
         if let Some(open) = &self.thread {
             if self
@@ -321,13 +433,13 @@ impl PeerComputer {
                 *counts.entry(&thread.space).or_default() += 1;
             }
             let mut data: Vec<_> = self.spaces.iter().collect();
-            data.sort_unstable_by_key(|(id, name)| (*name, *id));
+            data.sort_unstable_by_key(|(id, space)| (&space.name, *id));
             data.into_iter()
-                .map(|(id, name)| {
+                .map(|(id, space)| {
                     let count = counts.get(id).copied().unwrap_or(0);
                     Row {
                         place: Place::Space(id.clone()),
-                        title: name.clone(),
+                        title: space.name.clone(),
                         detail: if count == 1 {
                             "1 thread".into()
                         } else {
@@ -341,9 +453,14 @@ impl PeerComputer {
     }
 
     fn select(&mut self, place: &Place, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.is_some() || !matches!(self.stage, Stage::Online) || !allowed() {
+        if self.thread.is_some()
+            || self.launch.is_some()
+            || !matches!(self.stage, Stage::Online)
+            || !allowed()
+        {
             return;
         }
+        self.started = None;
         match place {
             Place::Space(id) if self.space.is_none() && self.spaces.contains_key(id) => {
                 self.space = Some(id.clone());
@@ -449,7 +566,19 @@ impl PeerComputer {
                 self.leave_thread(cx);
                 self.browse(cx);
             }
+        } else if let Some(launch) = &mut self.launch {
+            if launch.pending.is_some() {
+                launch.notice =
+                    Some("Wait for the other computer to confirm the new thread.".into());
+            } else if !launch.draft.read(cx).value().is_empty() && !launch.discard {
+                launch.discard = true;
+                launch.notice = Some("Go back again to discard this message.".into());
+            } else {
+                self.launch = None;
+                self.probes.clear();
+            }
         } else if self.space.take().is_some() {
+            self.started = None;
             self.list.reset(0);
             self.browse(cx);
         } else {
@@ -517,17 +646,14 @@ impl PeerComputer {
             }
             Told::Reach(_) => self.disconnected(cx),
             Told::List { spaces, threads } => {
-                self.spaces = spaces
-                    .into_iter()
-                    .map(|s| (s.id, title(&s.name, "Untitled space")))
-                    .collect();
+                self.spaces = spaces.into_iter().map(Space::entry).collect();
                 self.threads = threads.into_iter().map(|t| (t.id.clone(), t)).collect();
                 self.stage = Stage::Online;
                 self.browse(cx);
             }
             Told::Space(space) => {
-                self.spaces
-                    .insert(space.id, title(&space.name, "Untitled space"));
+                let (id, space) = Space::entry(space);
+                self.spaces.insert(id, space);
                 self.browse(cx);
             }
             Told::SpaceGone(id) => {
@@ -542,6 +668,16 @@ impl PeerComputer {
             Told::ThreadGone(id) => {
                 self.threads.remove(&id);
                 self.browse(cx);
+            }
+            Told::Result { id, outcome }
+                if self
+                    .launch
+                    .as_ref()
+                    .and_then(|l| l.pending.as_ref())
+                    .is_some_and(|p| p.id == id) =>
+            {
+                let device = self.device.clone();
+                self.finish_start(&device, &id, outcome, cx);
             }
             event => {
                 if let Some(t) = self.thread.as_mut().filter(|t| t.seen.view == seen.view) {

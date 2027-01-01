@@ -1,7 +1,7 @@
 //! Native controls and the real protocol client. The other end of the carrier
 //! is a pair of bounded test channels. No host, network or saved profile.
 
-use super::{PeerComputer, actions::Controls, transcript::Transcript};
+use super::{PeerComputer, actions::Controls, balance::Dial, transcript::Transcript};
 use crate::shell::tests::click;
 use async_channel::{Receiver, Sender};
 use globe_connect::list::Kind;
@@ -15,7 +15,25 @@ use gpui::{
     px, size,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::PathBuf, rc::Rc, time::Duration};
+
+mod balance;
+
+/// No saved balancing settings, and no other computer is ever reached.
+fn nowhere() -> Dial {
+    Dial {
+        data: PathBuf::from("/nonexistent/globe-peer-tests"),
+        open: Rc::new(|_: &str| -> Carrier { panic!("no other computer is read") }),
+    }
+}
+
+fn take(hears: &Receiver<String>, operation: &str) -> Value {
+    let sent = hears.try_recv().expect("outgoing request");
+    let checked = ClientMessage::parse(&sent).expect("valid protocol request");
+    let message = serde_json::to_value(checked).expect("request");
+    assert_eq!(message["op"], operation);
+    message
+}
 
 fn membership() -> Status {
     let device = |id: &str, this: bool| Device {
@@ -89,6 +107,14 @@ impl<'a> Desk<'a> {
     }
 
     fn with_features(cx: &'a mut TestAppContext, changes: bool) -> Self {
+        let mut desk = Self::connect(cx, membership(), nowhere(), changes);
+        desk.click("peer-row-0");
+        desk.thread();
+        desk
+    }
+
+    /// Signed in and listing the spaces of the computer named `studio`.
+    fn connect(cx: &'a mut TestAppContext, list: Status, dial: Dial, changes: bool) -> Self {
         let (outgoing, hears) = async_channel::bounded(12);
         let (sends, incoming) = async_channel::bounded(1);
         let carrier = Carrier {
@@ -96,11 +122,11 @@ impl<'a> Desk<'a> {
             incoming,
             activity: None,
         };
-        let list = membership();
         cx.update(crate::initialize);
         let mut made = None;
         let (_, w) = cx.add_window_view(|window, cx| {
-            let peer = cx.new(|cx| PeerComputer::new(&list.devices[1], &list, carrier, window, cx));
+            let peer =
+                cx.new(|cx| PeerComputer::new(&list.devices[1], &list, carrier, dial, window, cx));
             made = Some(peer.clone());
             gpui_component::Root::new(peer, window, cx)
         });
@@ -126,8 +152,6 @@ impl<'a> Desk<'a> {
         let mut rows = fixture(DIRECTORY, "list");
         rows["watch"] = desk.directory.clone();
         desk.push(rows);
-        desk.click("peer-row-0");
-        desk.thread();
         desk
     }
 
@@ -158,11 +182,7 @@ impl<'a> Desk<'a> {
     }
 
     fn take(&self, operation: &str) -> Value {
-        let sent = self.hears.try_recv().expect("outgoing request");
-        let checked = ClientMessage::parse(&sent).expect("valid protocol request");
-        let message = serde_json::to_value(checked).expect("request");
-        assert_eq!(message["op"], operation);
-        message
+        take(&self.hears, operation)
     }
 
     fn ready(&mut self) {
@@ -661,8 +681,9 @@ fn native_windows() {
         let status = membership();
         let mut made = None;
         let window = app.open_window(size(px(width), px(height)), |window, cx| {
-            let peer =
-                cx.new(|cx| PeerComputer::new(&status.devices[1], &status, carrier, window, cx));
+            let peer = cx.new(|cx| {
+                PeerComputer::new(&status.devices[1], &status, carrier, nowhere(), window, cx)
+            });
             made = Some(peer.clone());
             cx.new(|cx| gpui_component::Root::new(peer, window, cx))
         });
@@ -705,6 +726,18 @@ fn native_windows() {
             super::Place::Space("space-1".to_owned().try_into().expect("space")),
         );
         draw(&mut app, "threads");
+        app.update_window(window, |_, w, cx| {
+            peer.update(cx, |peer, cx| {
+                peer.new_thread(&(cx.entity_id(), "space-1".into()), w, cx);
+                assert!(peer.launch.is_some());
+            });
+        })
+        .expect("open the computer picker");
+        draw(&mut app, "start");
+        app.update_window(window, |_, w, cx| {
+            peer.update(cx, |peer, cx| peer.back(w, cx));
+        })
+        .expect("leave the computer picker");
         open(
             &mut app,
             super::Place::Thread("thread-1".to_owned().try_into().expect("thread")),

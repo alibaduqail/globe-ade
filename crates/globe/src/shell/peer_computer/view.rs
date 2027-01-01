@@ -32,15 +32,15 @@ pub(super) fn state(state: &State) -> &'static str {
     }
 }
 
-fn column() -> Div {
+pub(super) fn column() -> Div {
     div().flex().flex_col().min_w_0().w_full()
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().min_w_0().items_center().gap(px(8.))
 }
 
-fn small(text: impl Into<SharedString>) -> Div {
+pub(super) fn small(text: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
         .text_size(pt(12.))
@@ -95,15 +95,35 @@ impl PeerComputer {
 
     fn directory(&self, cx: &mut Context<Self>) -> Div {
         let space = self.space.as_ref().and_then(|s| self.spaces.get(s));
-        let label = space.map_or("Spaces", String::as_str);
-        let mut panel = column().min_h_0().flex_1().child(
-            div()
-                .truncate()
-                .flex_shrink_0()
-                .p(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(label.to_owned()),
-        );
+        let label = space.map_or("Spaces", |s| s.name.as_str());
+        let start = self.space.as_ref().filter(|_| space.is_some()).map(|id| {
+            button("peer-new-thread", "New thread")
+                .small()
+                .main()
+                .acts_on((cx.entity_id(), id.as_str().to_owned()))
+                .on_click(cx.listener(PeerComputer::new_thread))
+        });
+        let mut panel = column()
+            .min_h_0()
+            .flex_1()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .truncate()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label.to_owned()),
+                    )
+                    .children(start),
+            )
+            .children(self.started.clone().map(|text| {
+                column()
+                    .px(px(12.))
+                    .child(ui::said("peer-started", Role::Status, &text).child(text))
+            }));
         if self.rows.is_empty() {
             return panel.child(note(if space.is_some() {
                 "No threads in this space."
@@ -601,9 +621,10 @@ impl Render for PeerComputer {
         let body = match self.stage {
             Stage::Connecting => note("Connecting…"),
             Stage::Listing => note("Loading spaces…"),
-            Stage::Online => match &self.thread {
-                Some(t) => self.conversation(t, cx),
-                None => self.directory(cx),
+            Stage::Online => match (&self.thread, &self.launch) {
+                (Some(t), _) => self.conversation(t, cx),
+                (None, Some(launch)) => self.launcher(launch, cx),
+                (None, None) => self.directory(cx),
             },
             Stage::Offline(message) => {
                 note(message)
@@ -655,7 +676,9 @@ impl Render for PeerComputer {
                 }
                 cx.stop_propagation();
                 if !event.is_held {
-                    if this.thread.as_ref().is_some_and(|t| t.review.is_some()) {
+                    if this.thread.as_ref().is_some_and(|t| t.review.is_some())
+                        || this.launch.is_some()
+                    {
                         this.back(window, cx);
                     } else {
                         this.dismiss(cx);

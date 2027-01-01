@@ -83,7 +83,12 @@ impl Grant<'_> {
             let _joining = engine.0.profile_saves.joining();
             let (child, mut parent) = crate::engine::transfer_locks::acquire(
                 || Ok(()),
-                || Ok((source.try_for_transfer()?, target.try_for_transfer()?)),
+                || {
+                    // No other conversation is held yet. Keep the source's
+                    // usual recovery after a panicking reader.
+                    let child = source.lock();
+                    Ok((child, target.try_for_transfer()?))
+                },
             )?;
             self.validate(&source, &child)?;
             Self::no_pending_transfer(&child)?;

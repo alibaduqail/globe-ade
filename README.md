@@ -16,7 +16,7 @@ Get a packaged build from the [releases page](https://github.com/alibaduqail/glo
 
 **Windows**
 
-Use the [native Windows client](docs/windows-native.md) to work with an existing Globe host through WebView2. To run the engine and full Linux desktop on the same PC, use the [WSLg launcher](docs/windows.md).
+Use the [native Windows app](docs/windows-native.md) to open a local project with Claude Code or Codex, or to connect to a Globe host through WebView2. For the full Linux desktop on the same PC, use the [WSLg launcher](docs/windows.md).
 
 **Mac with Apple silicon, macOS 12 or newer**
 
@@ -348,10 +348,14 @@ Its short log is `host.log` in Globe's data folder. It holds starts and stops, a
 
 ## Tools and integrations
 
-- [Connect a tracker](docs/trackers.md) to work with Linear, Jira Cloud, Azure DevOps or Bitbucket Cloud in **Issues**.
-- [Use a Simlock pool](docs/simlock.md) to borrow a simulator and attach a screenshot to a draft.
+- [Connect a tracker](docs/trackers.md) for Linear, Jira, Azure DevOps or Bitbucket. **Issues** supports both cloud services and self-hosted Jira, Azure DevOps and Bitbucket servers.
+- [Use a Simlock pool](docs/simlock.md) to borrow a device, watch its screen, send touches and type.
+- [Manage local agents](docs/provider-controls.md) to test a provider, order its models, separate its settings or turn it off.
+- [Move a conversation](docs/move.md) with its Git changes or [choose a linked computer](docs/load-balancing.md) to start a new one.
 - [Check T3 workflow compatibility](docs/workflow-compatibility.md) before importing a TypeScript definition. Run `globe workflow validate FILE` to check the actual source.
-- [Pair a browser or phone](docs/web.md) with the permissions it needs for files, Git, terminal sessions, workflow controls or interactive MCP apps.
+- [Pair a browser or phone](docs/web.md) to review requests, propose messages for approval, or use granted file, Git, terminal, workflow and MCP tools.
+
+For distribution, see [macOS signing](docs/macos-release.md), [mobile builds and store submission](docs/mobile-release.md) and [hosting a relay](docs/relay-operations.md). Each guide distinguishes local checks from steps that need a release account.
 
 ## Use Globe from your phone
 

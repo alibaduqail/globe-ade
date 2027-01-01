@@ -4,14 +4,21 @@
 
 ### Work across computers
 
-- Export or import a conversation and its Git work in **Settings → Move conversation**. You can also send a package over SSH with the CLI. The recipient reviews the move before creating an idle thread in a separate checkout.
-- Open a shared project on the phone or in a browser. Use the tools the host grants for files, Git, terminals, workflows and interactive MCP apps. Sign out to end the session on the host.
-- Choose a trusted frontend folder, connect a project tracker or lease a Simlock simulator from the desktop.
-- Validate more T3 workflow source, including typed store values, conditional steps, text and array expressions and explicit failure handling.
+- Send an idle conversation and selected Git changes over SSH from **Settings → Move conversation**. On the receiving computer, review the package and choose a project or clone one from an address you enter. The CLI can also prepare a clone with `globe move accept FINGERPRINT --clone URL --into FOLDER`. Add that folder in Globe before running the command again to import.
+- Bind spaces on different computers and opt into load balancing. Review the recommended computer or pick a specific one before starting a thread.
+- Recover a missing worktree and private branch at the reviewed remote commit. A pending handoff also checks the original folder before its first prompt.
+- Review requests and send supported decline notes on the phone or in a browser. A suggestion link lets a guest read conversations in the shared project for 15 minutes and propose messages for one thread. Only the owner can send those messages.
+- Connect Jira Data Center, Azure DevOps Server or Bitbucket Data Center in **Issues**. Older builds cannot read the tracker settings after a server is added.
+- Test, duplicate or disable local agents, hide and reorder models, and choose private configuration folders for compatible ACP agents.
+- Watch a leased Simlock device and send touches and keystrokes. Closing the view stops the stream.
+- Run eligible agents in an `Effect.all` group concurrently, up to four per host. Existing schedules keep their previous behavior. A workflow file with saved parallel runs or cleanup records needs a build that understands them.
+- Enable issue and pull request opening triggers. Workflow expressions now support typed callbacks, `reduce`, `toSorted`, `toReversed` and object helpers.
 - Continue a workflow agent in the same thread after approval. Record a timestamp once, update a shared counter atomically, and deduplicate webhooks by delivery ID.
 - Set retry delays for calculations and workflow store operations. The next attempt waits through a restart and respects the automation switch.
 - Limit how many runs can work at once with `concurrency`, or use `within` to share a queue across workflows. Waiting runs keep their order after a restart.
-- Build a native Windows WebView2 workspace client. Release tooling also supports optional Mac notarization, mobile distribution profiles and readiness checks for a self-hosted Connect relay.
+- Run a cleanup effect with `onEnd`. Its store change and the outcome of the run are saved together.
+- Open a local project and run installed Claude Code or Codex providers in the native Windows app. Connecting to a Globe host through WebView2 remains available.
+- Check the delivered Mac archive after signing, verify mobile builds before store submission, and validate the relay before deployment. Release jobs require an explicit release action.
 
 ### Background work
 

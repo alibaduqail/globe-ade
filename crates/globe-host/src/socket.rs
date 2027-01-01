@@ -79,6 +79,27 @@ pub fn connect(data: &Path) -> io::Result<UnixStream> {
     connect_to(socket_path(data)?)
 }
 
+/// The process on the other end of a connected socket, when the OS reports it.
+pub fn peer_pid(stream: &UnixStream) -> Option<rustix::process::Pid> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(rustix::net::sockopt::socket_peercred(stream).ok()?.pid)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
+        let pid = getsockopt(stream, LocalPeerPid)
+            .ok()
+            .filter(|pid| *pid > 0)?;
+        rustix::process::Pid::from_raw(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 /// Observing an existing service must never create directories or change their permissions.
 pub(crate) fn query(data: &Path) -> io::Result<UnixStream> {
     let check = |folder: &Path| {

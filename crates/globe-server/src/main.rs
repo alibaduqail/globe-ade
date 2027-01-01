@@ -167,10 +167,9 @@ fn runs(data: &Path) -> bool {
     globe_host::connect(data).is_ok()
 }
 
-/// Waits until a host answers, or none does. Returns whether that came.
-fn until(data: &Path, running: bool, limit: Duration) -> bool {
+fn until(limit: Duration, ready: impl Fn() -> bool) -> bool {
     let ends = Instant::now() + limit;
-    while runs(data) != running {
+    while !ready() {
         if Instant::now() >= ends {
             return false;
         }
@@ -225,7 +224,7 @@ fn up(data: &Path) -> Outcome {
                 .into(),
         );
     }
-    if !until(data, true, START) {
+    if !until(START, || runs(data)) {
         return Err("Globe didn't start. To see why: journalctl --user -u globe-server".into());
     }
     if changed && matches!(update::start_again(data)?, update::Restart::Pending) {
@@ -260,7 +259,7 @@ fn down(data: &Path) -> Outcome {
     if let Ok(stream) = globe_host::connect(data) {
         let _ = engine::end(stream, true);
     }
-    if !until(data, false, START) {
+    if !until(START, || !runs(data)) {
         return Err("Globe still runs. Try again in a moment.".into());
     }
     if working > 0 {

@@ -105,20 +105,30 @@ fn stop_now(what: &str, working: usize) -> bool {
 
 fn restart(data: &Path, now: bool) -> Outcome<Restart> {
     let again = service::active();
-    let ended = globe_host::connect(data).map(|stream| engine::end(stream, now));
+    let host = globe_host::connect(data);
+    let previous = host.as_ref().ok().and_then(globe_host::peer_pid);
+    let ended = host.map(|stream| engine::end(stream, now));
     if !matches!(ended, Ok(Ok(()))) {
         return Err(
             "The old one still runs. To replace it: globe-server down && globe-server up".into(),
         );
     }
+    // The same executable can already be listening again by our first poll.
+    // A different peer proves the old host left even if we missed the gap.
+    let stopped = || match globe_host::connect(data) {
+        Err(error) => crate::absent(&error),
+        Ok(stream) => previous
+            .zip(globe_host::peer_pid(&stream))
+            .is_some_and(|(old, new)| old != new),
+    };
     if !again {
         println!("The old one ends. Then start `globe-server run` again.");
         Ok(Restart::Pending)
     } else if !now {
         println!("It starts when the agents have finished.");
         Ok(Restart::Pending)
-    } else if until(data, false, Duration::from_secs(60))
-        && until(data, true, Duration::from_secs(60))
+    } else if until(Duration::from_secs(60), stopped)
+        && until(Duration::from_secs(60), || runs(data))
     {
         println!("It runs.");
         Ok(Restart::Running)

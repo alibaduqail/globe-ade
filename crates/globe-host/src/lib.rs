@@ -29,7 +29,7 @@ mod spaces;
 
 pub use far::{Carrier, dial};
 pub use host::{Options, background, background_active, main, main_of_server, run, taken};
-pub use socket::{connect, socket_path};
+pub use socket::{connect, peer_pid, socket_path};
 pub use spaces::Spaces;
 pub use {Ask as Asked, Say as Said};
 

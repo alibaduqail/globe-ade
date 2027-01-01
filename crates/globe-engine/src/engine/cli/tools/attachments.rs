@@ -126,10 +126,15 @@ pub(super) fn guard<'a>(
     turn: usize,
 ) -> Result<MutexGuard<'a, Inner>, Rejection> {
     let guard = parent.slot.inner.try_lock().map_err(|_| Rejection::Busy)?;
+    validate_caller(&guard, key, turn)?;
+    Ok(guard)
+}
+
+pub(super) fn validate_caller(guard: &Inner, key: &str, turn: usize) -> Result<(), Rejection> {
     if guard.closed || live_turn(&guard.thread, key) != Some(turn) {
         return Err(Rejection::NotFound);
     }
-    Ok(guard)
+    Ok(())
 }
 
 struct Reservation {

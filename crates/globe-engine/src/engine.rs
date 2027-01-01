@@ -19,6 +19,7 @@ mod serve;
 mod side_chat;
 mod spaces;
 mod topics;
+mod transfer_locks;
 mod uploads;
 mod watch;
 mod widgets;

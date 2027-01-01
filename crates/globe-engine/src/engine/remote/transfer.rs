@@ -246,6 +246,11 @@ impl Grant<'_> {
 
     fn checked<'a>(&self, handle: &'a ThreadHandle) -> Result<MutexGuard<'a, Inner>, Rejection> {
         let guard = self.inspect(handle)?;
+        Self::no_pending_transfer(&guard)?;
+        Ok(guard)
+    }
+
+    fn no_pending_transfer(guard: &Inner) -> Result<(), Rejection> {
         if guard
             .thread
             .record()
@@ -255,7 +260,7 @@ impl Grant<'_> {
         {
             return Err(Rejection::NotFound);
         }
-        Ok(guard)
+        Ok(())
     }
 
     fn inspect<'a>(&self, handle: &'a ThreadHandle) -> Result<MutexGuard<'a, Inner>, Rejection> {

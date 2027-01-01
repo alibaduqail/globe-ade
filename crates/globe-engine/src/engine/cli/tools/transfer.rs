@@ -7,7 +7,7 @@ use super::{
     is_plan, lock,
 };
 use crate::{
-    engine::{Feed, Rejection, Space, SupervisedId, cli, serve},
+    engine::{Feed, Inner, Rejection, Space, SupervisedId, cli, serve, transfer_locks},
     history::{ContextTransfer, TransferCheckout, TransferState},
 };
 use globe_core::{
@@ -403,7 +403,18 @@ impl Request {
                 let _ = target.opened().recv_blocking();
             }
             let authorize = || {
-                let owner = attachments::guard(caller, key, turn)?;
+                let (owner, other, target) = transfer_locks::acquire(|| {
+                    let owner = caller.try_for_transfer()?;
+                    let other = (selected != caller.id())
+                        .then(|| source.try_for_transfer())
+                        .transpose()?;
+                    let target = destination
+                        .as_ref()
+                        .map(ThreadHandle::try_for_transfer)
+                        .transpose()?;
+                    Ok((owner, other, target))
+                })?;
+                attachments::validate_caller(&owner, key, turn)?;
                 if !independent::batch::available(&owner.thread)
                     || !engine.service_ready(&caller.slot.space)
                     || !caller.in_project(&lock(&engine.0.lists), &space)
@@ -413,20 +424,23 @@ impl Request {
                     ));
                 }
                 eligible(&owner.thread, &space, &engine.catalog(), false)?;
-                let other = (selected != caller.id())
-                    .then(|| checked(&source, caller, &space))
-                    .transpose()?;
-                let thread = other.as_ref().map_or(&owner.thread, |guard| &guard.thread);
-                if other.is_some() {
-                    eligible(thread, &space, &engine.catalog(), destination.is_some())?;
+                if let Some(guard) = &other {
+                    check(&source, caller, &space, guard)?;
+                    eligible(
+                        &guard.thread,
+                        &space,
+                        &engine.catalog(),
+                        destination.is_some(),
+                    )?;
                 }
-                Ok((owner, other))
+                Ok((owner, other, target))
             };
             if let Some(target) = &destination {
                 let proposal = || {
-                    let (owner, other) = authorize()?;
+                    let (owner, other, inner) = authorize()?;
                     let source = &other.as_ref().ok_or(Rejection::Invalid(MISSING))?.thread;
-                    let inner = checked(target, caller, &space)?;
+                    let inner = inner.ok_or(Rejection::Invalid(MISSING))?;
+                    check(target, caller, &space, &inner)?;
                     eligible(&inner.thread, &space, &engine.catalog(), false)?;
                     let model = inner.thread.model(&engine.catalog());
                     let transfer = merge(source, self.turn(source)?, &inner.thread, model)?;
@@ -498,7 +512,7 @@ impl Request {
                 target.carry_out(&mut inner, crate::engine::By::Client);
                 return Ok(reply);
             }
-            let (owner, other) = authorize()?;
+            let (owner, other, _) = authorize()?;
             let thread = other.as_ref().map_or(&owner.thread, |guard| &guard.thread);
             let through = self.turn(thread)?;
             if thread.delivery_checkout().is_some() {
@@ -570,7 +584,7 @@ impl Request {
                 return Err(Rejection::Invalid(repository::CHANGED));
             }
             let profile = repository.as_ref().map(|_| engine.0.profile_saves.stable());
-            let (owner, other) = authorize()?;
+            let (owner, other, _) = authorize()?;
             let thread = other.as_ref().map_or(&owner.thread, |guard| &guard.thread);
             if thread.choice() != &model
                 || self.turn(thread)? != through
@@ -615,12 +629,12 @@ impl Request {
     }
 }
 
-fn checked<'a>(
-    handle: &'a ThreadHandle,
+fn check(
+    handle: &ThreadHandle,
     caller: &ThreadHandle,
     space: &Space,
-) -> Result<std::sync::MutexGuard<'a, crate::engine::Inner>, Rejection> {
-    let guard = handle.slot.inner.try_lock().map_err(|_| Rejection::Busy)?;
+    guard: &Inner,
+) -> Result<(), Rejection> {
     let lists = lock(&caller.engine.0.lists);
     if guard.closed
         || !handle.in_project(&lists, space)
@@ -629,7 +643,7 @@ fn checked<'a>(
     {
         return Err(Rejection::Invalid(MISSING));
     }
-    Ok(guard)
+    Ok(())
 }
 
 fn merge(

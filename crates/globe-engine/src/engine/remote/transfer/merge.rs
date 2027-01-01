@@ -81,8 +81,11 @@ impl Grant<'_> {
         authorized()?;
         let pending = engine.control_once(&key, true, || {
             let _joining = engine.0.profile_saves.joining();
-            let child = self.checked(&source)?;
-            let mut parent = target.slot.inner.try_lock().map_err(|_| Rejection::Busy)?;
+            let (child, mut parent) = crate::engine::transfer_locks::acquire(|| {
+                Ok((source.try_for_transfer()?, target.try_for_transfer()?))
+            })?;
+            self.validate(&source, &child)?;
+            Self::no_pending_transfer(&child)?;
             self.validate(&target, &parent)?;
             let transfer = request.prepare(&child.thread, &parent.thread, &engine.catalog())?;
             let mut proposed = parent.thread.record().clone();

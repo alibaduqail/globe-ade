@@ -9,6 +9,10 @@ on:
         description: Run only Windows packaging and the Linux WebKit smoke test
         type: boolean
         default: false
+      ios_simulator:
+        description: Also build and launch the phone app in an iPhone simulator
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -129,6 +133,39 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
         run: pnpm install --frozen-lockfile && pnpm check
         working-directory: relay
+
+  ios:
+    if: ${{ inputs.ios_simulator && !inputs.desktop_helpers }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      EXPO_NO_TELEMETRY: "1"
+      EXPO_NO_DOTENV: "1"
+      COCOAPODS_DISABLE_STATS: "true"
+      RCT_NO_LAUNCH_PACKAGER: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Generate the native iOS project
+        working-directory: mobile
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm exec expo prebuild --platform ios --no-install
+          (cd ios && pod install)
+      - name: Check the release bundle and launch on a disposable iPhone
+        working-directory: mobile
+        run: bash scripts/check-ios-simulator.sh "$RUNNER_TEMP/phone"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: globe-ios-simulator
+          path: ${{ runner.temp }}/phone/launch.png
+          if-no-files-found: error
+          retention-days: 7
 
   windows:
     runs-on: windows-latest

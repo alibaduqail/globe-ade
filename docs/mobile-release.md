@@ -70,6 +70,8 @@ After adding a new build input at the top level of `mobile/`, add it to both lis
 
 ## Preflight verification
 
+To verify iOS without a signing account, run the **CI** workflow manually with **Also build and launch the phone app in an iPhone simulator** selected. Leave the desktop-only option off. The job uses a [macOS runner with simulator runtimes](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md#installed-simulators), checks the embedded JavaScript and notification extension, then opens the app on a fresh simulator. Inspect the `globe-ios-simulator` artifact for the first screen. Device signing, push delivery and store submission need separate checks.
+
 Run local checks from `mobile/` before starting a remote build or submitting:
 
 ```sh

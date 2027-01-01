@@ -1,6 +1,6 @@
 # Simlock device pools
 
-The Devices panel can lease a phone or tablet from a [Simlock](https://incubator.callstack.com/simlock/) gateway you run. This works on macOS and Linux. Globe does not run a gateway and does not install `agent-device`.
+The Devices panel can lease a phone or tablet from a [Simlock](https://incubator.callstack.com/simlock/) gateway you run, show its screen live, and send it taps and typing. This works on macOS and Linux. Globe does not run a gateway and does not install `agent-device` or `ffmpeg`.
 
 ## Set up
 
@@ -15,11 +15,14 @@ export AGENT_DEVICE_DAEMON_AUTH_TOKEN=your-agent-token
 
 The address must use HTTPS unless the gateway is on this computer.
 
+To watch a screen live, the gateway and the lease's worker need `capabilities.stream.enabled`. Taps and typing need `capabilities.input.enabled`. Both are off until the pool's operator turns them on. Simlock sends most screens as H.264, which Globe shows only when your shell can find `ffmpeg`.
+
 ## Use
 
 Open Devices from a local chat and press **Find pool devices**. Globe asks the gateway for its catalog and its enrolled phones. Nothing is asked before you press.
 
 - **Lease** checks that the pool still offers that device, then opens it with `agent-device`. A busy pool can make you wait for a few minutes. Globe holds at most two devices.
+- **Watch live** shows the device's screen and connects its input. Click on the screen to tap, and drag to swipe. **Home**, **Recents** and, on Android, **Back** press the device's buttons. **Type on device** types the text field's contents as a US keyboard would, and **Enter** and **Delete** press those keys.
 - **Screenshot** takes one picture. You can add it to the draft of the chat you opened Devices from.
 - **Return to pool** ends the lease. Simlock wipes a virtual device. A physical phone keeps its accounts, files and settings for whoever leases it next.
 
@@ -27,14 +30,28 @@ A lease stays when you close the panel. Globe renews it every two minutes and re
 
 Globe only returns devices that it leased since it started. It has no control that shuts down or changes anyone else's lease.
 
+## Watching
+
+Globe watches one device at a time, and only after you press **Watch live**. The watch ends when you press **Stop watching**, watch another device, return the device, close Devices, or quit. It also ends when Simlock ends the lease, when the gateway refuses the token, or when screenshots fail. Ending a watch stops its processes and disconnects its input at once, so a tap or key that was still on its way goes nowhere.
+
+When the pool can't send video, the watch says why and shows a screenshot every few seconds instead:
+
+- The pool or the lease's worker doesn't stream screens.
+- The screen is H.264 and `ffmpeg` isn't installed.
+- The stream stopped. Press **Watch live** again to retry.
+
+When the device takes no input, the watch still shows its screen and says why. A physical iPhone takes no input through Simlock.
+
+Typing sends key presses, so it types only letters, digits, spaces and the symbols on a US keyboard, up to 256 at once. Use test text only.
+
 ## The token
 
-Globe reads the token from your shell's variables when you press **Find pool devices**. It keeps it in memory and saves it nowhere. It passes the token to `curl` on standard input and to `agent-device` in its environment, never on a command line. This panel gives agents neither the token nor the lease. Agents you start inherit your shell's variables as usual, so an agent can use them on its own if your shell exports them.
+Globe reads the token from your shell's variables when you press **Find pool devices**. It keeps it in memory and saves it nowhere. It passes the token to `curl` on standard input, to `agent-device` in its environment, and to the input socket in a request header, never on a command line. `ffmpeg` never sees it. This panel gives agents neither the token nor the lease. Agents you start inherit your shell's variables as usual, so an agent can use them on its own if your shell exports them.
 
 Each lease has a folder for `agent-device`'s state that only you can read. Globe removes it when the lease ends. `agent-device` may write connection details there, and a crash can leave the folder in the system's temporary directory.
 
 ## Not supported
 
-- Live video, taps and typing on a leased device.
+- Rotating a leased device, or changing its settings, from the panel.
 - Opening a leased device for an agent through Globe's device approvals.
 - Saving a gateway in Globe's settings.

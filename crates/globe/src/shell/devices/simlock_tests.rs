@@ -19,6 +19,15 @@ pub(in crate::shell::devices) struct Fake {
 
 impl Fake {
     pub fn new() -> Self {
+        Self::at("https://pool.test:4700/v1/agent-device")
+    }
+
+    /// A gateway on this computer, for tests that open its input socket.
+    pub fn local(port: u16) -> Self {
+        Self::at(&format!("http://127.0.0.1:{port}/v1/agent-device"))
+    }
+
+    fn at(url: &str) -> Self {
         let folder = tempfile::tempdir().expect("fixture");
         let root = folder.path().display().to_string();
         let path = |name: &str| -> PathBuf { folder.path().join(name) };
@@ -27,7 +36,8 @@ impl Fake {
             .expect("png");
         put(folder.path(), "catalog", CATALOG);
         put(folder.path(), "status", STATUS);
-        // `code-<method>` changes what a POST or DELETE answers.
+        // `code-<method>` changes what a POST or DELETE answers. `stream` holds
+        // the screen stream's head and body, which then stays open.
         script(
             &path("curl"),
             &format!(
@@ -38,6 +48,7 @@ IFS= read -r config
 case "$*" in
 *'--request GET'*/v1/catalog) cat '{root}/catalog'; printf '\n200';;
 *'--request GET'*/v1/status) cat '{root}/status'; printf '\n200';;
+*'--request GET'*/stream) printf '%s\n' "$$" >> '{root}/streams'; cat '{root}/stream'; exec /bin/sleep 600;;
 *'--request POST'*) printf '\n'; cat '{root}/code-POST' 2>/dev/null || printf 200;;
 *'--request DELETE'*) printf '\n'; cat '{root}/code-DELETE' 2>/dev/null || printf 202;;
 *) exit 2;;
@@ -62,10 +73,46 @@ echo '{{}}'
 "#
             ),
         );
-        let gateway = Gateway::parse("https://pool.test:4700/v1/agent-device", TOKEN)
-            .expect("synthetic gateway");
-        let client = Client::scripted(path("curl"), path("agent-device"), gateway);
+        // Writes one picture once video arrives, then reads the rest.
+        script(
+            &path("ffmpeg"),
+            &format!(
+                r#"#!/bin/sh
+printf 'ffmpeg %s\n' "$*" >> '{root}/calls'
+head -c 1 > /dev/null
+cat '{root}/picture.ppm'
+exec cat > /dev/null
+"#
+            ),
+        );
+        let mut ppm = b"P6\n4 6\n255\n".to_vec();
+        ppm.extend([200; 4 * 6 * 3]);
+        std::fs::write(path("picture.ppm"), ppm).expect("ppm");
+        let gateway = Gateway::parse(url, TOKEN).expect("synthetic gateway");
+        let client = Client::scripted(path("curl"), path("agent-device"), None, gateway);
         Self { folder, client }
+    }
+
+    /// Lets the client decode H.264 with the stand-in `ffmpeg`.
+    pub fn decoding(mut self) -> Self {
+        self.client.ffmpeg = Some(self.folder.path().join("ffmpeg"));
+        self
+    }
+
+    /// What the stream route answers: a head, then frames.
+    pub fn stream(&self, head: &str, body: &[u8]) {
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.extend_from_slice(body);
+        std::fs::write(self.folder.path().join("stream"), bytes).expect("stream");
+    }
+
+    /// The process ids of the streams `curl` opened, oldest first.
+    pub fn streams(&self) -> Vec<u32> {
+        std::fs::read_to_string(self.folder.path().join("streams"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .collect()
     }
 
     pub fn set(&self, name: &str, value: &str) {

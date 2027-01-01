@@ -2497,6 +2497,8 @@ dependencies = [
  "regex",
  "rqrr",
  "rustix",
+ "rustls",
+ "rustls-native-certs",
  "semver",
  "serde",
  "serde_json",
@@ -2506,6 +2508,7 @@ dependencies = [
  "t3-host",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
+ "tungstenite",
  "url",
  "uuid",
 ]

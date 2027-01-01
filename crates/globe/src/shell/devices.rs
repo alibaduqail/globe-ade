@@ -2,6 +2,7 @@
 //! device, and closing it drops every in-flight capture and its last texture.
 mod access;
 mod agent;
+mod live;
 mod pairing;
 mod pool;
 mod service;
@@ -45,9 +46,11 @@ struct Session {
     job: Option<Job>,
     movie: Option<Movie>,
     screen: Option<Screen>,
-    /// A leased device's screenshot, with the lease's session. Kept apart from
-    /// `screen` so that it never takes input meant for a local device.
-    pool_shot: Option<(String, Screen)>,
+    /// A leased device's screenshot, with its lease. Kept apart from `screen`
+    /// so that it never takes input meant for a local device.
+    pool_shot: Option<(simlock::LeaseKey, Screen)>,
+    /// The leased device being watched. It ends with the panel.
+    live: Option<live::Live>,
     drag: Option<Drag>,
     confirming: bool,
     message: Option<Result<String, &'static str>>,
@@ -167,6 +170,7 @@ impl Shell {
             movie: None,
             screen: None,
             pool_shot: None,
+            live: None,
             drag: None,
             confirming: false,
             message: None,
@@ -181,6 +185,7 @@ impl Shell {
             session.movie = None;
             session.clear_screen(cx);
             session.clear_pool_shot(cx);
+            session.end_live(cx);
         }
     }
 

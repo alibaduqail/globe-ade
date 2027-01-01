@@ -1,6 +1,6 @@
 //! The Devices panel's Simlock pool. Only the owner's presses list, lease,
-//! photograph or return a device, and Globe only ever ends leases it opened.
-use super::simlock::{Client, GONE, Listing, Offer, Renewal, Shared};
+//! photograph, watch or return a device, and Globe only ever ends leases it opened.
+use super::simlock::{Client, GONE, LeaseKey, Listing, Offer, Renewal, Shared};
 use super::{Screen, Session, Shell};
 use crate::{
     pictures,
@@ -30,7 +30,10 @@ pub(super) struct Pool {
     held: Vec<Held>,
     /// One request at a time, so presses cannot pile up leases.
     job: Option<Job>,
-    message: Option<Result<&'static str, &'static str>>,
+    pub message: Option<Result<&'static str, &'static str>>,
+    /// Watches started so far. Each takes the next number, so a report from an
+    /// ended watch never matches the current one.
+    pub watches: u64,
     #[cfg(test)]
     pub fixture: Option<Client>,
 }
@@ -54,15 +57,20 @@ impl Session {
 }
 
 impl Pool {
-    fn lease(&self, session: &str) -> Option<Shared> {
+    pub(super) fn lease(&self, key: &LeaseKey) -> Option<Shared> {
         self.held
             .iter()
-            .find(|held| held.lease.session == session)
+            .find(|held| held.lease.key == *key)
             .map(|held| held.lease.clone())
     }
 
-    fn forget(&mut self, session: &str) {
-        self.held.retain(|held| held.lease.session != session);
+    pub(super) fn forget(&mut self, key: &LeaseKey) {
+        self.held.retain(|held| held.lease.key != *key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lease_count(&self) -> usize {
+        self.held.len()
     }
 }
 
@@ -186,7 +194,8 @@ impl Shell {
                     }
                     cx.notify();
                     if result == Ok(Renewal::Ended) {
-                        pool.forget(&renewing.session);
+                        pool.forget(&renewing.key);
+                        shell.stop_watching(&renewing.key, cx);
                         false
                     } else {
                         true
@@ -200,7 +209,7 @@ impl Shell {
             while let Ok(true) = this.update(cx, |shell, cx| {
                 let waiting = shell.devices.pool.job.is_some();
                 if !waiting {
-                    shell.return_pool_device(&renewing.session, cx);
+                    shell.return_pool_device(&renewing.key, cx);
                 }
                 waiting
             }) {
@@ -213,19 +222,25 @@ impl Shell {
         });
     }
 
-    fn return_pool_device(&mut self, session: &str, cx: &mut Context<Self>) {
-        let Some(lease) = self.devices.pool.lease(session) else {
+    fn return_pool_device(&mut self, key: &LeaseKey, cx: &mut Context<Self>) {
+        let Some(lease) = self.devices.pool.lease(key) else {
             return;
         };
-        let session = session.to_owned();
+        if self.devices.pool.job.is_some() {
+            return;
+        }
+        // Input is revoked and the stream stopped before the device goes back.
+        self.stop_watching(key, cx);
+        let key = key.clone();
         self.pool_job(
             "Returning the device…",
             move |_| lease.release(),
             move |shell, result, cx| match result {
                 Ok(()) => {
-                    shell.devices.pool.forget(&session);
+                    shell.devices.pool.forget(&key);
+                    shell.stop_watching(&key, cx);
                     if let Some(state) = &mut shell.devices.session
-                        && state.pool_shot.as_ref().is_some_and(|s| s.0 == session)
+                        && state.pool_shot.as_ref().is_some_and(|s| s.0 == key)
                     {
                         state.clear_pool_shot(cx);
                     }
@@ -237,11 +252,11 @@ impl Shell {
         );
     }
 
-    fn photograph_pool_device(&mut self, session: &str, cx: &mut Context<Self>) {
-        let Some(lease) = self.devices.pool.lease(session) else {
+    fn photograph_pool_device(&mut self, key: &LeaseKey, cx: &mut Context<Self>) {
+        let Some(lease) = self.devices.pool.lease(key) else {
             return;
         };
-        let session = session.to_owned();
+        let key = key.clone();
         self.pool_job(
             "Taking a screenshot…",
             move |cancel| {
@@ -254,11 +269,11 @@ impl Shell {
             move |shell, result, cx| match result {
                 Ok(shot) => {
                     // The panel may have closed, or the lease ended, meanwhile.
-                    if shell.devices.pool.lease(&session).is_some()
+                    if shell.devices.pool.lease(&key).is_some()
                         && let Some(state) = &mut shell.devices.session
                     {
                         state.clear_pool_shot(cx);
-                        state.pool_shot = Some((session, shot));
+                        state.pool_shot = Some((key, shot));
                     }
                 }
                 Err(why) => shell.devices.pool.message = Some(Err(why)),
@@ -270,6 +285,10 @@ impl Shell {
     /// Returns what Globe still holds as it quits, within a few seconds.
     /// Anything that fails expires at the gateway.
     pub(in crate::shell) fn return_pool_leases(&mut self) {
+        if let Some(session) = &mut self.devices.session {
+            // Stops the watch's processes. Globe is quitting, so its picture goes too.
+            session.live = None;
+        }
         let pool = &mut self.devices.pool;
         if let Some(job) = &pool.job {
             job.cancel.store(true, Ordering::Relaxed);
@@ -353,7 +372,8 @@ impl Shell {
         }
         for (index, held) in pool.held.iter().enumerate() {
             let offer = &held.lease.offer;
-            let session = held.lease.session.clone();
+            let key = held.lease.key.clone();
+            let live = state.live.as_ref().filter(|live| live.watch.lease == key);
             card = card.child(
                 row()
                     .child(
@@ -364,14 +384,26 @@ impl Shell {
                     )
                     .child(
                         row()
+                            .when(live.is_none_or(|live| live.retryable()), |row| {
+                                row.child(
+                                    button(("device-pool-live", index), "Watch live")
+                                        .small()
+                                        .name(format!("Watch {} live", offer.model))
+                                        .when(busy, |b| b.off(WAIT))
+                                        .acts_on(key.clone())
+                                        .on_click(cx.listener(|s, key: &LeaseKey, window, cx| {
+                                            s.watch_pool_device(key, window, cx)
+                                        })),
+                                )
+                            })
                             .child(
                                 button(("device-pool-shot", index), "Screenshot")
                                     .small()
                                     .name(format!("Take a screenshot of {}", offer.model))
                                     .when(busy, |b| b.off(WAIT))
-                                    .acts_on(session.clone())
-                                    .on_click(cx.listener(|s, id: &String, _, cx| {
-                                        s.photograph_pool_device(id, cx)
+                                    .acts_on(key.clone())
+                                    .on_click(cx.listener(|s, key: &LeaseKey, _, cx| {
+                                        s.photograph_pool_device(key, cx)
                                     })),
                             )
                             .child(
@@ -379,15 +411,18 @@ impl Shell {
                                     .small()
                                     .name(format!("Return {} to the pool", offer.model))
                                     .when(busy, |b| b.off(WAIT))
-                                    .acts_on(session.clone())
-                                    .on_click(cx.listener(|s, id: &String, _, cx| {
-                                        s.return_pool_device(id, cx)
+                                    .acts_on(key.clone())
+                                    .on_click(cx.listener(|s, key: &LeaseKey, _, cx| {
+                                        s.return_pool_device(key, cx)
                                     })),
                             ),
                     ),
             );
+            if let Some(live) = live {
+                card = card.child(self.live_view(live, cx));
+            }
             if let Some((owner, shot)) = &state.pool_shot
-                && *owner == session
+                && *owner == key
             {
                 card = card.child(shot.display(false, cx)).child(
                     row()
@@ -398,7 +433,7 @@ impl Shell {
                                 .when(state.thread.is_none(), |b| {
                                     b.off("Open Devices from a local chat.")
                                 })
-                                .acts_on((session.clone(), state.thread))
+                                .acts_on((key.clone(), state.thread))
                                 .on_click(cx.listener(|s, _, window, cx| {
                                     let Some(png) = s
                                         .devices
@@ -419,7 +454,7 @@ impl Shell {
                             button("device-pool-clear", "Clear screen")
                                 .quiet()
                                 .small()
-                                .acts_on(session.clone())
+                                .acts_on(key.clone())
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     if let Some(state) = &mut s.devices.session {
                                         state.clear_pool_shot(cx);

@@ -1,18 +1,25 @@
 //! A client for a Simlock gateway the owner runs. It lists the pool, leases a
 //! device through `agent-device`, renews the lease and returns it. Nothing here
-//! runs until the owner presses a button, and every call is time limited.
+//! runs until the owner presses a button, and every call but a watched
+//! screen's stream is time limited.
 //!
-//! The agent token stays in memory. It reaches `curl` on standard input and
-//! `agent-device` in its environment, never on a command line.
+//! The agent token stays in memory. It reaches `curl` on standard input,
+//! `agent-device` in its environment and the input socket in a header, never a
+//! command line.
+use super::live::{Process, Stopper};
 use super::service::{Frame, output, safe_id, sdk_command, shown};
+use globe_core::process;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
-    io::Write,
-    path::PathBuf,
+    io::{Read, Write},
+    net::TcpStream,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
+use tungstenite::{WebSocket, stream::MaybeTlsStream};
 use uuid::Uuid;
 
 /// The variables Simlock tells its clients to set for `agent-device`.
@@ -35,6 +42,11 @@ const UNREACHABLE: &str = "Could not reach the Simlock gateway.";
 const REFUSED: &str = "The Simlock gateway refused the agent token.";
 const UNREADABLE: &str = "The Simlock gateway sent an answer Globe could not read.";
 pub(super) const GONE: &str = "The pool no longer offers that device. Find pool devices again.";
+const INPUT_FAILED: &str = "Could not connect input to the leased device. Watching continues.";
+const INPUT_OFF: &str = "The pool takes no input for this device. Watching continues.";
+const OPEN_INPUT: Duration = Duration::from_secs(10);
+/// How often the input socket stops reading to send what is queued.
+const INPUT_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Gateway {
@@ -280,6 +292,8 @@ pub(super) enum Renewal {
 pub(super) struct Client {
     curl: PathBuf,
     agent: PathBuf,
+    /// Decodes an H.264 screen. Without it a watch shows screenshots.
+    ffmpeg: Option<PathBuf>,
     pub gateway: Gateway,
 }
 
@@ -303,15 +317,17 @@ impl Client {
             return Err(NOT_SET);
         };
         let gateway = Gateway::parse(&url, &token)?;
+        let outside = |path: &PathBuf| {
+            path.canonicalize()
+                .is_ok_and(|real| !projects.iter().any(|root| real.starts_with(root)))
+        };
         let agent = login_shell::find("agent-device")
-            .filter(|path| {
-                path.canonicalize()
-                    .is_ok_and(|real| !projects.iter().any(|root| real.starts_with(root)))
-            })
+            .filter(outside)
             .ok_or("Install agent-device to lease pool devices.")?;
         Ok(Self {
             curl: PathBuf::from("/usr/bin/curl"),
             agent,
+            ffmpeg: login_shell::find("ffmpeg").filter(outside),
             gateway,
         })
     }
@@ -323,10 +339,16 @@ impl Client {
     }
 
     #[cfg(test)]
-    pub fn scripted(curl: PathBuf, agent: PathBuf, gateway: Gateway) -> Self {
+    pub fn scripted(
+        curl: PathBuf,
+        agent: PathBuf,
+        ffmpeg: Option<PathBuf>,
+        gateway: Gateway,
+    ) -> Self {
         Self {
             curl,
             agent,
+            ffmpeg,
             gateway,
         }
     }
@@ -391,13 +413,13 @@ impl Client {
         Ok(listing)
     }
 
-    fn agent(&self, state: &std::path::Path, session: &str) -> Command {
+    fn agent(&self, state: &Path, session: &LeaseKey) -> Command {
         let mut command = sdk_command(&self.agent);
         command
             .env(URL_VARIABLE, format!("{}{AGENT_PATH}", self.gateway.base))
             .env(TOKEN_VARIABLE, &self.gateway.token)
             .env("AGENT_DEVICE_STATE_DIR", state)
-            .env("AGENT_DEVICE_SESSION", session)
+            .env("AGENT_DEVICE_SESSION", &session.0)
             .env("AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1");
         command
@@ -417,7 +439,7 @@ impl Client {
             .map_err(|_| "Could not make a private folder for the lease.")?;
         let mut lease = Lease {
             offer: offer.clone(),
-            session: format!("globe-{}", Uuid::new_v4().simple()),
+            key: LeaseKey(format!("globe-{}", Uuid::new_v4().simple())),
             id: String::new(),
             state,
             client: self.clone(),
@@ -436,11 +458,18 @@ impl Client {
     }
 }
 
+/// Globe's name for one lease: the `agent-device` session it made for it. Each
+/// lease gets a fresh one, so a name never comes to mean another lease.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct LeaseKey(String);
+
+impl crate::press::Subject for LeaseKey {}
+
 /// A device this Globe leased. It ends the lease with what opened it, even if
 /// the shell's variables have changed since.
 pub(super) struct Lease {
     pub offer: Offer,
-    pub session: String,
+    pub key: LeaseKey,
     id: String,
     state: tempfile::TempDir,
     client: Client,
@@ -454,10 +483,10 @@ struct Record {
 
 impl Lease {
     fn run(&self, args: &[&str], seconds: u64, cancel: &AtomicBool) -> Option<Vec<u8>> {
-        let mut command = self.client.agent(self.state.path(), &self.session);
+        let mut command = self.client.agent(self.state.path(), &self.key);
         command
             .args(args)
-            .args(["--session", &self.session, "--json"]);
+            .args(["--session", &self.key.0, "--json"]);
         output(&mut command, cancel, seconds, ANSWER)
     }
 
@@ -486,7 +515,7 @@ impl Lease {
             .state
             .path()
             .join("remote-connections")
-            .join(format!("{}.json", self.session));
+            .join(format!("{}.json", self.key.0));
         std::fs::read(record)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
@@ -551,6 +580,127 @@ impl Lease {
             .ok_or(FAILED)?;
         Frame::read(&file)
     }
+
+    pub fn ffmpeg(&self) -> Option<&Path> {
+        self.client.ffmpeg.as_deref()
+    }
+
+    /// Opens the lease's screen stream through `curl`, with no time limit. The
+    /// answer's head comes first, then the body. The stopper ends it.
+    pub fn stream(
+        &self,
+        stopper: &Arc<Stopper>,
+    ) -> Result<(Process, impl Read + Send + 'static), &'static str> {
+        let mut command = sdk_command(&self.client.curl);
+        command
+            .args(["-q", "--silent", "--no-buffer", "--proto", "=http,https"])
+            .args(["--connect-timeout", "15", "--request", "GET"])
+            .args(["--dump-header", "-", "--config", "-", "--url"])
+            .arg(format!(
+                "{}{}/stream",
+                self.client.gateway.base,
+                self.route()
+            ));
+        let (mut child, body) = process::companion(command).map_err(|_| UNREACHABLE)?;
+        let config = child.stdin.take();
+        let curl = stopper.adopt(child).ok_or(UNREACHABLE)?;
+        let mut config = config.ok_or(UNREACHABLE)?;
+        // Far smaller than a pipe's buffer, so this does not wait for curl.
+        writeln!(
+            config,
+            "header = \"Authorization: Bearer {}\"",
+            self.client.gateway.token
+        )
+        .map_err(|_| UNREACHABLE)?;
+        drop(config);
+        Ok((curl, body))
+    }
+
+    /// Opens the lease's input socket. Reads on it time out quickly, so the
+    /// caller can send between them and notice a stop.
+    pub fn input(
+        &self,
+        stopper: &Stopper,
+    ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, &'static str> {
+        use tungstenite::{
+            HandshakeError,
+            client::IntoClientRequest,
+            http::{HeaderValue, header::AUTHORIZATION},
+            protocol::WebSocketConfig,
+        };
+        let address = format!("{}{}/input", self.client.gateway.base, self.route());
+        let mut url = url::Url::parse(&address).map_err(|_| INPUT_FAILED)?;
+        let secure = url.scheme() == "https";
+        let addresses = url.socket_addrs(|| None).map_err(|_| INPUT_FAILED)?;
+        url.set_scheme(if secure { "wss" } else { "ws" })
+            .map_err(|()| INPUT_FAILED)?;
+        let deadline = Instant::now() + OPEN_INPUT;
+        let socket = addresses
+            .iter()
+            .find_map(|at| {
+                TcpStream::connect_timeout(at, deadline.saturating_duration_since(Instant::now()))
+                    .ok()
+            })
+            .ok_or(INPUT_FAILED)?;
+        let poll = socket.try_clone().map_err(|_| INPUT_FAILED)?;
+        for result in [
+            socket.set_nodelay(true),
+            socket.set_read_timeout(Some(OPEN_INPUT)),
+            socket.set_write_timeout(Some(OPEN_INPUT)),
+        ] {
+            result.map_err(|_| INPUT_FAILED)?;
+        }
+        if stopper.stopped() {
+            return Err(INPUT_FAILED);
+        }
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| INPUT_FAILED)?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.client.gateway.token))
+            .map_err(|_| BAD_TOKEN)?;
+        bearer.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, bearer);
+        let connector = if secure {
+            tungstenite::Connector::Rustls(Arc::new(tls()?))
+        } else {
+            tungstenite::Connector::Plain
+        };
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(1 << 20))
+            .max_message_size(Some(1 << 20));
+        // This works on the one socket dialled above and never follows a redirect.
+        let (input, _) =
+            tungstenite::client_tls_with_config(request, socket, Some(config), Some(connector))
+                .map_err(|error| match error {
+                    HandshakeError::Failure(tungstenite::Error::Http(answer)) => {
+                        match answer.status().as_u16() {
+                            401 | 403 => REFUSED,
+                            404 | 503 => INPUT_OFF,
+                            _ => INPUT_FAILED,
+                        }
+                    }
+                    _ => INPUT_FAILED,
+                })?;
+        poll.set_read_timeout(Some(INPUT_POLL))
+            .map_err(|_| INPUT_FAILED)?;
+        Ok(input)
+    }
+}
+
+/// TLS with this computer's trusted certificates, as other Globe clients use.
+fn tls() -> Result<rustls::ClientConfig, &'static str> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        return Err(INPUT_FAILED);
+    }
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| INPUT_FAILED)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 /// Shared with the jobs that use a lease off the UI thread.

@@ -21,6 +21,10 @@ url = "2"
 gpui.workspace = true
 markdown = "=1.0.0"
 t3-client = { path = "../t3-client" }
+# The Simlock input stream uses the same TLS provider and system roots as t3-client.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
 # GPUI builds it already, to check the names in web addresses.

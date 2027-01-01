@@ -55,4 +55,6 @@ Use a trusted checkout of the Rust and GPUI fork with its server dependencies in
 scripts/verify-replay.sh /path/to/t3code-rust-gpui
 ```
 
+The script first validates the fork's workflow examples in `evals/workflow-authoring/fixtures` with the Globe CLI. It replaces the example project ID with a temporary local path. It checks that a recorded time is accepted and that two examples which would read a new time on replay are rejected.
+
 The script starts a loopback server with the fork's replay provider and a disposable project. It checks the fork's clients against Globe, then exercises Globe against the T3 server. It also verifies that importing a snapshot twice preserves the source and creates no duplicates. No provider sign-in is required.

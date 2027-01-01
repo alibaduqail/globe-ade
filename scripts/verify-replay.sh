@@ -36,6 +36,32 @@ mkdir -p "$tmp/home" "$tmp/project" "$tmp/client"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$tmp/client" XDG_CONFIG_HOME="$tmp/client/.config"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+# Compile T3's own authoring examples without evaluating TypeScript. Only
+# replace its fictional project ID with the absolute local fixture path.
+python3 -B - "$target/debug/globe" "$repo/evals/workflow-authoring/fixtures" "$tmp/project" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+
+binary, folder, project = sys.argv[1:]
+for fixture, name in [
+    ("scheduled-agent-then-approval", "todo-sweep"),
+    ("webhook-filter-and-dedupe", "deploy-watch"),
+    ("replay-keeps-what-it-read", "stamp"),
+    ("replay-reads-outside-a-step", None),
+    ("replay-keeps-in-a-module", None),
+]:
+    source = (Path(folder) / (fixture + ".ts")).read_text(encoding="utf-8")
+    source = source.replace('"proj-1"', json.dumps(project))
+    result = subprocess.run([binary, "workflow", "validate", "-"], input=source,
+                            capture_output=True, text=True, timeout=20)
+    if name:
+        assert result.returncode == 0, (fixture, result.stderr)
+        assert result.stdout.startswith(f"Valid workflow {name} v1 "), result.stdout
+    else:
+        assert result.returncode > 0 and "workflow at line" in result.stderr, (fixture, result)
+print("Validated three T3 workflow examples and rejected both unrecorded time reads.")
+PY
+
 cargo test --workspace --locked --lib --test direct --test acp -- --ignored --test-threads=1 \
     upstream_runtime_opens_a_native_session upstream_mobile_runs_an_existing_task_from_a_visible_widget \
     upstream_schemas_accept_the_native_protocol shell::agents::integration:: t3_replay_

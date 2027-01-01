@@ -1,6 +1,6 @@
 # Run Globe ADE natively on Windows
 
-`GlobeNative.exe` is a native Windows workspace client for a private `globe --web-dist` host. It uses .NET 10 WinForms and Microsoft Edge WebView2 without WSL.
+`GlobeNative.exe` is a native Windows workspace client for a private `globe serve --web-dist` host. It uses .NET 10 WinForms and Microsoft Edge WebView2 without WSL.
 
 ## Requirements
 

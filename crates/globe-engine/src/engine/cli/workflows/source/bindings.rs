@@ -37,6 +37,27 @@ pub enum Access {
         value: Arc<Expr>,
     },
     Delete,
+    // Read and write the key as one action. `next` reads the stored value as
+    // an Option, and undefined deletes the key. With .pipe the step returns
+    // the new value, or `absent` after a delete. Without it, nothing.
+    Update {
+        schema: Arc<StoredSchema>,
+        next: Arc<Expr>,
+        absent: Option<Arc<Expr>>,
+    },
+}
+
+impl Access {
+    pub(super) fn returns_value(&self) -> bool {
+        matches!(
+            self,
+            Self::Get { .. }
+                | Self::Update {
+                    absent: Some(_),
+                    ..
+                }
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,8 +203,9 @@ impl Parser<'_> {
         Ok(StoreKey { key, schema })
     }
 
-    // Parse entry.get, entry.set(value) or entry.delete as the whole effect of
-    // a step. None means that the effect does not use the store.
+    // Parse entry.get, entry.set(value), entry.update(f) or entry.delete as
+    // the whole effect of a step. None means that the effect does not use the
+    // store.
     pub(super) fn store_access(&mut self) -> Result<Option<(String, Access)>> {
         let start = self.at;
         let declared = match self.ident() {
@@ -215,32 +237,53 @@ impl Parser<'_> {
                 Access::Set { schema, value }
             }
             "delete" => Access::Delete,
-            "get" => {
-                // A step result is JSON, so the Option must become a value.
-                for token in [".", "pipe", "(", "Effect", ".", "map", "(", "Option", "."] {
-                    self.expect(token).map_err(
-                        |_| "Write .get.pipe(Effect.map(Option.getOrNull)) to read a store key.",
-                    )?;
-                }
-                let absent = match self.ident()?.as_str() {
-                    "getOrNull" | "getOrUndefined" => Expr::null(),
-                    "getOrElse" => {
-                        self.expect("(")?;
-                        let (fallback, _) = self.thunk(0)?;
-                        self.close()?;
-                        fallback
-                    }
-                    _ => return Err("Use Option.getOrNull or Option.getOrElse.".into()),
+            "get" => Access::Get {
+                schema,
+                absent: Arc::new(self.or_absent(
+                    "Write .get.pipe(Effect.map(Option.getOrNull)) to read a store key.",
+                )?),
+            },
+            "update" => {
+                self.expect("(")?;
+                let next = Arc::new(self.updater(&entry.schema)?);
+                self.close()?;
+                self.trivia();
+                let absent = if self.rest().starts_with('.') {
+                    Some(Arc::new(self.or_absent(
+                        "Write .update(f).pipe(Effect.map(Option.getOrNull)) to return the new value.",
+                    )?))
+                } else {
+                    None
                 };
-                self.close()?;
-                self.close()?;
-                Access::Get {
+                Access::Update {
                     schema,
-                    absent: Arc::new(absent),
+                    next,
+                    absent,
                 }
             }
-            _ => return Err("Use get, set or delete on a store entry.".into()),
+            _ => return Err("Use get, set, update or delete on a store entry.".into()),
         };
         Ok(Some((entry.key.clone(), access)))
+    }
+
+    // A step result is JSON, so an Option must become a value. This parses
+    // .pipe(Effect.map(Option.getOrNull)) and returns what stands for none.
+    fn or_absent(&mut self, usage: &'static str) -> Result<Expr> {
+        for token in [".", "pipe", "(", "Effect", ".", "map", "(", "Option", "."] {
+            self.expect(token).map_err(|_| usage)?;
+        }
+        let absent = match self.ident()?.as_str() {
+            "getOrNull" | "getOrUndefined" => Expr::null(),
+            "getOrElse" => {
+                self.expect("(")?;
+                let (fallback, _) = self.thunk(0)?;
+                self.close()?;
+                fallback
+            }
+            _ => return Err("Use Option.getOrNull or Option.getOrElse.".into()),
+        };
+        self.close()?;
+        self.close()?;
+        Ok(absent)
     }
 }

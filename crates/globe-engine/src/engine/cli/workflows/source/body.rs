@@ -704,9 +704,7 @@ impl Parser<'_> {
                     if catch {
                         return Err("Use step instead of step.try for the store.".into());
                     }
-                    if !matches!(access, Access::Get { .. })
-                        && shape.check(&Value::Null, &name).is_err()
-                    {
+                    if !access.returns_value() && shape.check(&Value::Null, &name).is_err() {
                         return Err("Use returns: Schema.Void for a store change.".into());
                     }
                     Step::Store {

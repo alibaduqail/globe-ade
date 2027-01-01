@@ -56,11 +56,14 @@ Use a store entry as the whole effect of a step:
 ```ts
 const runs = T3.store.entry("demo/runs", Schema.Number);
 
-const before = yield* step("read", { returns: Schema.Number }, runs.get.pipe(Effect.map(Option.getOrElse(() => 0))));
-yield* step("save", { returns: Schema.Void }, runs.set(before + 1));
+const count = yield* step("increment", { returns: Schema.Number },
+  runs.update((current) => Option.getOrElse(current, () => 0) + 1)
+    .pipe(Effect.map(Option.getOrElse(() => 0))));
 ```
 
-`runs.delete` removes the key. A run that an agent started uses the store of its own conversation.
+`runs.update` reads and writes the key in one operation. Two runs incrementing the same counter each see a distinct result. The callback receives an `Option`. Return `undefined` to delete the key. Use `.pipe(Effect.map(Option.getOrNull))` or a fallback to read the result. Without the pipe, declare `Schema.Void`. A failed schema check leaves the stored value unchanged.
+
+Use `runs.get.pipe(Effect.map(Option.getOrNull))` to read, `runs.set(1)` to write and `runs.delete` to remove the key. A run that an agent started uses the store of its own conversation.
 
 To record a time once, read it inside a named step.
 
@@ -134,10 +137,10 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 
 - The `onEnd` cleanup hook and custom retry schedules
 - `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and date operations beyond the step timestamp
-- `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read, `Duration` and `Schedule` outside retries
+- `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read or update, `Duration` and `Schedule` outside retries
 - Node modules, commands, `fetch`, and any other access to the computer
 - `thread`, `quiet`, `environment` and `issue` on an agent, model options, and every `runtimeMode` except `approval-required`
-- `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `update`, `entries` and `transaction` on the store
+- `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `entries` and `transaction` on the store
 - `webhook` triggers, more than one workflow in a file, and passing a workflow value to `invoke`. Name a registered child with `{ name, version }`.
 - Type annotations other than `as const`
 - Importing a schema or a store entry from another file

@@ -179,6 +179,30 @@ impl Shared {
                 }
                 Ok(Value::Null)
             }
+            Access::Update {
+                schema,
+                next,
+                absent,
+            } => {
+                if let Some(value) = current {
+                    schema.check(value, key)?;
+                }
+                let existed = current.is_some();
+                let next = next.updated(run, current)?;
+                if let Some(value) = &next {
+                    schema.check(value, key)?;
+                }
+                let output = match (absent, &next) {
+                    (None, _) => Value::Null,
+                    (Some(_), Some(value)) => value.clone(),
+                    (Some(absent), None) => absent.optional(run)?.unwrap_or(Value::Null),
+                };
+                check(&output)?;
+                if next.is_some() || existed {
+                    self.update(actor, key.into(), next, None)?;
+                }
+                Ok(output)
+            }
         }
     }
 

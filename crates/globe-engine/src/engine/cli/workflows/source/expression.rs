@@ -43,6 +43,9 @@ pub(super) enum Binding {
     Group(Arc<BTreeMap<String, Binding>>),
     Schema(Arc<Schema>),
     Stored(Arc<super::StoreKey>),
+    // What an update callback reads from the store, an Option kept in
+    // callback place 0 as an array of none or one value.
+    Current,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,8 +439,10 @@ impl Parser<'_> {
         let function = self.ident()?;
         self.expect("(")?;
         let variable = self.ident()?;
-        let Some(Binding::Option(step)) = self.binding(&variable).cloned() else {
-            return Err(format!("{variable} is not an ask or wait result."));
+        let step = match self.binding(&variable).cloned() {
+            Some(Binding::Option(step)) => step,
+            Some(Binding::Current) => return self.current(&function, depth),
+            _ => return Err(format!("{variable} is not an ask or wait result.")),
         };
         let shape = self.output_shape(&step);
         let (node, shape) = match function.as_str() {
@@ -455,6 +460,42 @@ impl Parser<'_> {
                     Node::Answer(step, Some(Box::new(fallback))),
                     shape.or(other),
                 )
+            }
+            _ => {
+                return Err(
+                    "Use Option.isSome, isNone, getOrNull, getOrUndefined or getOrElse.".into(),
+                );
+            }
+        };
+        self.close()?;
+        Ok((Expr(node), shape))
+    }
+
+    // The Option functions on an update's current value, written with the
+    // nodes that read callback places.
+    fn current(&mut self, function: &str, depth: usize) -> Result<Typed> {
+        let stored = self.params[0].item();
+        let value = || Expr(Node::Read(Binding::Param(0), vec!["0".into()]));
+        let some = Expr(Node::Infix(
+            Box::new(Expr(Node::Read(Binding::Param(0), vec!["length".into()]))),
+            vec![(Op::Equal, Expr(Node::Literal(Value::from(1))))],
+        ));
+        let or = |fallback: Expr| {
+            Node::If(
+                Box::new(some.clone()),
+                Box::new(value()),
+                Box::new(fallback),
+            )
+        };
+        let (node, shape) = match function {
+            "isSome" => (some.0.clone(), Schema::Boolean),
+            "isNone" => (Node::Not(Box::new(some.clone())), Schema::Boolean),
+            "getOrNull" => (or(Expr::null()), Schema::NullOr(Box::new(stored))),
+            "getOrUndefined" => (value().0, Schema::Optional(Box::new(stored))),
+            "getOrElse" => {
+                self.expect(",")?;
+                let (fallback, other) = self.thunk(depth + 1)?;
+                (or(fallback), stored.or(other))
             }
             _ => {
                 return Err(
@@ -509,6 +550,15 @@ impl Parser<'_> {
                 binding = Binding::Output(name.clone());
             }
         }
+        if binding == Binding::Current {
+            if path.first().is_none_or(|key| key != "value") {
+                return Err(format!(
+                    "Read {variable}.value, or use Option.getOrElse({variable}, () => …)."
+                ));
+            }
+            path[0] = "0".into();
+            binding = Binding::Param(0);
+        }
         let shape = self.shape(variable, &binding, &path)?;
         Ok((Expr(Node::Read(binding, path)), shape))
     }
@@ -542,7 +592,7 @@ impl Parser<'_> {
             Binding::Schema(_) | Binding::Stored(_) => {
                 return Err(format!("{variable} is not a value."));
             }
-            Binding::Agent(_) | Binding::Field(..) | Binding::Group(_) => {
+            Binding::Agent(_) | Binding::Field(..) | Binding::Group(_) | Binding::Current => {
                 return Err(format!("Read one field of {variable}."));
             }
         };
@@ -688,6 +738,36 @@ impl Parser<'_> {
         self.expect(")")?;
         self.fat_arrow()?;
         self.typed(depth)
+    }
+
+    // The function given to entry.update. Its one parameter is the stored
+    // value as an Option. Only the step's own callback places exist at run
+    // time, so the value takes place 0 and no outer callback is in scope.
+    pub(super) fn updater(&mut self, stored: &Schema) -> Result<Expr> {
+        let outer = std::mem::replace(
+            &mut self.params,
+            vec![Schema::Array(Box::new(stored.clone()))],
+        );
+        self.outer_scopes.push(std::mem::take(&mut self.bindings));
+        let body = self.update_body();
+        self.bindings = self.outer_scopes.pop().expect("saved update scope");
+        self.params = outer;
+        body
+    }
+
+    fn update_body(&mut self) -> Result<Expr> {
+        if !self.eat("(") {
+            let name = self.ident()?;
+            self.bind(name, Binding::Current)?;
+        } else if !self.rest_closes() {
+            let name = self.ident()?;
+            self.bind(name, Binding::Current)?;
+            self.close()?;
+        } else {
+            self.expect(")")?;
+        }
+        self.fat_arrow()?;
+        self.expr(0)
     }
 
     fn arrow(&mut self, item: Schema, depth: usize) -> Result<Typed> {

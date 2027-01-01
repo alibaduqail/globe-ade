@@ -104,6 +104,20 @@ impl Expr {
         })
     }
 
+    // The body of an update callback. It reads the stored value, if there is
+    // one, from callback place 0.
+    pub(in crate::engine::cli::workflows) fn updated(
+        &self,
+        entry: &Entry,
+        current: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        self.eval(&Scope {
+            entry,
+            work: Cell::new(WORK_LIMIT),
+            params: RefCell::new(vec![Value::Array(current.cloned().into_iter().collect())]),
+        })
+    }
+
     fn undefined(&self) -> String {
         match &self.0 {
             Node::Read(_, path) if !path.is_empty() => {

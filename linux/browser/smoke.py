@@ -119,8 +119,17 @@ def wire_smoke(output):
         assert header["id"] == "offline" and visual["width"] == 640
         assert "Release notes" in visual["text"] and "script ran" not in visual["text"]
         png = base64.b64decode(visual["png"], validate=True)
-        assert struct.unpack(">II", png[16:24]) == (640, visual["capturedHeight"])
+        size = struct.unpack(">II", png[16:24])
+        assert size == (640, visual["capturedHeight"]), (size, visual["capturedHeight"])
         save_png(output / "wire-preview.png", png)
+        # A new preview must grow past the initial 240px measurement, too.
+        _, tall = exchange(kind="html_preview", id="tall", thread="wire",
+                           document=STYLE + '<div style="height:1100px">Long preview</div>',
+                           width=420, appearance="light")
+        png = base64.b64decode(tall["png"], validate=True)
+        size = struct.unpack(">II", png[16:24])
+        assert tall["capturedHeight"] >= 1100 and size == (420, tall["capturedHeight"]), size
+        save_png(output / "wire-preview-tall.png", png)
         proc.stdin.close()
         assert proc.wait(timeout=10) == 0
     finally:

@@ -269,12 +269,27 @@ def isolated(web, body, callback, arguments=None):
     web.call_async_javascript_function(body, -1, args, "globe-native", None, None, done, None)
 
 
-def capture(web, pixels, callback):
+def capture(web, pixels, callback, *, preview=None):
     def done(view, result, _):
         try:
             surface = view.get_snapshot_finish(result)
             width, height = surface.get_width(), surface.get_height()
-            if max(width, height) > pixels:
+            if preview:
+                # OffscreenWindow can allocate more height than the document.
+                # Crop the extra rows, and render HiDPI snapshots in CSS pixels.
+                w, h = preview
+                factor = width / w
+                if factor < 1 or height < round(h * factor):
+                    callback(None)
+                    return
+                if (width, height) != preview:
+                    cropped = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+                    target = cairo.Context(cropped)
+                    surface.set_device_scale(factor, factor)
+                    target.set_source_surface(surface, 0, 0)
+                    target.paint()
+                    surface = cropped
+            elif max(width, height) > pixels:
                 scale = pixels / max(width, height)
                 scaled = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, round(width * scale)),
                                             max(1, round(height * scale)))
@@ -904,7 +919,8 @@ class Visual:
         self.scripts = interactive(request)
         self.width = request.get("width", 860)
         self.window = Gtk.OffscreenWindow() if self.preview else Gtk.Window()
-        self.window.set_default_size(self.width, 240 if self.preview else 650)
+        if not self.preview:
+            self.window.set_default_size(self.width, 650)
         self.window.connect("destroy", self.closed)
         self.status = label("Opening visual…")
         self.timeout = None
@@ -1045,12 +1061,21 @@ class Visual:
             else:
                 self.finish("Couldn’t capture the visual.")
 
+        def ready(viewport):
+            if self.timeout is None:
+                return
+            if viewport and viewport.get("width") == self.width and viewport.get("height", 0) >= visible:
+                capture(self.web, max(self.width, visible), captured, preview=(self.width, visible))
+            else:
+                GLib.timeout_add(25, resized)
+
         def resized():
             if self.timeout is not None:
-                capture(self.web, max(self.width, visible), captured)
+                # The GTK allocation and the WebKit process resize separately.
+                isolated(self.web, "return {width:innerWidth,height:innerHeight};", ready)
             return False
 
-        GLib.timeout_add(100, resized)
+        GLib.idle_add(resized)
 
     def expired(self):
         self.timeout = None

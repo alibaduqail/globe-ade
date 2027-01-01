@@ -375,7 +375,15 @@ mod tests {
         assert!(actions.take() == Some(TerminalAction::Restart));
         click(cx, "terminal-keep");
         cx.simulate_keystrokes("ctrl-c");
-        enter(cx, "echo id''le");
+        // The tty can echo input before the shell regains the foreground and
+        // prints its prompt. Put the marker on a line of its own in either order.
+        wait_for(&pane, cx, "the shell to regain the keyboard", |cx| {
+            pane.read_with(
+                cx,
+                |pane, _| matches!(&pane.active().terminal, Ok((_, Some(shell))) if !shell.busy()),
+            )
+        });
+        enter(cx, r"printf '\n%s\n' id''le");
         wait_for_line(&pane, cx, "idle");
         click(cx, "terminal-end");
         assert!(actions.get() == Some(TerminalAction::End));

@@ -223,15 +223,17 @@ class Distribution(unittest.TestCase):
                 wsl.run(["launch-installed"])
 
     def test_embedded_transport_reports_a_bad_request_and_never_executes_it(self):
-        with open(wsl.__file__, "rb") as script:
-            result = subprocess.run(
-                [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-", "invalid"],
-                input=script.read(), env={"HOME": str(self.home), "DISPLAY": ":0"},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-            )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(b"Globe ADE:", result.stderr)
-        self.assertEqual(result.stdout, b"")
+        script = Path(wsl.__file__).read_bytes()
+        for preamble in (b"", b"\xef\xbb\xbf"):
+            with self.subTest(preamble=preamble):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-", "invalid"],
+                    input=preamble + script, env={"HOME": str(self.home), "DISPLAY": ":0"},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"Globe ADE:", result.stderr)
+                self.assertEqual(result.stdout, b"")
 
 
 def verify_release(archive):

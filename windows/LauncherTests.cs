@@ -142,8 +142,15 @@ namespace Globe
             using (var expected = new MemoryStream())
             {
                 helper.CopyTo(expected);
-                Check(expected.ToArray().SequenceEqual(File.ReadAllBytes(Path.Combine(root, "args.py"))),
-                    "The Windows payload does not match the embedded helper.");
+                // Framework's redirected standard input can emit a UTF-8 BOM
+                // before BaseStream is available. Python accepts that prefix.
+                byte[] payload = File.ReadAllBytes(Path.Combine(root, "args.py"));
+                byte[] source = expected.ToArray();
+                byte[] bom = Encoding.UTF8.GetPreamble();
+                Check(source.SequenceEqual(payload) || bom.Concat(source).SequenceEqual(payload),
+                    "The Windows payload does not match the embedded helper. Expected " +
+                    source.Length + " bytes, received " + payload.Length + ", prefix " +
+                    BitConverter.ToString(payload, 0, Math.Min(payload.Length, 4)));
             }
             string launchArgs = "launch --distro \"" + Distro + "\"";
             CheckShortcut(link, program, launchArgs);

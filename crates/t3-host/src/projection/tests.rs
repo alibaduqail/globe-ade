@@ -432,6 +432,25 @@ fn request_projection(ask: Ask) -> Value {
 }
 
 #[test]
+fn a_reissued_approval_in_the_same_turn_gets_a_new_identity() {
+    let mut request = Request {
+        id: RequestId::new("reused"),
+        opened_at: 11,
+        call: ToolCallId::new("call"),
+        ask: Ask::Permission {
+            tool: "Shell".into(),
+            input: json!({}),
+            description: Some("Inspect files".into()),
+            grants: vec![],
+            why: Default::default(),
+        },
+    };
+    let old = crate::ids::live_request("run", &request);
+    request.opened_at += 1;
+    assert_ne!(crate::ids::live_request("run", &request), old);
+}
+
+#[test]
 fn undisclosed_approvals_can_only_be_declined_and_no_grant_is_offered() {
     let permission = |description| Ask::Permission {
         tool: "Shell".into(),

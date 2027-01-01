@@ -1135,6 +1135,58 @@ fn a_permission_change_or_a_new_session_grant_holds_supervised_followups() {
 }
 
 #[test]
+fn a_decline_can_explain_why_without_granting_access_or_queueing_a_prompt() {
+    run(async {
+        let host = Host::new();
+        let thread = host.start("approval").await;
+        until(&thread, State::Waiting).await;
+        let detail = crate::projection::detail(
+            &thread,
+            &host.space,
+            Access {
+                operate: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let live = &detail["runtimeRequests"][0];
+        assert_eq!(live["responseCapability"]["supportsFeedback"], true);
+        let mut decline = respond(&thread, 0, "no-with-reason");
+        assert_eq!(live["id"], decline["requestId"]);
+        decline["decision"] = json!("decline");
+        for (n, reason) in ["  ", "bad\0value", &"é".repeat(2049)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bad = decline.clone();
+            bad["commandId"] = json!(format!("bad-{n}"));
+            bad["feedback"] = json!(reason);
+            assert_eq!(host.dispatch(bad).await, Err(Fault::Invalid));
+        }
+        decline["feedback"] = json!("Read the copy instead");
+        let mut wrong = decline.clone();
+        wrong["commandId"] = json!("allow-with-comment");
+        wrong["decision"] = json!("accept");
+        assert_eq!(host.dispatch(wrong).await, Err(Fault::Invalid));
+        assert_eq!(thread.state(), State::Waiting);
+        host.dispatch(decline.clone()).await.unwrap();
+        until(&thread, State::Done).await;
+        host.dispatch(decline).await.unwrap();
+        let received = host.received();
+        assert_eq!(received.len(), 2);
+        let reply = &received[1]["response"]["response"];
+        assert_eq!(reply["behavior"], "deny");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("Read the copy instead")
+        );
+        assert!(thread.queue().is_empty());
+    });
+}
+
+#[test]
 fn approval_is_for_one_request_and_reused_provider_ids_are_bound_to_their_turn() {
     run(async {
         let host = Host::new();

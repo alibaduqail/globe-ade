@@ -1,5 +1,5 @@
 use super::{
-    Returns, Summary,
+    Returns, Summary, pools,
     source::{self, Access, Control, Program, Text},
 };
 use crate::{accounts::Provider, models::Model};
@@ -113,6 +113,13 @@ pub enum Step {
     Control {
         name: String,
         action: Arc<Control>,
+    },
+    // Wait for a place in a pool. Its Control step gives the place back.
+    #[serde(skip)]
+    Enter {
+        name: String,
+        pool: String,
+        limit: u32,
     },
     Invoke {
         name: String,
@@ -279,6 +286,7 @@ impl Step {
         match self {
             Self::Value { name, .. }
             | Self::Control { name, .. }
+            | Self::Enter { name, .. }
             | Self::Invoke { name, .. }
             | Self::Agent { name, .. }
             | Self::Ask { name, .. }
@@ -292,6 +300,7 @@ impl Step {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Control { .. } => "body",
+            Self::Enter { .. } => pools::KIND,
             Self::Value { .. } | Self::Stop { .. } => "step",
             Self::Invoke { .. } => "invoke",
             Self::Agent { .. } => "agent",
@@ -462,13 +471,19 @@ impl Definition {
             check(title, &names)?;
         }
         for step in &self.steps {
-            if !identifier(step.name()) || names.contains_key(step.name()) {
+            let named = match step {
+                Step::Enter { name, pool, limit } => {
+                    pools::valid_step(name) && pools::valid_pool(pool) && *limit > 0
+                }
+                _ => identifier(step.name()),
+            };
+            if !named || names.contains_key(step.name()) {
                 return Err(
                     "Give each step a unique name with 1 to 64 letters, digits, - or _.".into(),
                 );
             }
             match step {
-                Step::Control { .. } => {}
+                Step::Control { .. } | Step::Enter { .. } => {}
                 Step::Value { value, .. } => {
                     if let Text::Native(value) = value {
                         check(value, &names)?;

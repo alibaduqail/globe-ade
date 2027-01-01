@@ -124,8 +124,13 @@ impl Parser<'_> {
     // A plain read keeps its source, so a loop can still walk a payload array.
     // Anything else is evaluated once and saved with the run.
     pub(super) fn local(&mut self, pattern: Pattern) -> Result<()> {
+        let binding = self.named_value()?;
+        self.bind_pattern(pattern, binding)
+    }
+
+    pub(super) fn named_value(&mut self) -> Result<Binding> {
         let (value, shape) = self.typed(0)?;
-        let binding = match value {
+        Ok(match value {
             Expr(Node::Read(Binding::Item(_), path)) => Binding::Item(path),
             Expr(Node::Read(source @ Binding::Option(_), path)) => {
                 // Reading the value already needs an answer.
@@ -134,8 +139,7 @@ impl Parser<'_> {
             Expr(Node::Read(source, path)) if path.is_empty() => source,
             Expr(Node::Read(source, path)) => Binding::Field(Box::new(source), path),
             value => self.saved(value, shape),
-        };
-        self.bind_pattern(pattern, binding)
+        })
     }
 
     fn saved(&mut self, value: Expr, shape: Schema) -> Binding {

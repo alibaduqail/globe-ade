@@ -9,7 +9,7 @@ fn needs_input(run: &Run) -> bool {
                 .progress
                 .step
                 .as_ref()
-                .is_some_and(|step| !matches!(step.kind.as_str(), "sleep" | "invoke")))
+                .is_some_and(|step| !matches!(step.kind.as_str(), "sleep" | "invoke" | "queue")))
 }
 
 pub(super) fn card() -> Div {

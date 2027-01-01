@@ -14,7 +14,7 @@ mod triggers;
 use super::{
     Choice, Definition, Entry, Phase, SOURCE_LIMIT, Step, StepRecord, StepStatus,
     definition::{MAX_STEPS, identifier, label, web_address},
-    machine,
+    machine, pools,
 };
 use crate::engine::cli::schedules::Schedule;
 pub use bindings::Access;
@@ -140,6 +140,8 @@ enum Action {
     Let(Expr),
     // Pass over this many of the following steps.
     Pass(usize),
+    // Give back the place that was entered last.
+    Leave,
 }
 
 /// What a body statement leaves for the run to record.
@@ -151,6 +153,10 @@ pub(super) struct Applied {
 }
 
 impl Control {
+    pub(super) fn leaves_pool(&self) -> bool {
+        matches!(self.action, Action::Leave)
+    }
+
     pub(super) fn can_be_undefined(&self) -> bool {
         matches!(self.action, Action::Let(_))
     }
@@ -176,6 +182,8 @@ impl Control {
         }
         match &self.action {
             Action::Pass(count) => applied.pass = *count,
+            // What a run holds is read from its steps.
+            Action::Leave => {}
             Action::Let(value) => {
                 applied.value = value.optional(run)?;
                 applied.undefined = applied.value.is_none();
@@ -262,6 +270,11 @@ struct Parser<'a> {
     params: Vec<Schema>,
     schema_nodes: usize,
     steps: Vec<Step>,
+    // The pools around the current statement.
+    pools: Vec<String>,
+    // How deep the scopes are in the Effect.gen of the closest within.
+    section: Option<usize>,
+    returned: Option<Option<Binding>>,
 }
 
 pub(super) fn compile(source: &str, mut modules: BTreeMap<String, String>) -> Result<Definition> {
@@ -326,6 +339,7 @@ impl Parser<'_> {
                     "workflow"
                         | "step"
                         | "invoke"
+                        | "within"
                         | "ask"
                         | "stop"
                         | "title"
@@ -374,6 +388,7 @@ impl Parser<'_> {
         let mut version = None;
         let mut returns = None;
         let mut schedules = Vec::new();
+        let mut concurrency = None;
         self.fields(|p, key| {
             match key {
                 "version" => {
@@ -385,6 +400,7 @@ impl Parser<'_> {
                 "payload" => p.payload = Some(p.schema(0)?),
                 "triggers" => schedules = p.schedules()?,
                 "returns" => returns = Some(p.schema(0)?),
+                "concurrency" => concurrency = Some(p.places()?),
                 "asks" => p.fields(|p, kind| {
                     let title = p.string()?;
                     if !identifier(kind) || !label(&title, 200) {
@@ -402,11 +418,18 @@ impl Parser<'_> {
             return Err("Use T3.Tick as the payload for a scheduled workflow.".into());
         }
         self.expect(",")?;
+        if let Some(limit) = concurrency {
+            // Held until the run ends, so nothing gives it back.
+            self.enter_pool(name.clone(), limit)?;
+        }
         self.body()?;
         if self.input_loops.needs_review {
             // Only the final statement may end the run. A signal or an early exit
             // would change which calls can run after the count was approved.
-            for step in self.steps.iter().rev().skip(1) {
+            let statements = self.steps.iter().rev().skip_while(
+                |step| matches!(step, Step::Control { action, .. } if action.leaves_pool()),
+            );
+            for step in statements.skip(1) {
                 match step {
                     Step::Wait { .. } | Step::Ask { .. } => {
                         return Err("Keep waits and questions out of workflows with agent or child calls in payload loops.".into());

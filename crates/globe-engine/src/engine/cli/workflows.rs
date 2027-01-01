@@ -7,6 +7,7 @@ mod definition;
 mod dispatch;
 mod hooks;
 mod machine;
+mod pools;
 mod project;
 mod returns;
 mod run;

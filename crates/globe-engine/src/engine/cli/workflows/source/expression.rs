@@ -172,6 +172,19 @@ impl Parser<'_> {
         }
     }
 
+    // A pool's limit is fixed too, as in { limit: 4 }.
+    pub(super) fn places(&mut self) -> Result<u32> {
+        self.expr(0)?
+            .name_part()
+            .ok()
+            .and_then(|value| value.as_u64())
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|count| *count > 0)
+            .ok_or_else(|| {
+                "Use a whole number of places of 1 or more, written out or from a constant.".into()
+            })
+    }
+
     pub(super) fn literal(&mut self) -> Result<Value> {
         if self.eat("true") {
             Ok(Value::Bool(true))

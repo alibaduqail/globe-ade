@@ -36,7 +36,8 @@ workflow(
 
 | Area | Supported |
 |---|---|
-| Steps | `step`, `step.try`, `agent`, `agent.try`, `ask`, `wait`, `sleep`, `invoke`, `title`, `tags`, `subject`, `stop`, `skip` |
+| Steps | `step`, `step.try`, `agent`, `agent.try`, `ask`, `wait`, `sleep`, `invoke`, `within`, `title`, `tags`, `subject`, `stop`, `skip` |
+| Limits | `concurrency` on the workflow, `within(pool, { limit }, …)` around one step, an `Effect.all`, another `within` or an `Effect.gen` |
 | Triggers | `every`, `daily`. Create webhooks in Globe instead of in the file. |
 | Control flow | `if`, `else if` and `else` with steps inside, early `return`, `for…of` over a literal, constant or payload array, `Effect.all` with an array or an object |
 | Names | `const` for values, schemas and store entries, in the workflow body or above it. Object and array destructuring. |
@@ -60,9 +61,41 @@ yield* step("save", { returns: Schema.Void }, runs.set(before + 1));
 
 `runs.delete` removes the key. A run that an agent started uses the store of its own conversation.
 
+## Limit how many runs work at once
+
+```ts
+const { workflow, within, agent, step } = T3;
+
+workflow(
+  "release",
+  { version: 1, payload: Schema.Struct({ branch: Schema.String }), concurrency: 4 },
+  Effect.fn(function* (payload) {
+    const built = yield* within("builders", { limit: 2 }, agent("build", { brief: `Build ${payload.branch}.` }));
+    yield* within("deploy", { limit: 1 }, Effect.gen(function* () {
+      yield* agent("deploy", { brief: `Deploy this build:\n${built.value}` });
+      yield* step("deployed", { returns: Schema.String }, Effect.succeed(payload.branch));
+    }));
+  }),
+);
+```
+
+`concurrency` limits the runs of one workflow, all its versions together. `within` limits a part of it, and `limit: 1` is a lock. Every run in Globe shares the pools, including runs that an agent started and runs in other projects. `concurrency` uses the pool that has the workflow's name.
+
+- A run that finds its pool full waits with the detail `Queued for builders.` Runs go in by the order in which they asked, and that order survives a restart. You can cancel a queued run, but a signal can't let it in.
+- A run gives its place back when the `within` ends, and gives all its places back when the run ends, is cancelled or pauses.
+- A resumed run goes ahead of the queue. It takes back all its places at once, and holds none until every one is free.
+- If Globe can't confirm what an agent did, the paused run keeps its places, because the agent may still be working. Resume or cancel the run to let the next one in.
+- When runs ask for different limits on one pool, the smallest limit among those inside counts. Nobody passes the first run in line.
+
+In the `Effect.gen` of a `within`, `return` gives the `within` its value and must be the last statement. `return yield* stop(...)` can be anywhere and ends the run.
+
 ## Where Globe differs from T3 Code
 
 - **`Effect.all` runs one step at a time**, in the order you wrote them. Globe accepts `concurrency` for steps, agents and child workflows, and the results are the same. It rejects `concurrency` above 1 when the group has an `ask`, `wait` or `sleep`, because their time limits would start at different moments.
+- **Pools have a fixed order.** Globe refuses a definition when two saved workflows could wait for each other forever, for example if one enters `a` inside `b` and another enters `b` inside `a`. The same goes for a child that needs a pool its parent holds. Older saved versions count too. The name and limit of a pool must be written out or come from a constant.
+- **Steps of one run never hold two places in the same pool**, because `Effect.all` runs them one at a time.
+- **Only you, a schedule, a webhook or an agent's approved request can start a workflow that uses pools.** An outside tool with workflow access to the project can't.
+- **While a project is shared without the desktop app**, only the runs of its own triggers go on. Other waiting runs are passed over until Globe opens, and a place that another run holds stays taken.
 - **Step names are unique in the whole file**, including between an `if` and its `else`.
 - **Loops over earlier results can't contain steps.** Globe plans the steps of a loop before the run starts. Use `map` or `filter` to work on an agent's results.
 - **A loop over the payload that starts agents or child workflows** has a fixed path, because you approve the number of calls first. Such a workflow can't contain `ask`, `wait`, an `if` block or an early exit, and its calls can't use a `const` computed in the body.
@@ -74,9 +107,9 @@ yield* step("save", { returns: Schema.Void }, runs.set(before + 1));
 
 ## Not supported
 
-- `onEnd`, `concurrency` and `resumeAfter` options, `within` pools, and `retry` on a step
+- `onEnd` and `resumeAfter` options, and `retry` on a step
 - `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and dates
-- `Effect.gen`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read, `Duration` and `Schedule`
+- `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read, `Duration` and `Schedule`
 - Node modules, commands, `fetch`, and any other access to the computer
 - `thread`, `quiet`, `environment` and `issue` on an agent, model options, and every `runtimeMode` except `approval-required`
 - `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `update`, `entries` and `transaction` on the store
@@ -89,11 +122,13 @@ yield* step("save", { returns: Schema.Void }, runs.set(before + 1));
 | Limit | Value |
 |---|---|
 | Source with its modules and expanded loops | 64 KiB |
-| Statements, including those a loop repeats and each `if`, `else` or computed `const` | 32 |
+| Statements, including those a loop repeats and each `if`, `else` or computed `const`. A `within` counts as two and `concurrency` as one. | 32 |
 | Expression terms | 1,024 |
 | Nesting of expressions, schemas, blocks and values | 16 levels |
 | One value or text | 64 KiB |
 | Data one expression can process, counting every value in between | 8 MiB |
 | Child workflows | 4 |
+| Runs that haven't ended, including paused and queued ones | 16 |
+| Name of a pool | 128 bytes |
 
 An expression that exceeds its budget pauses the run. Nothing is retried on its own.

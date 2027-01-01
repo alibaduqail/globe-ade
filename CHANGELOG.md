@@ -8,6 +8,7 @@
 - Open a shared project on the phone or in a browser. Use the tools the host grants for files, Git, terminals, workflows and interactive MCP apps. Sign out to end the session on the host.
 - Choose a trusted frontend folder, connect a project tracker or lease a Simlock simulator from the desktop.
 - Validate more T3 workflow source, including typed store values, conditional steps, text and array expressions and explicit failure handling.
+- Limit how many runs can work at once with `concurrency`, or use `within` to share a queue across workflows. Waiting runs keep their order after a restart.
 - Build a native Windows WebView2 workspace client. Release tooling also supports optional Mac notarization, mobile distribution profiles and readiness checks for a self-hosted Connect relay.
 
 ### Background work

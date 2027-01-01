@@ -1,6 +1,8 @@
 use super::*;
 use expression::Node;
 
+const SECTION_RETURN: &str = "Return from Effect.gen only as its last statement. Use if and else for the steps before it, or yield* stop(...) to end the run.";
+
 impl Parser<'_> {
     pub(super) fn body(&mut self) -> Result<()> {
         if self.eat("(") {
@@ -86,8 +88,12 @@ impl Parser<'_> {
             } else if self.eat("if") {
                 ended = self.branch()?;
             } else if self.eat("return") {
-                let action = self.terminal()?;
-                self.control(None, action);
+                if let Some(depth) = self.section {
+                    self.return_from_section(depth)?;
+                } else {
+                    let action = self.terminal()?;
+                    self.control(None, action);
+                }
                 ended = true;
                 self.end_statement()?;
             } else {
@@ -140,6 +146,9 @@ impl Parser<'_> {
             // One conditional statement. Saved runs count steps by position, so
             // this form must keep compiling to a single step.
             let action = self.terminal()?;
+            if self.section.is_some() && matches!(action, Action::Return(_)) {
+                return Err(SECTION_RETURN.into());
+            }
             self.end_statement()?;
             if block {
                 self.expect("}")?;
@@ -186,21 +195,24 @@ impl Parser<'_> {
 
     // Run what follows yield*. True means that the run always ends here.
     fn perform(&mut self, pattern: Option<Pattern>) -> Result<bool> {
-        let start = self.at;
+        let (result, ended) = self.operation()?;
+        if let Some(pattern) = pattern {
+            self.bind_pattern(pattern, result.ok_or("This step does not return a value.")?)?;
+        }
+        Ok(ended)
+    }
+
+    fn operation(&mut self) -> Result<(Option<Binding>, bool)> {
         if self.eat("Effect") {
             self.expect(".")?;
             if !self.eat("all") {
                 return Err("Use a T3 step or Effect.all after yield*.".into());
             }
-            let group = self.all()?;
-            if let Some(pattern) = pattern {
-                self.bind_pattern(pattern, group)?;
-            }
-            return Ok(false);
+            return Ok((Some(self.all()?), false));
         }
-        self.at = start;
         let kind = self.t3()?;
         let directive: Option<fn(Expr) -> Action> = match kind.as_str() {
+            "within" => return self.within(),
             "title" => Some(Action::Title),
             "tags" => Some(Action::Tags),
             "subject" => Some(Action::Subject),
@@ -208,22 +220,111 @@ impl Parser<'_> {
             "skip" => Some(Action::Skip),
             _ => None,
         };
-        if let Some(directive) = directive {
-            self.expect("(")?;
-            if pattern.is_some() {
-                return Err(format!("{kind} does not return a value."));
+        let Some(directive) = directive else {
+            return Ok((self.step(&kind)?, false));
+        };
+        self.expect("(")?;
+        let value = self.expr(0)?;
+        self.close()?;
+        self.control(None, directive(value));
+        Ok((None, matches!(kind.as_str(), "stop" | "skip")))
+    }
+
+    pub(super) fn enter_pool(&mut self, pool: String, limit: u32) -> Result<()> {
+        self.check_step_limit()?;
+        if !pools::valid_pool(&pool) {
+            return Err("Use a nonempty, single-line pool name of up to 128 bytes.".into());
+        }
+        if self.pools.contains(&pool) {
+            return Err(format!(
+                "This run already holds a place in {pool} here and could wait for itself. Take the inner within out or name another pool. A workflow with concurrency holds the pool that has its own name."
+            ));
+        }
+        let mut name = format!("{}{pool}", pools::PREFIX);
+        let mut count = 1;
+        while self.steps.iter().any(|step| step.name() == name) {
+            count += 1;
+            name = format!("{}{pool}#{count}", pools::PREFIX);
+        }
+        self.pools.push(pool.clone());
+        self.steps.push(Step::Enter { name, pool, limit });
+        Ok(())
+    }
+
+    // Hold a place in a pool around one step, a group or an Effect.gen.
+    fn within(&mut self) -> Result<(Option<Binding>, bool)> {
+        self.expect("(")?;
+        let pool = self.fixed_string()?;
+        self.expect(",")?;
+        let mut limit = None;
+        self.fields(|p, key| {
+            if key != "limit" {
+                return Err(format!("Unsupported within option {key}."));
             }
-            let value = self.expr(0)?;
-            self.close()?;
-            self.control(None, directive(value));
-            return Ok(matches!(kind.as_str(), "stop" | "skip"));
+            limit = Some(p.places()?);
+            Ok(())
+        })?;
+        self.expect(",")?;
+        self.enter_pool(
+            pool,
+            limit.ok_or("Give the pool a limit, as in { limit: 4 }.")?,
+        )?;
+        let start = self.at;
+        let result = if self.eat("Effect") && self.eat(".") && self.eat("gen") {
+            self.section()?
+        } else {
+            self.at = start;
+            self.check_step_limit()?;
+            self.operation()?
+        };
+        self.close()?;
+        self.check_step_limit()?;
+        // Also after an unconditional stop, so every later step has the right
+        // pools around it.
+        self.control(None, Action::Leave);
+        self.pools.pop();
+        Ok(result)
+    }
+
+    // The statements of Effect.gen(function* () { … }) inside within. Its
+    // return gives within a value and doesn't end the run.
+    fn section(&mut self) -> Result<(Option<Binding>, bool)> {
+        for token in ["(", "function", "*", "(", ")", "{"] {
+            self.expect(token)?;
         }
-        let result = self.step(&kind)?;
-        if let Some(pattern) = pattern {
-            let result = result.ok_or("A sleep does not return a value.")?;
-            self.bind_pattern(pattern, result)?;
+        if self.outer_scopes.len() >= 16 {
+            return Err("Loops and blocks may be nested at most 16 levels.".into());
         }
-        Ok(false)
+        self.outer_scopes.push(std::mem::take(&mut self.bindings));
+        let around = self.section.replace(self.outer_scopes.len());
+        let ended = self.statements(true)?;
+        self.section = around;
+        self.bindings = self.outer_scopes.pop().expect("saved section scope");
+        self.close()?;
+        Ok(match self.returned.take() {
+            Some(result) => (result, false),
+            None => (None, ended),
+        })
+    }
+
+    fn return_from_section(&mut self, depth: usize) -> Result<()> {
+        let result = if self.returns_nothing()? {
+            None
+        } else if self.eat("yield") {
+            self.yield_star()?;
+            let (result, ended) = self.operation()?;
+            if ended {
+                return Ok(());
+            }
+            result
+        } else {
+            Some(self.named_value()?)
+        };
+        if self.outer_scopes.len() != depth {
+            return Err(SECTION_RETURN.into());
+        }
+        self.returned = Some(result);
+        Ok(())
     }
 
     // The steps run one after another in their written order. That is Effect's
@@ -236,7 +337,14 @@ impl Parser<'_> {
         let mut member = |p: &mut Self, key: String| {
             p.check_step_limit()?;
             let kind = p.t3()?;
-            let result = p.step(&kind)?;
+            let (result, ended) = if kind == "within" {
+                p.within()?
+            } else {
+                (p.step(&kind)?, false)
+            };
+            if ended {
+                return Err("Don't end the run unconditionally inside Effect.all.".into());
+            }
             // A sleep has no result, and reading it must not compile.
             if let Some(result) = result {
                 members.insert(key, result);
@@ -461,14 +569,21 @@ impl Parser<'_> {
         name
     }
 
-    fn terminal(&mut self) -> Result<Action> {
+    fn returns_nothing(&mut self) -> Result<bool> {
         let start = self.at;
         self.trivia();
         if self.rest().starts_with([';', '}']) {
-            return Ok(Action::Return(Expr::null()));
+            return Ok(true);
         }
         if self.text[start..self.at].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
             return Err("Put the return expression on the same line as return.".into());
+        }
+        Ok(false)
+    }
+
+    fn terminal(&mut self) -> Result<Action> {
+        if self.returns_nothing()? {
+            return Ok(Action::Return(Expr::null()));
         }
         if !self.eat("yield") {
             return self.expr(0).map(Action::Return);

@@ -117,6 +117,9 @@ pub struct StepRecord {
     // An if or else left this step out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) skipped: bool,
+    // The position in the queue of a pool. Lower numbers asked first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) place: Option<u64>,
     pub started_at: String,
     pub ended_at: Option<String>,
     pub failures: Vec<Failure>,
@@ -124,7 +127,7 @@ pub struct StepRecord {
 
 pub(super) fn mcp_kind(name: &str) -> &str {
     match name {
-        "wait" | "agent" | "ask" | "sleep" => name,
+        "wait" | "agent" | "ask" | "sleep" | super::pools::KIND => name,
         _ => "step",
     }
 }
@@ -261,6 +264,11 @@ pub(super) enum Phase {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<i64>,
     },
+    // A new run asks for the place of its current step. A returning one was
+    // resumed, holds nothing and takes back all the places it had.
+    Queue {
+        returning: bool,
+    },
     Paused {
         uncertain: bool,
     },
@@ -289,6 +297,7 @@ impl Phase {
             | Self::Child { cancel: None }
             | Self::Ask { .. }
             | Self::Sleep { .. }
+            | Self::Queue { .. }
             | Self::Wait { .. } => Status::Waiting,
             Self::Paused { .. } => Status::Paused,
             Self::Completed | Self::Returned(_) => Status::Completed,
@@ -322,6 +331,7 @@ impl Entry {
                 None => "Waiting for a JSON signal.".into(),
             }),
             Phase::Ask { request, .. } => Some(request.title.chars().take(256).collect()),
+            Phase::Queue { .. } => self.steps.last().and_then(|step| step.detail.clone()),
             Phase::Paused { .. } | Phase::Sleep { .. } => self
                 .steps
                 .iter()
@@ -400,7 +410,12 @@ impl Entry {
                 .find(|s| s.visible())
                 .map(|step| Current {
                     name: step.name.clone(),
-                    kind: step.kind.clone(),
+                    // A resumed run waits for its places, not for this step.
+                    kind: if matches!(self.phase, Phase::Queue { .. }) {
+                        super::pools::KIND.into()
+                    } else {
+                        step.kind.clone()
+                    },
                     status: step.status,
                     started_at: step.started_at.clone(),
                     thread_id: step.thread_id.clone(),

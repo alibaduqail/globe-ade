@@ -228,6 +228,7 @@ impl Book {
             .filter(|run| self.in_scope(run, project))
             .filter_map(|run| run.due(self.enabled))
             .chain(self.timer_due().filter(|_| project.is_none()))
+            .chain(self.next_admission(project).map(|_| 0))
             .min()
     }
 }
@@ -288,6 +289,7 @@ impl Engine {
             if registry.hook_project.is_none() {
                 registry.fire_timer(now, &TimeZone::system())?;
             }
+            registry.admit(now)?;
             let project = registry.hook_project.as_deref();
             let book = &registry.book;
             let active = book

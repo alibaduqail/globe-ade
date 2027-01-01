@@ -79,14 +79,28 @@ impl Store {
 impl Registry {
     pub(super) fn commit(
         &mut self,
-        mut next: Book,
+        next: Book,
         now: Timestamp,
         cleanup: bool,
     ) -> Result<(), String> {
         if self.closed {
             return Err(OFFLINE.into());
         }
+        self.save(next, now, cleanup)?;
+        // This change is saved. If a waiting run can't go on now, the next
+        // poll tries again and reports the error.
+        let _ = self.admit(now);
+        Ok(())
+    }
+
+    pub(super) fn save(
+        &mut self,
+        mut next: Book,
+        now: Timestamp,
+        cleanup: bool,
+    ) -> Result<(), String> {
         next.settle(now, self.hook_project.as_deref())?;
+        next.number_places();
         self.checkpoint(next, cleanup, || true)
     }
 
@@ -205,6 +219,9 @@ impl Book {
                 book.runs[index].expanded = expanded;
             }
         }
+        if !book.places_valid() {
+            return Err(INVALID.into());
+        }
         book.recover_removed_timers();
         Ok(book)
     }
@@ -253,6 +270,9 @@ impl Book {
             return Err(
                 "Run history already uses that version. Increase the version number.".into(),
             );
+        }
+        if !self.pools_ordered(Some(&definition)) {
+            return Err("These pools could wait for each other forever. Enter pools in the same order in every saved workflow and version, and invoke a child outside a pool that it needs.".into());
         }
         self.definitions.push(definition);
         self.definitions
@@ -403,7 +423,7 @@ impl Entry {
                 .iter()
                 .any(|step| step.status != StepStatus::Completed)
             || self.steps.iter().any(|step| {
-                !identifier(&step.name)
+                !step.valid_name()
                     || step
                         .child_run_id
                         .as_ref()
@@ -460,6 +480,7 @@ impl Entry {
             .and_then(|start| step.wait_deadline(start));
         match (&self.phase, step) {
             (Phase::Child { .. }, Step::Invoke { .. }) => current.child_run_id.is_some(),
+            (Phase::Queue { .. }, _) => self.valid_queue(definition),
             (
                 Phase::Wait { channel, until },
                 Step::Wait {

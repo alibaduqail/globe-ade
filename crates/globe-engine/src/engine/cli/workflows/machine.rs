@@ -3,6 +3,7 @@
 use super::{
     Actor, Change, Definition, Entry, Failure, Prompt, SOURCE_LIMIT, Step, StepRecord, StepStatus,
     definition::{label, render},
+    pools,
     run::{Interrupt, Phase},
     source::Text,
 };
@@ -69,6 +70,7 @@ impl StepRecord {
             result: None,
             no_answer: false,
             skipped: false,
+            place: None,
             failures: Vec::new(),
             started_at: now.to_string(),
             ended_at: None,
@@ -444,10 +446,46 @@ impl Entry {
         self.phase = Phase::Completed;
     }
 
+    // Evaluate the current step again after a pause.
+    fn repeat(&mut self, definition: &Definition, now: Timestamp) -> Result<(), String> {
+        let index = self.steps.len().checked_sub(1).ok_or(STALE)?;
+        let step = definition.steps.get(index).ok_or(STALE)?;
+        if let Err(error) = self.evaluate(definition, step, now) {
+            self.fail(&error, false, now);
+        } else if self.steps[index].status == StepStatus::Completed
+            && matches!(self.phase, Phase::Ready)
+        {
+            self.advance(definition, now);
+        }
+        Ok(())
+    }
+
+    // The pool has room for every place this run waits for.
+    pub(super) fn admitted(
+        &mut self,
+        definition: &Definition,
+        now: Timestamp,
+    ) -> Result<(), String> {
+        let step = self.steps.last_mut().ok_or(STALE)?;
+        if step.kind == pools::KIND {
+            self.complete(None, now);
+            self.advance(definition, now);
+            return Ok(());
+        }
+        // Its time limit starts when the step does.
+        step.started_at = now.to_string();
+        step.detail = None;
+        self.repeat(definition, now)
+    }
+
     fn evaluate(&mut self, def: &Definition, step: &Step, now: Timestamp) -> Result<(), String> {
         self.phase = Phase::Ready;
         match step {
             Step::Store { .. } | Step::Invoke { .. } => {}
+            Step::Enter { pool, .. } => {
+                self.steps.last_mut().ok_or(STALE)?.detail = Some(pools::queued(pool));
+                self.phase = Phase::Queue { returning: false };
+            }
             Step::Control { action, .. } => {
                 let applied = action.apply(self, def.program.as_ref().ok_or(STALE)?)?;
                 self.complete(applied.value, now);
@@ -635,7 +673,7 @@ impl Entry {
                     }
                     return self.recheck_delivery(None);
                 }
-                let index = self.steps.len().checked_sub(1).ok_or(STALE)?;
+                let queue = self.return_detail(definition);
                 let step = self.steps.last_mut().ok_or(STALE)?;
                 step.attempts = step.attempts.checked_add(1).ok_or(STALE)?;
                 step.failures.push(Failure {
@@ -649,14 +687,11 @@ impl Entry {
                 step.status = StepStatus::Running;
                 step.started_at = now.to_string();
                 step.result = None;
-                if let Err(error) =
-                    self.evaluate(definition, definition.steps.get(index).ok_or(STALE)?, now)
-                {
-                    self.fail(&error, false, now);
-                } else if self.steps[index].status == StepStatus::Completed
-                    && matches!(self.phase, Phase::Ready)
-                {
-                    self.advance(definition, now);
+                if queue.is_some() {
+                    step.detail = queue;
+                    self.phase = Phase::Queue { returning: true };
+                } else {
+                    self.repeat(definition, now)?;
                 }
             }
             Change::Forget => return Err("Cancel the active run before removing it.".into()),

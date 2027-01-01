@@ -14,6 +14,30 @@ function modelKey(thread) {
     thread.interactionMode, thread.branch, thread.worktreePath, thread.activeProviderThreadId])
 }
 
+function rpcError(exit) {
+  const data = exit?.cause?.[0]?.error
+  const lost = exit?._tag !== "TooLarge" && (isUncertain(exit) || data?.orbitFailure === "unknown" ||
+    data?.cause === "Delivery is uncertain. Check the thread before retrying.")
+  const message = exit?._tag === "TooLarge" ? "This request is too large." :
+    data?.message || data?.detail || (typeof data?.cause === "string" && data.cause) ||
+    (lost ? "The connection to Globe was interrupted. Check the result before trying again." :
+      "Globe declined this request.")
+  // Keep the structured refusal intact for the file and Git panels. Only
+  // known discriminator fields go directly on the Error object.
+  return Object.assign(new Error(message), {
+    data, uncertain: lost, _tag: data?._tag, orbitFailure: data?.orbitFailure, requiredScope: data?.requiredScope,
+  })
+}
+
+function deliver(callback, value) {
+  try {
+    callback(value)
+  } catch (error) {
+    // A panel's mistake must not drop the shared connection.
+    console.error(error)
+  }
+}
+
 export class Companion {
   #connection
   #subscription
@@ -25,6 +49,8 @@ export class Companion {
   #notify
   #fetch
   #autoSelect
+  #pending = new Set()
+  epoch = 0
   phase = "connecting"
   message = ""
   selected = null
@@ -58,6 +84,10 @@ export class Companion {
   #status(phase, message) {
     this.shell = this.detail = this.#subscription = this.#page = this.models = undefined
     this.loadingModels = false
+    this.epoch++
+    const pending = [...this.#pending]
+    this.#pending.clear()
+    for (const abort of pending) abort()
     this.phase = phase
     this.message = message
     if (phase === "pair") this.#clear()
@@ -70,8 +100,60 @@ export class Companion {
     this.#notify()
   }
 
+  signOut() {
+    return this.session ? this.#connection.signOut(this.session.id) : Promise.resolve(false)
+  }
+
+  // One request on the current socket. It is never replayed on a later one.
+  call(tag, payload) {
+    return new Promise((resolve, reject) => {
+      if (this.phase !== "online") return reject(rpcError())
+      const abort = () => reject(rpcError())
+      this.#pending.add(abort)
+      this.#connection.request(tag, payload, exit => {
+        this.#pending.delete(abort)
+        if (exit?._tag === "Success") resolve(exit.value)
+        else reject(rpcError(exit))
+      }, () => {})
+    })
+  }
+
+  // onError runs once when the stream ends for any reason but unsubscribing.
+  // A stream the host finished normally reports error.completed.
+  watch(tag, payload, onChunk, onError) {
+    let open = true
+    const end = error => {
+      if (!open) return
+      open = false
+      this.#pending.delete(abort)
+      deliver(onError, error)
+    }
+    const abort = () => end(rpcError())
+    if (this.phase !== "online") {
+      queueMicrotask(abort)
+      return () => { open = false }
+    }
+    this.#pending.add(abort)
+    const id = this.#connection.request(tag, payload, exit => {
+      end(exit?._tag === "Success" ?
+        Object.assign(new Error("The stream ended."), { completed: true }) : rpcError(exit))
+    }, values => {
+      for (const value of values) {
+        if (!open) return
+        deliver(onChunk, value)
+      }
+    })
+    return () => {
+      if (!open) return
+      open = false
+      this.#pending.delete(abort)
+      this.#connection.interrupt(id)
+    }
+  }
+
   #open(session) {
-    if (session.id !== this.session?.id || session.operate !== this.session.operate) this.#clear()
+    if (session.id !== this.session?.id || session.operate !== this.session.operate ||
+        String(session.permissions) !== String(this.session.permissions)) this.#clear()
     this.session = session
     this.#connection.request("orchestration.subscribeShell", { requestCompletionMarker: true }, () => {
       this.#connection.end()

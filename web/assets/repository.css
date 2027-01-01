@@ -1,0 +1,40 @@
+.repository-panel { display: grid; gap: .75rem; align-content: start; min-width: 0 }
+.repository-panel :where(div, form, ul) { min-width: 0 }
+.repository-files, .repository-git, .repository-editor, .repository-group { display: grid; gap: .6rem }
+.repository-tabs, .repository-actions, .repository-search, .repository-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.repository-tabs button[aria-pressed="true"] { background: var(--bubble); color: var(--accent) }
+.repository-search input { flex: 1 1 12rem }
+.repository-panel :where(input[type="search"], textarea, select) {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: .65rem;
+  padding: .45rem .65rem;
+}
+.repository-confirm { background: var(--panel); border: 1px solid var(--attention); border-radius: .75rem; padding: .75rem }
+.repository-confirm p { flex: 1 1 14rem; overflow-wrap: anywhere }
+.repository-message, .repository-note { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere }
+.repository-list { list-style: none; margin: 0; padding: 0; max-height: 16rem; overflow: auto }
+.repository-list li { overflow-wrap: anywhere }
+.repository-list button.repository-file { width: 100%; justify-content: start; text-align: start; background: none }
+.repository-list label.repository-file { display: flex; gap: .6rem; align-items: center; min-height: 2.375rem }
+.repository-editor h3, .repository-group h3 { font-size: .875rem; overflow-wrap: anywhere }
+.repository-text, .repository-patch {
+  width: 100%;
+  overflow: auto;
+  font: .8125rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  tab-size: 4;
+}
+.repository-text { min-height: 18rem; resize: vertical }
+.repository-patch { max-height: 26rem; background: var(--panel); border-radius: .75rem; padding: .75rem }
+.repository-added { color: var(--accent) }
+.repository-removed { color: var(--danger) }
+.repository-commit { width: 100%; resize: vertical }
+@media (max-width: 48rem) {
+  .repository-panel button, .repository-panel label.repository-file, .repository-panel select { min-height: 2.75rem }
+  .repository-panel :where(input, textarea, select) { font-size: 1rem }
+}

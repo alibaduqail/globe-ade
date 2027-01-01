@@ -31,7 +31,7 @@ export function socketURL(origin) {
   return url.href
 }
 
-async function read(fetch, path, init) {
+async function read(fetch, path, init, inspect) {
   const response = await fetch(path, {
     cache: "no-store", credentials: "same-origin", mode: "same-origin",
     redirect: "error", referrerPolicy: "same-origin", signal: AbortSignal.timeout(15000),
@@ -39,6 +39,7 @@ async function read(fetch, path, init) {
   })
   if (response.status === 401 || response.status === 403) throw new PairingError(invalid)
   if (!response.ok) throw new Error("Globe could not complete the request.")
+  inspect?.(response)
   return response.json()
 }
 
@@ -54,7 +55,10 @@ export async function browserSession(fetch, code) {
       throw new PairingError(invalid)
     }
   }
-  const session = await read(fetch, "/api/auth/session")
+  let features = []
+  const session = await read(fetch, "/api/auth/session", undefined, response => {
+    features = (response.headers.get("x-orbit-features") ?? "").split(",").map(name => name.trim()).filter(Boolean)
+  })
   if (!session?.authenticated && !grant) return null
   if (session?.authenticated !== true || session.sessionMethod !== "browser-session-cookie" ||
       !session.sessionId || !Number.isFinite(Date.parse(session.expiresAt)) ||
@@ -63,11 +67,29 @@ export async function browserSession(fetch, code) {
         JSON.stringify(grant.permissions) !== JSON.stringify(session.permissions)))) {
     throw new PairingError("Check that this browser accepts cookies, then open a new pairing link.")
   }
+  const guest = session.guest === true || features.includes("guest-v1")
+  const permissions = guest ? ["orchestration:read"] :
+    session.permissions.filter(name => name !== "mcp-apps:operate")
+  if (!guest && features.includes("mcp-apps-v1") && permissions.includes("orchestration:operate")) {
+    permissions.push("mcp-apps:operate")
+  }
+  // Panels get permissions only, so the guest limit travels with them.
+  if (guest && !permissions.includes("guest")) permissions.push("guest")
   return {
     id: session.sessionId,
     expires: Date.parse(session.expiresAt),
-    operate: session.guest !== true && session.permissions.includes("orchestration:operate"),
+    operate: permissions.includes("orchestration:operate"),
+    guest, permissions, features,
   }
+}
+
+// Revokes the session this page is showing, never whichever the cookie holds now.
+export async function browserLogout(fetch, sessionId) {
+  const result = await read(fetch, "/api/auth/browser-logout", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId }),
+  })
+  if (result?.authenticated !== false) throw new Error("Globe could not sign out.")
 }
 
 export function earlierPage(fetch, threadId, cursor) {

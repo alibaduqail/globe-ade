@@ -1,8 +1,12 @@
+import { panel as changesPanel } from "./changes.mjs"
 import { Companion, NEW } from "./client.mjs"
 import { conversation, el, modelName, status, time } from "./conversation.mjs"
+import { manager } from "./manage.mjs"
 import { promptProblem } from "./projection.mjs"
 import { requests } from "./request.mjs"
+import { messageSearch } from "./search.mjs"
 import { pairingCode, takePairingLink } from "./session.mjs"
+import { loadPanels, Workbench } from "./workbench.mjs"
 
 const $ = id => document.getElementById(id)
 const rail = $("threads")
@@ -19,6 +23,25 @@ $("origin").textContent = location.host
 const client = new Companion({ origin: location.origin, changed, autoSelect: () => !narrow.matches })
 const renderConversation = conversation($("items"), announce)
 const renderRequest = requests($("request"), client, announce)
+const found = messageSearch(client, () => { if (client.phase === "online") renderRail() })
+const manage = manager($("manager"), client, announce)
+const overlay = matchMedia("(max-width: 75rem)")
+const tabs = $("tool-tabs")
+const workbench = new Workbench({
+  client,
+  notice: announce,
+  element(panel) {
+    const node = el("section", "tool-panel")
+    node.id = "tool-" + panel.id
+    node.setAttribute("role", "tabpanel")
+    node.setAttribute("aria-labelledby", "tab-" + panel.id)
+    $("tool-panels").append(node)
+    return node
+  },
+  remove: node => node.remove(),
+  failed: node => node.replaceChildren(el("p", "", "This tool could not start.")),
+})
+let toolPanels, shownTools
 let frame, shownShell, shownThread, drawnDetail, shownTarget, previousSession, displayedModels
 let focusTitle = false
 let follow = true
@@ -30,7 +53,66 @@ function announce(text) {
   toast = setTimeout(() => { $("announcement").textContent = "" }, 2800)
 }
 
+function layoutTools() {
+  const open = workbench.active !== null
+  $("workbench").hidden = !open
+  workspace.dataset.tools = open ? "open" : "closed"
+  $("tools").setAttribute("aria-expanded", String(open))
+  // Where the tools cover the conversation, keep focus out of what they cover.
+  for (const node of [$("sidebar"), workspace.querySelector("main")]) node.inert = open && overlay.matches
+  for (const tab of tabs.children) {
+    const selected = tab.dataset.panel === workbench.active
+    tab.setAttribute("aria-selected", String(selected))
+    tab.tabIndex = selected ? 0 : -1
+  }
+}
+
+function closeTools() {
+  workbench.close()
+  layoutTools()
+}
+
+function hideTools() {
+  workbench.hide()
+  layoutTools()
+  $("tools").focus()
+}
+
+function openTool(id) {
+  if (!workbench.open(id)) return
+  layoutTools()
+  $("tab-" + id).focus()
+}
+
+function renderTools() {
+  if (!toolPanels) {
+    toolPanels = loadPanels().then(panels => {
+      workbench.panels = [changesPanel, ...panels]
+      changed()
+    })
+  }
+  if (!workbench.sync()) layoutTools()
+  const available = workbench.available()
+  const names = JSON.stringify(available.map(panel => [panel.id, panel.label]))
+  $("tools").hidden = !available.length
+  if (names !== shownTools) {
+    shownTools = names
+    tabs.replaceChildren(...available.map(panel => {
+      const tab = el("button", "", panel.label)
+      tab.type = "button"
+      tab.id = "tab-" + panel.id
+      tab.dataset.panel = panel.id
+      tab.setAttribute("role", "tab")
+      tab.setAttribute("aria-controls", "tool-" + panel.id)
+      tab.onclick = () => openTool(panel.id)
+      return tab
+    }))
+    layoutTools()
+  }
+}
+
 function showList() {
+  closeTools()
   workspace.dataset.view = "list"
   if (narrow.matches) {
     const active = rail.querySelector('[aria-current="true"]')
@@ -48,6 +130,7 @@ function openThread(id) {
 }
 
 function threadGroup(row) {
+  if (row.snoozedUntil) return "Snoozed"
   if (row.status === "waiting") return "Needs you"
   if (row.activeRunId || ["running", "preparing", "starting", "queued"].includes(row.status)) return "Running"
   return row.pinnedAt ? "Pinned" : "Threads"
@@ -59,7 +142,7 @@ function runState(row) {
 
 function renderRail() {
   const term = search.value.normalize().toLocaleLowerCase().trim()
-  const groups = new Map(["Needs you", "Running", "Pinned", "Threads"].map(name => [name, []]))
+  const groups = new Map(["Needs you", "Running", "Pinned", "Threads", "Snoozed"].map(name => [name, []]))
   for (const row of client.shell.threads.values()) {
     const haystack = [row.title, row.branch, modelName(row.modelSelection)].join(" ")
     if (!term || haystack.normalize().toLocaleLowerCase().includes(term)) groups.get(threadGroup(row)).push(row)
@@ -82,17 +165,56 @@ function renderRail() {
       fragment.append(button)
     }
   }
+  const titles = fragment.childElementCount
+  if (term) renderFound(fragment)
   if (!fragment.childElementCount) {
     fragment.append(el("p", "", term ? "No matching threads." : "No shared threads yet."))
-  }
+  } else if (term && !titles) fragment.prepend(el("p", "", "No matching titles."))
   rail.replaceChildren(fragment)
   if (focusedId) (restore ?? search).focus({ preventScroll: true })
+}
+
+// Messages the host found, then the tools and actions this session may use.
+function renderFound(fragment) {
+  const { matches, status: progress } = found.state
+  if (matches.length || progress) fragment.append(el("h3", "", "In messages"))
+  if (progress) fragment.append(el("p", "", progress))
+  for (const match of matches) {
+    const button = el("button", "thread")
+    button.append(el("bdi", "", client.shell.threads.get(match.threadId)?.title ?? "Thread"),
+      el("span", "found-role", match.source === "user" ? "You" : "Agent"),
+      el("span", "found-text", match.snippet))
+    button.onclick = () => openThread(match.threadId)
+    fragment.append(button)
+  }
+  const term = search.value.toLocaleLowerCase().trim()
+  const actions = workbench.available()
+    .map(panel => ({ label: "Open " + panel.label, run: () => openTool(panel.id) }))
+  if (client.session.operate) actions.push({ label: "New thread", run: () => openThread(NEW) })
+  actions.push({ label: "Sign out", run: signOut })
+  const wanted = actions.filter(action => action.label.toLocaleLowerCase().includes(term))
+  if (wanted.length) fragment.append(el("h3", "", "Actions"))
+  for (const action of wanted) {
+    const button = el("button", "thread", action.label)
+    button.onclick = action.run
+    fragment.append(button)
+  }
+}
+
+async function signOut() {
+  closeTools()
+  if (!await client.signOut() && client.phase !== "pair") {
+    announce("Could not sign out. This browser may still be signed in.")
+  }
 }
 
 function gate() {
   const { phase, message } = client
   const pairing = phase === "pair"
   renderRequest()
+  closeTools()
+  manage.sync()
+  found.clear()
   if (!workspace.hidden) {
     renderConversation(null)
     rail.replaceChildren()
@@ -147,6 +269,7 @@ function heading() {
   $("skip").hidden = !client.supervised
   $("skip").textContent = client.question ? "Skip to request" : "Skip to message"
   $("new-thread").hidden = !session.operate
+  $("manage").hidden = !row || !session.operate
 }
 
 function renderModels(creating) {
@@ -261,7 +384,9 @@ function draw() {
     workspace.dataset.view = narrow.matches ? "list" : "detail"
     choice.value = "worktree"
     search.value = ""
-    $("access").textContent = session.operate ? "Supervised access" : "Read-only access"
+    found.clear()
+    $("access").textContent = session.guest ? "Guest access" :
+      session.operate ? "Supervised access" : "Read-only access"
     $("expiry").textContent = "Until " + new Date(session.expires).toLocaleString(undefined,
       { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
     $("access").title = location.host
@@ -269,6 +394,9 @@ function draw() {
   if (!selected && narrow.matches) workspace.dataset.view = "list"
   $("gate").hidden = true
   workspace.hidden = false
+  manage.sync()
+  if (switched) closeTools()
+  renderTools()
   if (switched || shell !== shownShell) renderRail()
   shownShell = shell
   shownThread = selected
@@ -355,7 +483,26 @@ scroll.onscroll = () => {
   showLatest()
 }
 $("back").onclick = showList
-search.oninput = renderRail
+search.oninput = () => {
+  found.set(search.value)
+  renderRail()
+}
+$("sign-out").onclick = signOut
+$("manage").onclick = () => manage.open()
+$("tools").onclick = () => {
+  if (workbench.active) hideTools()
+  else openTool(workbench.available()[0]?.id)
+}
+$("tools-close").onclick = hideTools
+tabs.onkeydown = event => {
+  const list = [...tabs.children]
+  const index = list.indexOf(document.activeElement)
+  const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key]
+  if (index === -1 || !step) return
+  event.preventDefault()
+  openTool(list[(index + step + list.length) % list.length].dataset.panel)
+}
+overlay.onchange = layoutTools
 search.onkeydown = event => {
   const first = rail.querySelector("button")
   if (!first || event.isComposing) return
@@ -373,7 +520,14 @@ rail.onkeydown = event => {
   else rows[next]?.focus()
 }
 document.addEventListener("keydown", event => {
-  if (event.isComposing || client.phase !== "online") return
+  if (event.isComposing || event.defaultPrevented || client.phase !== "online" || $("manager").open) return
+  // A shell needs its own Ctrl+K and Escape.
+  if ($("tool-panels").contains(event.target)) return
+  if (event.key === "Escape" && workbench.active) {
+    event.preventDefault()
+    hideTools()
+    return
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
     event.preventDefault()
     showList()
@@ -383,6 +537,7 @@ document.addEventListener("keydown", event => {
     if (event.target === search && search.value) {
       event.preventDefault()
       search.value = ""
+      found.clear()
       renderRail()
     } else if (narrow.matches && workspace.dataset.view === "detail") showList()
     else if (client.selected && $("sidebar").contains(event.target)) openThread(client.selected)
@@ -410,7 +565,10 @@ $("retry").onclick = () => client.connect()
 window.addEventListener("online", () => {
   if (client.phase === "offline") client.connect()
 })
-window.addEventListener("pagehide", () => client.close())
+window.addEventListener("pagehide", () => {
+  closeTools()
+  client.close()
+})
 window.addEventListener("pageshow", event => {
   if (event.persisted) client.connect()
 })

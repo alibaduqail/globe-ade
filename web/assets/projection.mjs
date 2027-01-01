@@ -115,7 +115,20 @@ export function readDetail(previous, row, event) {
       requests.push(item)
     }
   }
-  return { thread, sequence, cursor, items, runs: new Map(runs.map(run => [run.id, run])), requests }
+  const turns = reviewableTurns(projection.checkpoints ?? [])
+  return { thread, sequence, cursor, items, runs: new Map(runs.map(run => [run.id, run])), requests, turns }
+}
+
+// A turn is reviewable only when every repository saved its checkpoint.
+export function reviewableTurns(checkpoints) {
+  const ready = new Set()
+  const missing = new Set()
+  for (const { appRunOrdinal: turn, status, conversationOnly } of checkpoints) {
+    if (!Number.isSafeInteger(turn) || turn < 1 || conversationOnly) continue
+    if (status === "ready") ready.add(turn)
+    else missing.add(turn)
+  }
+  return [...ready].filter(turn => !missing.has(turn)).sort((a, b) => a - b)
 }
 
 export function prepend(detail, page) {

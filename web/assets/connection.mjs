@@ -1,4 +1,4 @@
-import { browserSession, PairingError, socketURL } from "./session.mjs"
+import { browserLogout, browserSession, PairingError, socketURL } from "./session.mjs"
 
 // Each connection starts with a fresh session check and fresh subscriptions.
 // A lost write belongs to the old socket. Never enqueue it on a new one.
@@ -86,6 +86,21 @@ export class Connection {
       else if (code) this.#pair("Pairing was interrupted. Check the connection and open a new link.")
       else this.#lost()
     }
+  }
+
+  async signOut(sessionId) {
+    this.end()
+    const attempt = this.#attempt
+    this.status("connecting", "Signing out…")
+    try {
+      await browserLogout(this.fetch, sessionId)
+    } catch {
+      // The session may still be live. Check it again instead of claiming success.
+      if (this.#attempt === attempt) this.connect()
+      return false
+    }
+    if (this.#attempt === attempt) this.status("pair", "Signed out. Open a new pairing link to return.")
+    return true
   }
 
   synced() {

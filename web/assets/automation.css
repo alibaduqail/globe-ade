@@ -1,0 +1,36 @@
+.automation-panel { display: grid; gap: .75rem; align-content: start; min-width: 0; padding: var(--gutter) }
+.automation-panel [hidden] { display: none }
+.automation-panel :where(section, div, ul, ol, li) { min-width: 0 }
+.automation-group, .automation-form { display: grid; gap: .6rem; justify-items: start }
+.automation-group h3 { font-size: .875rem; overflow-wrap: anywhere }
+.automation-panel .automation-field {
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: .65rem;
+  padding: .45rem .65rem;
+}
+.automation-panel textarea.automation-field {
+  min-height: 5rem;
+  resize: vertical;
+  font: .8125rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.automation-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  background: var(--panel);
+  border: 1px solid var(--attention);
+  border-radius: .75rem;
+  padding: .75rem;
+}
+.automation-confirm p { flex: 1 1 14rem; overflow-wrap: anywhere }
+.automation-list { width: 100%; list-style: none; margin: 0; padding: 0; display: grid; gap: .4rem }
+.automation-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem }
+.automation-name { flex: 1 1 10rem; font-size: .875rem; overflow-wrap: anywhere }
+.automation-message, .automation-note { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere }
+@media (max-width: 48rem) {
+  .automation-panel button, .automation-panel select.automation-field { min-height: 2.75rem }
+  .automation-panel .automation-field { font-size: 1rem }
+}

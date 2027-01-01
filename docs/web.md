@@ -30,6 +30,26 @@ Use one of these combinations with `--web-dist "$PWD/web"`.
 
 For tool activity, add `--changes` to a paired session. It also grants access to saved patches on the host. Never combine extra grants with `--guest`. Only give `--operate` to someone you trust to direct an agent on this project.
 
+## Project tools
+
+Open a thread and select **Tools**. Choose only the [permissions](serving.md) you need when starting the share. A direct phone connection can request a smaller set during pairing. For a trusted alternative to the bundled page, [choose a frontend folder](custom-frontends.md).
+
+| Tool | Extra flags | What you can do |
+| --- | --- | --- |
+| Changes | `--changes` | Read a recorded patch from a completed turn. |
+| Files & Git | `--files` | Search tracked files, read text and inspect Git status. |
+| File editing | `--edit-files` | Replace tracked text. If the file changed after you opened it, copy your draft before reloading. |
+| Git changes | `--git-write` | Review and confirm staging, unstaging and committing. A changed checkout invalidates the review. |
+| Terminal | `--terminal` | Open, attach, resize and close a shell. Shell commands run as the computer's user, can affect other projects and bypass agent approvals. |
+| Automation | `--workflows` | List project runs and inspect step status. Shared metadata omits thread-private runs, prompts, inputs and results. |
+| MCP apps | `--operate --mcp-apps` | Choose an enabled HTTP MCP server configured specifically for this project in Tools and skills. Load its interactive tools and review the arguments before each call. |
+
+With `--workflows --operate`, the host can also allow cancellation, signals, starting compatible saved workflows and private draft calculations. These controls require a host policy limiting agents to manual approvals. Starting a run or using drafts also requires a managed host. Drafts are scoped to the login. See the [workflow guide](workflow-compatibility.md) for the supported language. The Automation panel can run a scheduled task offered by a visible widget when you grant `--operate`.
+
+An MCP app uses its server's own `ui://` resource and runs in a sandboxed frame. Servers with custom headers, OAuth credentials or local commands are excluded. Each tool is bound to its original server, thread and login. A loaded tool expires after 15 minutes. The app can request another invocation of that tool, which needs a fresh confirmation. It can offer text for copying. It cannot send a message on its own. Opening this tool gives the client permission to invoke matching project tools, so only grant it to a trusted client.
+
+Copy any unsaved file changes before switching threads or reconnecting. Tool panels clear their state when their thread, checkout or connection changes. Use **Sign out** to revoke the browser session on the host and clear the cookie.
+
 ## Work in a thread
 
 - Press **Command+K** on macOS or **Ctrl+K** elsewhere to search titles, branches, and models. Use the arrow keys and **Enter** to open a result. On a phone, tap **Show threads** to return to the list.
@@ -60,4 +80,4 @@ With an existing Globe binary on an unmanaged macOS or Linux runner, include the
 GLOBE_WEB_BINARY="$PWD/target/debug/globe" node --test web/test/*.test.mjs
 ```
 
-The loopback suite creates a temporary home and project. It uses the host’s [scripted test provider](../crates/t3-host/tests/fixtures/provider.sh) to exercise launch, messages, activity, approvals, questions, and Stop. It checks the served files, guest restrictions, history, and reconnection, then closes the test processes and removes the temporary home. These Node tests do not check browser layout.
+The loopback suite creates a temporary home and project. It uses the host’s [scripted test provider](../crates/t3-host/tests/fixtures/provider.sh) to exercise launch, messages, activity, approvals, questions and Stop. It also checks served files, guest restrictions, history, reconnects, Git, a shell and a local MCP server. It then closes the test processes and removes the temporary home. These Node tests do not check browser layout.

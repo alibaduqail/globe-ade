@@ -1,0 +1,100 @@
+/* Thread tools, message search, thread management and diff review. */
+#sign-out { margin-left: auto; color: var(--rail); background: #ffffff1a; flex: none }
+.found-role { font-size: .78rem; font-weight: 700 }
+.found-text { grid-column: 1 / -1; font-size: .8rem; color: #cfdee5; overflow-wrap: anywhere }
+.found-role { grid-column: 2; grid-row: auto }
+#manage, #tools { flex: none; border: 1px solid var(--rule) }
+
+#workbench {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  background: var(--paper);
+  border-radius: 1.12rem;
+  overflow: hidden;
+  margin-left: var(--edge);
+}
+#workbench > header { display: flex; align-items: flex-start; min-width: 0; gap: .5rem; padding: .6rem; border-bottom: 1px solid var(--rule) }
+#tool-tabs { display: flex; flex-wrap: wrap; gap: .25rem; flex: 1; min-width: 0 }
+#tools-close { flex: none }
+#tool-tabs button { background: transparent; flex: none }
+#tool-tabs button[aria-selected="true"] { background: var(--bubble); color: var(--accent) }
+#tool-panels { min-width: 0; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr) }
+.tool-panel { min-width: 0; min-height: 0; overflow: auto; padding: .8rem }
+#workspace[data-tools="open"] {
+  grid-template-columns: clamp(15rem, 18vw, 18rem) minmax(0, 1fr) clamp(22rem, 36vw, 42rem);
+}
+
+#manager {
+  width: min(26rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 1.2rem;
+  border: 1px solid var(--rule);
+  border-radius: 1rem;
+  background: var(--paper);
+  color: var(--ink);
+}
+#manager::backdrop { background: #0008 }
+#manager h2 { font-size: 1.1rem; margin-bottom: .8rem }
+#manager form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end }
+#manager label { flex: 1 1 12rem; font-size: .86rem; font-weight: 600 }
+#manager input {
+  display: block;
+  width: 100%;
+  margin-top: .25rem;
+  padding: .45rem .6rem;
+  border: 1px solid var(--rule);
+  border-radius: .6rem;
+}
+#manager .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .8rem }
+#manager p { margin-bottom: .8rem; font-size: .9rem; overflow-wrap: anywhere }
+#manager p:empty { display: none }
+
+.changes-bar { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; font-size: .86rem }
+.changes-bar select { max-width: 100%; border: 1px solid var(--rule); background: var(--paper) }
+.changes-state { margin-block: .6rem; color: var(--muted); font-size: .86rem }
+.changes-files details { border: 1px solid var(--rule); border-radius: .6rem; margin-bottom: .5rem }
+.changes-files summary { padding: .45rem .7rem; cursor: pointer; overflow-wrap: anywhere; font-size: .86rem }
+.changes-files pre {
+  overflow-x: auto;
+  padding: .7rem;
+  border-top: 1px solid var(--rule);
+  font: .8rem/1.55 ui-monospace, "Cascadia Mono", "Liberation Mono", monospace;
+}
+.changes-files .plus { color: var(--running) }
+.changes-files .minus { color: var(--attention) }
+
+@media (max-width: 75rem) {
+  #workspace[data-tools="open"] { grid-template-columns: clamp(16rem, 23vw, 20rem) minmax(0, 1fr) }
+  #workbench {
+    position: fixed;
+    z-index: 4;
+    inset: var(--edge) var(--edge) var(--edge) auto;
+    width: min(42rem, calc(100% - 2 * var(--edge)));
+    margin: 0;
+    border: 1px solid var(--rule);
+    box-shadow: 0 .5rem 2rem #0006;
+  }
+}
+@media (max-width: 48rem) {
+  #workbench {
+    inset: 0;
+    width: 100%;
+    border: 0;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+      env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .toolbar { flex-wrap: wrap }
+  .toolbar .heading { flex-basis: 8rem }
+  #tool-tabs button { padding-inline: .55rem }
+}
+@media (max-height: 30rem) {
+  #tool-tabs { flex-wrap: nowrap; overflow-x: auto }
+}
+@media (max-height: 33rem) {
+  #sidebar .session { display: flex; padding-block: .3rem }
+  #sidebar .session > :not(button) { display: none }
+}

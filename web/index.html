@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#164842">
@@ -11,6 +11,11 @@
   <title>Globe ADE</title>
   <link rel="icon" href="/assets/globe-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/globe.css">
+  <link rel="stylesheet" href="/assets/workbench.css">
+  <link rel="stylesheet" href="/assets/terminal.css">
+  <link rel="stylesheet" href="/assets/repository.css">
+  <link rel="stylesheet" href="/assets/automation.css">
+  <link rel="stylesheet" href="/assets/mcp.css">
   <script type="module" src="/assets/app.mjs"></script>
 </head>
 <body>
@@ -49,6 +54,7 @@
       <div class="session">
         <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#host"/></svg>
         <div><strong id="access"></strong><span id="expiry"></span></div>
+        <button id="sign-out">Sign out</button>
       </div>
     </nav>
 
@@ -63,6 +69,8 @@
         </div>
         <button id="skip" class="primary" hidden>Skip to message</button>
         <span id="run" role="status"></span>
+        <button id="manage" aria-haspopup="dialog" hidden>Manage</button>
+        <button id="tools" aria-expanded="false" aria-controls="workbench" hidden>Tools</button>
         <button id="stop" hidden><svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#stop"/></svg>Stop</button>
       </header>
       <div class="reading">
@@ -112,7 +120,16 @@
         </form>
       </footer>
     </main>
+
+    <aside id="workbench" aria-label="Thread tools" hidden>
+      <header>
+        <div id="tool-tabs" role="tablist" aria-label="Thread tools"></div>
+        <button id="tools-close">Close</button>
+      </header>
+      <div id="tool-panels"></div>
+    </aside>
   </div>
+  <dialog id="manager" aria-labelledby="manage-title"></dialog>
   <div id="announcement" role="status"></div>
 </body>
 </html>

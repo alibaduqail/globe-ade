@@ -112,6 +112,13 @@ function phase<P extends ConnectState['phase']>(client: Client, phase: P) {
   });
 }
 
+function connected(client: Client, count: number) {
+  return until(client, 'computer connections', () => {
+    const { computers } = client.getState();
+    return computers.length === count && computers.every((one) => one.connection.phase === 'connected');
+  });
+}
+
 function step<S extends string>(client: Client, step: S) {
   return until(client, step, () => {
     const { connect } = client.getState();
@@ -259,16 +266,16 @@ test('the whole way, from signing in to removing a device', async () => {
   client.setForeground(false);
   const third = phone(second);
   const again = third.client;
-  await until(again, 'both computers', () =>
-    again.getState().computers.every((one) => one.connection.phase === 'connected'),
-  );
-  assert.equal(again.getState().computers.length, 2);
+  await connected(again, 2);
 
   // The server is removed. The relay ends it, and the other phone hears of it.
   assert.equal(await again.connect.remove(box.device.keys.id, [], 9), null);
   assert.equal((await box.control.closed).code, 4401);
+  // Removing a device reopens the remaining channels. Let the laptop finish
+  // accepting each new connection before removing its phone or account.
+  await connected(again, 1);
   assert.deepEqual(again.getState().computers.map((one) => one.name), ['Laptop']);
-  await until(first, 'one computer', () => first.getState().computers.length === 1);
+  await connected(first, 1);
 
   // Then the second phone itself. It has nothing left.
   const listed = (await phase(first, 'joined')).devices;
@@ -276,7 +283,8 @@ test('the whole way, from signing in to removing a device', async () => {
   assert.equal(await first.connect.remove(other.id, [], 9), null);
   assert.equal((await phase(again, 'signed_out')).notice?.code, 'removed');
   assert.deepEqual([third.secrets.size, third.data.size], [0, 0]);
-  assert.equal(first.getState().computers[0]?.connection.phase, 'connected');
+  await connected(first, 1);
+  assert.deepEqual(first.getState().computers.map((one) => one.name), ['Laptop']);
 
   // And the account, with everything the relay has.
   assert.equal(await first.connect.deleteAccount(), null);

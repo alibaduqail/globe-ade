@@ -154,13 +154,15 @@ To replace the key, make a new one, put its `APNS_KEY_ID` and `APNS_KEY` in the 
 
 ### 7. Check it
 
+Before a deploy, `pnpm run preflight` checks `wrangler.jsonc`, the names of the Worker's secrets, the domain and the region. [Relay operations](../docs/relay-operations.md#preflight) says how. After it:
+
 ```sh
 pnpm run verify <relay>
 ```
 
 It needs no account, signs nobody in and changes nothing. It fails, and says why, unless all of this holds:
 
-- `<relay>/health` finds no mistake in the settings: a missing account key, only some of a provider's or Apple's alert values, a `.p8` file that is not a key, an `ALLOWED` entry of the wrong shape or a setting that only the tests use.
+- `<relay>/health` finds no mistake in the settings: a missing account key, only some of a provider's or Apple's alert values, a `.p8` file that is not a key, an `ALLOWED` entry of the wrong shape, a setting that only the tests use or a binding that `wrangler.jsonc` lost.
 - A request with no device is refused.
 - Each sign-in button leads to its provider and back to `<relay>`.
 - The relay calls itself `<relay>`, which is what cloud assistants check.
@@ -187,7 +189,7 @@ Then sign in on the computer, sign in on the phone with the same account, compar
 
 ### Later
 
-To update, get the new code. Keep your Worker name, domain settings and account key. In `relay`, run `pnpm install --frozen-lockfile`, `pnpm check`, `pnpm wrangler deploy` and `pnpm run verify <relay>`. A deploy can interrupt connections. Devices can connect again.
+To update, get the new code. Keep your Worker name, domain settings and account key. In `relay`, run `pnpm install --frozen-lockfile`, `pnpm check`, `pnpm run preflight`, `pnpm wrangler deploy` and `pnpm run verify <relay>`. A deploy can interrupt connections. Devices can connect again. [Relay operations](../docs/relay-operations.md) covers deploying from GitHub, health checks and rolling back.
 
 To take the relay down for good, check the account with `pnpm wrangler whoami`, then run `pnpm wrangler delete --name globe-relay` from `relay`. If you changed the Worker name, use the name in your configuration. Confirm only if the command names the intended Worker. Deletion removes the device lists and ends access through the relay. Remove its OAuth credentials at GitHub and Apple if you no longer use them. If you paid for Workers or bought a domain, manage those renewals separately.
 
@@ -232,4 +234,4 @@ The configuration turns Workers Logs off. Keep observability off and avoid live 
 
 ## Settings
 
-The secrets are above. Two more settings are optional: `DAY_BYTES` and `DAY_MESSAGES` change what one account may pass on in a day. Each is a plain number, and anything else leaves the usual limit. The others in `src/env.ts` are for the tests.
+The optional `DAY_BYTES` and `DAY_MESSAGES` settings change what one account may pass on in a day. Use a nonnegative whole number for each. Invalid values leave the usual limit in place and fail preflight. The other settings in `src/env.ts` are for tests.

@@ -1,0 +1,84 @@
+# Deploys the Globe Connect relay when someone starts it by hand. See
+# docs/relay-operations.md. The first job has no credentials. The second runs
+# only when "deploy" is ticked, and only after the relay-production environment
+# lets it, because that environment holds the Cloudflare token.
+name: Relay deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      address:
+        description: The relay's address, such as https://relay.example.com
+        required: true
+        type: string
+      deploy:
+        description: Deploy. Leave it off to check without changing anything.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-deploy
+  cancel-in-progress: false
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+  ADDRESS: ${{ inputs.address }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      # corepack reads the pnpm version from relay/package.json.
+      - run: corepack enable && pnpm install --frozen-lockfile
+      - name: Types, a build without deploying, and the tests
+        run: pnpm check
+      - name: Configuration, domain and region
+        run: pnpm run preflight --address "$ADDRESS"
+
+  deploy:
+    needs: check
+    if: inputs.deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: relay-production
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: corepack enable && pnpm install --frozen-lockfile
+      # The list holds names only. Cloudflare never returns a secret's value.
+      - name: The Worker's secrets, by name
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm exec wrangler secret list --format json > "$RUNNER_TEMP/secrets.json"
+      - name: Check secret names
+        run: |
+          pnpm run preflight --address "$ADDRESS" --secrets "$RUNNER_TEMP/secrets.json"
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm exec wrangler deploy
+      - name: Check the relay from outside
+        run: pnpm run verify "$ADDRESS"

@@ -3,6 +3,7 @@
 import type { Account } from './account.ts';
 import type { Assistant, AssistantCode } from './assistant.ts';
 import type { SignIn } from './sign-in.ts';
+import { isCount } from './settings.ts';
 
 export type Env = {
   ACCOUNT: DurableObjectNamespace<Account>;
@@ -52,8 +53,6 @@ export type Env = {
   WAKE_SECONDS?: string;
 };
 
-/** A setting that counts something: a number, not below nothing. */
-export const isCount = (text: string) => text.trim() !== '' && Number(text) >= 0;
 /** The number that a setting gives, or `usual`. A mistyped one lifts no limit. */
 export const count = (text: string | undefined, usual: number) =>
   text !== undefined && isCount(text) ? Number(text) : usual;

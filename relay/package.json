@@ -10,10 +10,12 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "preflight": "node scripts/preflight.ts",
     "verify": "node scripts/verify.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
     "build": "wrangler deploy --dry-run --outdir dist",
     "test": "node --test --test-force-exit --test-timeout=60000 --import ./test/resolve.ts \"test/**/*.test.ts\"",
+    "smoke": "node --test --test-force-exit --test-timeout=60000 --import ./test/resolve.ts test/deploy.test.ts test/smoke.test.ts",
     "check": "pnpm typecheck && pnpm build && pnpm test"
   },
   "dependencies": {

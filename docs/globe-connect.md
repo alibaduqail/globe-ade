@@ -185,7 +185,7 @@ One Cloudflare Worker. Two kinds of Durable Object: `Account`, one for each acco
 | Request | Who | What |
 | --- | --- | --- |
 | `GET /sign-in` and below | A browser | The pages of [Signing in](#signing-in) |
-| `GET /health` | Anyone | Whether the settings are right |
+| `GET /health` | Anyone | Whether the settings and bindings are ready |
 | `GET /v1/join` | `Authorization: Ticket <ticket>` | WebSocket for a device that joins |
 | `GET /v1/device?serves=0` or `1` | A device | WebSocket that a device keeps while it runs. `serves=1` means that others may open it |
 | `GET /v1/open/<id>` | A phone or computer | WebSocket that becomes one end of a stream to that device |
@@ -199,7 +199,7 @@ The relay serves `https` alone. It answers 404 to everything over plain `http`, 
 {"ok":true,"protocol":1,"signIn":["github"],"alerts":false,"invited":true,"problems":[]}
 ```
 
-`problems` names settings and never gives a value. `invited` says that the relay has a list of who may use it. The answer comes from the settings alone. It asks neither GitHub nor Apple, and reads nothing that is stored. `relay/scripts/verify.ts` reads it and checks the rest from outside.
+`problems` names missing bindings or invalid settings and never gives a secret value. `invited` says that the relay has a list of who may use it. This check asks neither GitHub nor Apple and reads no stored account data. See [operating a relay](relay-operations.md) for the preflight and external checks.
 
 A device proves itself with:
 

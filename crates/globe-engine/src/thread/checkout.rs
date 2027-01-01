@@ -931,10 +931,12 @@ impl Thread {
             .last_kept()
             .zip(self.archive.as_ref().map(Archive::kept_folder));
         let pin = self.record.comparison.clone();
+        let handoff = self.record.handoff_root.clone();
         self.make(None, move |stop| {
-            let restore = match &pin {
-                Some(pin) => Some(git::Restore::Pinned(pin)),
-                None => kept
+            let restore = match (&pin, handoff.as_deref()) {
+                (Some(pin), _) => Some(git::Restore::Pinned(pin)),
+                (None, Some(root)) => Some(git::Restore::Handoff(root)),
+                (None, None) => kept
                     .as_ref()
                     .map(|(kept, stores)| git::Restore::Kept(kept, stores)),
             };

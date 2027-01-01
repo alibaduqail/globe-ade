@@ -165,6 +165,7 @@ impl NestedWorktree {
                 subdir: PathBuf::new(),
                 sparse: None,
                 companions: Vec::new(),
+                from_remote: false,
             },
         };
         Ok(Self {

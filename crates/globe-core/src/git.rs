@@ -158,6 +158,10 @@ pub struct Worktree {
     pub sparse: Option<SparseCheckout>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub companions: Vec<Companion>,
+    /// A reviewed remote start stays pinned during recovery. The local base
+    /// remains available as a merge target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_remote: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

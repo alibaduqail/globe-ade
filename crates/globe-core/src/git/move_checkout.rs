@@ -278,6 +278,7 @@ pub fn import(
                 subdir: subdir.clone(),
                 sparse: None,
                 companions: Vec::new(),
+                from_remote: false,
             },
         };
         let name = new_branch(&git, &root, approved, manifest)?;

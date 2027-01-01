@@ -753,6 +753,7 @@ impl CheckoutIdentity {
                 subdir: PathBuf::new(),
                 sparse: sparse.map(|(selection, _)| selection.clone()),
                 companions: Vec::new(),
+                from_remote: remote.is_some(),
             };
             // Keep the original local-only marker readable across upgrades.
             let request = match remote {
@@ -900,6 +901,7 @@ pub fn create<'a>(
         subdir: checkout.subdir.clone(),
         sparse: None,
         companions: Vec::new(),
+        from_remote: false,
         start: start.clone(),
     };
     make(project, &checkout, root, tree, &start, stop, None)
@@ -1061,6 +1063,9 @@ pub struct Again {
 pub enum Restore<'a> {
     Kept(&'a Kept, &'a Path),
     Pinned(&'a Pin),
+    /// Until its first turn, a handoff is bound to this exact folder and
+    /// the reviewed start, even if a local merge target has moved on.
+    Handoff(&'a Path),
 }
 
 /// Makes the folder of a thread again after somebody deleted it, on the branch
@@ -1068,6 +1073,7 @@ pub enum Restore<'a> {
 ///
 /// Without that branch, it starts from the base as it is now. People delete a
 /// branch once it is merged, and the commit the thread began at lacks its work.
+/// A handoff reviewed from a remote commit stays on its starting commit.
 ///
 /// Restore kept files when the branch hasn't moved since. A comparison that hasn't
 /// started yet always uses its pinned commit, including when its branch was deleted.
@@ -1097,6 +1103,15 @@ pub fn recreate(
     let branch = last_branch(target);
     let tip = tip(project, &branch)?;
     let kept = match restore {
+        Some(Restore::Handoff(expected)) => {
+            if root != expected
+                || branch != tree.branch
+                || tip.as_ref().is_some_and(|head| head != &tree.start)
+            {
+                return Err(HANDOFF_CHANGED.into());
+            }
+            None
+        }
         Some(Restore::Pinned(pin)) => {
             pin.verify_target(target)?;
             if branch != tree.branch || tip.as_ref().is_some_and(|head| *head != pin.commit) {
@@ -1143,6 +1158,7 @@ pub fn recreate(
     } else {
         let start = match restore {
             Some(Restore::Pinned(pin)) => pin.commit.clone(),
+            Some(Restore::Handoff(_)) => start.to_owned(),
             _ => base_now(project, tree)?.unwrap_or(start.to_owned()),
         };
         let made = add(project, root, Some(&branch), &[], &start, stop);
@@ -1203,8 +1219,11 @@ fn as_committed(root: &Path) -> bool {
     run(&["reset", "--hard", "--quiet"]) && run(&["clean", "-ffdxq"])
 }
 
-/// The newest commit of a thread's base, if it has all that the thread began with.
+/// The newest commit of a local base, if it has all that the thread began with.
 fn base_now(project: &Path, tree: &Worktree) -> Result<Option<String>, String> {
+    if tree.from_remote {
+        return Ok(None);
+    }
     let Some(base) = &tree.base else {
         return Ok(None);
     };
@@ -1397,6 +1416,7 @@ pub fn linked_target(project: &Path, cwd: &Path, expected: Option<&str>) -> Resu
             subdir: Checkout::open(project)?.subdir,
             sparse: None,
             companions: Vec::new(),
+            from_remote: false,
         },
     };
     let project = Checkout::open(project)?;

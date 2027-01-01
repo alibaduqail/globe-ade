@@ -1170,6 +1170,238 @@ fn worktree_handoff_uses_the_reviewed_tracking_tip_and_keeps_remote_claims_disti
 }
 
 #[test]
+fn remote_handoff_recreates_its_reviewed_commit_when_branch_and_folder_are_gone() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("handoff");
+    let same_root = project.with_file_name("same-name");
+    let fork_root = project.with_file_name("fork");
+    let reference = "refs/remotes/upstream/release";
+    git(&project, &["remote", "add", "upstream", "."]);
+    let args = [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "upstream",
+        "main:refs/remotes/upstream/release",
+    ]
+    .map(OsStr::new);
+    let mut fetch = crate::git::command::saved(&project, &args, None);
+    fetch
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file");
+    let output =
+        crate::git::command::bounded(&mut fetch, "Git", std::time::Duration::from_secs(10))
+            .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let fetched = git(&project, &["rev-parse", "HEAD"]);
+    git(
+        &project,
+        &["branch", "--set-upstream-to=upstream/release", "main"],
+    );
+    commit(&project, "src/file", "only local");
+    git(&project, &["branch", "upstream/release"]);
+    git(
+        &project,
+        &["config", "branch.upstream/release.remote", "upstream"],
+    );
+    git(
+        &project,
+        &[
+            "config",
+            "branch.upstream/release.merge",
+            "refs/heads/release",
+        ],
+    );
+    let original = super::checkout_identity(&project).unwrap().unwrap();
+    let reviewed = original.remote_handoff("topic", None).unwrap();
+    assert_eq!(reviewed.source.reference, reference);
+    assert_eq!(reviewed.commit, fetched);
+    let mut target = original
+        .create_handoff(&project, &root, "topic", None, Some(&reviewed), None)
+        .unwrap()
+        .target;
+    assert_eq!(target.tree.base.as_deref(), Some("main"));
+    assert_eq!(target.tree.start, fetched);
+    assert!(target.tree.from_remote);
+    assert_eq!(
+        serde_json::to_value(&target.tree)
+            .unwrap()
+            .get("from_remote"),
+        Some(&serde_json::json!(true))
+    );
+    let same_reviewed = original
+        .remote_handoff("same-name", Some("upstream/release"))
+        .unwrap();
+    assert_eq!(same_reviewed.source.reference, reference);
+    assert_eq!(same_reviewed.commit, fetched);
+    let mut same_target = original
+        .create_handoff(
+            &project,
+            &same_root,
+            "same-name",
+            Some("upstream/release"),
+            Some(&same_reviewed),
+            None,
+        )
+        .unwrap()
+        .target;
+    assert_eq!(same_target.tree.base.as_deref(), Some("upstream/release"));
+    assert_eq!(same_target.tree.start, fetched);
+    assert!(same_target.tree.from_remote);
+    let fork_tree = super::create_at(
+        &target,
+        &fork_root,
+        "fork",
+        &fetched,
+        &Stop::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fork_tree.base.as_deref(), Some("main"));
+    assert_eq!(fork_tree.start, fetched);
+    assert!(fork_tree.from_remote);
+    let fork_target = Target {
+        project: project.clone(),
+        root: fork_root.clone(),
+        tree: fork_tree,
+    };
+
+    // Remove the remote completely so recovery cannot fetch.
+    git(&project, &["remote", "remove", "upstream"]);
+    assert_eq!(git(&project, &["remote"]), "");
+    assert_eq!(git(&project, &["for-each-ref", "refs/remotes/"]), "");
+
+    // Cleanly removed worktree + deleted topic branch with local main ahead.
+    git(&project, &["worktree", "remove", root.to_str().unwrap()]);
+    git(&project, &["branch", "-D", "topic"]);
+    let Err(Unusable::Gone(why)) = validate(&target) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("the commit the thread started at"), "{why}");
+    assert!(!why.contains("as it is now"), "{why}");
+    target.tree = recreate(&target, None, &Stop::default()).unwrap().tree;
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), fetched);
+    assert_eq!(fs::read(root.join("src/file")).unwrap(), b"initial");
+    assert_eq!(target.tree.base.as_deref(), Some("main"));
+    assert_eq!(target.tree.start, fetched);
+    assert!(target.tree.from_remote);
+
+    // Repeating recovery still preserves from_remote and refuses an empty folder.
+    fs::remove_dir_all(&root).unwrap();
+    // Keep the stale registration on purpose. The normal branch deletion
+    // command refuses a branch that Git still associates with a worktree.
+    git(
+        &project,
+        &["update-ref", "-d", "refs/heads/topic", &fetched],
+    );
+    fs::create_dir(&root).unwrap();
+    assert!(recreate(&target, None, &Stop::default()).is_err());
+    assert!(root.read_dir().unwrap().next().is_none());
+    fs::remove_dir(&root).unwrap();
+    target.tree = recreate(&target, None, &Stop::default()).unwrap().tree;
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), fetched);
+    assert!(target.tree.from_remote);
+
+    // Same-name local branch refs/heads/upstream/release is ahead of fetched,
+    // with a stale worktree registration left behind.
+    fs::remove_dir_all(&same_root).unwrap();
+    git(
+        &project,
+        &["update-ref", "-d", "refs/heads/same-name", &fetched],
+    );
+    let Err(Unusable::Gone(why)) = validate(&same_target) else {
+        panic!("same-name not gone");
+    };
+    assert!(why.contains("the commit the thread started at"), "{why}");
+    assert!(!why.contains("as it is now"), "{why}");
+    same_target.tree = recreate(&same_target, None, &Stop::default()).unwrap().tree;
+    assert_eq!(git(&same_root, &["rev-parse", "HEAD"]), fetched);
+    assert_eq!(fs::read(same_root.join("src/file")).unwrap(), b"initial");
+    assert_eq!(same_target.tree.base.as_deref(), Some("upstream/release"));
+    assert_eq!(same_target.tree.start, fetched);
+    assert!(same_target.tree.from_remote);
+
+    // A forked clone from create_at keeps from_remote and restores fetched too.
+    fs::remove_dir_all(&fork_root).unwrap();
+    git(&project, &["update-ref", "-d", "refs/heads/fork", &fetched]);
+    let Err(Unusable::Gone(why)) = validate(&fork_target) else {
+        panic!("fork not gone");
+    };
+    assert!(why.contains("the commit the thread started at"), "{why}");
+    let fork_again = recreate(&fork_target, None, &Stop::default()).unwrap().tree;
+    assert_eq!(git(&fork_root, &["rev-parse", "HEAD"]), fetched);
+    assert_eq!(fork_again.base.as_deref(), Some("main"));
+    assert_eq!(fork_again.start, fetched);
+    assert!(fork_again.from_remote);
+}
+
+#[test]
+fn worktree_from_remote_defaults_false_for_old_metadata_and_local_handoffs() {
+    let temp = tempdir().unwrap();
+    let project = project(&temp);
+    let root = project.with_file_name("local-handoff");
+    let original = super::checkout_identity(&project).unwrap().unwrap();
+    let pending = original
+        .create_handoff(&project, &root, "local-topic", None, None, None)
+        .unwrap();
+    assert!(!pending.target.tree.from_remote);
+    let mut json = serde_json::to_value(&pending.target.tree).unwrap();
+    assert!(json.get("from_remote").is_none());
+    assert!(
+        !fs::read_to_string(&pending.marker)
+            .unwrap()
+            .contains("from_remote")
+    );
+    let _ = json.as_object_mut().unwrap().remove("from_remote");
+    let old: Worktree = serde_json::from_value(json).unwrap();
+    assert_eq!(old, pending.target.tree);
+    assert!(!old.from_remote);
+    assert!(
+        serde_json::to_value(&old)
+            .unwrap()
+            .get("from_remote")
+            .is_none()
+    );
+
+    // Ordinary local copies saved without from_remote keep recovering from base.
+    commit(&project, "later", "two");
+    let newest = git(&project, &["rev-parse", "main"]);
+    let old_target = Target {
+        project: project.clone(),
+        root: root.clone(),
+        tree: old,
+    };
+    git(&project, &["worktree", "remove", root.to_str().unwrap()]);
+    git(&project, &["branch", "-D", "local-topic"]);
+    let Err(Unusable::Gone(why)) = validate(&old_target) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("from main as it is now"), "{why}");
+    // Before the first turn, a local handoff still needs exactly the commit
+    // that the owner reviewed. An ordinary copy may use the newer base.
+    let pending = Some(super::Restore::Handoff(&root));
+    assert!(
+        recreate(
+            &old_target,
+            Some(super::Restore::Handoff(&project)),
+            &Stop::default()
+        )
+        .is_err()
+    );
+    let reviewed = recreate(&old_target, pending, &Stop::default()).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), old_target.tree.start);
+    assert_eq!(reviewed.tree.start, old_target.tree.start);
+    git(&project, &["worktree", "remove", root.to_str().unwrap()]);
+    git(&project, &["branch", "-D", "local-topic"]);
+    let again = recreate(&old_target, None, &Stop::default()).unwrap().tree;
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), newest);
+    assert_eq!(again.start, newest);
+    assert!(!again.from_remote);
+}
+
+#[test]
 fn worktree_handoff_can_fetch_an_uncached_upstream_and_binds_recovery_to_that_choice() {
     let temp = tempdir().unwrap();
     let source = project(&temp);

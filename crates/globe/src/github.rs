@@ -1072,6 +1072,7 @@ mod tests {
                 subdir: Default::default(),
                 sparse: None,
                 companions: Vec::new(),
+                from_remote: false,
             },
         };
         let snapshot = Snapshot {

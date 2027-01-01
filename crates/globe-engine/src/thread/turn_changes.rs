@@ -149,6 +149,7 @@ mod tests {
             start: "a".repeat(40),
             sparse: None,
             companions: Vec::new(),
+            from_remote: false,
         })
     }
 

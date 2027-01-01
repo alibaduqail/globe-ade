@@ -192,6 +192,7 @@ fn side_chat_shares_the_real_checkout_and_never_deletes_the_parents_worktree() {
             subdir: "frontend".into(),
             sparse: None,
             companions: Vec::new(),
+            from_remote: false,
         });
     source
         .session

@@ -39,7 +39,7 @@ Open a thread and select **Tools**. Choose only the [permissions](serving.md) yo
 | Changes | `--changes` | Read a recorded patch from a completed turn. |
 | Files & Git | `--files` | Search tracked files, read text and inspect Git status. |
 | File editing | `--edit-files` | Replace tracked text. If the file changed after you opened it, copy your draft before reloading. |
-| Git changes | `--git-write` | Review and confirm staging, unstaging and committing. A changed checkout invalidates the review. |
+| Git changes | `--git-write` | Review and confirm staging, unstaging and committing. Add `--files` to inspect unstaged edits to tracked files. A changed checkout invalidates the review. |
 | Terminal | `--terminal` | Open, attach, resize and close a shell. Shell commands run as the computer's user, can affect other projects and bypass agent approvals. |
 | Automation | `--workflows` | List project runs and inspect step status. Shared metadata omits thread-private runs, prompts, inputs and results. |
 | MCP apps | `--operate --mcp-apps` | Choose an enabled HTTP MCP server configured specifically for this project in Tools and skills. Load its interactive tools and review the arguments before each call. |

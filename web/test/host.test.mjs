@@ -64,7 +64,7 @@ for (const guest of [false, true]) {
     const headers = () => ({
       origin, "sec-fetch-site": "same-origin", ...(cookie ? { cookie } : {}),
     })
-    const browserFetch = async (path, init) => {
+    const browserFetch = async (path, init = {}) => {
       const result = await fetch(origin + path, { ...init, redirect: "error", headers: { ...headers(), ...init.headers } })
       if (path === "/api/auth/browser-session" && result.ok) {
         const grant = result.headers.get("set-cookie")

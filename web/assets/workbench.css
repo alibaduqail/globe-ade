@@ -19,7 +19,7 @@
 #workbench > header { display: flex; align-items: flex-start; min-width: 0; gap: .5rem; padding: .6rem; border-bottom: 1px solid var(--rule) }
 #tool-tabs { display: flex; flex-wrap: wrap; gap: .25rem; flex: 1; min-width: 0 }
 #tools-close { flex: none }
-#tool-tabs button { background: transparent; flex: none }
+#tool-tabs button { background: transparent; flex: none; padding-inline: .5rem }
 #tool-tabs button[aria-selected="true"] { background: var(--bubble); color: var(--accent) }
 #tool-panels { min-width: 0; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr) }
 .tool-panel { min-width: 0; min-height: 0; overflow: auto; padding: .8rem }

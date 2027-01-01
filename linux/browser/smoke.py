@@ -285,7 +285,10 @@ def gtk_smoke(server, output, home):
     visual_id = str(uuid.uuid4())
     request("html_render", title="Release notes", document=STATIC, selection=visual_id)
     static = app.visuals["first"]
-    wait(lambda: static.status.get_text() == "Offline visual", "static visual")
+    # WebKit can deliver notify::title after its load-finished event. Keep the
+    # exact title assertion: executing the disabled script changes it to Wrong.
+    wait(lambda: static.status.get_text() == "Offline visual" and static.web.get_title(),
+         "static visual and title")
     assert static.web.get_title() == "Static visual"
     static.web.grab_focus()
     static.web.execute_editing_command("SelectAll")

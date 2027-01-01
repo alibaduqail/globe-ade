@@ -327,7 +327,7 @@ impl Shell {
                     ),
             )
             .child(note(
-                "Lease a device from the Simlock gateway your shell’s agent-device variables name. Agents in Globe get neither the lease nor the token from this panel.".into(),
+                "Borrow a device from the Simlock gateway configured for agent-device. This panel keeps the lease and access token out of the chat.".into(),
             ));
         if let Some(message) = &pool.message {
             let (text, color) = match message {

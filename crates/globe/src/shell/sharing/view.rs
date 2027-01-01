@@ -34,13 +34,13 @@ const PERMISSIONS: [(Permission, &str, &str, &str); 11] = [
         Permission::McpApps,
         "local-server-mcp-apps",
         "Interactive MCP apps",
-        "Enables Supervise agents and calls to interactive tools on this project’s HTTP servers. Those tools can change external data.",
+        "Also turns on Supervise agents. Interactive tools on this project’s HTTP servers can change data outside Globe.",
     ),
     (
         Permission::Workflows,
         "local-server-workflows",
         "Project workflows",
-        "Read run status. With Supervise agents, also allow starts, signals, cancellation and private drafts when host policy permits.",
+        "Read run status. Turn on Supervise agents to allow starts, signals, cancellation and private drafts where host policy permits.",
     ),
     (
         Permission::Issues,

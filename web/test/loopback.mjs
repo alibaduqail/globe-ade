@@ -126,7 +126,9 @@ export async function runHost(t, guest, { extra = [], prepare } = {}) {
   const lines = createInterface({ input: child.stdout })
   let address
   lines.once("line", line => { address = line })
-  await until(() => address || child.exitCode !== null, "the pairing link", 18000)
+  // A cold macOS build can spend several seconds verifying the new executable
+  // before the local host even starts. Still fail immediately on process exit.
+  await until(() => address || child.exitCode !== null || child.signalCode, "the pairing link", 45000)
   lines.close()
   assert.ok(address && URL.canParse(address), "The CLI did not print a pairing link.")
   const link = new URL(address)

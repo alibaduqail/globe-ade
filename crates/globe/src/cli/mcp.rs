@@ -205,14 +205,7 @@ fn respond(
         _ if !*initialized => return Some(error(id, -32002, "Initialize the server first")),
         "tools/list" => match board {
             Some(client) => json!({"tools":client.tools}),
-            None => {
-                let mut tools = catalog::tools();
-                if !matches!(call(Tool::SessionFeatures {}), Ok(Reply::Tool(features)) if features["threadGroupsEnabled"] == true)
-                {
-                    tools.retain(|tool| tool["name"] != "t3_thread_group");
-                }
-                json!({"tools":tools})
-            }
+            None => json!({"tools":visible_tools(call)}),
         },
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
@@ -222,6 +215,23 @@ fn respond(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if board.is_none() && name == "tool_search" {
+                let Some(query) = catalog::discovery::parse_query(&args) else {
+                    return Some(error(
+                        id,
+                        -32602,
+                        "Unknown tool or invalid arguments. See tools/list.",
+                    ));
+                };
+                let tools = visible_tools(call);
+                let payload = catalog::discovery::search(&tools, query);
+                let result = json!({
+                    "isError": false,
+                    "structuredContent": payload,
+                    "content": [{"type": "text", "text": payload.to_string()}]
+                });
+                return Some(json!({"jsonrpc":"2.0","id":id,"result":result}));
+            }
             let tool = match board {
                 Some(client) => client
                     .tools
@@ -256,6 +266,17 @@ fn respond(
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn visible_tools(call: &mut impl FnMut(Tool) -> Result<Reply, String>) -> Vec<Value> {
+    let mut tools = catalog::tools();
+    if !matches!(
+        call(Tool::SessionFeatures {}),
+        Ok(Reply::Tool(features)) if features["threadGroupsEnabled"] == true
+    ) {
+        tools.retain(|tool| tool["name"] != "t3_thread_group");
+    }
+    tools
 }
 
 fn invocation(name: &str, mut args: Value) -> Option<Tool> {
@@ -591,5 +612,176 @@ garbage
             panic!("not a command")
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn tool_search_over_stdio_reuses_filtered_list_and_returns_real_schemas() {
+        for groups_enabled in [false, true] {
+            let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"t3_thread_group"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"delegate_task"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"preview_evaluate"}}}
+"#;
+            let mut out = Vec::new();
+            serve(input.as_slice(), &mut out, None, |tool| {
+                if matches!(tool, Tool::SessionFeatures {}) {
+                    return Ok(Reply::Tool(json!({"threadGroupsEnabled":groups_enabled})));
+                }
+                panic!("tool_search must not execute tools");
+            })
+            .unwrap();
+
+            let responses: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(responses.len(), 5);
+
+            let listed = responses[1]["result"]["tools"].as_array().unwrap();
+            let listed_group = listed.iter().find(|tool| tool["name"] == "t3_thread_group");
+            assert_eq!(listed_group.is_some(), groups_enabled);
+            assert!(listed.iter().any(|tool| tool["name"] == "tool_search"));
+
+            let group_search = &responses[2]["result"];
+            assert_eq!(group_search["isError"], false);
+            assert_eq!(
+                serde_json::from_str::<Value>(group_search["content"][0]["text"].as_str().unwrap())
+                    .unwrap(),
+                group_search["structuredContent"]
+            );
+            let group_matches = group_search["structuredContent"]["tools"]
+                .as_array()
+                .unwrap();
+            if groups_enabled {
+                let expected_group = listed_group.unwrap();
+                assert_eq!(group_matches[0]["name"], "t3_thread_group");
+                assert_eq!(
+                    group_matches[0]["description"],
+                    expected_group["description"]
+                );
+                assert_eq!(
+                    group_matches[0]["inputSchema"],
+                    expected_group["inputSchema"]
+                );
+            } else {
+                assert!(
+                    group_matches
+                        .iter()
+                        .all(|tool| tool["name"] != "t3_thread_group")
+                );
+            }
+
+            let delegate_search = &responses[3]["result"];
+            assert_eq!(delegate_search["isError"], false);
+            let delegate_first = &delegate_search["structuredContent"]["tools"][0];
+            let listed_delegate = listed
+                .iter()
+                .find(|tool| tool["name"] == "delegate_task")
+                .unwrap();
+            assert_eq!(delegate_first["name"], "delegate_task");
+            assert_eq!(
+                delegate_first["description"],
+                listed_delegate["description"]
+            );
+            assert_eq!(
+                delegate_first["inputSchema"],
+                listed_delegate["inputSchema"]
+            );
+
+            let platform_matches = responses[4]["result"]["structuredContent"]["tools"]
+                .as_array()
+                .unwrap();
+            let listed_evaluate = listed
+                .iter()
+                .find(|tool| tool["name"] == "preview_evaluate");
+            assert_eq!(
+                platform_matches
+                    .iter()
+                    .any(|tool| tool["name"] == "preview_evaluate"),
+                listed_evaluate.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn tool_search_rejects_uninitialized_malformed_oversized_and_board_requests() {
+        let search = |id: u32, args: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name":"tool_search", "arguments":args}
+            })
+        };
+        let mut notification = search(0, json!({"query":"delegate_task"}));
+        notification.as_object_mut().unwrap().remove("id");
+        let input = [
+            search(1, json!({"query":"delegate_task"})),
+            json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            notification,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tool_search"}}),
+            search(4, Value::Null),
+            search(5, json!({})),
+            search(6, json!({"query":123})),
+            search(7, json!({"query":"delegate_task","arguments":{}})),
+            search(8, json!({"query":"x".repeat(501)})),
+            search(9, json!({"query":"t3_thread_group"})),
+        ].map(|line| line.to_string()).join("\n") + "\n";
+        let mut features_calls = 0;
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out, None, |tool| {
+            assert!(matches!(tool, Tool::SessionFeatures {}));
+            features_calls += 1;
+            Err("host offline".into())
+        })
+        .unwrap();
+        assert_eq!(features_calls, 1);
+        let responses: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(responses.len(), 9);
+        assert_eq!(responses[0]["error"]["code"], -32002);
+        assert_eq!(responses[1]["result"]["protocolVersion"], "2025-06-18");
+        for response in &responses[2..8] {
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        }
+        assert_eq!(responses[8]["result"]["isError"], false);
+        assert!(
+            responses[8]["result"]["structuredContent"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["name"] != "t3_thread_group")
+        );
+
+        for role in ["main", "worker"] {
+            let board = role_tools(role).unwrap();
+            let listed = respond(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                &mut true,
+                Some(&board),
+                &mut |_| panic!("unexpected host call"),
+            )
+            .unwrap();
+            assert!(
+                listed["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["name"] != "tool_search")
+            );
+            let rejected = respond(
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"tool_search","arguments":{"query":"board_read"}}
+                }),
+                &mut true,
+                Some(&board),
+                &mut |_| panic!("board client must reject tool_search"),
+            )
+            .unwrap();
+            assert_eq!(rejected["error"]["code"], -32602);
+        }
     }
 }

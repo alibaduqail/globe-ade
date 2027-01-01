@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 mod controls;
 pub(super) mod devices;
+pub(super) mod discovery;
 mod forge;
 mod guides;
 mod issues;
@@ -464,6 +465,7 @@ pub(super) fn tools() -> Vec<Value> {
     list.push(questions::tool());
     list.extend(controls::tools());
     list.push(search::tool());
+    list.push(discovery::tool());
     list
 }
 

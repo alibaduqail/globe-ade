@@ -177,7 +177,7 @@ case "$msg" in *'"type":"get_available_models"'*) ;; *) exit 34 ;; esac
             &program,
             &format!("{CLI}{script}reply get_available_models '{models}'\n"),
         );
-        block_on(check(&program, &args(), action)).unwrap()
+        block_on(check(&program, &args(), None, action)).unwrap()
     };
     let report = probe(
         r#"{"models":[{"provider":"test/work","id":"chat/model","input":["image"]},{"provider":"abc","id":"second"},{"id":"broken"},{"provider":"test","id":"bad id"},{"provider":"abc","id":"second"}]}"#,

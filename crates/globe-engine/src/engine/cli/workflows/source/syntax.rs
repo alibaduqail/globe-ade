@@ -7,7 +7,7 @@ fn word(c: char) -> bool {
 
 impl Parser<'_> {
     pub(super) fn duration(&mut self) -> Result<u32> {
-        Self::duration_seconds(&self.string()?)
+        Self::duration_seconds(&self.fixed_string()?)
     }
 
     pub(super) fn duration_seconds(value: &str) -> Result<u32> {
@@ -72,6 +72,11 @@ impl Parser<'_> {
         self.expect(")")
     }
 
+    pub(super) fn rest_closes(&mut self) -> bool {
+        self.trivia();
+        self.rest().starts_with(')')
+    }
+
     pub(super) fn yield_star(&mut self) -> Result<()> {
         let start = self.at;
         self.trivia();
@@ -99,9 +104,20 @@ impl Parser<'_> {
     pub(super) fn number(&mut self) -> Result<serde_json::Number> {
         self.trivia();
         let tail = self.rest();
-        let n = tail
-            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | 'e' | 'E' | '.')))
-            .unwrap_or(tail.len());
+        // Stop at an operator, so 1+2 is a sum and not one malformed number.
+        let digits = |from: usize| {
+            tail[from..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(tail.len(), |n| from + n)
+        };
+        let mut n = digits(usize::from(tail.starts_with('-')));
+        if tail[n..].starts_with('.') {
+            n = digits(n + 1);
+        }
+        if tail[n..].starts_with(['e', 'E']) {
+            n += 1;
+            n = digits(n + usize::from(tail[n..].starts_with(['-', '+'])));
+        }
         let number = tail[..n]
             .parse()
             .map_err(|_| "Expected a finite JSON number.")?;
@@ -160,22 +176,48 @@ impl Parser<'_> {
         &mut self,
         mut parse: impl FnMut(&mut Self, &str) -> Result<()>,
     ) -> Result<()> {
+        self.entries(|p, key| {
+            parse(
+                p,
+                key.ok_or("Write each option out. Spread only inside values.")?,
+            )
+        })
+    }
+
+    // A key of None is a spread. The shorthand {name} parses name as a value.
+    pub(super) fn entries(
+        &mut self,
+        mut parse: impl FnMut(&mut Self, Option<&str>) -> Result<()>,
+    ) -> Result<()> {
         self.expect("{")?;
         let mut seen = HashSet::new();
+        let mut count = 0;
         while !self.eat("}") {
-            let key = if self.rest().starts_with(['\'', '"']) {
-                self.string()?
-            } else {
-                self.ident()?
-            };
-            if !seen.insert(key.clone()) {
-                return Err(format!("Duplicate field {key}."));
-            }
-            if seen.len() > 64 {
+            count += 1;
+            if count > 64 {
                 return Err("Use at most 64 fields in an object.".into());
             }
-            self.expect(":")?;
-            parse(self, &key)?;
+            if self.eat("...") {
+                parse(self, None)?;
+            } else {
+                let start = self.at;
+                let quoted = self.rest().starts_with(['\'', '"']);
+                let key = if quoted {
+                    self.string()?
+                } else {
+                    self.ident()?
+                };
+                if !seen.insert(key.clone()) {
+                    return Err(format!("Duplicate field {key}."));
+                }
+                self.trivia();
+                if !quoted && self.rest().starts_with([',', '}']) {
+                    self.at = start;
+                } else {
+                    self.expect(":")?;
+                }
+                parse(self, Some(&key))?;
+            }
             if !self.eat(",") {
                 return self.expect("}");
             }
@@ -183,19 +225,24 @@ impl Parser<'_> {
         Ok(())
     }
 
-    pub(super) fn list<T>(
+    pub(super) fn list<T>(&mut self, parse: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        self.expect("[")?;
+        self.comma_list("]", parse)
+    }
+
+    pub(super) fn comma_list<T>(
         &mut self,
+        end: &str,
         mut parse: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
-        self.expect("[")?;
         let mut items = vec![];
-        while !self.eat("]") {
+        while !self.eat(end) {
             if items.len() >= 256 {
                 return Err("Use at most 256 items in a literal array.".into());
             }
             items.push(parse(self)?);
             if !self.eat(",") {
-                self.expect("]")?;
+                self.expect(end)?;
                 break;
             }
         }

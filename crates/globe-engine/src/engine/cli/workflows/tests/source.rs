@@ -1308,7 +1308,7 @@ fn unsupported_code_is_rejected_even_in_an_unreachable_branch_or_after_a_workflo
             "Effect.succeed(\"3 fixes\")",
             "Effect.sync(() => readFile())",
         ),
-        release().replace("payload.name", "payload.name.toUpperCase()"),
+        release().replace("payload.name", "payload.name.normalize()"),
         release().replace("payload.name", "payload.typo"),
         release().replace("version: 1", "version: 1, version: 2"),
         release().replace("version: 1", "version: 1, onEnd: cleanup"),

@@ -72,9 +72,10 @@ Globe compiles T3.workflow and Effect.fn(function* (...) { ... }) locally.
 Files can import named constants with import { targets } from "./helpers.ts";
 Use only export const declarations with literal values in helper files.
 Globe saves the helpers with that version. Bump the version to update them.
-Use Schema for payloads and results, Effect.succeed for deterministic steps,
-and ask or wait with Option.isNone for answers. Use sleep for a delay or
-agent for a supervised turn in the selected project. Return a JSON value
+Use Schema for payloads and results, Effect.succeed for calculations,
+and ask or wait with Option.isNone for answers. Use if/else to choose steps,
+sleep for a delay or agent for a supervised turn. Use step.try or agent.try
+to handle a known failure as a result. Return a JSON value
 or yield* stop or skip. List skipped runs with --status skipped.
 Register schedules and hooks separately using the commands above.
 Unsupported syntax fails validation. Globe never executes the file as a script.

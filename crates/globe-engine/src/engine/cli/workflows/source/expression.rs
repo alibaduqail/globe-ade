@@ -1,6 +1,11 @@
+//! Parse the expression part of a T3 workflow into a fixed tree. The tree can
+//! only read the run's input and earlier results, so replaying it is safe.
 use super::{
-    Entry, Parser, Result, SOURCE_LIMIT, StepStatus,
-    machine::{field, valid_input},
+    Parser, Result, SOURCE_LIMIT,
+    evaluate::{read_field, template},
+    machine::valid_input,
+    methods::{self, Function, Method},
+    schema::{Kind, Schema},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,24 +34,95 @@ pub(super) enum Binding {
     Output(String),
     Option(String),
     Agent(String),
+    // The item or index of the callback at this nesting position.
+    Param(usize),
+    // A local name for a field of another binding.
+    Field(Box<Binding>, Vec<String>),
+    // The results of Effect.all. Only its members have a value.
+    Group(Arc<BTreeMap<String, Binding>>),
+    Schema(Arc<Schema>),
+    Stored(Arc<super::StoreKey>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Expr(Node);
+pub struct Expr(pub(super) Node);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Node {
+pub(super) enum Node {
     Literal(Value),
+    Undefined,
     Read(Binding, Vec<String>),
     Template(Vec<Expr>),
-    Object(BTreeMap<String, Expr>),
-    Array(Vec<Expr>),
+    // An entry without a key spreads another object.
+    Object(Vec<(Option<String>, Expr)>),
+    // A true flag spreads another array.
+    Array(Vec<(bool, Expr)>),
     Present(String, bool),
+    Answer(String, Option<Box<Expr>>),
     Not(Box<Expr>),
-    Equal(Box<Expr>, Box<Expr>, bool),
-    All(Vec<Expr>),
-    Any(Vec<Expr>),
+    Negate(Box<Expr>),
+    // Operators of equal precedence, applied from left to right.
+    Infix(Box<Expr>, Vec<(Op, Expr)>),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    Chain(Box<Expr>, Vec<Link>),
+    Call(Function, Vec<Expr>),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Link {
+    pub(super) optional: bool,
+    pub(super) part: Part,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Field(String),
+    Index(Expr),
+    Method(&'static Method, Vec<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Op {
+    Or,
+    Nullish,
+    And,
+    Equal,
+    NotEqual,
+    LooseEqual,
+    LooseNotEqual,
+    AtMost,
+    AtLeast,
+    Less,
+    Greater,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+// From the loosest to the tightest. A longer token precedes its own prefix.
+const LEVELS: [&[(&str, Op)]; 6] = [
+    &[("||", Op::Or), ("??", Op::Nullish)],
+    &[("&&", Op::And)],
+    &[
+        ("===", Op::Equal),
+        ("!==", Op::NotEqual),
+        ("==", Op::LooseEqual),
+        ("!=", Op::LooseNotEqual),
+    ],
+    &[
+        ("<=", Op::AtMost),
+        (">=", Op::AtLeast),
+        ("<", Op::Less),
+        (">", Op::Greater),
+    ],
+    &[("+", Op::Add), ("-", Op::Subtract)],
+    &[("*", Op::Multiply), ("/", Op::Divide), ("%", Op::Remainder)],
+];
+
+// An expression with what is known about its value. Schema::Any is unknown.
+pub(super) type Typed = (Expr, Schema);
 
 impl Parser<'_> {
     pub(super) fn child_item(&mut self) -> Result<Option<Arc<Value>>> {
@@ -54,21 +130,17 @@ impl Parser<'_> {
             return Err("Pass a payload loop item or one of its fields to the child.".into());
         };
         self.input
-            .map(|(input, _)| read(input, &path).map(Arc::new))
+            .map(|(input, _)| read_field(input, &path).map(Arc::new))
             .transpose()
     }
 
     pub(super) fn step_name(&mut self) -> Result<Option<String>> {
-        self.trivia();
-        if self.outer_scopes.is_empty() || self.rest().starts_with(['"', '\'']) {
-            return self.string().map(Some);
-        }
         let name = self.expr(0)?;
         let mut deferred = false;
         let mut part = |expr: &Expr| {
             if let Node::Read(Binding::Item(_), fields) = &expr.0 {
                 if let Some((input, _)) = self.input {
-                    return read(input, fields);
+                    return read_field(input, fields);
                 }
                 deferred = true;
                 Ok(Value::String(String::new()))
@@ -87,6 +159,19 @@ impl Parser<'_> {
         Ok((!deferred).then_some(value))
     }
 
+    // Options that select a project, model or permission are fixed when the
+    // definition is reviewed. They can name a constant, never a run's data.
+    pub(super) fn fixed_string(&mut self) -> Result<String> {
+        self.trivia();
+        if self.rest().starts_with(['"', '\'']) {
+            return self.string();
+        }
+        match self.expr(0)?.name_part() {
+            Ok(Value::String(text)) => Ok(text),
+            _ => Err("Use a quoted string or a string constant.".into()),
+        }
+    }
+
     pub(super) fn literal(&mut self) -> Result<Value> {
         if self.eat("true") {
             Ok(Value::Bool(true))
@@ -102,47 +187,70 @@ impl Parser<'_> {
     }
 
     pub(super) fn expr(&mut self, depth: usize) -> Result<Expr> {
+        self.typed(depth).map(|(expr, _)| expr)
+    }
+
+    pub(super) fn typed(&mut self, depth: usize) -> Result<Typed> {
         if depth > 16 {
             return Err("Expressions may be nested at most 16 levels.".into());
         }
-        let first = self.and(depth)?;
-        if !self.eat("||") {
-            return Ok(first);
+        let (test, shape) = self.infix(0, depth)?;
+        if !self.operator("?") {
+            return Ok((test, shape));
         }
-        let mut values = vec![first];
-        loop {
-            values.push(self.and(depth)?);
-            if !self.eat("||") {
-                return Ok(Expr(Node::Any(values)));
-            }
-        }
+        let (yes, left) = self.typed(depth + 1)?;
+        self.expect(":")?;
+        let (no, right) = self.typed(depth + 1)?;
+        let node = Node::If(Box::new(test), Box::new(yes), Box::new(no));
+        Ok((Expr(node), left.or(right)))
     }
 
-    fn and(&mut self, depth: usize) -> Result<Expr> {
-        let first = self.compare(depth)?;
-        if !self.eat("&&") {
-            return Ok(first);
-        }
-        let mut values = vec![first];
-        loop {
-            values.push(self.compare(depth)?);
-            if !self.eat("&&") {
-                return Ok(Expr(Node::All(values)));
+    fn infix(&mut self, level: usize, depth: usize) -> Result<Typed> {
+        let Some(operators) = LEVELS.get(level) else {
+            return self.unary(depth);
+        };
+        let (first, mut shape) = self.infix(level + 1, depth)?;
+        let mut rest: Vec<(Op, Expr)> = Vec::new();
+        while let Some((_, op)) = operators.iter().find(|(token, _)| self.operator(token)) {
+            let (right, other) = self.infix(level + 1, depth)?;
+            if matches!(op, Op::LooseEqual | Op::LooseNotEqual)
+                && right.0 != Node::Literal(Value::Null)
+            {
+                return Err("Use === or !== except when comparing with null.".into());
             }
+            if level == 0 && rest.iter().any(|(earlier, _)| earlier != op) {
+                return Err("Add parentheses when mixing ?? and ||.".into());
+            }
+            shape = match op {
+                Op::Or | Op::And => shape.or(other),
+                Op::Nullish => shape.present().or(other),
+                Op::Add => match (shape.kind(), other.kind()) {
+                    (Some(Kind::Number), Some(Kind::Number)) => Schema::Number,
+                    (Some(Kind::Text), _) | (_, Some(Kind::Text)) => Schema::String,
+                    _ => Schema::Any,
+                },
+                Op::Subtract | Op::Multiply | Op::Divide | Op::Remainder => Schema::Number,
+                _ => Schema::Boolean,
+            };
+            rest.push((*op, right));
         }
+        if rest.is_empty() {
+            return Ok((first, shape));
+        }
+        Ok((Expr(Node::Infix(Box::new(first), rest)), shape))
     }
 
-    fn compare(&mut self, depth: usize) -> Result<Expr> {
-        let left = self.atom(depth)?;
-        let equal = self.eat("===");
-        if !equal && !self.eat("!==") {
-            return Ok(left);
+    // ++, **, <<, += and similar operators must not read as a shorter one.
+    fn operator(&mut self, token: &str) -> bool {
+        self.trivia();
+        let Some(after) = self.rest().strip_prefix(token) else {
+            return false;
+        };
+        if after.starts_with('=') || token.len() == 1 && after.starts_with(token) {
+            return false;
         }
-        Ok(Expr(Node::Equal(
-            Box::new(left),
-            Box::new(self.atom(depth)?),
-            equal,
-        )))
+        self.at += token.len();
+        true
     }
 
     pub(super) fn count_term(&mut self) -> Result<()> {
@@ -153,95 +261,281 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn atom(&mut self, depth: usize) -> Result<Expr> {
+    fn unary(&mut self, depth: usize) -> Result<Typed> {
         self.count_term()?;
         if depth > 16 {
             return Err("Expressions may be nested at most 16 levels.".into());
         }
         if self.eat("!") {
-            return Ok(Expr(Node::Not(Box::new(self.atom(depth + 1)?))));
+            let (value, _) = self.unary(depth + 1)?;
+            return Ok((Expr(Node::Not(Box::new(value))), Schema::Boolean));
         }
+        self.trivia();
+        if self
+            .rest()
+            .strip_prefix('-')
+            .is_some_and(|after| !after.starts_with(|c: char| c == '-' || c.is_ascii_digit()))
+        {
+            self.at += 1;
+            let (value, _) = self.unary(depth + 1)?;
+            return Ok((Expr(Node::Negate(Box::new(value))), Schema::Number));
+        }
+        let (base, shape) = self.primary(depth)?;
+        self.postfix(base, shape, depth)
+    }
+
+    fn primary(&mut self, depth: usize) -> Result<Typed> {
         if self.eat("(") {
-            let expr = self.expr(depth + 1)?;
+            let typed = self.typed(depth + 1)?;
             self.expect(")")?;
-            return Ok(expr);
+            return Ok(typed);
         }
         if self.eat("`") {
-            let mut parts = Vec::new();
-            let mut text = String::new();
-            loop {
-                match self.take_char()? {
-                    '`' => break,
-                    '\\' => text.push(self.escape()?),
-                    '$' if self.rest().starts_with('{') => {
-                        self.at += 1;
-                        if !text.is_empty() {
-                            parts.push(Expr(Node::Literal(Value::String(std::mem::take(
-                                &mut text,
-                            )))));
-                        }
-                        parts.push(self.expr(depth + 1)?);
-                        self.expect("}")?;
-                    }
-                    c => text.push(c),
-                }
-            }
-            if !text.is_empty() {
-                parts.push(Expr(Node::Literal(Value::String(text))));
-            }
-            return Ok(Expr(Node::Template(parts)));
+            return Ok((self.template_literal(depth)?, Schema::String));
         }
         if self.rest().starts_with('{') {
-            let mut fields = BTreeMap::new();
-            self.fields(|p, key| {
-                fields.insert(key.to_owned(), p.expr(depth + 1)?);
-                Ok(())
-            })?;
-            return Ok(Expr(Node::Object(fields)));
+            return self.object(depth);
         }
         if self.rest().starts_with('[') {
-            return Ok(Expr(Node::Array(self.list(|p| p.expr(depth + 1))?)));
+            let mut shape: Option<Schema> = None;
+            let items = self.list(|p| {
+                let spread = p.eat("...");
+                let (value, item) = p.typed(depth + 1)?;
+                let item = if spread { item.item() } else { item };
+                shape = Some(match shape.take() {
+                    Some(earlier) => earlier.or(item),
+                    None => item,
+                });
+                Ok((spread, value))
+            })?;
+            let shape = Schema::Array(Box::new(shape.unwrap_or(Schema::Any))).bounded();
+            return Ok((Expr(Node::Array(items)), shape));
         }
-        if self.eat("Option") {
-            self.expect(".")?;
-            let some = match self.ident()?.as_str() {
-                "isSome" => true,
-                "isNone" => false,
-                _ => return Err("Use Option.isSome or Option.isNone.".into()),
-            };
-            self.expect("(")?;
-            let variable = self.ident()?;
-            self.close()?;
-            let Some(Binding::Option(step)) = self.binding(&variable) else {
-                return Err(format!("{variable} is not an ask or wait result."));
-            };
-            return Ok(Expr(Node::Present(step.clone(), some)));
+        if self.rest().starts_with('/') {
+            return Err("Use a text method instead of a regular expression.".into());
         }
         if self.rest().starts_with(['"', '\'', '-'])
             || self.rest().starts_with(|c: char| c.is_ascii_digit())
         {
-            return Ok(Expr(Node::Literal(self.literal()?)));
+            let value = self.literal()?;
+            let shape = Schema::of(&value);
+            return Ok((Expr(Node::Literal(value)), shape));
         }
         let at = self.at;
         let variable = self.ident()?;
         if matches!(variable.as_str(), "true" | "false" | "null") {
             self.at = at;
-            return Ok(Expr(Node::Literal(self.literal()?)));
+            let value = self.literal()?;
+            let shape = Schema::of(&value);
+            return Ok((Expr(Node::Literal(value)), shape));
         }
-        let binding = self
-            .binding(&variable)
-            .cloned()
-            .ok_or_else(|| format!("Unknown variable or unsupported expression {variable}."))?;
-        let mut path = match &binding {
-            Binding::Item(prefix) => prefix.clone(),
-            _ => vec![],
-        };
+        if let Some(binding) = self.binding(&variable).cloned() {
+            return self.variable(&variable, binding);
+        }
+        match variable.as_str() {
+            "undefined" => Ok((Expr(Node::Undefined), Schema::Any)),
+            "Option" => self.option(depth),
+            "JSON" | "Math" | "String" => {
+                let name = if variable == "String" {
+                    variable
+                } else {
+                    self.expect(".")?;
+                    format!("{variable}.{}", self.ident()?)
+                };
+                let (function, shape) = methods::function(&name)
+                    .ok_or_else(|| format!("Unsupported function {name}."))?;
+                let args = self.arguments(depth)?;
+                function.check(&name, args.len())?;
+                Ok((Expr(Node::Call(function, args)), shape))
+            }
+            _ => Err(format!(
+                "Unknown variable or unsupported expression {variable}."
+            )),
+        }
+    }
+
+    fn template_literal(&mut self, depth: usize) -> Result<Expr> {
+        let mut parts = Vec::new();
+        let mut text = String::new();
         loop {
-            let key = if self.eat(".") {
-                self.ident()?
-            } else if self.eat("[") {
-                self.trivia();
-                let key = if self.rest().starts_with(['"', '\'']) {
+            match self.take_char()? {
+                '`' => break,
+                '\\' => text.push(self.escape()?),
+                '$' if self.rest().starts_with('{') => {
+                    self.at += 1;
+                    if !text.is_empty() {
+                        parts.push(Expr(Node::Literal(Value::String(std::mem::take(
+                            &mut text,
+                        )))));
+                    }
+                    parts.push(self.expr(depth + 1)?);
+                    self.expect("}")?;
+                }
+                c => text.push(c),
+            }
+        }
+        if !text.is_empty() {
+            parts.push(Expr(Node::Literal(Value::String(text))));
+        }
+        Ok(Expr(Node::Template(parts)))
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Typed> {
+        let mut entries = Vec::new();
+        let mut fields = BTreeMap::new();
+        let mut open = false;
+        self.entries(|p, key| {
+            let (value, shape) = p.typed(depth + 1)?;
+            match key {
+                Some(key) => {
+                    fields.insert(key.to_owned(), shape);
+                }
+                None => open = true,
+            }
+            entries.push((key.map(str::to_owned), value));
+            Ok(())
+        })?;
+        let shape = if open {
+            Schema::Any
+        } else {
+            Schema::Struct(fields).bounded()
+        };
+        Ok((Expr(Node::Object(entries)), shape))
+    }
+
+    fn option(&mut self, depth: usize) -> Result<Typed> {
+        self.expect(".")?;
+        let function = self.ident()?;
+        self.expect("(")?;
+        let variable = self.ident()?;
+        let Some(Binding::Option(step)) = self.binding(&variable).cloned() else {
+            return Err(format!("{variable} is not an ask or wait result."));
+        };
+        let shape = self.output_shape(&step);
+        let (node, shape) = match function.as_str() {
+            "isSome" => (Node::Present(step, true), Schema::Boolean),
+            "isNone" => (Node::Present(step, false), Schema::Boolean),
+            "getOrNull" => (
+                Node::Answer(step, Some(Box::new(Expr::null()))),
+                Schema::NullOr(Box::new(shape)),
+            ),
+            "getOrUndefined" => (Node::Answer(step, None), Schema::Optional(Box::new(shape))),
+            "getOrElse" => {
+                self.expect(",")?;
+                let (fallback, other) = self.thunk(depth + 1)?;
+                (
+                    Node::Answer(step, Some(Box::new(fallback))),
+                    shape.or(other),
+                )
+            }
+            _ => {
+                return Err(
+                    "Use Option.isSome, isNone, getOrNull, getOrUndefined or getOrElse.".into(),
+                );
+            }
+        };
+        self.close()?;
+        Ok((Expr(node), shape))
+    }
+
+    // Read the leading plain fields as one path. Loops and step names need
+    // the path itself, and it costs one term however long it is.
+    fn variable(&mut self, variable: &str, mut binding: Binding) -> Result<Typed> {
+        let mut path = Vec::new();
+        loop {
+            binding = match binding {
+                Binding::Field(source, prefix) => {
+                    path.splice(0..0, prefix);
+                    *source
+                }
+                Binding::Group(members) => {
+                    let key = self.plain_key()?.ok_or_else(|| {
+                        format!("Read one result of {variable}, not the whole group.")
+                    })?;
+                    members
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| format!("{variable} has no result {key}."))?
+                }
+                other => {
+                    binding = other;
+                    break;
+                }
+            };
+        }
+        if let Binding::Item(prefix) = &binding {
+            path.splice(0..0, prefix.iter().cloned());
+        }
+        while let Some(key) = self.plain_key()? {
+            if path.len() >= 16 {
+                return Err("Read at most 16 nested fields.".into());
+            }
+            path.push(key);
+        }
+        if let Binding::Agent(name) | Binding::Option(name) = &binding {
+            if path.first().is_none_or(|key| key != "value") {
+                return Err(format!("Read {variable}.value to access the result."));
+            }
+            path.remove(0);
+            if matches!(binding, Binding::Agent(_)) {
+                binding = Binding::Output(name.clone());
+            }
+        }
+        let shape = self.shape(variable, &binding, &path)?;
+        Ok((Expr(Node::Read(binding, path)), shape))
+    }
+
+    pub(super) fn output_shape(&self, name: &str) -> Schema {
+        self.outputs
+            .get(name)
+            .or_else(|| self.shapes.get(name))
+            .cloned()
+            .unwrap_or(Schema::Any)
+    }
+
+    pub(super) fn shape(
+        &self,
+        variable: &str,
+        binding: &Binding,
+        path: &[String],
+    ) -> Result<Schema> {
+        let root = match binding {
+            Binding::Run if path == ["id"] => return Ok(Schema::String),
+            Binding::Run => return Err("Only run.id is available.".into()),
+            Binding::Constant(value) if path.is_empty() => return Ok(Schema::of(value).bounded()),
+            Binding::Constant(value) => {
+                return read_field(value, path).map(|value| Schema::of(&value).bounded());
+            }
+            Binding::Payload | Binding::Item(_) => {
+                self.payload.as_ref().ok_or("Declare the payload schema.")?
+            }
+            Binding::Output(name) | Binding::Option(name) => &self.output_shape(name),
+            Binding::Param(index) => self.params.get(*index).ok_or("Unknown callback value.")?,
+            Binding::Schema(_) | Binding::Stored(_) => {
+                return Err(format!("{variable} is not a value."));
+            }
+            Binding::Agent(_) | Binding::Field(..) | Binding::Group(_) => {
+                return Err(format!("Read one field of {variable}."));
+            }
+        };
+        root.at(path)
+            .ok_or_else(|| format!("Unknown field {} on {variable}.", path.join(".")))
+    }
+
+    // Leaves method calls, optional access and computed indexes to postfix.
+    fn plain_key(&mut self) -> Result<Option<String>> {
+        let start = self.at;
+        if self.eat(".") {
+            let key = self.ident()?;
+            self.trivia();
+            if !self.rest().starts_with('(') {
+                return Ok(Some(key));
+            }
+        } else if self.eat("[") {
+            self.trivia();
+            let quoted = self.rest().starts_with(['"', '\'']);
+            if quoted || self.rest().starts_with(|c: char| c.is_ascii_digit()) {
+                let key = if quoted {
                     self.string()?
                 } else {
                     self.number()?
@@ -249,48 +543,152 @@ impl Parser<'_> {
                         .ok_or("Use a nonnegative integer index.")?
                         .to_string()
                 };
+                if self.eat("]") {
+                    return Ok(Some(key));
+                }
+            }
+        }
+        self.at = start;
+        Ok(None)
+    }
+
+    fn postfix(&mut self, base: Expr, mut shape: Schema, depth: usize) -> Result<Typed> {
+        let mut links = Vec::new();
+        let mut skips = false;
+        loop {
+            self.trivia();
+            let optional = self
+                .rest()
+                .strip_prefix("?.")
+                .is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_digit()));
+            if optional {
+                self.at += 2;
+                skips = true;
+                self.trivia();
+            }
+            let part = if self.rest().starts_with('[') {
+                self.count_term()?;
+                self.expect("[")?;
+                let (index, _) = self.typed(depth + 1)?;
                 self.expect("]")?;
-                key
+                shape = match shape.kind() {
+                    Some(Kind::List) => shape.item(),
+                    Some(Kind::Object) | None => Schema::Any,
+                    Some(_) => return Err("Index only an array or an object.".into()),
+                };
+                Part::Index(index)
+            } else if optional || self.eat(".") {
+                self.count_term()?;
+                let name = self.ident()?;
+                self.trivia();
+                if self.rest().starts_with('(') {
+                    let (part, result) = self.method(&name, &shape, depth)?;
+                    shape = result;
+                    part
+                } else {
+                    shape = shape
+                        .at(std::slice::from_ref(&name))
+                        .ok_or_else(|| format!("Unknown field {name}."))?;
+                    Part::Field(name)
+                }
             } else {
                 break;
             };
-            if path.len() >= 16 {
-                return Err("Read at most 16 nested fields.".into());
+            if links.len() >= 32 {
+                return Err("Chain at most 32 fields and methods.".into());
             }
-            path.push(key);
+            links.push(Link { optional, part });
         }
-        let schema = match &binding {
-            Binding::Run if path.as_slice() == ["id"] => None,
-            Binding::Run => return Err("Only run.id is available.".into()),
-            Binding::Payload | Binding::Item(_) => self.payload.as_ref(),
-            Binding::Constant(value) => {
-                if !path.is_empty() {
-                    read(value, &path)?;
-                }
-                None
-            }
-            Binding::Output(name) => self.outputs.get(name),
-            Binding::Agent(name) | Binding::Option(name) => {
-                if path.first().is_none_or(|key| key != "value") {
-                    return Err(format!("Read {variable}.value to access the result."));
-                }
-                path.remove(0);
-                self.outputs.get(name)
-            }
-        };
-        if schema.is_some_and(|s| !s.allows(&path)) {
-            return Err(format!("Unknown field {} on {variable}.", path.join(".")));
+        if self.eat("as") {
+            self.expect("const")?;
         }
-        Ok(Expr(Node::Read(binding, path)))
+        if links.is_empty() {
+            return Ok((base, shape));
+        }
+        if skips {
+            shape = Schema::Optional(Box::new(shape));
+        }
+        Ok((Expr(Node::Chain(Box::new(base), links)), shape))
     }
-}
 
-fn completed<'a>(entry: &'a Entry, name: &str) -> Result<&'a super::StepRecord> {
-    entry
-        .steps
-        .iter()
-        .find(|s| s.name == name && s.status == StepStatus::Completed)
-        .ok_or_else(|| format!("Missing result for {name}."))
+    fn method(&mut self, name: &str, on: &Schema, depth: usize) -> Result<(Part, Schema)> {
+        let method = methods::method(name).ok_or_else(|| format!("Unsupported method {name}."))?;
+        if on.kind().is_some_and(|kind| !method.accepts(kind)) {
+            return Err(format!("{name} is not available on this value."));
+        }
+        if method.callback() {
+            self.expect("(")?;
+            let (body, result) = self.arrow(on.item(), depth + 1)?;
+            self.close()?;
+            return Ok((
+                Part::Method(method, vec![body]),
+                method.result(on, &[result]),
+            ));
+        }
+        let mut shapes = Vec::new();
+        self.expect("(")?;
+        let args = self.comma_list(")", |p| {
+            let (value, shape) = p.typed(depth + 1)?;
+            shapes.push(shape);
+            Ok(value)
+        })?;
+        method.check(args.len())?;
+        Ok((Part::Method(method, args), method.result(on, &shapes)))
+    }
+
+    fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>> {
+        self.expect("(")?;
+        self.comma_list(")", |p| p.expr(depth + 1))
+    }
+
+    fn fat_arrow(&mut self) -> Result<()> {
+        let end = self.at;
+        self.trivia();
+        if self.text[end..self.at].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            return Err("Keep the parameters and => on the same line.".into());
+        }
+        self.expect("=>")?;
+        self.trivia();
+        if self.rest().starts_with('{') {
+            return Err("Write the function as one expression without a block.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn thunk(&mut self, depth: usize) -> Result<Typed> {
+        self.expect("(")?;
+        self.expect(")")?;
+        self.fat_arrow()?;
+        self.typed(depth)
+    }
+
+    fn arrow(&mut self, item: Schema, depth: usize) -> Result<Typed> {
+        // Every callback owns two places, whether or not it names both.
+        let place = self.params.len();
+        self.params.extend([item.clone(), Schema::Number]);
+        self.outer_scopes.push(std::mem::take(&mut self.bindings));
+        let typed = if self.eat("Boolean") {
+            (Expr(Node::Read(Binding::Param(place), vec![])), item)
+        } else {
+            if self.eat("(") {
+                let pattern = self.pattern()?;
+                self.bind_pattern(pattern, Binding::Param(place))?;
+                if self.eat(",") && !self.rest_closes() {
+                    let index = self.ident()?;
+                    self.bind(index, Binding::Param(place + 1))?;
+                }
+                self.close()?;
+            } else {
+                let name = self.ident()?;
+                self.bind(name, Binding::Param(place))?;
+            }
+            self.fat_arrow()?;
+            self.typed(depth)?
+        };
+        self.bindings = self.outer_scopes.pop().expect("saved callback scope");
+        self.params.truncate(place);
+        Ok(typed)
+    }
 }
 
 impl Expr {
@@ -303,7 +701,7 @@ impl Expr {
         // Whole aliases share their value. Copies inside new literals count
         // against the same budget as module source and expanded loops.
         let value = self.static_value(&mut |value, fields| {
-            let part = read(value, fields)?;
+            let part = read_field(value, fields)?;
             *expanded_bytes += part.to_string().len();
             if *expanded_bytes > SOURCE_LIMIT {
                 return Err("The expanded workflow exceeds 64 KiB.".into());
@@ -326,27 +724,32 @@ impl Expr {
         self,
         constant: &mut impl FnMut(&Value, &[String]) -> Result<Value>,
     ) -> Result<Value> {
+        const DYNAMIC: &str =
+            "Use literals in loop arrays and literals or constants in workflow constants.";
         match self.0 {
             Node::Literal(value) => Ok(value),
             Node::Read(Binding::Constant(value), fields) => constant(&value, &fields),
             Node::Array(items) => items
                 .into_iter()
-                .map(|item| item.static_value(constant))
+                .map(|(spread, item)| {
+                    if spread {
+                        return Err(DYNAMIC.into());
+                    }
+                    item.static_value(constant)
+                })
                 .collect(),
             Node::Object(fields) => fields
                 .into_iter()
-                .map(|(key, value)| Ok((key, value.static_value(constant)?)))
+                .map(|(key, value)| Ok((key.ok_or(DYNAMIC)?, value.static_value(constant)?)))
                 .collect(),
-            _ => Err(
-                "Use literals in loop arrays and literals or constants in module exports.".into(),
-            ),
+            _ => Err(DYNAMIC.into()),
         }
     }
 
     fn name_part(&self) -> Result<Value> {
         match &self.0 {
             Node::Literal(value) => Ok(value.clone()),
-            Node::Read(Binding::Constant(value), fields) => read(value, fields),
+            Node::Read(Binding::Constant(value), fields) => read_field(value, fields),
             _ => Err("Use only literals, constants and loop items in step names.".into()),
         }
     }
@@ -354,116 +757,4 @@ impl Expr {
     pub(super) fn null() -> Self {
         Self(Node::Literal(Value::Null))
     }
-
-    pub(in crate::engine::cli::workflows) fn string(&self, entry: &Entry) -> Result<String> {
-        match self.value(entry)? {
-            Value::String(s) if !s.contains('\0') => Ok(s),
-            _ => Err("Expected text without NUL characters.".into()),
-        }
-    }
-
-    pub(super) fn boolean(&self, entry: &Entry) -> Result<bool> {
-        self.value(entry)?
-            .as_bool()
-            .ok_or_else(|| "Expected a boolean condition.".into())
-    }
-
-    pub(in crate::engine::cli::workflows) fn value(&self, entry: &Entry) -> Result<Value> {
-        let mut remaining = SOURCE_LIMIT;
-        let mut item = |expr: &Expr| {
-            let value = expr.value(entry)?;
-            remaining = remaining
-                .checked_sub(value.to_string().len())
-                .ok_or("The expression exceeds 64 KiB.")?;
-            Ok::<_, String>(value)
-        };
-        let value = match &self.0 {
-            Node::Literal(value) => value.clone(),
-            Node::Read(Binding::Run, _) => Value::String(entry.run_id.clone()),
-            Node::Read(binding, fields) => {
-                let value = match binding {
-                    Binding::Payload | Binding::Item(_) => &entry.input,
-                    Binding::Run => unreachable!(),
-                    Binding::Constant(value) => value.as_ref(),
-                    Binding::Output(name) | Binding::Option(name) | Binding::Agent(name) => {
-                        let step = completed(entry, name)?;
-                        if step.no_answer {
-                            return Err(format!(
-                                "{name} has no answer. Check Option.isNone first."
-                            ));
-                        }
-                        step.result.as_ref().unwrap_or(&Value::Null)
-                    }
-                };
-                read(value, fields)?
-            }
-            Node::Present(name, some) => Value::Bool(completed(entry, name)?.no_answer != *some),
-            Node::Not(expr) => Value::Bool(!expr.boolean(entry)?),
-            Node::Equal(a, b, equal) => {
-                let a = a.value(entry)?;
-                let b = b.value(entry)?;
-                if a.is_object() || a.is_array() || b.is_object() || b.is_array() {
-                    return Err("Compare scalar values only.".into());
-                }
-                let same = match (a.as_f64(), b.as_f64()) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => a == b,
-                };
-                Value::Bool(same == *equal)
-            }
-            Node::All(parts) | Node::Any(parts) => {
-                let any = matches!(self.0, Node::Any(_));
-                for part in parts {
-                    if part.boolean(entry)? == any {
-                        return Ok(Value::Bool(any));
-                    }
-                }
-                Value::Bool(!any)
-            }
-            Node::Template(parts) => Value::String(template(parts, |part| part.value(entry))?),
-            Node::Array(items) => Value::Array(items.iter().map(item).collect::<Result<_>>()?),
-            Node::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| Ok((key.clone(), item(value)?)))
-                    .collect::<Result<_>>()?,
-            ),
-        };
-        if !valid_input(&value) {
-            return Err("Use up to 64 KiB and 16 levels of nesting for a workflow value.".into());
-        }
-        Ok(value)
-    }
-}
-
-fn read(mut value: &Value, fields: &[String]) -> Result<Value> {
-    for (index, key) in fields.iter().enumerate() {
-        if key == "length" && index + 1 == fields.len() {
-            if let Some(array) = value.as_array() {
-                return Ok(Value::from(array.len()));
-            }
-            if let Some(s) = value.as_str() {
-                return Ok(Value::from(s.encode_utf16().count()));
-            }
-        }
-        value = field(value, key).ok_or_else(|| format!("Missing field {key}."))?;
-    }
-    Ok(value.clone())
-}
-
-fn template(parts: &[Expr], mut evaluate: impl FnMut(&Expr) -> Result<Value>) -> Result<String> {
-    let mut result = String::new();
-    for part in parts {
-        match evaluate(part)? {
-            Value::String(s) => result.push_str(&s),
-            Value::Object(_) | Value::Array(_) => {
-                return Err("Interpolate scalar values only.".into());
-            }
-            scalar => result.push_str(&scalar.to_string()),
-        }
-        if result.len() > SOURCE_LIMIT {
-            return Err("The expanded text exceeds 64 KiB.".into());
-        }
-    }
-    Ok(result)
 }

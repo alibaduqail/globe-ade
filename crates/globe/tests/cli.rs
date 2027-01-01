@@ -22,6 +22,25 @@ fn invoke(home: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn the_example_in_the_compatibility_guide_compiles() {
+    let guide = include_str!("../../../docs/workflow-compatibility.md");
+    let (_, rest) = guide.split_once("```ts\n").unwrap();
+    let (source, _) = rest.split_once("```").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("sweep.ts");
+    fs::write(&file, source).unwrap();
+    let result = invoke(
+        home.path(),
+        &["workflow", "validate", file.to_str().unwrap()],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        "Valid workflow todo-sweep v1 · 4 steps"
+    );
+}
+
+#[test]
 fn importing_an_explicit_snapshot_is_scoped_and_idempotent() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();

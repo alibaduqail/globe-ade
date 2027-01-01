@@ -47,6 +47,35 @@ fn input_value<'a>(input: &'a Value, path: &[&str]) -> Result<&'a Value, String>
     Ok(value)
 }
 
+// The outcomes that step.try and agent.try give the workflow.
+pub(super) fn done(value: Value) -> Value {
+    json!({"outcome":"done","value":value})
+}
+
+fn failed(reason: &str) -> Value {
+    json!({"outcome":"failed","reason":reason.chars().take(512).collect::<String>()})
+}
+
+impl StepRecord {
+    fn open(step: &Step, now: Timestamp) -> Self {
+        Self {
+            name: step.name().to_owned(),
+            kind: step.kind().to_owned(),
+            status: StepStatus::Running,
+            attempts: 1,
+            thread_id: None,
+            child_run_id: None,
+            detail: None,
+            result: None,
+            no_answer: false,
+            skipped: false,
+            failures: Vec::new(),
+            started_at: now.to_string(),
+            ended_at: None,
+        }
+    }
+}
+
 fn display(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -353,6 +382,19 @@ impl Entry {
         self.phase = Phase::Paused { uncertain };
     }
 
+    // The agent certainly ended or never started. An uncertain delivery must
+    // pause instead, so agent.try can't start a second agent beside the first.
+    pub(super) fn agent_failed(&mut self, def: &Definition, detail: &str, now: Timestamp) {
+        if let Some(Step::Agent { catch: true, .. }) =
+            def.steps.get(self.steps.len().saturating_sub(1))
+        {
+            self.complete(Some(failed(detail)), now);
+            self.advance(def, now);
+        } else {
+            self.fail(detail, false, now);
+        }
+    }
+
     fn end_step(&mut self, detail: &str, now: Timestamp) {
         let step = self.steps.last_mut().expect("open step");
         step.status = StepStatus::Failed;
@@ -385,20 +427,7 @@ impl Entry {
 
     pub(super) fn advance(&mut self, definition: &Definition, now: Timestamp) {
         while let Some(step) = definition.steps.get(self.steps.len()) {
-            self.steps.push(StepRecord {
-                name: step.name().to_owned(),
-                kind: step.kind().to_owned(),
-                status: StepStatus::Running,
-                attempts: 1,
-                thread_id: None,
-                child_run_id: None,
-                detail: None,
-                result: None,
-                no_answer: false,
-                failures: Vec::new(),
-                started_at: now.to_string(),
-                ended_at: None,
-            });
+            self.steps.push(StepRecord::open(step, now));
             if let Err(error) = self.evaluate(definition, step, now) {
                 self.fail(&error, false, now);
                 return;
@@ -420,17 +449,34 @@ impl Entry {
         match step {
             Step::Store { .. } | Step::Invoke { .. } => {}
             Step::Control { action, .. } => {
-                action.apply(self, def.program.as_ref().ok_or(STALE)?)?;
-                self.complete(None, now);
-            }
-            Step::Value { name, value } => {
-                let value = match value {
-                    Text::Native(template) => Value::String(self.expand(template)?),
-                    Text::Source(expr) => expr.value(self)?,
-                };
-                if let Some(program) = &def.program {
-                    program.check_output(name, &value)?;
+                let applied = action.apply(self, def.program.as_ref().ok_or(STALE)?)?;
+                self.complete(applied.value, now);
+                self.steps.last_mut().ok_or(STALE)?.no_answer = applied.undefined;
+                let next = self.steps.len();
+                for step in def.steps.iter().skip(next).take(applied.pass) {
+                    let mut record = StepRecord::open(step, now);
+                    record.status = StepStatus::Completed;
+                    record.ended_at = Some(now.to_string());
+                    record.skipped = true;
+                    self.steps.push(record);
                 }
+            }
+            Step::Value { name, value, catch } => {
+                let evaluate = || {
+                    let value = match value {
+                        Text::Native(template) => Value::String(self.expand(template)?),
+                        Text::Source(expr) => expr.optional(self)?.unwrap_or(Value::Null),
+                    };
+                    let value = if *catch { done(value) } else { value };
+                    if let Some(program) = &def.program {
+                        program.check_output(name, &value)?;
+                    }
+                    Ok::<_, String>(value)
+                };
+                let value = match evaluate() {
+                    Err(reason) if *catch => failed(&reason),
+                    result => result?,
+                };
                 self.complete(Some(value), now);
             }
             Step::Agent { brief, title, .. } => {

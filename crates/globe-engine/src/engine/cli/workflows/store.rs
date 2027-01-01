@@ -306,7 +306,7 @@ impl Book {
 }
 
 impl Entry {
-    fn valid_outputs(&self, def: &Definition) -> bool {
+    pub(super) fn valid_outputs(&self, def: &Definition) -> bool {
         if let Some(program) = &def.program
             && (program
                 .check_input(&self.input, self.project.as_deref())
@@ -315,10 +315,36 @@ impl Entry {
         {
             return false;
         }
-        self.steps.iter().zip(&def.steps).all(|(record, step)| {
+        // Only a branch can leave steps out. Take it again, so an edited file
+        // cannot mark a question or a stop as passed.
+        let mut passing = 0;
+        let valid = self.steps.iter().zip(&def.steps).all(|(record, step)| {
+            if passing > 0 {
+                passing -= 1;
+                return record.skipped
+                    && !record.no_answer
+                    && record.result.is_none()
+                    && record.status == StepStatus::Completed;
+            }
+            if record.skipped {
+                return false;
+            }
+            if let Step::Control { action, .. } = step
+                && record.status == StepStatus::Completed
+            {
+                match action.passes(self) {
+                    Ok(count) => passing = count,
+                    Err(_) => return false,
+                }
+            }
             if record.no_answer {
+                let can_be_empty = match step {
+                    Step::Ask { .. } | Step::Wait { .. } => true,
+                    Step::Control { action, .. } => action.can_be_undefined(),
+                    _ => false,
+                };
                 return def.program.is_some()
-                    && matches!(step, Step::Ask { .. } | Step::Wait { .. })
+                    && can_be_empty
                     && record.status == StepStatus::Completed
                     && record.result.is_none();
             }
@@ -328,6 +354,7 @@ impl Entry {
             let value = record.result.as_ref().unwrap_or(&Value::Null);
             if let Step::Agent {
                 returns: Some(shape),
+                catch: false,
                 ..
             } = step
             {
@@ -336,7 +363,8 @@ impl Entry {
             def.program
                 .as_ref()
                 .is_none_or(|program| program.check_output(step.name(), value).is_ok())
-        })
+        });
+        valid && passing == 0
     }
 
     // Only a saved Ready step can issue a prompt. Do not guess a cursor from

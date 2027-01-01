@@ -114,6 +114,9 @@ pub struct StepRecord {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) no_answer: bool,
+    // An if or else left this step out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) skipped: bool,
     pub started_at: String,
     pub ended_at: Option<String>,
     pub failures: Vec<Failure>,
@@ -128,14 +131,16 @@ pub(super) fn mcp_kind(name: &str) -> &str {
 
 impl StepRecord {
     pub(super) fn visible(&self) -> bool {
-        self.kind != "body" || self.status == StepStatus::Failed
+        !self.skipped && (self.kind != "body" || self.status == StepStatus::Failed)
     }
 
     // Option<Value> decodes both an absent output and JSON null as None.
     pub(super) fn output(&self) -> Option<&Value> {
         self.result.as_ref().or_else(|| {
-            (self.status == StepStatus::Completed && matches!(self.kind.as_str(), "wait" | "store"))
-                .then_some(&Value::Null)
+            (self.status == StepStatus::Completed
+                && !self.skipped
+                && matches!(self.kind.as_str(), "wait" | "store"))
+            .then_some(&Value::Null)
         })
     }
 }
@@ -382,7 +387,12 @@ impl Entry {
                 .iter()
                 .filter(|step| step.status == StepStatus::Failed)
                 .count(),
-            total: self.visible_steps.unwrap_or(self.total),
+            total: self.visible_steps.unwrap_or(self.total).saturating_sub(
+                self.steps
+                    .iter()
+                    .filter(|step| step.skipped && step.kind != "body")
+                    .count(),
+            ),
             step: self
                 .steps
                 .iter()

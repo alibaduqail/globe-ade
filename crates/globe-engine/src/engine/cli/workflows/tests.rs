@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 mod agents;
 mod author;
+mod language;
 mod source;
 
 use super::*;
@@ -1031,6 +1032,7 @@ fn a_failed_checkpoint_blocks_a_new_send_and_replays_only_the_saved_receipt() {
 }
 
 mod children;
+mod outcomes;
 mod returns;
 mod timers;
 

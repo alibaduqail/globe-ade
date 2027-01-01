@@ -1,6 +1,6 @@
 use super::{
     Returns, Summary,
-    source::{self, Control, Program, Text},
+    source::{self, Access, Control, Program, Text},
 };
 use crate::{accounts::Provider, models::Model};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
@@ -105,6 +105,9 @@ pub enum Step {
     Value {
         name: String,
         value: Text,
+        // Return a failure as data, as step.try does.
+        #[serde(skip)]
+        catch: bool,
     },
     #[serde(skip)]
     Control {
@@ -136,6 +139,11 @@ pub enum Step {
         timeout_seconds: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         returns: Option<Returns>,
+        // The reply is JSON that only the T3 source describes.
+        #[serde(skip)]
+        json: bool,
+        #[serde(skip)]
+        catch: bool,
     },
     Ask {
         name: String,
@@ -176,6 +184,8 @@ pub enum Step {
         key: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        #[serde(skip)]
+        access: Option<Access>,
     },
 }
 

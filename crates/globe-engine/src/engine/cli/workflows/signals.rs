@@ -388,8 +388,24 @@ impl Book {
             // Each iteration completes one of the definition's bounded steps.
             while let Some(step) = def.steps.get(run.steps.len().saturating_sub(1)) {
                 let value = match (&run.phase, step) {
-                    (Phase::Ready, Step::Store { key, from, .. }) => {
-                        match self.shared.step(run, key, from.as_deref()) {
+                    (
+                        Phase::Ready,
+                        Step::Store {
+                            name,
+                            key,
+                            from,
+                            access,
+                        },
+                    ) => {
+                        let value = match (access, &def.program) {
+                            (Some(access), Some(program)) => {
+                                self.shared.access(run, key, access, |value| {
+                                    program.check_output(name, value)
+                                })
+                            }
+                            _ => self.shared.step(run, key, from.as_deref()),
+                        };
+                        match value {
                             Ok(value) => value,
                             Err(error) => {
                                 run.fail(&error, false, now);

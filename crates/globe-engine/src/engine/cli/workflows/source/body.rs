@@ -1,4 +1,5 @@
 use super::*;
+use expression::Node;
 
 impl Parser<'_> {
     pub(super) fn body(&mut self) -> Result<()> {
@@ -10,7 +11,7 @@ impl Parser<'_> {
                 return Err("Keep () and => on the same line.".into());
             }
             self.expect("=>")?;
-            let value = self.succeed()?;
+            let value = self.effect()?;
             self.control(None, Action::Return(value));
             return Ok(());
         }
@@ -42,12 +43,26 @@ impl Parser<'_> {
         self.close()
     }
 
-    fn succeed(&mut self) -> Result<Expr> {
+    // The supported effects only compute a value, so none needs an executor.
+    fn effect(&mut self) -> Result<Expr> {
         self.expect("Effect")?;
         self.expect(".")?;
-        self.expect("succeed")?;
-        self.expect("(")?;
-        let value = self.expr(0)?;
+        let value = match self.ident()?.as_str() {
+            "void" => return Ok(Expr::null()),
+            "succeed" => {
+                self.expect("(")?;
+                self.expr(0)?
+            }
+            "sync" | "try" => {
+                self.expect("(")?;
+                self.thunk(0)?.0
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported Effect.{other}. Use Effect.succeed, Effect.sync or Effect.try."
+                ));
+            }
+        };
         self.close()?;
         Ok(value)
     }
@@ -69,55 +84,30 @@ impl Parser<'_> {
             if self.eat("for") {
                 ended = self.for_of()?;
             } else if self.eat("if") {
-                self.expect("(")?;
-                let test = self.expr(0)?;
-                self.expect(")")?;
-                let block = self.eat("{");
-                self.expect("return")?;
-                let action = self.terminal()?;
-                self.end_statement()?;
-                if block {
-                    self.expect("}")?;
-                }
-                self.control(Some(test), action);
+                ended = self.branch()?;
             } else if self.eat("return") {
                 let action = self.terminal()?;
                 self.control(None, action);
                 ended = true;
                 self.end_statement()?;
             } else {
-                let variable = if self.eat("const") {
+                let pattern = if self.eat("const") {
                     if !braced {
-                        return Err("Use braces around a loop body with declarations.".into());
+                        return Err("Use braces around a declaration.".into());
                     }
-                    let name = self.ident()?;
+                    let pattern = self.pattern()?;
                     self.expect("=")?;
-                    Some(name)
+                    Some(pattern)
                 } else {
                     None
                 };
-                self.expect("yield")?;
-                self.yield_star()?;
-                let kind = self.t3()?;
-                self.expect("(")?;
-                let directive: Option<fn(Expr) -> Action> = match kind.as_str() {
-                    "title" => Some(Action::Title),
-                    "tags" => Some(Action::Tags),
-                    "subject" => Some(Action::Subject),
-                    "stop" => Some(Action::Stop),
-                    "skip" => Some(Action::Skip),
-                    _ => None,
-                };
-                if let Some(directive) = directive {
-                    if variable.is_some() {
-                        return Err(format!("{kind} does not return a value."));
-                    }
-                    let value = self.expr(0)?;
-                    self.close()?;
-                    ended = matches!(kind.as_str(), "stop" | "skip");
-                    self.control(None, directive(value));
+                if self.eat("yield") {
+                    self.yield_star()?;
+                    ended = self.perform(pattern)?;
+                } else if let Some(pattern) = pattern {
+                    self.local(pattern)?;
                 } else {
-                    self.step(&kind, variable)?;
+                    return Err("Expected yield.".into());
                 }
                 self.end_statement()?;
             }
@@ -128,13 +118,185 @@ impl Parser<'_> {
         Ok(ended)
     }
 
+    // A body with its own names. It is one statement without braces.
+    fn block(&mut self) -> Result<bool> {
+        if self.outer_scopes.len() >= 16 {
+            return Err("Loops and blocks may be nested at most 16 levels.".into());
+        }
+        self.outer_scopes.push(std::mem::take(&mut self.bindings));
+        let braced = self.eat("{");
+        let ended = self.statements(braced)?;
+        self.bindings = self.outer_scopes.pop().expect("saved block scope");
+        Ok(ended)
+    }
+
+    fn branch(&mut self) -> Result<bool> {
+        self.expect("(")?;
+        let test = self.expr(0)?;
+        self.expect(")")?;
+        let start = self.at;
+        let block = self.eat("{");
+        if self.eat("return") {
+            // One conditional statement. Saved runs count steps by position, so
+            // this form must keep compiling to a single step.
+            let action = self.terminal()?;
+            self.end_statement()?;
+            if block {
+                self.expect("}")?;
+            }
+            self.control(Some(test), action);
+            return if self.eat("else") {
+                self.block()
+            } else {
+                Ok(false)
+            };
+        }
+        self.at = start;
+        let enter = self.steps.len();
+        let skip = Expr(Node::Not(Box::new(test)));
+        self.control(None, Action::Pass(0));
+        let ended = self.block()?;
+        if !self.eat("else") {
+            self.pass(enter, Some(skip));
+            return Ok(false);
+        }
+        self.check_step_limit()?;
+        let leave = self.steps.len();
+        if !ended {
+            self.control(None, Action::Pass(0));
+        }
+        self.pass(enter, Some(skip));
+        let other = self.block()?;
+        if !ended {
+            self.pass(leave, None);
+        }
+        Ok(ended && other)
+    }
+
+    // Let the step at this position pass over the steps that now follow it.
+    fn pass(&mut self, at: usize, condition: Option<Expr>) {
+        let count = self.steps.len() - at - 1;
+        if let Step::Control { action, .. } = &mut self.steps[at] {
+            *action = Arc::new(Control {
+                condition,
+                action: Action::Pass(count),
+            });
+        }
+    }
+
+    // Run what follows yield*. True means that the run always ends here.
+    fn perform(&mut self, pattern: Option<Pattern>) -> Result<bool> {
+        let start = self.at;
+        if self.eat("Effect") {
+            self.expect(".")?;
+            if !self.eat("all") {
+                return Err("Use a T3 step or Effect.all after yield*.".into());
+            }
+            let group = self.all()?;
+            if let Some(pattern) = pattern {
+                self.bind_pattern(pattern, group)?;
+            }
+            return Ok(false);
+        }
+        self.at = start;
+        let kind = self.t3()?;
+        let directive: Option<fn(Expr) -> Action> = match kind.as_str() {
+            "title" => Some(Action::Title),
+            "tags" => Some(Action::Tags),
+            "subject" => Some(Action::Subject),
+            "stop" => Some(Action::Stop),
+            "skip" => Some(Action::Skip),
+            _ => None,
+        };
+        if let Some(directive) = directive {
+            self.expect("(")?;
+            if pattern.is_some() {
+                return Err(format!("{kind} does not return a value."));
+            }
+            let value = self.expr(0)?;
+            self.close()?;
+            self.control(None, directive(value));
+            return Ok(matches!(kind.as_str(), "stop" | "skip"));
+        }
+        let result = self.step(&kind)?;
+        if let Some(pattern) = pattern {
+            let result = result.ok_or("A sleep does not return a value.")?;
+            self.bind_pattern(pattern, result)?;
+        }
+        Ok(false)
+    }
+
+    // The steps run one after another in their written order. That is Effect's
+    // default, and a concurrency option only allows more.
+    fn all(&mut self) -> Result<Binding> {
+        self.expect("(")?;
+        self.trivia();
+        let first = self.steps.len();
+        let mut members = BTreeMap::new();
+        let mut member = |p: &mut Self, key: String| {
+            p.check_step_limit()?;
+            let kind = p.t3()?;
+            let result = p.step(&kind)?;
+            // A sleep has no result, and reading it must not compile.
+            if let Some(result) = result {
+                members.insert(key, result);
+            }
+            Ok::<_, String>(())
+        };
+        if self.rest().starts_with('{') {
+            self.fields(|p, key| member(p, key.to_owned()))?;
+        } else {
+            let mut index = 0;
+            self.list(|p| {
+                index += 1;
+                member(p, (index - 1).to_string())
+            })?;
+        }
+        if self.steps.len() == first {
+            return Err("Include a step in Effect.all.".into());
+        }
+        let mut concurrent = false;
+        if self.eat(",") && !self.rest_closes() {
+            self.fields(|p, key| {
+                if key != "concurrency" {
+                    return Err(format!("Unsupported Effect.all option {key}."));
+                }
+                p.trivia();
+                concurrent = if p.rest().starts_with(['"', '\'']) {
+                    if p.string()? != "unbounded" {
+                        return Err("Use a number or \"unbounded\" for concurrency.".into());
+                    }
+                    true
+                } else {
+                    p.version()
+                        .map_err(|_| "Use a positive whole number for concurrency.")?
+                        > 1
+                };
+                Ok(())
+            })?;
+        }
+        self.expect(")")?;
+        // Their clocks would start together in T3 and one by one here.
+        if concurrent
+            && self.steps[first..].iter().any(|step| {
+                matches!(
+                    step,
+                    Step::Ask { .. } | Step::Wait { .. } | Step::Sleep { .. }
+                )
+            })
+        {
+            return Err("Globe runs the steps of Effect.all one at a time. Remove concurrency from questions, waits and sleeps.".into());
+        }
+        Ok(Binding::Group(Arc::new(members)))
+    }
+
     fn for_of(&mut self) -> Result<bool> {
         if self.outer_scopes.len() >= 16 {
-            return Err("Loops may be nested at most 16 levels.".into());
+            return Err("Loops and blocks may be nested at most 16 levels.".into());
         }
         self.expect("(")?;
         self.expect("const")?;
-        let name = self.ident()?;
+        let name = self.pattern()?;
         self.expect("of")?;
         self.trivia();
         let items = if self.rest().starts_with('[') {
@@ -142,16 +304,29 @@ impl Parser<'_> {
         } else {
             self.count_term()?;
             let variable = self.ident()?;
-            if variable == name {
+            if name.names(&variable) {
                 return Err("Use a different name for the loop item and its array.".into());
             }
-            match self.binding(&variable) {
-                Some(Binding::Payload) => return self.input_loop(name, Vec::new()),
-                Some(Binding::Item(path)) => return self.input_loop(name, path.clone()),
-                Some(Binding::Constant(value)) => {
-                    value.as_array().ok_or("Loop over an array.")?.clone()
+            let (source, mut path) = match self.binding(&variable) {
+                Some(Binding::Field(source, path)) => ((**source).clone(), path.clone()),
+                Some(Binding::Item(path)) => (Binding::Payload, path.clone()),
+                Some(other) => (other.clone(), Vec::new()),
+                None => return Err(format!("Unknown variable {variable}.")),
+            };
+            match source {
+                Binding::Payload => return self.input_loop(name, path),
+                Binding::Constant(value) => {
+                    while self.eat(".") {
+                        path.push(self.ident()?);
+                    }
+                    match read_field(&value, &path)? {
+                        Value::Array(items) => items,
+                        _ => return Err("Loop over an array.".into()),
+                    }
                 }
-                _ => return Err("Loop over a literal, imported or payload array.".into()),
+                _ => {
+                    return Err("Loop over a literal, constant or payload array. Use map or filter for earlier results.".into());
+                }
             }
         };
         if items.is_empty() {
@@ -166,7 +341,7 @@ impl Parser<'_> {
         )
     }
 
-    fn input_loop(&mut self, name: String, mut path: Vec<String>) -> Result<bool> {
+    fn input_loop(&mut self, name: Pattern, mut path: Vec<String>) -> Result<bool> {
         while self.eat(".") {
             path.push(self.ident()?);
             if path.len() >= 16 {
@@ -234,7 +409,7 @@ impl Parser<'_> {
 
     fn unroll(
         &mut self,
-        name: String,
+        name: Pattern,
         braced: bool,
         items: impl IntoIterator<Item = Binding>,
     ) -> Result<bool> {
@@ -258,7 +433,7 @@ impl Parser<'_> {
                 return Err("The expanded workflow exceeds 64 KiB.".into());
             }
             self.at = start;
-            self.bind(name.clone(), item)?;
+            self.bind_pattern(name.clone(), item)?;
             ended = self.statements(braced)?;
             self.bindings.clear();
             if ended {
@@ -277,11 +452,13 @@ impl Parser<'_> {
         }
     }
 
-    fn control(&mut self, condition: Option<Expr>, action: Action) {
+    pub(super) fn control(&mut self, condition: Option<Expr>, action: Action) -> String {
+        let name = format!("__body_{}", self.steps.len());
         self.steps.push(Step::Control {
-            name: format!("__body_{}", self.steps.len()),
+            name: name.clone(),
             action: Arc::new(Control { condition, action }),
         });
+        name
     }
 
     fn terminal(&mut self) -> Result<Action> {
@@ -308,7 +485,15 @@ impl Parser<'_> {
         }
     }
 
-    fn step(&mut self, kind: &str, variable: Option<String>) -> Result<()> {
+    fn step(&mut self, kind: &str) -> Result<Option<Binding>> {
+        let catch = self.eat(".");
+        if catch {
+            self.expect("try")?;
+            if !matches!(kind, "step" | "agent") {
+                return Err(format!("{kind}.try is not available."));
+            }
+        }
+        self.expect("(")?;
         let name = match self.step_name()? {
             Some(name)
                 if !identifier(&name)
@@ -323,16 +508,21 @@ impl Parser<'_> {
         };
         self.expect(",")?;
         if kind == "sleep" {
-            if variable.is_some() {
-                return Err("A sleep does not return a value.".into());
-            }
             let seconds = self.duration()?;
             self.close()?;
             self.steps.push(Step::Sleep { name, seconds });
-            return Ok(());
+            return Ok(None);
         }
         let (step, binding) = match kind {
-            "agent" => (self.agent(&name)?, Binding::Agent(name)),
+            "agent" => {
+                let step = self.agent(&name, catch)?;
+                let binding = if catch {
+                    Binding::Output(name)
+                } else {
+                    Binding::Agent(name)
+                };
+                (step, binding)
+            }
             "invoke" => {
                 let mut workflow = None;
                 let mut version = None;
@@ -390,16 +580,32 @@ impl Parser<'_> {
                     _ => Err(format!("Unsupported step option {key}.")),
                 })?;
                 self.expect(",")?;
-                let value = Text::source(self.succeed()?);
-                self.outputs
-                    .insert(name.clone(), shape.ok_or("Declare step returns.")?);
-                (
+                let shape = shape.ok_or("Declare step returns.")?;
+                let step = if let Some((key, access)) = self.store_access()? {
+                    if catch {
+                        return Err("Use step instead of step.try for the store.".into());
+                    }
+                    if !matches!(access, Access::Get { .. })
+                        && shape.check(&Value::Null, &name).is_err()
+                    {
+                        return Err("Use returns: Schema.Void for a store change.".into());
+                    }
+                    Step::Store {
+                        name: name.clone(),
+                        key,
+                        from: None,
+                        access: Some(access),
+                    }
+                } else {
                     Step::Value {
                         name: name.clone(),
-                        value,
-                    },
-                    Binding::Output(name),
-                )
+                        value: Text::source(self.effect()?),
+                        catch,
+                    }
+                };
+                let shape = if catch { Schema::attempt(shape) } else { shape };
+                self.outputs.insert(name.clone(), shape);
+                (step, Binding::Output(name))
             }
             "ask" => {
                 let step = self.ask(&name)?;
@@ -417,11 +623,8 @@ impl Parser<'_> {
             _ => return Err(format!("Unsupported T3.{kind} step.")),
         };
         self.close()?;
-        if let Some(name) = variable {
-            self.bind(name, binding)?;
-        }
         self.steps.push(step);
-        Ok(())
+        Ok(Some(binding))
     }
 
     fn ask(&mut self, name: &str) -> Result<Step> {
@@ -435,7 +638,7 @@ impl Parser<'_> {
             match key {
                 "title" => title = Some(Text::source(p.expr(0)?)),
                 "choices" => choices = Some(p.list(Self::choice)?),
-                "kind" => question_kind = Some(p.string()?),
+                "kind" => question_kind = Some(p.fixed_string()?),
                 "data" => data = Some(Arc::new(p.expr(0)?)),
                 "links" => links = Some(Arc::new(p.expr(0)?)),
                 "timeout" => timeout_seconds = Some(p.duration()?),
@@ -460,15 +663,15 @@ impl Parser<'_> {
     fn choice(&mut self) -> Result<Choice> {
         self.trivia();
         if !self.rest().starts_with('{') {
-            return self.string().map(Choice::Text);
+            return self.fixed_string().map(Choice::Text);
         }
         let mut value = None;
         let mut description = None;
         let mut require_reason = false;
         self.fields(|p, key| {
             match key {
-                "value" => value = Some(p.string()?),
-                "description" => description = Some(p.string()?),
+                "value" => value = Some(p.fixed_string()?),
+                "description" => description = Some(p.fixed_string()?),
                 "requireReason" => {
                     require_reason = p
                         .literal()?

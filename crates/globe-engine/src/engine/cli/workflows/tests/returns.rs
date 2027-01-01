@@ -10,7 +10,7 @@ const INSPECT: &str = r#"{
     ]
 }"#;
 
-fn scripted(text: &str) -> String {
+pub(super) fn scripted(text: &str) -> String {
     let mut sent = false;
     TEXT.lines()
         .map(|line| {

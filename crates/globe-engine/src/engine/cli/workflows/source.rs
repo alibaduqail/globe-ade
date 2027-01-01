@@ -1,8 +1,11 @@
 //! Compile the supported T3 grammar into the same durable steps as native JSON.
 //! Only named steps and earlier, immutable results are addressable from source.
 mod agent;
+mod bindings;
 mod body;
+mod evaluate;
 mod expression;
+mod methods;
 mod modules;
 mod schema;
 mod syntax;
@@ -14,6 +17,9 @@ use super::{
     machine,
 };
 use crate::engine::cli::schedules::Schedule;
+pub use bindings::Access;
+use bindings::{Pattern, StoreKey};
+use evaluate::read_field;
 use expression::Binding;
 pub(super) use expression::{Expr, Text};
 use schema::Schema;
@@ -131,16 +137,49 @@ enum Action {
     Stop(Expr),
     Skip(Expr),
     Return(Expr),
+    Let(Expr),
+    // Pass over this many of the following steps.
+    Pass(usize),
+}
+
+/// What a body statement leaves for the run to record.
+#[derive(Default)]
+pub(super) struct Applied {
+    pub(super) value: Option<Value>,
+    pub(super) undefined: bool,
+    pub(super) pass: usize,
 }
 
 impl Control {
-    pub(super) fn apply(&self, run: &mut Entry, program: &Program) -> Result<()> {
+    pub(super) fn can_be_undefined(&self) -> bool {
+        matches!(self.action, Action::Let(_))
+    }
+
+    // Earlier results never change, so a restart finds the same path.
+    pub(super) fn passes(&self, run: &Entry) -> Result<usize> {
+        let Action::Pass(count) = self.action else {
+            return Ok(0);
+        };
+        let applies = match &self.condition {
+            Some(test) => test.condition(run)?,
+            None => true,
+        };
+        Ok(if applies { count } else { 0 })
+    }
+
+    pub(super) fn apply(&self, run: &mut Entry, program: &Program) -> Result<Applied> {
+        let mut applied = Applied::default();
         if let Some(test) = &self.condition
-            && !test.boolean(run)?
+            && !test.condition(run)?
         {
-            return Ok(());
+            return Ok(applied);
         }
         match &self.action {
+            Action::Pass(count) => applied.pass = *count,
+            Action::Let(value) => {
+                applied.value = value.optional(run)?;
+                applied.undefined = applied.value.is_none();
+            }
             Action::Title(value) => {
                 let title: String = value.string(run)?.chars().take(200).collect();
                 if !label(&title, 512) {
@@ -190,14 +229,14 @@ impl Control {
                 run.phase = Phase::Skipped(value.string(run)?.chars().take(1024).collect());
             }
             Action::Return(value) => {
-                let value = value.value(run)?;
+                let value = value.optional(run)?.unwrap_or(Value::Null);
                 if let Some(schema) = &program.returns {
                     schema.check(&value, "return")?;
                 }
                 run.phase = Phase::Returned(value);
             }
         }
-        Ok(())
+        Ok(applied)
     }
 }
 
@@ -217,6 +256,11 @@ struct Parser<'a> {
     payload: Option<Schema>,
     project: Option<String>,
     outputs: BTreeMap<String, Schema>,
+    // Inferred shapes of saved constants. They guide the compiler only.
+    shapes: BTreeMap<String, Schema>,
+    // The values of the enclosing array callbacks.
+    params: Vec<Schema>,
+    schema_nodes: usize,
     steps: Vec<Step>,
 }
 
@@ -271,7 +315,10 @@ impl Parser<'_> {
     ) -> Result<Definition> {
         let modules = self.imports(load)?;
         while self.eat("const") {
-            self.expect("{")?;
+            if !self.eat("{") {
+                self.declaration()?;
+                continue;
+            }
             while !self.eat("}") {
                 let member = self.ident()?;
                 if !matches!(
@@ -288,6 +335,7 @@ impl Parser<'_> {
                         | "tags"
                         | "subject"
                         | "skip"
+                        | "store"
                         | "every"
                         | "daily"
                         | "Tick"
@@ -366,11 +414,11 @@ impl Parser<'_> {
                     Step::Control { action, .. }
                         if matches!(
                             action.action,
-                            Action::Stop(_) | Action::Skip(_) | Action::Return(_)
+                            Action::Stop(_) | Action::Skip(_) | Action::Return(_) | Action::Pass(_)
                         ) =>
                     {
                         return Err(
-                            "Keep early exits out of workflows with agent or child calls in payload loops."
+                            "Keep early exits and if blocks out of workflows with agent or child calls in payload loops."
                                 .into(),
                         );
                     }

@@ -6,7 +6,7 @@ use serde::{
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
-const INVALID: &str = "The final agent reply must be a JSON object matching returns. Check the agent thread, then retry the step.";
+const INVALID: &str = "The final agent reply must be JSON matching returns. Check the agent thread, then retry the step.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -57,6 +57,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Fields<T> {
         }
         deserializer.deserialize_map(Object(PhantomData))
     }
+}
+
+pub(super) fn parse_json(text: &str) -> Result<Value, &'static str> {
+    serde_json::from_str(text)
+        .ok()
+        .filter(valid_input)
+        .ok_or(INVALID)
 }
 
 impl Returns {

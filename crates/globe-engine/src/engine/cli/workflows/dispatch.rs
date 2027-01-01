@@ -1,7 +1,7 @@
 use super::super::{Accepted, Pending, RunStatus, UNKNOWN, accepted, wait};
 use super::{
     Book, Definition, Engine, Entry, Interrupt, PROJECT, Phase, Registry, Step,
-    definition::TEXT_LIMIT, lock, store::FULL,
+    definition::TEXT_LIMIT, lock, machine::done, returns::parse_json, store::FULL,
 };
 use crate::{
     engine::{SupervisedId, SupervisedLaunch},
@@ -106,7 +106,7 @@ impl Entry {
         }
     }
 
-    fn interrupted(&mut self, now: Timestamp, uncertain: bool) -> bool {
+    fn interrupted(&mut self, def: &Definition, now: Timestamp, uncertain: bool) -> bool {
         match &self.phase {
             Phase::Agent {
                 stop: Some(Interrupt::Cancel(reason)),
@@ -124,10 +124,43 @@ impl Entry {
             Phase::Agent {
                 stop: Some(Interrupt::Timeout),
                 ..
-            } => self.fail(if uncertain { UNCERTAIN } else { TIMEOUT }, uncertain, now),
+            } => {
+                if uncertain {
+                    self.fail(UNCERTAIN, true, now);
+                } else {
+                    self.agent_failed(def, TIMEOUT, now);
+                }
+            }
             _ => return false,
         }
         true
+    }
+}
+
+impl Definition {
+    fn agent_value(&self, index: usize, reply: String) -> Result<Value, String> {
+        let Some(Step::Agent {
+            name,
+            returns,
+            json,
+            catch,
+            ..
+        }) = self.steps.get(index)
+        else {
+            return Err(UNCERTAIN.into());
+        };
+        let value = match returns {
+            Some(shape) => shape.parse(&reply)?,
+            None if *json => parse_json(&reply)?,
+            None => Value::String(reply),
+        };
+        let value = if *catch { done(value) } else { value };
+        if let Some(program) = &self.program {
+            program.check_output(name, &value).map_err(|error| {
+                format!("The final agent reply does not match returns. {error}")
+            })?;
+        }
+        Ok(value)
     }
 }
 
@@ -304,7 +337,7 @@ impl Engine {
                         if run.actor.is_some()
                             && let Err(error) = super::Request::check_launch(&model, &delivery.text)
                         {
-                            run.fail(&error, false, now);
+                            run.agent_failed(&definition, &error, now);
                             lock(store).replace(&mut run, now)?;
                             continue;
                         }
@@ -333,7 +366,7 @@ impl Engine {
                         lock(store).pending.insert(delivery.id.command, pending);
                         continue;
                     }
-                    run.fail(PROJECT, false, now);
+                    run.agent_failed(&definition, PROJECT, now);
                 }
                 Phase::Agent { .. } => {
                     if !self.observe_workflow(&mut run, &definition, now)? {
@@ -378,8 +411,12 @@ impl Engine {
                 Ok(Some(thread)) => step.thread_id = Some(thread),
                 Err(error) => {
                     let uncertain = error == UNKNOWN;
-                    if !run.interrupted(now, uncertain) {
-                        run.fail(if uncertain { UNCERTAIN } else { &error }, uncertain, now);
+                    if !run.interrupted(definition, now, uncertain) {
+                        if uncertain {
+                            run.fail(UNCERTAIN, true, now);
+                        } else {
+                            run.agent_failed(definition, &error, now);
+                        }
                     }
                     return Ok(true);
                 }
@@ -426,7 +463,7 @@ impl Engine {
                     .map(|state| (handle, state))
             });
         let Some((handle, (turn, live, stopping, outcome))) = observation else {
-            if !run.interrupted(now, true) {
+            if !run.interrupted(definition, now, true) {
                 run.fail(UNCERTAIN, true, now);
             }
             return Ok(true);
@@ -447,7 +484,7 @@ impl Engine {
         }
         if matches!(run.phase, Phase::Agent { stop: Some(_), .. }) {
             if !live {
-                run.interrupted(now, false);
+                run.interrupted(definition, now, false);
                 return Ok(true);
             }
             if !stopping {
@@ -466,33 +503,29 @@ impl Engine {
         match status {
             RunStatus::Waiting => return Ok(!std::mem::replace(waiting, true) || first),
             RunStatus::Stopped | RunStatus::Failed => {
-                run.fail(text.as_deref().unwrap_or("The agent stopped."), false, now)
+                run.agent_failed(
+                    definition,
+                    text.as_deref().unwrap_or("The agent stopped."),
+                    now,
+                );
             }
             RunStatus::Completed => {
                 let reply = text
                     .unwrap_or_else(|| "Child task completed without an assistant result.".into());
                 if reply.len() > TEXT_LIMIT {
-                    run.fail(
+                    run.agent_failed(
+                        definition,
                         "The agent reply exceeds 64 KiB. Open its thread to read the result.",
-                        false,
                         now,
                     );
                 } else {
-                    let value = match definition.steps.get(run.steps.len() - 1) {
-                        Some(Step::Agent {
-                            returns: Some(shape),
-                            ..
-                        }) => match shape.parse(&reply) {
-                            Ok(data) => data,
-                            Err(reason) => {
-                                run.fail(reason, false, now);
-                                return Ok(true);
-                            }
-                        },
-                        _ => Value::String(reply),
-                    };
-                    run.complete(Some(value), now);
-                    run.advance(definition, now);
+                    match definition.agent_value(run.steps.len() - 1, reply) {
+                        Ok(value) => {
+                            run.complete(Some(value), now);
+                            run.advance(definition, now);
+                        }
+                        Err(reason) => run.agent_failed(definition, &reason, now),
+                    }
                 }
             }
         }

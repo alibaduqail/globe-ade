@@ -4,7 +4,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 impl Parser<'_> {
-    pub(super) fn agent(&mut self, name: &str) -> Result<Step> {
+    pub(super) fn agent(&mut self, name: &str, catch: bool) -> Result<Step> {
         let mut brief = None;
         let mut title = None;
         let mut provider = Driver::Project;
@@ -23,8 +23,8 @@ impl Parser<'_> {
                     let mut instance = None;
                     p.fields(|p, field| {
                         match field {
-                            "instanceId" => instance = Some(p.string()?),
-                            "model" => model = Some(p.string()?),
+                            "instanceId" => instance = Some(p.fixed_string()?),
+                            "model" => model = Some(p.fixed_string()?),
                             _ => return Err(format!("Unsupported model option {field}.")),
                         }
                         Ok(())
@@ -39,12 +39,12 @@ impl Parser<'_> {
                     }
                 }
                 "runtimeMode" => {
-                    if p.string()? != "approval-required" {
+                    if p.fixed_string()? != "approval-required" {
                         return Err("Native workflow agents require approval-required mode.".into());
                     }
                 }
                 "interactionMode" => {
-                    plan = match p.string()?.as_str() {
+                    plan = match p.fixed_string()?.as_str() {
                         "plan" => true,
                         "default" => false,
                         _ => return Err("Use plan or default for interactionMode.".into()),
@@ -56,7 +56,7 @@ impl Parser<'_> {
                         if field != "type" {
                             return Err(format!("Unsupported workspace option {field}."));
                         }
-                        kind = Some(p.string()?);
+                        kind = Some(p.fixed_string()?);
                         Ok(())
                     })?;
                     worktree = match kind.as_deref() {
@@ -70,7 +70,9 @@ impl Parser<'_> {
             }
             Ok(())
         })?;
-        let returns = shape.agent_returns()?;
+        let returns = shape.agent_returns();
+        let json = returns.is_none() && shape != Schema::String;
+        let shape = if catch { Schema::attempt(shape) } else { shape };
         self.outputs.insert(name.to_owned(), shape);
         Ok(Step::Agent {
             name: name.to_owned(),
@@ -82,11 +84,13 @@ impl Parser<'_> {
             plan,
             timeout_seconds,
             returns,
+            json,
+            catch,
         })
     }
 
     fn project(&mut self) -> Result<()> {
-        let value = self.string()?;
+        let value = self.fixed_string()?;
         let id = if let Ok(id) = Uuid::try_parse(&value) {
             id.to_string()
         } else if Path::new(&value).is_absolute() && label(&value, 4096) {
@@ -103,11 +107,11 @@ impl Parser<'_> {
 }
 
 impl Schema {
-    fn agent_returns(&self) -> Result<Option<Returns>> {
-        let fields = match self {
-            Self::String => return Ok(None),
-            Self::Struct(fields) => fields,
-            _ => return Err("An agent can return text or a flat Schema.Struct.".into()),
+    // A flat object keeps the native check, which also rejects duplicate
+    // keys. Program::check_output checks every other shape.
+    fn agent_returns(&self) -> Option<Returns> {
+        let Self::Struct(fields) = self else {
+            return None;
         };
         let mut shape = serde_json::Map::new();
         for (key, field) in fields {
@@ -115,12 +119,10 @@ impl Schema {
                 Self::String => "string",
                 Self::Boolean => "boolean",
                 Self::Number => "number",
-                _ => return Err("Use String, Boolean or Number for agent output fields.".into()),
+                _ => return None,
             };
             shape.insert(key.clone(), Value::from(kind));
         }
-        serde_json::from_value(Value::Object(shape))
-            .map(Some)
-            .map_err(|e| e.to_string())
+        serde_json::from_value(Value::Object(shape)).ok()
     }
 }

@@ -1,4 +1,6 @@
-use super::{Actor, Book, Entry, Snapshot, definition::label, machine::valid_input};
+use super::{
+    Actor, Book, Entry, Snapshot, definition::label, machine::valid_input, source::Access,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -138,6 +140,46 @@ impl Shared {
         }
         self.revision = revision;
         Ok(())
+    }
+
+    // Check the step's result before the store changes, so a step that fails
+    // leaves no write behind for its retry.
+    pub(super) fn access(
+        &mut self,
+        run: &Entry,
+        key: &str,
+        access: &Access,
+        check: impl FnOnce(&Value) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let actor = run.actor.as_ref();
+        let current = self.get(actor).and_then(|map| map.get(key));
+        match access {
+            Access::Get { schema, absent } => {
+                let value = match current {
+                    Some(value) => {
+                        schema.check(value, key)?;
+                        value.clone()
+                    }
+                    None => absent.optional(run)?.unwrap_or(Value::Null),
+                };
+                check(&value)?;
+                Ok(value)
+            }
+            Access::Set { schema, value } => {
+                let value = value.value(run)?;
+                schema.check(&value, key)?;
+                check(&Value::Null)?;
+                self.update(actor, key.into(), Some(value), None)?;
+                Ok(Value::Null)
+            }
+            Access::Delete => {
+                check(&Value::Null)?;
+                if current.is_some() {
+                    self.update(actor, key.into(), None, None)?;
+                }
+                Ok(Value::Null)
+            }
+        }
     }
 
     pub(super) fn step(

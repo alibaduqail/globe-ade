@@ -1308,14 +1308,16 @@ fn a_window_hears_once_of_a_worktree_made_while_none_was_open() {
     window.cut();
     host.release("go");
     owner.desk(Action::Submit("Hello".into())).unwrap();
-    // Only looks, because what it took would be heard.
+    // Wait on the owner while disconnected. Taking its notices would consume
+    // the worktree move before the window can hear it.
     let wake = owner.wake();
-    while !owner.read(done) {
+    while !owner.read(|t| done(t) && outside_count(t).is_some()) {
         wake.recv_blocking().unwrap();
     }
     assert!(owner.read(|t| t.record().worktree().is_some()));
     window.relink(&host);
     same(&copy, &owner);
+    assert_eq!(copy.read(outside_count), Some(0));
     until_news(&copy, |notice| matches!(notice, Notice::Moved));
     window.cut();
     window.relink(&host);
@@ -1933,7 +1935,9 @@ fn every_action_does_the_same_to_a_copy() {
             assert_eq!(thread.record().draft, "Compare");
         }
         steps.close();
-        until(&copy, |t| !t.busy() && t.saving_reply().is_none());
+        until(&copy, |t| {
+            !t.busy() && t.saving_reply().is_none() && outside_count(t).is_some()
+        });
         assert!(copy.read(done));
         assert_eq!(copy.read(outside_count), Some(0));
         assert!(copy.read(|t| t.comparison_pin().is_none()));

@@ -1,12 +1,14 @@
-//! Linear, Jira Cloud, Azure DevOps and Bitbucket Cloud for one project on this computer.
-//! The connection is saved in the private Globe profile, and its token in the user's
-//! keychain or 1Password. A repository can suggest a scope, but it never chooses an address
-//! or a login.
+//! Linear, Jira, Azure DevOps and Bitbucket for one project on this computer, in the cloud or
+//! on the user's own server. The connection is saved in the private Globe profile, and its
+//! token in the user's keychain or 1Password. A repository can suggest a cloud scope, but it
+//! never chooses an address or a login.
 mod adf;
 mod azure;
 mod bitbucket;
+mod bitbucket_server;
 mod jira;
 mod linear;
+mod origin;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -171,8 +173,45 @@ pub fn work_item(url: &url::Url) -> Option<WorkItem> {
 }
 
 impl Service {
+    /// Match a link against an already selected server and project. A pasted
+    /// URL cannot choose the server, a login or an API path.
+    pub fn server_item(self, repository: &str, input: &str) -> Option<WorkItem> {
+        if !self.self_managed() || input.len() > 2048 || repository.len() > 1024 {
+            return None;
+        }
+        let (site, scope) = self.parts(repository);
+        let (canonical, project) = self.place(site, scope).ok()?;
+        if canonical != site || project != scope {
+            return None;
+        }
+        let address = input.split(['?', '#']).next()?.trim_end_matches('/');
+        let number = address.rsplit(['-', '/']).next()?.parse::<u64>().ok()?;
+        if !(1..=i32::MAX as u64).contains(&number) || address != self.url(repository, number) {
+            return None;
+        }
+        Some(WorkItem {
+            url: address.to_owned(),
+            scope: repository.to_owned(),
+            number,
+        })
+    }
+
+    /// Splits a repository that [`Connection::target`] wrote. A server's site can hold
+    /// slashes, and only a Bitbucket Data Center scope does.
+    fn parts(self, repository: &str) -> (&str, &str) {
+        let at = match self {
+            Self::BitbucketDataCenter => repository.rmatch_indices('/').nth(1).map(|(at, _)| at),
+            _ => repository.rfind('/'),
+        };
+        at.map_or((repository, ""), |at| {
+            (&repository[..at], &repository[at + 1..])
+        })
+    }
+
     pub(super) fn url(self, repository: &str, number: u64) -> String {
-        let (site, scope) = repository.split_once('/').unwrap_or((repository, ""));
+        let (site, scope) = self.parts(repository);
+        // The site was checked when the connection was made.
+        let server = || origin::Origin::typed(site).map(|origin| origin.base());
         match self {
             Self::Linear => format!("https://linear.app/{site}/issue/{scope}-{number}"),
             Self::Jira => format!("https://{site}/browse/{scope}-{number}"),
@@ -184,16 +223,32 @@ impl Service {
             Self::Bitbucket => {
                 format!("https://bitbucket.org/{site}/{scope}/pull-requests/{number}")
             }
+            Self::JiraDataCenter => server()
+                .map(|base| format!("{base}/browse/{scope}-{number}"))
+                .unwrap_or_default(),
+            Self::AzureServer => server()
+                .map(|base| format!("{base}/{}/_workitems/edit/{number}", encode(scope)))
+                .unwrap_or_default(),
+            Self::BitbucketDataCenter => {
+                let (project, name) = scope.split_once('/').unwrap_or_default();
+                server()
+                    .map(|base| {
+                        format!("{base}/projects/{project}/repos/{name}/pull-requests/{number}")
+                    })
+                    .unwrap_or_default()
+            }
         }
     }
 
     pub(super) fn label(self, repository: &str, number: u64) -> String {
         match self {
-            Self::Linear | Self::Jira => {
+            Self::Linear | Self::Jira | Self::JiraDataCenter => {
                 let scope = repository.rsplit('/').next().unwrap_or_default();
                 format!("{scope}-{number}")
             }
-            Self::Azure | Self::Bitbucket => format!("#{number}"),
+            Self::Azure | Self::Bitbucket | Self::AzureServer | Self::BitbucketDataCenter => {
+                format!("#{number}")
+            }
         }
     }
 }
@@ -314,9 +369,10 @@ impl Web<'_> {
         let skip = skipped(page, limit)?;
         let mut page = match self.service() {
             Service::Linear => linear::list(self, filter, skip, limit),
-            Service::Jira => jira::list(self, filter, skip, limit),
-            Service::Azure => azure::list(self, filter, skip, limit),
+            Service::Jira | Service::JiraDataCenter => jira::list(self, filter, skip, limit),
+            Service::Azure | Service::AzureServer => azure::list(self, filter, skip, limit),
             Service::Bitbucket => bitbucket::list(self, filter, page, limit),
+            Service::BitbucketDataCenter => bitbucket_server::list(self, filter, skip, limit),
         }?;
         if page.issues.len() > limit {
             return Err(INVALID.into());
@@ -331,9 +387,10 @@ impl Web<'_> {
         }
         let issue = match self.service() {
             Service::Linear => linear::read(self, number),
-            Service::Jira => jira::read(self, number),
-            Service::Azure => azure::read(self, number),
+            Service::Jira | Service::JiraDataCenter => jira::read(self, number),
+            Service::Azure | Service::AzureServer => azure::read(self, number),
             Service::Bitbucket => bitbucket::read(self, number),
+            Service::BitbucketDataCenter => bitbucket_server::read(self, number),
         }?;
         if issue.number != number {
             return Err(INVALID.into());
@@ -345,9 +402,10 @@ impl Web<'_> {
         let issue = self.issue(number)?;
         let comments = skipped(page, COMMENTS).and_then(|skip| match self.service() {
             Service::Linear => linear::comments(self, number, skip),
-            Service::Jira => jira::comments(self, number, skip),
-            Service::Azure => azure::comments(self, number, skip),
+            Service::Jira | Service::JiraDataCenter => jira::comments(self, number, skip),
+            Service::Azure | Service::AzureServer => azure::comments(self, number, skip),
             Service::Bitbucket => bitbucket::comments(self, number, page),
+            Service::BitbucketDataCenter => bitbucket_server::comments(self, number, skip),
         });
         let (mut comments, more, comments_unavailable) = match comments {
             Ok((rows, more)) => (rows, more, false),
@@ -357,15 +415,18 @@ impl Web<'_> {
         comments.reverse();
         let moves = match self.service() {
             Service::Linear => linear::moves(self, &issue),
-            Service::Jira => jira::moves(self, &issue),
-            Service::Azure => azure::moves(self, &issue),
-            Service::Bitbucket => Ok(bitbucket::moves(&issue)),
+            Service::Jira | Service::JiraDataCenter => jira::moves(self, &issue),
+            Service::Azure | Service::AzureServer => azure::moves(self, &issue),
+            Service::Bitbucket | Service::BitbucketDataCenter => Ok(bitbucket::moves(&issue)),
         };
         let related = if related && page == 1 {
             match self.service() {
                 Service::Linear => linear::related(self, number).ok(),
-                Service::Azure => azure::related(self, number).ok(),
-                Service::Jira | Service::Bitbucket => None,
+                Service::Azure | Service::AzureServer => azure::related(self, number).ok(),
+                Service::Jira
+                | Service::JiraDataCenter
+                | Service::Bitbucket
+                | Service::BitbucketDataCenter => None,
             }
         } else {
             None
@@ -383,9 +444,10 @@ impl Web<'_> {
     fn identity(&self) -> Result<Identity, String> {
         let (repository, id, name) = match self.service() {
             Service::Linear => linear::identity(self),
-            Service::Jira => jira::identity(self),
-            Service::Azure => azure::identity(self),
+            Service::Jira | Service::JiraDataCenter => jira::identity(self),
+            Service::Azure | Service::AzureServer => azure::identity(self),
             Service::Bitbucket => bitbucket::identity(self),
+            Service::BitbucketDataCenter => bitbucket_server::identity(self),
         }?;
         Ok(Identity {
             repository,
@@ -416,9 +478,10 @@ impl Web<'_> {
         }
         match self.service() {
             Service::Linear => linear::plan(self, issue, change),
-            Service::Jira => jira::plan(self, issue, change),
-            Service::Azure => azure::plan(self, issue, change),
+            Service::Jira | Service::JiraDataCenter => jira::plan(self, issue, change),
+            Service::Azure | Service::AzureServer => azure::plan(self, issue, change),
             Service::Bitbucket => bitbucket::plan(self, issue, change),
+            Service::BitbucketDataCenter => bitbucket_server::plan(self, issue, change),
         }
     }
 
@@ -462,9 +525,16 @@ impl Web<'_> {
         let (change, payload) = (&review.change, &review.payload);
         match self.service() {
             Service::Linear => linear::apply(self, issue, change, payload, authorize),
-            Service::Jira => jira::apply(self, issue, change, payload, authorize),
-            Service::Azure => azure::apply(self, issue, change, payload, authorize),
+            Service::Jira | Service::JiraDataCenter => {
+                jira::apply(self, issue, change, payload, authorize)
+            }
+            Service::Azure | Service::AzureServer => {
+                azure::apply(self, issue, change, payload, authorize)
+            }
             Service::Bitbucket => bitbucket::apply(self, issue, change, payload, authorize),
+            Service::BitbucketDataCenter => {
+                bitbucket_server::apply(self, issue, change, payload, authorize)
+            }
         }
     }
 }

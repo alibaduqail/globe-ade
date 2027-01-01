@@ -294,3 +294,56 @@ printf '\n200'
     w.run_until_parked();
     assert!(!fs::read_to_string(&saved).unwrap().contains("linear"));
 }
+
+#[gpui::test]
+fn a_tracker_on_your_own_server_is_chosen_and_its_address_typed_in(cx: &mut TestAppContext) {
+    let (scratch, shell, w) = gitlab(cx);
+    let base = scratch.path();
+    let program = base.canonicalize().unwrap().join("curl");
+    // Answers only at the address that was typed in.
+    globe_testing::script(
+        &program,
+        r#"#!/bin/sh
+set -eu
+dir="${0%/*}"
+test "$1" = -q
+cat > "$dir/config"
+api='https://jira.example.com/jira/rest/api/2'
+issue='{"id":"10012","key":"ENG-12","fields":{"summary":"Search fails","description":"h1. Steps","status":{"name":"To Do","statusCategory":{"key":"new"}},"project":{"key":"ENG"},"reporter":{"name":"erin"},"assignee":null,"labels":[],"created":"2026-09-14T14:00:00.000+0000","updated":"2026-09-15T14:00:00.000+0000"}}'
+case "$(cat "$dir/config")" in
+  *"url = \"$api/project/ENG\""*) printf '{"id":"1","key":"ENG"}' ;;
+  *"url = \"$api/myself\""*) printf '{"key":"JIRAUSER1","name":"ada","displayName":"Ada"}' ;;
+  *"url = \"$api/search\""*) printf '{"startAt":0,"total":1,"issues":[%s]}' "$issue" ;;
+  *) exit 7 ;;
+esac
+printf '\n200'
+"#,
+    );
+    w.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.issues.program = Some(program);
+            s.show_issues(window, cx);
+        });
+    });
+    w.run_until_parked();
+    let saved = base.join("support/issue-trackers.json");
+    click(w, "issue-tracker");
+    assert!(w.debug_bounds("jira-data-center").is_none());
+    click(w, "tracker-servers");
+    assert!(w.debug_bounds("bitbucket-data-center").is_some());
+    w.simulate_input("https://jira.example.com/jira/");
+    click(w, "tracker-scope");
+    w.simulate_input("eng");
+    click(w, "tracker-token");
+    w.simulate_input("example-token-123");
+    click(w, "tracker-connect");
+    w.run_until_parked();
+    let file = fs::read_to_string(&saved).unwrap();
+    assert!(file.contains("\"jira-data-center\""), "{file}");
+    assert!(file.contains("\"jira.example.com/jira\"") && !file.contains("example-token-123"));
+    let config = fs::read_to_string(base.join("config")).unwrap();
+    assert!(config.contains("header = \"Authorization: Bearer example-token-123\""));
+    assert!(config.contains("noproxy = \"*\""));
+    assert!(w.debug_bounds("tracker-form").is_none());
+    assert!(w.debug_bounds("issue-open-12").is_some());
+}

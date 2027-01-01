@@ -111,7 +111,13 @@ impl Shell {
         };
         let target = client.target();
         let listing = state.detail.is_none() && state.editor.is_none() && state.review.is_none();
-        let title = format!("{} / {}", target.host.domain(), target.repository);
+        // A server has no domain of its own, and its address begins the repository.
+        let title = match target.host {
+            Host::Service(service) if service.self_managed() => {
+                format!("{} / {}", service.name(), target.repository)
+            }
+            _ => format!("{} / {}", target.host.domain(), target.repository),
+        };
         view = view.child(
             row()
                 .child(

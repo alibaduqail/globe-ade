@@ -54,8 +54,26 @@ impl Thread {
                     add(&mut items, parse(kind, &url)?)?;
                 }
             }
+            Edit::LinkTracker {
+                service,
+                repository,
+                url,
+            } => {
+                let item = Item::tracker(service, &repository, &url)
+                    .map_err(|message| Refusal::Failed(message.into()))?;
+                add(&mut items, item)?;
+            }
             Edit::Unlink { kind, urls } => {
                 for url in urls {
+                    // A private tracker may have been disconnected since the
+                    // link was stored. Its exact saved URL is enough to remove it.
+                    if let Some(index) = items
+                        .iter()
+                        .position(|item| item.kind == kind && item.url == url)
+                    {
+                        items.remove(index);
+                        continue;
+                    }
                     let target = parse(kind, &url)?;
                     items.retain(|item| !item.same(&target));
                 }
@@ -200,6 +218,60 @@ mod tests {
     const PR: &str = "https://github.com/team/repo/pull/3";
     fn thread() -> Thread {
         Thread::new(Record::new("/demo".into()), None, Model::default())
+    }
+
+    #[test]
+    fn a_tracker_link_is_bound_to_the_selected_server_and_survives_disconnect() {
+        use globe_core::git::issues::Service;
+        let mut t = thread();
+        for (service, repository, url, kind) in [
+            (
+                Service::JiraDataCenter,
+                "jira.example.com:8443/jira/ENG",
+                "https://jira.example.com:8443/jira/browse/ENG-7",
+                Kind::Issue,
+            ),
+            (
+                Service::AzureServer,
+                "devops.example.com/tfs/Team/Web App",
+                "https://devops.example.com/tfs/Team/Web%20App/_workitems/edit/7",
+                Kind::Issue,
+            ),
+            (
+                Service::BitbucketDataCenter,
+                "code.example.com/bb/PROJ/repo",
+                "https://code.example.com/bb/projects/PROJ/repos/repo/pull-requests/7",
+                Kind::Pull,
+            ),
+        ] {
+            let link = |url: &str| Edit::LinkTracker {
+                service,
+                repository: repository.into(),
+                url: url.into(),
+            };
+            assert!(
+                t.edit_links(link(&url.replace("example.com", "other.example")))
+                    .is_err()
+            );
+            assert!(t.edit_links(link(&url.replace("https:", "http:"))).is_err());
+            assert!(t.edit_links(link(&url.replace('7', "0"))).is_err());
+            assert!(t.links().is_empty());
+            assert!(t.edit_links(link(url)).unwrap());
+            assert!(!t.edit_links(link(url)).unwrap());
+            let item = &t.links()[0];
+            assert_eq!(item.kind, kind);
+            assert_eq!(item.number, 7);
+            assert_eq!(item.url, url);
+            assert_eq!(item.repository, repository);
+            assert!(
+                t.edit_links(Edit::Unlink {
+                    kind,
+                    urls: vec![url.into()]
+                })
+                .unwrap()
+            );
+            assert!(t.links().is_empty());
+        }
     }
     fn watch() -> Edit {
         Edit::Watch {

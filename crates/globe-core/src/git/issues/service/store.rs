@@ -1,7 +1,7 @@
 //! Connections belong to one project in the private profile. The file names a token and never
 //! holds one. Tokens never enter a repository, a command line or a shared session either.
 use super::super::{FAILED, Host, Target, Workspace};
-use super::{decode, vault};
+use super::{decode, origin::Origin, vault};
 use crate::{
     credentials,
     git::{Stop, command::text},
@@ -38,10 +38,25 @@ pub enum Service {
     Jira,
     Azure,
     Bitbucket,
+    /// Jira Data Center or Server at an address that the user typed in.
+    #[serde(rename = "jira-data-center")]
+    JiraDataCenter,
+    /// An Azure DevOps Server collection at an address that the user typed in.
+    #[serde(rename = "azure-devops-server")]
+    AzureServer,
+    /// Bitbucket Data Center or Server at an address that the user typed in.
+    #[serde(rename = "bitbucket-data-center")]
+    BitbucketDataCenter,
 }
 
 impl Service {
-    pub const ALL: [Self; 4] = [Self::Linear, Self::Jira, Self::Azure, Self::Bitbucket];
+    pub const CLOUD: [Self; 4] = [Self::Linear, Self::Jira, Self::Azure, Self::Bitbucket];
+    /// Each one is used only after the user chooses it and types its address.
+    pub const SERVERS: [Self; 3] = [
+        Self::JiraDataCenter,
+        Self::AzureServer,
+        Self::BitbucketDataCenter,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -49,6 +64,9 @@ impl Service {
             Self::Jira => "Jira Cloud",
             Self::Azure => "Azure DevOps",
             Self::Bitbucket => "Bitbucket Cloud",
+            Self::JiraDataCenter => "Jira Data Center",
+            Self::AzureServer => "Azure DevOps Server",
+            Self::BitbucketDataCenter => "Bitbucket Data Center",
         }
     }
 
@@ -58,24 +76,34 @@ impl Service {
             Self::Jira => "jira",
             Self::Azure => "azure-devops",
             Self::Bitbucket => "bitbucket",
+            Self::JiraDataCenter => "jira-data-center",
+            Self::AzureServer => "azure-devops-server",
+            Self::BitbucketDataCenter => "bitbucket-data-center",
         }
     }
 
+    /// A server has no domain of its own. Its address is the first part of the repository.
     pub fn domain(self) -> &'static str {
         match self {
             Self::Linear => "linear.app",
             Self::Jira => "atlassian.net",
             Self::Azure => "dev.azure.com",
             Self::Bitbucket => "bitbucket.org",
+            Self::JiraDataCenter | Self::AzureServer | Self::BitbucketDataCenter => self.tracker(),
         }
+    }
+
+    /// The address came from the user, not from the service's own domain.
+    pub fn self_managed(self) -> bool {
+        Self::SERVERS.contains(&self)
     }
 
     /// Bitbucket Cloud has no issues any more, so its pull requests take their place.
     pub fn noun(self) -> &'static str {
         match self {
-            Self::Linear | Self::Jira => "issue",
-            Self::Azure => "work item",
-            Self::Bitbucket => "pull request",
+            Self::Linear | Self::Jira | Self::JiraDataCenter => "issue",
+            Self::Azure | Self::AzureServer => "work item",
+            Self::Bitbucket | Self::BitbucketDataCenter => "pull request",
         }
     }
 
@@ -86,15 +114,23 @@ impl Service {
             Self::Jira => Some("Site, such as acme.atlassian.net"),
             Self::Azure => Some("Organization"),
             Self::Bitbucket => Some("Workspace"),
+            Self::JiraDataCenter => Some("Server address, such as https://jira.example.com"),
+            Self::AzureServer => {
+                Some("Collection address, such as https://devops.example.com/tfs/DefaultCollection")
+            }
+            Self::BitbucketDataCenter => {
+                Some("Server address, such as https://bitbucket.example.com")
+            }
         }
     }
 
     pub fn scope_label(self) -> &'static str {
         match self {
             Self::Linear => "Team key, such as ENG",
-            Self::Jira => "Project key, such as ENG",
-            Self::Azure => "Project",
+            Self::Jira | Self::JiraDataCenter => "Project key, such as ENG",
+            Self::Azure | Self::AzureServer => "Project",
             Self::Bitbucket => "Repository",
+            Self::BitbucketDataCenter => "Project key and repository, such as PROJ/app",
         }
     }
 
@@ -140,13 +176,7 @@ impl Service {
                 Ok((format!("{name}.atlassian.net"), key))
             }
             Self::Azure => {
-                let invalid = scope.is_empty()
-                    || scope.chars().count() > 64
-                    || matches!(scope, "." | "..")
-                    || scope
-                        .chars()
-                        .any(|c| c.is_control() || "\\/:*?\"<>|;#$*{},+=[]".contains(c));
-                if !slug(site) || invalid {
+                if !slug(site) || !azure_project(scope) {
                     return Err("Enter the Azure DevOps organization and project names.".into());
                 }
                 Ok((site.into(), scope.into()))
@@ -157,8 +187,57 @@ impl Service {
                 }
                 Ok((site.into(), scope.into()))
             }
+            Self::JiraDataCenter => {
+                let site = Origin::typed(site)?.site();
+                let key = scope.to_ascii_uppercase();
+                if !valid_key(&key) {
+                    return Err("Enter a Jira project key, such as ENG.".into());
+                }
+                Ok((site, key))
+            }
+            Self::AzureServer => {
+                let site = Origin::typed(site)?.site();
+                if !azure_project(scope) {
+                    return Err("Enter the Azure DevOps project name.".into());
+                }
+                Ok((site, scope.into()))
+            }
+            Self::BitbucketDataCenter => {
+                let site = Origin::typed(site)?.site();
+                // Personal repositories, under ~name, have other web addresses.
+                let names = scope.split_once('/').filter(|(project, name)| {
+                    project.len() <= 128
+                        && project.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && project
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && repository(name)
+                });
+                let Some((project, name)) = names else {
+                    return Err(
+                        "Enter the Bitbucket project key and repository, such as PROJ/app.".into(),
+                    );
+                };
+                Ok((
+                    site,
+                    format!(
+                        "{}/{}",
+                        project.to_ascii_uppercase(),
+                        name.to_ascii_lowercase()
+                    ),
+                ))
+            }
         }
     }
+}
+
+fn azure_project(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && !matches!(name, "." | "..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "\\/:*?\"<>|;#$*{},+=[]".contains(c))
 }
 
 pub(super) fn valid_key(key: &str) -> bool {
@@ -379,34 +458,16 @@ impl Connection {
             .map_err(|_| TOKEN.into())
     }
 
-    /// The service, site and scope that the project's own remote points to. This only fills
-    /// in the form. Nothing is contacted until the user connects.
+    /// The cloud service, site and scope that the project's own remote points to. This only
+    /// fills in the form. Nothing is contacted until the user connects, and a server's address
+    /// is never taken from a remote.
     pub fn suggest(workspace: &Workspace) -> Option<(Service, String, String)> {
-        let raw = text(
-            workspace.project(),
-            &["remote", "get-url", "--all", "origin"].map(OsStr::new),
-        )
-        .ok()?;
-        if raw.contains(char::is_whitespace) {
+        let url = remote(workspace)?;
+        if url.port().is_some() {
             return None;
         }
-        let address = match raw.strip_prefix("git@") {
-            Some(scp) => format!("ssh://git@{}", scp.replacen(':', "/", 1)),
-            None => raw,
-        };
-        let url = url::Url::parse(&address).ok()?;
-        if !matches!(url.scheme(), "https" | "ssh") || url.port().is_some() {
-            return None;
-        }
-        let parts = url
-            .path_segments()?
-            .map(decode)
-            .collect::<Option<Vec<_>>>()?;
-        let parts: Vec<&str> = parts
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !p.is_empty())
-            .collect();
+        let parts = segments(&url)?;
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let host = url.host_str()?;
         // Older Azure remotes can include the collection before the project.
         let parts = match parts.as_slice() {
@@ -439,6 +500,48 @@ impl Connection {
         };
         let (site, scope) = service.place(site, scope).ok()?;
         Some((service, site, scope))
+    }
+}
+
+/// The address of `origin`, which the repository chose. It suggests and checks names only.
+fn remote(workspace: &Workspace) -> Option<url::Url> {
+    let raw = text(
+        workspace.project(),
+        &["remote", "get-url", "--all", "origin"].map(OsStr::new),
+    )
+    .ok()?;
+    if raw.contains(char::is_whitespace) {
+        return None;
+    }
+    let address = match raw.strip_prefix("git@") {
+        Some(scp) => format!("ssh://git@{}", scp.replacen(':', "/", 1)),
+        None => raw,
+    };
+    let url = url::Url::parse(&address).ok()?;
+    matches!(url.scheme(), "https" | "ssh").then_some(url)
+}
+
+fn segments(url: &url::Url) -> Option<Vec<String>> {
+    let parts = url
+        .path_segments()?
+        .map(decode)
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.into_iter().filter(|p| !p.is_empty()).collect())
+}
+
+/// Whether `origin` ends in this project and repository, as Bitbucket Data Center writes its
+/// clone addresses: `…/scm/proj/app.git` or `ssh://…:7999/proj/app.git`. Its host is not
+/// compared, because only the address that the user typed is trusted.
+pub(super) fn cloned(workspace: &Workspace, project: &str, repository: &str) -> bool {
+    let Some(parts) = remote(workspace).as_ref().and_then(segments) else {
+        return false;
+    };
+    match parts.as_slice() {
+        [.., owner, name] => {
+            let name = name.strip_suffix(".git").unwrap_or(name);
+            owner.eq_ignore_ascii_case(project) && name.eq_ignore_ascii_case(repository)
+        }
+        _ => false,
     }
 }
 

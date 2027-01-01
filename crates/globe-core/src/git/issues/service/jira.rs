@@ -1,18 +1,82 @@
-//! Jira Cloud's REST API, version 3. An issue moves only along the transitions that its
-//! workflow offers from where it stands.
+//! Jira Cloud's REST API, version 3, and version 2 on a Jira Data Center or Server of the
+//! user's own. An issue moves only along the transitions that its workflow offers from where
+//! it stands.
 use super::*;
 use serde_json::json;
 use url::form_urlencoded::Serializer;
 
 const FIELDS: &str =
     "summary,status,project,reporter,assignee,labels,created,updated,resolutiondate,description";
+const WIKI: &str = "Jira Data Center reads the text as wiki markup.";
+
+/// Both share JQL, workflows and dates. These are the shapes where they differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edition {
+    /// Text is Atlassian Document Format, a person is an account id, and a search continues
+    /// from a token.
+    Cloud,
+    /// Text is wiki markup in a string, a person is a user name, and a search continues from
+    /// an offset.
+    DataCenter,
+}
+
+impl Edition {
+    fn of(web: &Web) -> Self {
+        if web.connection().service() == Service::JiraDataCenter {
+            Self::DataCenter
+        } else {
+            Self::Cloud
+        }
+    }
+
+    fn api(self) -> &'static str {
+        match self {
+            Self::Cloud => "/rest/api/3",
+            Self::DataCenter => "/rest/api/2",
+        }
+    }
+
+    fn read(self, text: &Value) -> String {
+        match self {
+            Self::Cloud => adf::to_markdown(text),
+            Self::DataCenter => text.as_str().unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn write(self, text: &str) -> Value {
+        match self {
+            Self::Cloud => adf::from_markdown(text),
+            Self::DataCenter => json!(text),
+        }
+    }
+
+    /// Wiki markup is kept as the person wrote it, so any of it can be edited.
+    fn editable(self, text: &Value) -> bool {
+        match self {
+            Self::Cloud => adf::editable(text),
+            Self::DataCenter => text.is_null() || text.is_string(),
+        }
+    }
+
+    /// The field that names a person in a change, and the search parameter that finds one.
+    fn person(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Cloud => ("accountId", "query"),
+            Self::DataCenter => ("name", "username"),
+        }
+    }
+
+    fn note(self, text: bool) -> Option<&'static str> {
+        (text && self == Self::DataCenter).then_some(WIKI)
+    }
+}
 
 fn key(web: &Web, number: u64) -> String {
     format!("{}-{number}", web.connection().scope())
 }
 
 fn path(web: &Web, number: u64) -> String {
-    format!("/rest/api/3/issue/{}", key(web, number))
+    format!("{}/issue/{}", Edition::of(web).api(), key(web, number))
 }
 
 /// Jira writes `+0000` where RFC 3339 has `+00:00`.
@@ -39,6 +103,7 @@ fn category(raw: &Value) -> State {
 fn person(raw: &Value) -> Option<String> {
     required(&raw["displayName"], 320)
         .or_else(|_| required(&raw["accountId"], 320))
+        .or_else(|_| required(&raw["name"], 320))
         .ok()
 }
 
@@ -55,7 +120,7 @@ fn parse(web: &Web, raw: &Value) -> Result<Issue, String> {
         number,
         url: web.client().target.url(number),
         title: required(&fields["summary"], 4096)?,
-        body: body_of(&adf::to_markdown(&fields["description"]))?,
+        body: body_of(&Edition::of(web).read(&fields["description"]))?,
         state,
         status: Some(required(&fields["status"]["name"], 512)?),
         author: person(&fields["reporter"]),
@@ -75,16 +140,22 @@ fn parse(web: &Web, raw: &Value) -> Result<Issue, String> {
 }
 
 pub(super) fn identity(web: &Web) -> Result<(String, String, String), String> {
-    let scope = web.connection().scope();
-    let project = web.get(&format!("/rest/api/3/project/{scope}"))?;
+    let (scope, edition) = (web.connection().scope(), Edition::of(web));
+    let api = edition.api();
+    let project = web.get(&format!("{api}/project/{scope}"))?;
     // A project that was renamed still answers to its old key.
     if project["key"] != scope || project["archived"] == true {
         return Err("This Jira project was renamed or archived.".into());
     }
-    let me = web.get("/rest/api/3/myself")?;
+    let me = web.get(&format!("{api}/myself"))?;
+    let id = match edition {
+        Edition::Cloud => required(&me["accountId"], 320)?,
+        // The key stays when a user is renamed.
+        Edition::DataCenter => required(&me["key"], 320).or_else(|_| required(&me["name"], 320))?,
+    };
     Ok((
         required(&project["id"], 128)?,
-        required(&me["accountId"], 320)?,
+        id,
         person(&me).ok_or(INVALID)?,
     ))
 }
@@ -144,6 +215,25 @@ pub(super) fn list(web: &Web, filter: &Filter, skip: usize, limit: usize) -> Res
         Sort::Created => "created",
     };
     let jql = format!("{} ORDER BY {order} DESC", all.join(" AND "));
+    let fields: Vec<_> = FIELDS.split(',').filter(|f| *f != "description").collect();
+    if Edition::of(web) == Edition::DataCenter {
+        let found = web.query(
+            "/rest/api/2/search",
+            &json!({"jql":jql,"startAt":skip,"maxResults":limit,"fields":fields}),
+        )?;
+        if found["startAt"] != skip {
+            return Err(INVALID.into());
+        }
+        let issues = rows(&found["issues"], limit)?
+            .iter()
+            .map(|raw| parse(web, raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = found["total"].as_u64().ok_or(INVALID)?;
+        return Ok(Page {
+            more: !issues.is_empty() && ((skip + issues.len()) as u64) < total,
+            issues,
+        });
+    }
     let ask = |size: usize, fields: &[&str], token: Option<&str>| {
         let mut body = json!({"jql":jql,"maxResults":size,"fields":fields});
         if let Some(token) = token {
@@ -165,7 +255,6 @@ pub(super) fn list(web: &Web, filter: &Filter, skip: usize, limit: usize) -> Res
         }
         left -= count;
     }
-    let fields: Vec<_> = FIELDS.split(',').filter(|f| *f != "description").collect();
     let found = ask(limit, &fields, token.as_deref())?;
     Ok(Page {
         issues: rows(&found["issues"], limit)?
@@ -204,7 +293,7 @@ pub(super) fn comments(
             Ok(Comment {
                 id: required(&raw["id"], 128)?,
                 author: person(&raw["author"]),
-                body: body_of(&adf::to_markdown(&raw["body"]))?,
+                body: body_of(&Edition::of(web).read(&raw["body"]))?,
                 created_at: date(&raw["created"])?,
             })
         })
@@ -238,25 +327,26 @@ pub(super) fn moves(web: &Web, issue: &Issue) -> Result<Vec<Move>, String> {
         .collect()
 }
 
-/// Jira names people by account. Ask the project who can be assigned under this name.
+/// Jira names people by account, or on a server by user name. Ask the project who can be
+/// assigned under this name.
 fn account(web: &Web, name: &str) -> Result<String, String> {
+    let edition = Edition::of(web);
+    let (id, search) = edition.person();
     let query = Serializer::new(String::new())
         .append_pair("project", web.connection().scope())
-        .append_pair("query", name)
+        .append_pair(search, name)
         .append_pair("maxResults", "100")
         .finish();
-    let found = web.get(&format!("/rest/api/3/user/assignable/search?{query}"))?;
+    let found = web.get(&format!("{}/user/assignable/search?{query}", edition.api()))?;
     let mut matches = rows(&found, 100)?.iter().filter(|user| {
-        ["displayName", "emailAddress", "accountId"]
-            .iter()
-            .any(|key| {
-                user[key]
-                    .as_str()
-                    .is_some_and(|s| s.trim().to_lowercase() == name.trim().to_lowercase())
-            })
+        ["displayName", "emailAddress", id].iter().any(|key| {
+            user[key]
+                .as_str()
+                .is_some_and(|s| s.trim().to_lowercase() == name.trim().to_lowercase())
+        })
     });
     match (matches.next(), matches.next()) {
-        (Some(user), None) => required(&user["accountId"], 320),
+        (Some(user), None) => required(&user[id], 320),
         (Some(_), Some(_)) => {
             Err("More than one person has this name. Use their email address.".into())
         }
@@ -265,6 +355,7 @@ fn account(web: &Web, name: &str) -> Result<String, String> {
 }
 
 pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<Plan, String> {
+    let edition = Edition::of(web);
     let next = match change {
         Change::Create(next) | Change::Edit(next) => next,
         Change::Comment(body) => {
@@ -277,7 +368,10 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
                         .into(),
                 );
             }
-            return Ok(json!({"body":adf::from_markdown(body)}).into());
+            return Ok(Plan {
+                payload: json!({"body":edition.write(body)}),
+                note: edition.note(true).map(Into::into),
+            });
         }
         Change::Move(to) => {
             if !moves(web, issue.ok_or(INVALID)?)?.contains(to) {
@@ -294,7 +388,7 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
     }
     if old.body != next.body {
         if let Some(issue) = issue
-            && !adf::editable(&raw(web, issue.number)?["fields"]["description"])
+            && !edition.editable(&raw(web, issue.number)?["fields"]["description"])
         {
             return Err(
                 "This description has formatting that Globe cannot keep. Edit it in Jira.".into(),
@@ -303,7 +397,7 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
         fields["description"] = if next.body.trim().is_empty() {
             Value::Null
         } else {
-            adf::from_markdown(&next.body)
+            edition.write(&next.body)
         };
     }
     if old.labels != next.labels {
@@ -314,18 +408,32 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
     }
     if old.assignees != next.assignees {
         fields["assignee"] = match next.assignees.first() {
-            Some(name) => json!({"accountId":account(web, name)?}),
+            Some(name) => {
+                let mut who = serde_json::Map::new();
+                who.insert(edition.person().0.into(), json!(account(web, name)?));
+                Value::Object(who)
+            }
             None => Value::Null,
         };
     }
+    let text = edition.note(fields.get("description").is_some_and(|d| !d.is_null()));
     if issue.is_some() {
-        return Ok(json!({"fields":fields}).into());
+        return Ok(Plan {
+            payload: json!({"fields":fields}),
+            note: text.map(Into::into),
+        });
     }
     let scope = web.connection().scope();
     let types = web.get(&format!(
-        "/rest/api/3/issue/createmeta/{scope}/issuetypes?maxResults=100"
+        "{}/issue/createmeta/{scope}/issuetypes?maxResults=100",
+        edition.api()
     ))?;
-    let types: Vec<_> = rows(&types["issueTypes"], 100)?
+    let list = match edition {
+        Edition::Cloud => &types["issueTypes"],
+        // A server pages its issue types like any other list.
+        Edition::DataCenter => &types["values"],
+    };
+    let types: Vec<_> = rows(list, 100)?
         .iter()
         .filter(|kind| kind["subtask"] != true)
         .collect();
@@ -336,9 +444,13 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
         .ok_or("Your account cannot create issues in this Jira project.")?;
     fields["project"] = json!({"key":scope});
     fields["issuetype"] = json!({"id":required(&kind["id"], 128)?});
+    let kind = required(&kind["name"], 512)?;
     Ok(Plan {
         payload: json!({"fields":fields}),
-        note: Some(format!("Type: {}", required(&kind["name"], 512)?)),
+        note: Some(match text {
+            Some(text) => format!("Type: {kind}. {text}"),
+            None => format!("Type: {kind}"),
+        }),
     })
 }
 
@@ -350,7 +462,12 @@ pub(super) fn apply(
     authorize: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, String> {
     let Some(old) = issue else {
-        let created = web.write("POST", "/rest/api/3/issue", Some(payload), authorize)?;
+        let created = web.write(
+            "POST",
+            &format!("{}/issue", Edition::of(web).api()),
+            Some(payload),
+            authorize,
+        )?;
         let (scope, number) = created["key"].as_str().and_then(keyed).ok_or(UNKNOWN)?;
         if scope != web.connection().scope() {
             return Err(UNKNOWN.into());

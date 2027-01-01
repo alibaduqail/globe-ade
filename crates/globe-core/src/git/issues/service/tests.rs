@@ -8,11 +8,13 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod servers;
 mod tokens;
 
 const TOKEN: &str = "example-token-123";
 
-/// A stand-in for curl. It answers from the newest route whose text is in the request.
+/// A stand-in for curl. It answers from the newest route whose text is in the request, after
+/// the headers in `headers` when curl was asked for them.
 struct Host {
     dir: TempDir,
     workspace: Workspace,
@@ -23,6 +25,7 @@ impl Host {
         let (dir, workspace) = fixture(remote);
         fs::create_dir(dir.path().join("profile")).unwrap();
         fs::write(dir.path().join("routes"), "").unwrap();
+        fs::write(dir.path().join("headers"), "HTTP/1.1 200 OK\r\n\r\n").unwrap();
         globe_testing::script(
             &dir.path().join("curl"),
             r#"#!/bin/sh
@@ -37,7 +40,9 @@ body="$(value data-binary)"
 printf '%s\n' "$request" >> "$dir/requests"
 while IFS='|' read -r text file status; do
   case "$request $body" in
-    *"$text"*) cat "$dir/$file"; printf '\n%s' "$status"; exit 0 ;;
+    *"$text"*)
+      if grep -q '^dump-header' "$dir/config"; then cat "$dir/headers"; fi
+      cat "$dir/$file"; printf '\n%s' "$status"; exit 0 ;;
   esac
 done < "$dir/routes"
 exit 7
@@ -63,6 +68,16 @@ exit 7
 
     fn on(&self, text: &str, body: &Value) {
         self.answer(text, 200, body);
+    }
+
+    fn headers(&self, lines: &[&str]) {
+        let mut block = String::from("HTTP/1.1 200 OK\r\n");
+        for line in lines {
+            block.push_str(line);
+            block.push_str("\r\n");
+        }
+        block.push_str("\r\n");
+        fs::write(self.path("headers"), block).unwrap();
     }
 
     fn connect(&self, service: Service, site: &str, scope: &str) -> Result<Client, String> {

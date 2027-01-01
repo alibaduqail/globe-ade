@@ -1,4 +1,5 @@
 //! Connecting another tracker to this project. Nothing is contacted or saved until Connect.
+//! A tracker on the user's own server is chosen only here, at the address typed into the form.
 use super::*;
 use globe_core::git::issues::Connection;
 use std::path::PathBuf;
@@ -68,6 +69,15 @@ fn advice(service: Service) -> &'static str {
         }
         Service::Bitbucket => {
             "Atlassian removed issues from Bitbucket Cloud in August 2026, so Globe works with its pull requests. Create an Atlassian API token with scopes for Bitbucket that can read your user and the repository, and read and write pull requests."
+        }
+        Service::JiraDataCenter => {
+            "In Jira, open your profile → Personal Access Tokens and create a token. Globe sends it only to the address you enter, over HTTPS with your system's certificate checks, never through a proxy or a redirect."
+        }
+        Service::AzureServer => {
+            "Enter the address of the collection, as in your browser. In Azure DevOps Server, open User settings → Personal access tokens and allow Work Items (Read & write) and Project and Team (Read). Globe sends the token only to this address, over HTTPS, never through a proxy or a redirect."
+        }
+        Service::BitbucketDataCenter => {
+            "In Bitbucket, open Manage account → HTTP access tokens. Allow Repository read, or Repository write to edit pull requests that others opened. Globe sends the token only to the address you enter, over HTTPS, never through a proxy or a redirect."
         }
     }
 }
@@ -283,6 +293,23 @@ impl Shell {
         };
         let service = form.service;
         let connected = self.issues.client.as_ref().and_then(Client::service);
+        let choice = |service: Service, id: &'static str, label: &'static str, selected: bool| {
+            button(id, label)
+                .small()
+                .quiet()
+                .selected(selected)
+                .when(busy, |b| b.off("Please wait…"))
+                .acts_on((revision, id))
+                .on_click(cx.listener(move |s, _, w, cx| s.show_tracker(Some(service), w, cx)))
+        };
+        let named = |service: Service| {
+            choice(
+                service,
+                service.tracker(),
+                service.name(),
+                form.service == service,
+            )
+        };
         column()
             .gap(px(14.))
             .debug_selector(|| "tracker-form".into())
@@ -292,17 +319,20 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Tracker for this project"),
             )
-            .child(row().children(Service::ALL.map(|service| {
-                button(service.tracker(), service.name())
-                    .small()
-                    .quiet()
-                    .selected(form.service == service)
-                    .when(busy, |b| b.off("Please wait…"))
-                    .acts_on((revision, service.tracker()))
-                    .on_click(
-                        cx.listener(move |s, _, w, cx| s.show_tracker(Some(service), w, cx)),
-                    )
-            })))
+            .child(
+                row()
+                    .children(Service::CLOUD.map(named))
+                    // Opting in to a server shows its choices. None is ever picked for you.
+                    .child(choice(
+                        Service::SERVERS[0],
+                        "tracker-servers",
+                        "Your own server…",
+                        service.self_managed(),
+                    )),
+            )
+            .when(service.self_managed(), |d| {
+                d.child(row().children(Service::SERVERS.map(named)))
+            })
             .child(hint(advice(service)))
             .children(
                 service

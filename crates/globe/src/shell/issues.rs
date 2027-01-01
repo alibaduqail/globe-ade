@@ -326,12 +326,18 @@ impl Shell {
 
     /// Bitbucket's items are pull requests, and a thread keeps them as such.
     fn issue_link(&self, url: &str) -> Result<Item, &'static str> {
-        let pulls = self
+        let client = self
             .issues
             .client
             .as_ref()
-            .is_some_and(|client| client.service() == Some(Service::Bitbucket));
-        Item::parse(if pulls { Kind::Pull } else { Kind::Issue }, url)
+            .ok_or("Reopen Issues to check this link.")?;
+        match client.service() {
+            Some(service) if service.self_managed() => {
+                Item::tracker(service, &client.target().repository, url)
+            }
+            Some(Service::Bitbucket) => Item::parse(Kind::Pull, url),
+            _ => Item::parse(Kind::Issue, url),
+        }
     }
 
     fn link_issue(&mut self, url: &str, link: bool, cx: &mut Context<Self>) {
@@ -354,11 +360,28 @@ impl Shell {
         if !allowed {
             return;
         }
-        let urls = vec![item.url];
-        let edit = if link {
-            Edit::Link { kind, urls }
+        let edit = if !link {
+            Edit::Unlink {
+                kind,
+                urls: vec![item.url],
+            }
+        } else if let Some(service) = self
+            .issues
+            .client
+            .as_ref()
+            .and_then(Client::service)
+            .filter(|service| service.self_managed())
+        {
+            Edit::LinkTracker {
+                service,
+                repository: item.repository,
+                url: item.url,
+            }
         } else {
-            Edit::Unlink { kind, urls }
+            Edit::Link {
+                kind,
+                urls: vec![item.url],
+            }
         };
         self.issues.notice = None;
         self.issues.error = match thread.desk(Action::Links(Box::new(edit))) {

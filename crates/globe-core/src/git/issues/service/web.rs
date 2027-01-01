@@ -1,7 +1,9 @@
 //! One HTTPS request at a time through the system's curl. The address, the login and the
 //! body travel over a pipe, so none of them appears in the process list or on disk.
+//! A request to the user's own server goes straight to the address they typed, never through
+//! a proxy from the environment.
 use super::super::{Client, FAILED, INVALID, MAX_RESPONSE, UNKNOWN};
-use super::{Connection, Service, encode};
+use super::{Connection, Service, encode, origin::Origin};
 use crate::{
     credentials,
     git::Stop,
@@ -70,8 +72,12 @@ impl<'a> Web<'a> {
         let authorization = match connection.service() {
             // A personal key goes in as it is. Bearer is for OAuth.
             Service::Linear => token.clone(),
-            Service::Azure => basic(""),
+            Service::Azure | Service::AzureServer => basic(""),
             Service::Jira | Service::Bitbucket => basic(connection.email()),
+            // Personal access tokens of Jira, and HTTP access tokens of Bitbucket.
+            Service::JiraDataCenter | Service::BitbucketDataCenter => {
+                Zeroizing::new(format!("Bearer {}", token.as_str()))
+            }
         };
         Ok(Self {
             client,
@@ -90,19 +96,34 @@ impl<'a> Web<'a> {
         self.connection
     }
 
-    fn base(&self) -> String {
-        match self.connection.service() {
+    pub(super) fn base(&self) -> Result<String, String> {
+        Ok(match self.connection.service() {
             Service::Linear => "https://api.linear.app".into(),
             Service::Jira => format!("https://{}", self.connection.site()),
             Service::Azure => {
                 format!("https://dev.azure.com/{}", encode(self.connection.site()))
             }
             Service::Bitbucket => "https://api.bitbucket.org/2.0".into(),
-        }
+            Service::JiraDataCenter | Service::AzureServer | Service::BitbucketDataCenter => {
+                Origin::typed(self.connection.site())
+                    .map_err(|_| INVALID)?
+                    .base()
+            }
+        })
     }
 
     pub(super) fn get(&self, path: &str) -> Result<Value, String> {
         self.send("GET", path, None, false, || Ok(()))
+    }
+
+    /// Reads one header of the answer as well, such as the account that Bitbucket Data Center
+    /// names nowhere else.
+    pub(super) fn get_with(
+        &self,
+        path: &str,
+        header: &str,
+    ) -> Result<(Value, Option<String>), String> {
+        self.exchange("GET", path, None, false, Some(header), || Ok(()))
     }
 
     /// A search or a GraphQL query, which changes nothing.
@@ -127,8 +148,9 @@ impl<'a> Web<'a> {
         path: &str,
         body: Option<&Value>,
         seconds: u64,
+        headers: bool,
     ) -> Result<Zeroizing<String>, String> {
-        let base = self.base();
+        let base = self.base()?;
         let address = format!("{base}{path}");
         // Paths are built from checked names. Make sure that none of them left its service.
         let url = url::Url::parse(&address).map_err(|_| INVALID)?;
@@ -147,6 +169,13 @@ impl<'a> Web<'a> {
         quoted(&mut config, "request", method);
         quoted(&mut config, "proto", "=https");
         config.push_str("max-redirs = 0\nsilent\ngloboff\ntlsv1.2\n");
+        if self.connection.service().self_managed() {
+            // Neither a proxy nor the login it may carry from the environment gets the request.
+            quoted(&mut config, "noproxy", "*");
+        }
+        if headers {
+            quoted(&mut config, "dump-header", "-");
+        }
         config.push_str(&format!("max-time = {seconds}\n"));
         quoted(&mut config, "user-agent", "Globe");
         quoted(&mut config, "header", "Accept: application/json");
@@ -184,6 +213,19 @@ impl<'a> Web<'a> {
         writing: bool,
         authorize: impl FnOnce() -> Result<(), String>,
     ) -> Result<Value, String> {
+        self.exchange(method, path, body, writing, None, authorize)
+            .map(|(value, _)| value)
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        writing: bool,
+        header: Option<&str>,
+        authorize: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(Value, Option<String>), String> {
         if self.stop.stopped() {
             return Err(FAILED.into());
         }
@@ -193,7 +235,8 @@ impl<'a> Web<'a> {
             .checked_duration_since(Instant::now())
             .ok_or(FAILED)?
             .min(Duration::from_secs(25));
-        let config = self.configuration(method, path, body, left.as_secs().max(1))?;
+        let config =
+            self.configuration(method, path, body, left.as_secs().max(1), header.is_some())?;
         let (input, mut writer) = std::io::pipe().map_err(|_| FAILED)?;
         let mut command = Command::new(&self.client.program);
         // `-q` comes first, or curl would read ~/.curlrc.
@@ -205,16 +248,20 @@ impl<'a> Web<'a> {
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for name in [
-            "https_proxy",
-            "HTTPS_PROXY",
-            "all_proxy",
-            "ALL_PROXY",
-            "no_proxy",
-            "NO_PROXY",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-        ] {
+        let proxies: &[&str] = if self.connection.service().self_managed() {
+            &[]
+        } else {
+            &[
+                "https_proxy",
+                "HTTPS_PROXY",
+                "all_proxy",
+                "ALL_PROXY",
+                "no_proxy",
+                "NO_PROXY",
+            ]
+        };
+        // The certificates that the user's system trusts, which may include their company's.
+        for name in proxies.iter().chain(&["SSL_CERT_FILE", "SSL_CERT_DIR"]) {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
@@ -243,12 +290,19 @@ impl<'a> Web<'a> {
             .rposition(|b| *b == b'\n')
             .ok_or(lost)?;
         let (answer, status) = output.stdout.split_at(split);
+        let (answer, found) = match header {
+            Some(name) => {
+                let (block, rest) = headers(answer).ok_or(lost)?;
+                (rest, named(block, name))
+            }
+            None => (answer, None),
+        };
         let status: u16 = std::str::from_utf8(&status[1..])
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .ok_or(lost)?;
         let name = self.connection.service().name();
-        match status {
+        let value = match status {
             204 => Ok(Value::Null),
             // Azure answers 203 with its sign-in page when it does not take the token.
             401 | 203 => Err(format!(
@@ -270,6 +324,35 @@ impl<'a> Web<'a> {
                 "{name} refused this change. The tracker may require another field, or the item may have changed."
             )),
             _ => Err(lost.into()),
-        }
+        }?;
+        Ok((value, found))
     }
+}
+
+/// With `dump-header`, curl writes the headers of each answer before the body. Only the last
+/// block belongs to the final answer.
+fn headers(mut out: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut last = None;
+    while out.starts_with(b"HTTP/") {
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n")?;
+        last = Some(&out[..end]);
+        out = &out[end + 4..];
+    }
+    Some((last?, out))
+}
+
+/// One header's value, which must be plain text.
+fn named(block: &[u8], name: &str) -> Option<String> {
+    let text = std::str::from_utf8(block).ok()?;
+    let mut values = text.split("\r\n").skip(1).filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
+    });
+    let value = values.next()?;
+    let plain = values.next().is_none()
+        && (1..=320).contains(&value.len())
+        && !value.chars().any(char::is_control);
+    plain.then(|| value.to_owned())
 }

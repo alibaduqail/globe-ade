@@ -1,11 +1,41 @@
-//! Azure DevOps work items over its REST API. A project names its own states, so their
-//! category says which ones are finished.
+//! Azure DevOps work items over its REST API, in the cloud or in a collection of the user's
+//! own Azure DevOps Server. A project names its own states, so their category says which ones
+//! are finished.
 use super::*;
 use serde_json::json;
 use url::form_urlencoded::Serializer;
 
-const VERSION: &str = "api-version=7.1";
-const COMMENT_VERSION: &str = "api-version=7.1-preview.4";
+/// What differs between the cloud service and a server, which takes older versions of the
+/// same API.
+struct Api {
+    version: &'static str,
+    comments: &'static str,
+    session: &'static str,
+    /// The cloud keeps text as Markdown when asked to. A server keeps only HTML.
+    markdown: bool,
+}
+
+const CLOUD: Api = Api {
+    version: "api-version=7.1",
+    comments: "api-version=7.1-preview.4",
+    session: "api-version=7.1-preview.1",
+    markdown: true,
+};
+
+/// Azure DevOps Server 2020 and later.
+const SERVER: Api = Api {
+    version: "api-version=6.0",
+    comments: "api-version=6.0-preview.3",
+    session: "api-version=6.0-preview.1",
+    markdown: false,
+};
+
+fn api(web: &Web) -> &'static Api {
+    match web.connection().service() {
+        Service::AzureServer => &SERVER,
+        _ => &CLOUD,
+    }
+}
 /// The type of a new work item, by what the standard processes offer.
 const TYPES: [&str; 6] = [
     "User Story",
@@ -38,7 +68,7 @@ struct Types(Vec<Value>);
 
 impl Types {
     fn read(web: &Web) -> Result<Self, String> {
-        let found = web.get(&wit(web, &format!("workitemtypes?{VERSION}")))?;
+        let found = web.get(&wit(web, &format!("workitemtypes?{}", api(web).version)))?;
         Ok(Self(rows(&found["value"], 500)?.clone()))
     }
 
@@ -147,6 +177,18 @@ fn parse(web: &Web, types: &Types, raw: &Value) -> Result<Issue, String> {
     })
 }
 
+/// Plain text as the HTML that a server keeps. [`readable`] reads it back unchanged.
+fn html(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .trim()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('\n', "<br>")
+}
+
 /// Plain text from the HTML that older work items hold.
 pub(super) fn readable(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
@@ -191,15 +233,19 @@ pub(super) fn readable(html: &str) -> String {
 }
 
 pub(super) fn identity(web: &Web) -> Result<(String, String, String), String> {
-    let scope = web.connection().scope();
-    let project = web.get(&format!("/_apis/projects/{}?{VERSION}", encode(scope)))?;
+    let (scope, api) = (web.connection().scope(), api(web));
+    let project = web.get(&format!(
+        "/_apis/projects/{}?{}",
+        encode(scope),
+        api.version
+    ))?;
     if !project["name"]
         .as_str()
         .is_some_and(|name| name.to_lowercase() == scope.to_lowercase())
     {
         return Err("This Azure DevOps project was renamed.".into());
     }
-    let session = web.get("/_apis/connectionData?api-version=7.1-preview.1")?;
+    let session = web.get(&format!("/_apis/connectionData?{}", api.session))?;
     let user = &session["authenticatedUser"];
     let account = &user["properties"]["Account"]["$value"];
     Ok((
@@ -259,8 +305,9 @@ pub(super) fn list(web: &Web, filter: &Filter, skip: usize, limit: usize) -> Res
     let top = Serializer::new(String::new())
         .append_pair("$top", &(skip + limit + 1).to_string())
         .finish();
+    let version = api(web).version;
     let found = web.query(
-        &wit(web, &format!("wiql?{VERSION}&{top}")),
+        &wit(web, &format!("wiql?{version}&{top}")),
         &json!({"query":query}),
     )?;
     let ids = rows(&found["workItems"], skip + limit + 1)?
@@ -276,7 +323,7 @@ pub(super) fn list(web: &Web, filter: &Filter, skip: usize, limit: usize) -> Res
         });
     }
     let found = web.query(
-        &wit(web, &format!("workitemsbatch?{VERSION}")),
+        &wit(web, &format!("workitemsbatch?{version}")),
         &json!({"ids":ids,"fields":LIST,"errorPolicy":"Omit"}),
     )?;
     let mut issues = rows(&found["value"], limit)?
@@ -293,7 +340,8 @@ fn raw(web: &Web, id: u64) -> Result<Value, String> {
     let expand = Serializer::new(String::new())
         .append_pair("$expand", "all")
         .finish();
-    let raw = web.get(&wit(web, &format!("workitems/{id}?{VERSION}&{expand}")))?;
+    let version = api(web).version;
+    let raw = web.get(&wit(web, &format!("workitems/{id}?{version}&{expand}")))?;
     if raw["id"] != id {
         return Err(INVALID.into());
     }
@@ -322,7 +370,8 @@ pub(super) fn comments(
         let found = web.get(&wit(
             web,
             &format!(
-                "workItems/{number}/comments?{COMMENT_VERSION}&{}",
+                "workItems/{number}/comments?{}&{}",
+                api(web).comments,
                 query.finish()
             ),
         ))?;
@@ -405,8 +454,8 @@ pub(super) fn related(web: &Web, id: u64) -> Result<Related, String> {
             continue;
         }
         let url = format!(
-            "https://dev.azure.com/{}/{project}/_git/{repository}/pullrequest/{number}",
-            encode(web.connection().site())
+            "{}/{project}/_git/{repository}/pullrequest/{number}",
+            web.base()?
         );
         if links.pulls.iter().any(|pull| pull.url == url) {
             continue;
@@ -430,8 +479,15 @@ fn set(patch: &mut Vec<Value>, field: &str, value: &str) {
 }
 
 pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<Plan, String> {
+    let api = api(web);
     if let Change::Comment(body) = change {
-        return Ok(json!({"text":body}).into());
+        if api.markdown {
+            return Ok(json!({"text":body}).into());
+        }
+        return Ok(Plan {
+            payload: json!({"text":html(body)}),
+            note: Some(PLAIN.into()),
+        });
     }
     let mut patch = Vec::new();
     let current = issue.map(|issue| raw(web, issue.number)).transpose()?;
@@ -453,6 +509,7 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
         Change::Comment(_) | Change::SetState(_) => return Err(INVALID.into()),
     };
     let old = issue.map(Fields::from).unwrap_or_default();
+    let mut note = None;
     let kind = if issue.is_none() {
         let types = Types::read(web)?;
         let usable: Vec<_> = types
@@ -478,18 +535,29 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
         let fields = current.as_ref().map_or(&blank, |raw| &raw["fields"]);
         let field = body_field(fields);
         if let Some(current) = &current {
-            let empty = fields[field].as_str().is_none_or(|s| s.trim().is_empty());
-            if !empty && !markdown(current, field) {
-                return Err(
-                    "This text is stored as HTML, and Globe would lose its formatting. Edit it in Azure DevOps."
-                        .into(),
-                );
+            let stored = fields[field].as_str().unwrap_or_default();
+            let kept = if api.markdown {
+                markdown(current, field)
+            } else {
+                // Globe wrote this from plain text, or an equal copy of it.
+                html(&readable(stored)) == stored
+            };
+            if !stored.trim().is_empty() && !kept {
+                return Err(format!(
+                    "This text is stored as HTML, and Globe would lose its formatting. Edit it in {}.",
+                    web.connection().service().name()
+                ));
             }
         }
-        set(&mut patch, field, &next.body);
-        patch.push(json!({
-            "op":"add","path":format!("/multilineFieldsFormat/{field}"),"value":"Markdown"
-        }));
+        if api.markdown {
+            set(&mut patch, field, &next.body);
+            patch.push(json!({
+                "op":"add","path":format!("/multilineFieldsFormat/{field}"),"value":"Markdown"
+            }));
+        } else {
+            set(&mut patch, field, &html(&next.body));
+            note = Some(PLAIN);
+        }
     }
     if old.labels != next.labels {
         if next.labels.iter().any(|tag| tag.contains([';', ','])) {
@@ -504,12 +572,20 @@ pub(super) fn plan(web: &Web, issue: Option<&Issue>, change: &Change) -> Result<
     match kind {
         // The address of a new item holds its type, so the review must cover it as well.
         Some(kind) => Ok(Plan {
-            note: Some(format!("Type: {kind}")),
+            note: Some(match note {
+                Some(note) => format!("Type: {kind}. {note}"),
+                None => format!("Type: {kind}"),
+            }),
             payload: json!({"type":kind,"patch":patch}),
         }),
-        None => Ok(Value::Array(patch).into()),
+        None => Ok(Plan {
+            payload: Value::Array(patch),
+            note: note.map(Into::into),
+        }),
     }
 }
+
+const PLAIN: &str = "Azure DevOps Server keeps the text as HTML. Globe sends it as plain text.";
 
 pub(super) fn apply(
     web: &Web,
@@ -519,12 +595,11 @@ pub(super) fn apply(
     authorize: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, String> {
     if let (Some(old), Change::Comment(_)) = (issue, change) {
+        let api = api(web);
+        let format = if api.markdown { "format=markdown&" } else { "" };
         let path = wit(
             web,
-            &format!(
-                "workItems/{}/comments?format=markdown&{COMMENT_VERSION}",
-                old.number
-            ),
+            &format!("workItems/{}/comments?{format}{}", old.number, api.comments),
         );
         let sent = web.write("POST", &path, Some(payload), authorize)?;
         if sent["workItemId"] != old.number || number(&sent["id"]).is_err() {
@@ -535,7 +610,10 @@ pub(super) fn apply(
     let result = match issue {
         Some(old) => web.write(
             "PATCH",
-            &wit(web, &format!("workitems/{}?{VERSION}", old.number)),
+            &wit(
+                web,
+                &format!("workitems/{}?{}", old.number, api(web).version),
+            ),
             Some(payload),
             authorize,
         ),
@@ -543,7 +621,10 @@ pub(super) fn apply(
             let kind = payload["type"].as_str().ok_or(INVALID)?;
             web.write(
                 "POST",
-                &wit(web, &format!("workitems/${}?{VERSION}", encode(kind))),
+                &wit(
+                    web,
+                    &format!("workitems/${}?{}", encode(kind), api(web).version),
+                ),
                 Some(&payload["patch"]),
                 authorize,
             )

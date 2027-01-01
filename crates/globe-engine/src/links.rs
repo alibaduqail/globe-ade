@@ -2,6 +2,7 @@
 use crate::models::Model;
 use globe_core::{
     git::github::{Checks, Stage, WatchStatus},
+    git::issues::Service,
     runtime::Permissions,
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,11 @@ pub enum Edit {
     Link {
         kind: Kind,
         urls: Vec<String>,
+    },
+    LinkTracker {
+        service: Service,
+        repository: String,
+        url: String,
     },
     Unlink {
         kind: Kind,
@@ -105,6 +111,18 @@ impl Signal {
 const INVALID: &str = "Use the full http or https address of a pull request or issue.";
 
 impl Item {
+    /// The desktop sends only the non-secret target of its connected tracker.
+    /// Check that target again in the engine before saving the link.
+    pub fn tracker(service: Service, repository: &str, input: &str) -> Result<Self, &'static str> {
+        let item = service.server_item(repository, input).ok_or(INVALID)?;
+        let kind = if service == Service::BitbucketDataCenter {
+            Kind::Pull
+        } else {
+            Kind::Issue
+        };
+        Ok(Self::new(kind, item.url, item.scope, item.number))
+    }
+
     pub fn parse(kind: Kind, input: &str) -> Result<Self, &'static str> {
         let input = input.trim();
         if input.len() > 2048 || input.chars().any(|ch| ch.is_control() || ch == '\\') {

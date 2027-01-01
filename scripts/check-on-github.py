@@ -62,11 +62,17 @@ def find_run(commit, seconds=0):
     """The newest run for the commit that nobody cancelled."""
     end = time.monotonic() + seconds
     while True:
-        fields = "databaseId,conclusion,url"
+        fields = "databaseId,conclusion,url,displayTitle,event"
         runs = json.loads(
             read("gh", "run", "list", "--workflow", "ci.yml", "--commit", commit, "--json", fields)
         )
-        runs = [r for r in runs if r["conclusion"] != "cancelled"]
+        # A manual platform check has no Linux workspace result. It cannot
+        # replace or cancel a full check of the same commit.
+        runs = [
+            r for r in runs if r["conclusion"] != "cancelled"
+            and not (r.get("event") == "workflow_dispatch"
+                     and r.get("displayTitle") == "Windows and WebKit only")
+        ]
         if runs:
             return max(runs, key=lambda r: r["databaseId"])
         if time.monotonic() >= end:

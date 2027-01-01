@@ -121,18 +121,23 @@ try {
             -p:IncludeAllContentForSelfExtract=true `
             -p:DebugType=none `
             -p:DebugSymbols=false `
-            -p:Version=$fileVersion `
+            -p:Version=$version `
+            -p:FileVersion=$fileVersion `
+            -p:AssemblyVersion=$fileVersion `
             -p:InformationalVersion=$version `
             -p:ApplicationIcon=$icon
         if ($LASTEXITCODE -ne 0) { throw 'Could not publish GlobeNative.exe.' }
     }
 
-    if (-not [IO.File]::Exists($program) -or
-        [Diagnostics.FileVersionInfo]::GetVersionInfo($program).ProductVersion -ne $version) {
+    if (-not [IO.File]::Exists($program)) {
         throw "Build GlobeNative.exe for $version before testing or packaging."
     }
+    # The PE metadata can describe the bundled .NET apphost. Read the exact
+    # informational version of the managed application inside it.
+    Invoke-CliCheck $program @('--quiet', '--check-version', $version) '' 0
 
     if ($Test) {
+        Invoke-CliCheck $program @('--quiet', '--check-version', 'invalid') ''
         & dotnet run --project (Join-Path $PSScriptRoot 'GlobeNative.Tests\GlobeNative.Tests.csproj') -c Release
         if ($LASTEXITCODE -ne 0) { throw 'Globe native policy tests failed.' }
 

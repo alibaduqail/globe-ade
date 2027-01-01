@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Windows.Forms;
 using Globe.Native;
 
@@ -11,6 +12,12 @@ static class Program
         bool quiet = args.Contains("--quiet", StringComparer.Ordinal);
         try
         {
+            if (args is ["--quiet", "--check-version", var expected])
+            {
+                var actual = typeof(Program).Assembly
+                    .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+                return actual == expected ? 0 : 1;
+            }
             if (args is ["--quiet", "--check-loader"])
             {
                 return WebViewHost.CheckLoader() && WebViewHost.CheckLoader() ? 0 : 1;

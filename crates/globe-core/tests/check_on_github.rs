@@ -144,6 +144,20 @@ fn a_branch_without_a_run_gets_one_and_a_missing_mac_is_named() {
 }
 
 #[test]
+fn a_manual_platform_check_cannot_stand_in_for_the_workspace() {
+    let project = Project::new();
+    project.write(
+        "runs",
+        r#"[{"databaseId":6,"conclusion":"success","url":"helpers","event":"workflow_dispatch","displayTitle":"Windows and WebKit only"}]"#,
+    );
+    project.answer("completed", "success", &[PASSED]);
+    let (code, printed) = project.check();
+    assert_eq!(code, Some(0), "{printed}");
+    assert!(project.asked().contains("workflow run ci.yml --ref work\n"));
+    assert!(printed.contains("the-run"), "{printed}");
+}
+
+#[test]
 fn a_run_that_exists_is_used_and_only_its_failures_are_printed() {
     let project = Project::new();
     project.write(

@@ -23,4 +23,11 @@
     <ProjectReference Include="..\GlobeNative.Core\GlobeNative.Core.csproj" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="[1.0.4443.33]" />
   </ItemGroup>
+  <!-- The WebView2 SDK adds a WPF reference even for WinForms. Its
+       WindowsBase version conflicts with the .NET desktop reference pack. -->
+  <Target Name="UseWinFormsWebViewOnly" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 </Project>

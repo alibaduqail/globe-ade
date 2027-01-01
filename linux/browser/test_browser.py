@@ -100,6 +100,9 @@ class BrowserBoundary(unittest.TestCase):
             self.assertFalse(grant.permits(*args))
 
     def test_resize_bounds_match_desktop(self):
+        self.assertEqual(browser.page_bounds(558, 410, (390, 844)), (84, 0, 390, 844))
+        self.assertEqual(browser.page_bounds(300, 500, (320, 480)), (0, 10, 320, 480))
+        self.assertEqual(browser.page_bounds(558, 410, (-1, -1)), (0, 0, 558, 410))
         self.assertEqual(browser.viewport({"mode": "preset", "preset": "phone"}), (390, 844))
         self.assertEqual(browser.viewport({"mode": "preset", "preset": "tablet",
                                            "orientation": "landscape"}), (1024, 768))

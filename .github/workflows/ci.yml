@@ -1,8 +1,14 @@
 name: CI
+run-name: ${{ inputs.desktop_helpers && 'Windows and WebKit only' || github.event.pull_request.title || github.event.head_commit.message || 'Full CI' }}
 
 on:
   # scripts/check-on-github.py starts it for a branch without a pull request.
   workflow_dispatch:
+    inputs:
+      desktop_helpers:
+        description: Run only Windows packaging and the Linux WebKit smoke test
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -11,11 +17,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ inputs.desktop_helpers && '-helpers' || '' }}
   cancel-in-progress: true
 
 jobs:
   check:
+    if: ${{ !inputs.desktop_helpers }}
     runs-on: macos-latest
     timeout-minutes: 65
     steps:
@@ -38,6 +45,7 @@ jobs:
           codesign --verify --strict "$RUNNER_TEMP/globe-voice"
 
   linux:
+    if: ${{ !inputs.desktop_helpers }}
     runs-on: ubuntu-latest
     timeout-minutes: 65
     steps:
@@ -93,6 +101,7 @@ jobs:
 
   # A manual run checks the phone too, even on main itself.
   mobile:
+    if: ${{ !inputs.desktop_helpers }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

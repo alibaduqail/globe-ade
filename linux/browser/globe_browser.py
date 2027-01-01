@@ -209,7 +209,7 @@ class Pipe:
 
 
 def load_gtk():
-    global Gtk, Gdk, GLib, WebKit, Pango, cairo
+    global Gtk, Gdk, GLib, WebKit, Pango, cairo, PageFrame
     import gi
 
     gi.require_version("Gtk", "3.0")
@@ -221,6 +221,38 @@ def load_gtk():
 
     if not hasattr(WebKit.WebView, "call_async_javascript_function"):
         raise ImportError("WebKitGTK 2.40 or newer is required")
+
+    class PageFrame(Gtk.Bin):
+        """Allocate the page itself at its requested size even in a wider window."""
+
+        def __init__(self):
+            super().__init__()
+            self.set_has_window(False)
+            self.size = (-1, -1)
+
+        def resize_page(self, size):
+            self.size = size
+            self.set_size_request(*size)
+            self.queue_resize()
+
+        def do_get_request_mode(self):
+            return Gtk.SizeRequestMode.CONSTANT_SIZE
+
+        def do_get_preferred_width(self):
+            return 1, 1
+
+        def do_get_preferred_height(self):
+            return 1, 1
+
+        def do_size_allocate(self, allocation):
+            self.set_allocation(allocation)
+            child = self.get_child()
+            if child and child.get_visible():
+                bounds = Gdk.Rectangle()
+                x, y, bounds.width, bounds.height = page_bounds(
+                    allocation.width, allocation.height, self.size)
+                bounds.x, bounds.y = allocation.x + x, allocation.y + y
+                child.size_allocate(bounds)
 
 
 def web_context():
@@ -357,6 +389,11 @@ return {nodes, truncated: nodes.length >= 250 || visited >= 4000, title: documen
 SCROLL = "window.scrollBy(dx, dy); return {scrolled: true};"
 
 
+def page_bounds(width, height, size):
+    w, h = size if size[0] > 0 else (max(1, width), max(1, height))
+    return max(0, (width - w) // 2), max(0, (height - h) // 2), w, h
+
+
 def viewport(action):
     mode = action.get("mode")
     if mode == "fill":
@@ -414,10 +451,9 @@ class Tab:
         self.web.connect("notify::title", self.updated)
         self.web.connect("notify::is-loading", self.updated)
         self.web.connect("button-press-event", lambda *_: browser.revoke())
-        # A non-scrollable child lets the viewport keep its CSS size in a narrow window.
-        box = Gtk.Box()
-        box.pack_start(self.web, True, True, 0)
-        self.page.add(box)
+        self.frame = PageFrame()
+        self.frame.add(self.web)
+        self.page.add(self.frame)
         self.tab = Gtk.Box(spacing=4)
         self.name = label("New tab")
         self.name.set_max_width_chars(20)
@@ -427,10 +463,7 @@ class Tab:
         self.page.show_all()
 
     def set_viewport(self, size):
-        align = Gtk.Align.FILL if size[0] == -1 else Gtk.Align.CENTER
-        self.web.set_halign(align)
-        self.web.set_valign(align)
-        self.web.set_size_request(*size)
+        self.frame.resize_page(size)
 
     def load(self, uri):
         self.requested = uri
@@ -847,14 +880,29 @@ class Browser:
             tab.web.set_zoom_level(1)
             tab.set_viewport(size)
 
-            def resized():
-                if self.permitted(tab, grant):
-                    finish(self.state(tab))
-                else:
+            until = time.monotonic() + 3
+
+            def measured(actual):
+                if not self.permitted(tab, grant):
                     respond("Agent access ended.")
+                    return
+                state = self.state(tab)
+                target = state["viewport"] if size[0] < 0 else {"width": size[0], "height": size[1]}
+                if actual == target and state["viewport"] == target:
+                    finish(state)
+                elif time.monotonic() < until:
+                    GLib.timeout_add(25, resized)
+                else:
+                    respond("The page did not reach the requested viewport size.")
+
+            def resized():
+                if not self.permitted(tab, grant):
+                    respond("Agent access ended.")
+                else:
+                    isolated(tab.web, "return {width:innerWidth,height:innerHeight};", measured)
                 return False
 
-            GLib.timeout_add(100, resized)
+            GLib.idle_add(resized)
         elif (kind == "act" and action.get("action") == "scroll"
               and set(action) <= {"kind", "action", "deltaX", "deltaY"}):
             dx, dy = action.get("deltaX", 0), action.get("deltaY", 0)

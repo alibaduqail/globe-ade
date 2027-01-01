@@ -136,6 +136,7 @@ fn handoff_queues_the_reviewed_job_once_over_the_host_link(cx: &mut TestAppConte
     until(view, |_| root.join("running").exists());
     assert!(fs::read(root.join("running")).unwrap().is_empty());
     fs::write(root.join("continue"), "").unwrap();
+    until(view, |_| root.join("written").exists());
     assert_eq!(fs::read_to_string(root.join("running")).unwrap(), "started");
     assert!(!checkout.path().join("running").exists());
     assert!(shell.read_with(view, |s, _| s.approved_setup.is_none()));

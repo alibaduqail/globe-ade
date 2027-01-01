@@ -24,7 +24,10 @@ pub(super) fn acquire<'a, T>(
     for _ in 0..3 {
         match take() {
             Ok(guards) => return Ok(guards),
-            Err(busy) => drop(busy.lock()),
+            Err(busy) => {
+                drop(busy.lock());
+                verify()?;
+            }
         }
     }
     take().map_err(|_| Rejection::Busy)

@@ -341,6 +341,31 @@ fn outside_merge_requires_a_separate_grant_and_the_exact_owned_pair_and_run() {
 }
 
 #[test]
+fn outside_merge_can_still_read_a_source_after_a_reader_panics() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let space = space(project.path());
+    let parent = launched(&space);
+    History::new(data.path().join("profile"))
+        .save(&parent)
+        .unwrap();
+    let engine = open(&space, data.path());
+    let child = fork(&engine, &space, &parent);
+    child.desk_with(|thread| append(thread.record_mut(), "Fork context", "Ready"));
+    let args = merge(&child, &parent, 2);
+
+    let reader = child.clone();
+    let interrupted = std::thread::spawn(move || reader.read(|_| panic!("interrupted read")));
+    assert!(interrupted.join().is_err());
+    assert!(child.slot.inner.is_poisoned());
+    let receipt = engine
+        .merge_supervised(&space, OWNER, args, || true)
+        .unwrap();
+    assert_eq!(receipt["targetThreadId"], parent.id);
+    engine.shutdown();
+}
+
+#[test]
 fn outside_merge_cannot_deliver_to_a_replacement_model_or_be_rearmed_by_retry() {
     let project = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

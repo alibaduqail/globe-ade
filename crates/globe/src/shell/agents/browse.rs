@@ -94,7 +94,7 @@ impl Form {
             button(id, label)
                 .small()
                 .tip(hint)
-                .when(!blank, |b| b.off("Clear the fields to browse the registry."))
+                .when(!blank, |b| b.off("Clear fields to browse the registry."))
                 .when(self.state != State::Editing, |b| b.off("Finish the current action first."))
                 .when_some(denied.filter(|_| source == Source::Online), |b, reason| b.off(reason))
                 .acts_on((id, (self.name.entity_id(), Serial(self.revision))))

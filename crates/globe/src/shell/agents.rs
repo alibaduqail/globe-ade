@@ -35,6 +35,60 @@ enum State {
     Paused,
 }
 
+/// A change to the order of the saved model IDs. The first one starts threads
+/// that name no model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    First,
+    Up,
+    Down,
+    Remove,
+}
+
+fn arrange(models: &mut Vec<String>, id: &str, step: Step) -> bool {
+    let Some(at) = models.iter().position(|m| m == id) else {
+        return false;
+    };
+    let to = match step {
+        Step::Remove => {
+            models.remove(at);
+            return true;
+        }
+        Step::First => 0,
+        Step::Up => at.saturating_sub(1),
+        Step::Down => at + 1,
+    };
+    if to == at || to >= models.len() {
+        return false;
+    }
+    let model = models.remove(at);
+    models.insert(to, model);
+    true
+}
+
+/// A name no saved agent uses, so the copy gets its own identity and threads.
+fn copy_name(name: &str, agents: &[LocalAgent]) -> String {
+    let base = match name.rsplit_once(' ') {
+        Some((base, n)) if !base.is_empty() && n.parse::<u32>().is_ok() => base,
+        _ => name,
+    };
+    let end = base
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&end| end <= 100)
+        .last()
+        .unwrap_or(0);
+    let base = &base[..end];
+    (2u32..)
+        .map(|n| format!("{base} {n}"))
+        .find(|candidate| {
+            !agents
+                .iter()
+                .any(|a| a.name().eq_ignore_ascii_case(candidate))
+        })
+        .unwrap_or_default()
+}
+
 pub(super) struct Form {
     maintenance: Option<Entity<Manager>>,
     registry: Option<browse::Browser>,
@@ -136,6 +190,35 @@ impl Form {
         });
         self.models.focus_handle(cx).focus(window, cx);
         self.scroll.scroll_to_bottom();
+    }
+
+    fn arrange_model(
+        &mut self,
+        id: &str,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        if self.state != State::Editing || self.registry.is_some() {
+            return;
+        }
+        let mut models = self.model_ids(cx);
+        if !arrange(&mut models, id, step) {
+            return;
+        }
+        self.models
+            .update(cx, |v, cx| v.set_value(models.join("\n"), window, cx));
+        // Programmatic replacements do not emit InputEvent::Change.
+        self.stop(State::Editing);
+        self.status = Some(match models.first() {
+            None => "The agent’s current model starts every thread. Save to apply.".into(),
+            Some(first) if step == Step::Remove => {
+                format!(
+                    "Removed {id}. Threads that name no model start with {first}. Save to apply."
+                )
+            }
+            Some(first) => format!("Threads that name no model start with {first}. Save to apply."),
+        });
     }
 
     fn model_ids(&self, cx: &App) -> Vec<String> {
@@ -380,14 +463,68 @@ impl Shell {
         let Some(form) = &mut self.agent_form else {
             return;
         };
-        if form.state != State::Editing || form.saved.take().is_none() {
+        if form.state != State::Editing {
             return;
         }
+        let Some(saved) = form.saved.take() else {
+            return;
+        };
+        let name = copy_name(saved.name(), &self.local_agents);
         form.stop(State::Editing);
-        form.name.update(cx, |v, cx| v.set_value("", window, cx));
+        form.discovered_plan = None;
+        form.name.update(cx, |v, cx| v.set_value(name, window, cx));
         form.name.focus_handle(cx).focus(window, cx);
         form.scroll.scroll_to_top_of_item(0);
-        form.status = Some("Give the copy a new name. It will use separate threads.".into());
+        form.status = Some(
+            "The copy gets its own threads. Change its name or arguments, such as a profile, then add it."
+                .into(),
+        );
+        cx.notify();
+    }
+
+    fn open_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.agent_form.is_some() {
+            return false;
+        }
+        let Some(agent) = self.local_agents.iter().find(|a| a.id() == id).cloned() else {
+            return false;
+        };
+        self.open_agent(Some(agent), window, cx);
+        true
+    }
+
+    /// Runs the saved command once, as Check agent does, after the path and
+    /// arguments resolve to the same saved identity.
+    fn test_agent(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_saved(id, window, cx) {
+            self.check_agent(Some(Check::Status), window, cx);
+        }
+    }
+
+    fn duplicate_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_saved(id, window, cx) {
+            self.duplicate_agent(window, cx);
+        }
+    }
+
+    fn clear_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.agent_form else {
+            return;
+        };
+        if form.state != State::Editing || form.registry.is_some() || form.saved.is_some() {
+            return;
+        }
+        for field in [&form.name, &form.command] {
+            field.update(cx, |v, cx| v.set_value("", window, cx));
+        }
+        for field in [&form.args, &form.models] {
+            field.update(cx, |v, cx| v.set_value("", window, cx));
+        }
+        form.discovered_plan = None;
+        form.stop(State::Editing);
+        form.name.focus_handle(cx).focus(window, cx);
+        form.scroll.scroll_to_top_of_item(0);
+        form.status = Some("Draft cleared. Choose a preset or enter a command.".into());
         cx.notify();
     }
 
@@ -653,21 +790,40 @@ impl Shell {
                         row.child(self.agent_sharing(i, agent, cx))
                     })
                     .child(
+                        button(format!("acp-test-{i}"), "Test")
+                            .small()
+                            .name(format!("Test {}", agent.name()))
+                            .tip("Start the saved command once in a temporary folder and report sign-in and features. No prompt is sent.")
+                            .when(self.agent_form.is_some(), |b| {
+                                b.off("Finish the current setup first.")
+                            })
+                            .acts_on(agent.id())
+                            .on_click(cx.listener(|s, id: &String, w, cx| s.test_agent(id, w, cx))),
+                    )
+                    .child(
+                        button(format!("acp-duplicate-{i}"), "Duplicate")
+                            .small()
+                            .name(format!("Duplicate {}", agent.name()))
+                            .tip("Add a copy with its own name and threads, such as a second profile")
+                            .when(self.agent_form.is_some(), |b| {
+                                b.off("Finish the current setup first.")
+                            })
+                            .acts_on(agent.id())
+                            .on_click(
+                                cx.listener(|s, id: &String, w, cx| s.duplicate_saved(id, w, cx)),
+                            ),
+                    )
+                    .child(
                         button(format!("acp-models-{i}"), "Manage")
                             .small()
                             .name(format!("Manage {}", agent.name()))
-                            .tip("Check sign-in, edit models or duplicate this agent")
+                            .tip("Check sign-in, order models or duplicate this agent")
                             .when(self.agent_form.is_some(), |b| {
                                 b.off("Finish the current setup first.")
                             })
                             .acts_on(agent.id())
                             .on_click(cx.listener(|s, id: &String, w, cx| {
-                                if s.agent_form.is_none()
-                                    && let Some(agent) =
-                                        s.local_agents.iter().find(|a| a.id() == *id)
-                                {
-                                    s.open_agent(Some(agent.clone()), w, cx);
-                                }
+                                s.open_saved(id, w, cx);
                             })),
                     )
                     .child(
@@ -753,16 +909,27 @@ impl Shell {
                 button(format!("acp-preset-{id}"), preset.name)
                     .name(format!("Fill in the {} command", preset.name))
                     .small()
-                    .when(!can_fill, |b| {
-                        b.off("Clear the custom fields and model IDs to use a preset.")
-                    })
+                    .when(!can_fill, |b| b.off("Clear fields to choose a preset."))
                     .when(form.state != State::Editing, |b| {
                         b.off("Checking executable…")
                     })
                     .acts_on((id, (form.name.entity_id(), Serial(form.revision))))
                     .on_click(cx.listener(move |s, _, w, cx| s.choose_preset(preset, w, cx)))
             }))
-            .children(form.registry_buttons(cx));
+            .children(form.registry_buttons(cx))
+            .when(!form.blank(cx), |d| {
+                d.child(
+                    button("acp-clear", "Clear fields")
+                        .small()
+                        .quiet()
+                        .tip("Empty this draft so a preset can fill it")
+                        .when(form.state != State::Editing, |b| {
+                            b.off("Finish the current check first.")
+                        })
+                        .acts_on((form.name.entity_id(), Serial(form.revision)))
+                        .on_click(cx.listener(|s, _, w, cx| s.clear_agent(w, cx))),
+                )
+            });
         let check = button("check-acp", "Check agent")
             .small()
             .tip("Check the agent in a temporary folder. No prompt is sent.")
@@ -893,6 +1060,10 @@ impl Shell {
                     .w_full()
                     .into_any_element(),
             ))
+            .when_some(
+                self.welcome.is_none().then(|| model_order(form, cx)).flatten(),
+                |d, order| d.child(field("Order", order.into_any_element())),
+            )
             .child(instructions)
     }
 
@@ -995,9 +1166,103 @@ impl Shell {
     }
 }
 
+fn model_order(form: &Form, cx: &Context<Shell>) -> Option<Div> {
+    let models = form.model_ids(cx);
+    let last = models.len().checked_sub(1)?;
+    Some(
+        div()
+            .debug_selector(|| "acp-model-order".into())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(models.iter().enumerate().map(|(i, model)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w_0().truncate().child(model.clone()))
+                    .when(i == 0, |d| {
+                        d.child(
+                            div()
+                                .text_color(ui::MUTED)
+                                .child("Starts threads that name no model"),
+                        )
+                    })
+                    .children(
+                        [Step::First, Step::Up, Step::Down, Step::Remove]
+                            .map(|step| model_button(form, i, last, model, step, cx)),
+                    )
+            })),
+    )
+}
+
+fn model_button(
+    form: &Form,
+    i: usize,
+    last: usize,
+    model: &str,
+    step: Step,
+    cx: &Context<Shell>,
+) -> ui::Button {
+    let (id, title, name, edge) = match step {
+        Step::First => (
+            "acp-model-first",
+            "Make first",
+            format!("List {model} first"),
+            i == 0,
+        ),
+        Step::Up => ("acp-model-up", "Up", format!("Move {model} up"), i == 0),
+        Step::Down => (
+            "acp-model-down",
+            "Down",
+            format!("Move {model} down"),
+            i == last,
+        ),
+        Step::Remove => (
+            "acp-model-remove",
+            "Remove",
+            format!("Remove {model}"),
+            false,
+        ),
+    };
+    button((id, i), title)
+        .small()
+        .quiet()
+        .name(name)
+        .when(step == Step::First, |b| {
+            b.tip("Threads that name no model start with the first model")
+        })
+        .when(edge, |b| {
+            b.off(if step == Step::Down {
+                "Already last."
+            } else {
+                "Already first."
+            })
+        })
+        .when(form.state != State::Editing, |b| {
+            b.off("Finish the current check first.")
+        })
+        .acts_on((
+            model.to_owned(),
+            (form.name.entity_id(), Serial(form.revision)),
+        ))
+        .on_click(cx.listener(
+            move |s, (model, (id, revision)): &(String, (EntityId, Serial)), w, cx| {
+                if let Some(form) = &mut s.agent_form
+                    && form.name.entity_id() == *id
+                    && form.revision == revision.0
+                {
+                    form.arrange_model(model, step, w, cx);
+                    cx.notify();
+                }
+            },
+        ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{Step, arrange, copy_name, resolve};
+    use globe_engine::models::LocalAgent;
     use std::path::PathBuf;
     #[test]
     fn an_agent_path_is_an_executable_and_never_a_project_path() {
@@ -1009,6 +1274,44 @@ mod tests {
         assert!(resolve(path, &[dir.path().canonicalize().unwrap()]).is_err());
         assert!(resolve("./assistant", &[]).is_err());
         assert!(resolve("/bin", &[PathBuf::from("/tmp")]).is_err());
+    }
+
+    #[test]
+    fn model_order_moves_one_id_and_ignores_edges_and_stale_ids() {
+        let list = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let mut models = list(&["a", "b", "c"]);
+        assert!(arrange(&mut models, "c", Step::First));
+        assert_eq!(models, list(&["c", "a", "b"]));
+        assert!(arrange(&mut models, "c", Step::Down));
+        assert_eq!(models, list(&["a", "c", "b"]));
+        assert!(arrange(&mut models, "b", Step::Up));
+        assert_eq!(models, list(&["a", "b", "c"]));
+        for (id, step) in [
+            ("a", Step::First),
+            ("a", Step::Up),
+            ("c", Step::Down),
+            ("gone", Step::Remove),
+        ] {
+            assert!(!arrange(&mut models, id, step));
+        }
+        assert_eq!(models, list(&["a", "b", "c"]));
+        assert!(arrange(&mut models, "b", Step::Remove));
+        assert_eq!(models, list(&["a", "c"]));
+    }
+
+    #[test]
+    fn a_copy_name_is_new_short_and_valid() {
+        let agent = |name: &str| {
+            LocalAgent::new(name.into(), PathBuf::from("/bin/sh"), vec![], vec![]).unwrap()
+        };
+        let agents = [agent("Work"), agent("work 2"), agent("GPT4")];
+        assert_eq!(copy_name("Work", &agents), "Work 3");
+        assert_eq!(copy_name("Work 2", &agents), "Work 3");
+        assert_eq!(copy_name("GPT4", &agents), "GPT4 2");
+        let long = "é".repeat(60);
+        let copy = copy_name(&long, &agents);
+        assert!(copy.len() <= 120 && copy.ends_with(" 2"));
+        LocalAgent::new(copy, PathBuf::from("/bin/sh"), vec![], vec![]).unwrap();
     }
 }
 
@@ -1025,7 +1328,10 @@ mod integration {
         spaces::Settings,
     };
     use globe_core::session::{Ask, ItemContent, Outcome, TurnState};
-    use globe_engine::{engine::ThreadHandle, models::LocalAgent};
+    use globe_engine::{
+        engine::ThreadHandle,
+        models::{LocalAgent, Model},
+    };
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
     use std::{
         path::Path,
@@ -1463,6 +1769,11 @@ esac
         });
         click(w, "acp-models-0");
         click(w, "duplicate-acp");
+        shell.read_with(w, |s, cx| {
+            let form = s.editing_agent().unwrap();
+            assert_eq!(form.name.read(cx).value(), "GitHub Copilot 2");
+        });
+        w.simulate_keystrokes("secondary-a");
         w.simulate_input("Work Copilot");
         click(w, "save-acp");
         wait(&shell, w, |s, _| s.agent_form.is_none());
@@ -1472,6 +1783,161 @@ esac
             assert_ne!(s.local_agents[1].id(), saved.id());
             assert_eq!(s.local_agents[1].models(), s.local_agents[0].models());
             assert!(!s.local_agents[1].supports_plan());
+        });
+    }
+
+    #[gpui::test]
+    fn saved_agent_rows_test_duplicate_and_order_models_without_retargeting_threads(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let program = profile.path().join("assistant");
+        let runs = profile.path().join("runs");
+        globe_testing::script(
+            &program,
+            r#"#!/bin/sh
+set -eu
+echo run >> "$(dirname "$0")/runs"
+[ "$PWD" != "$(dirname "$0")" ] || exit 33
+IFS= read -r msg
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}},"promptCapabilities":{"image":true}}}}'
+IFS= read -r msg
+case "$msg" in
+    *'"method":"auth/status"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"state":"authenticated"}}';;
+    *) exit 34;;
+esac
+"#,
+        );
+        cx.executor().allow_parking();
+        let (shell, w) = setup(cx);
+        w.simulate_resize(size(px(1200.), px(1000.)));
+        let saved = LocalAgent::new(
+            "Work".into(),
+            program.canonicalize().unwrap(),
+            vec!["acp".into()],
+            vec!["alpha".into(), "beta".into(), "gamma".into()],
+        )
+        .unwrap();
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.local_agents.push(saved.clone());
+                s.share_agents(cx);
+                s.open_panel(Panel::Subscriptions, window, cx);
+            })
+        });
+        w.run_until_parked();
+        assert!(!runs.exists(), "showing the list must not run the agent");
+
+        click(w, "acp-test-0");
+        wait(&shell, w, |s, _| {
+            s.editing_agent()
+                .is_some_and(|f| f.state == super::State::Editing && f.report.is_some())
+        });
+        assert!(w.debug_bounds("acp-capabilities").is_some());
+        shell.read_with(w, |s, _| {
+            let form = s.editing_agent().unwrap();
+            assert_eq!(form.error, None);
+            let report = form.report.as_ref().unwrap();
+            assert_eq!(report.auth, super::Auth::SignedIn);
+            assert!(report.images);
+        });
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+
+        click(w, "acp-model-first-2");
+        w.run_until_parked();
+        click(w, "acp-model-down-1");
+        w.run_until_parked();
+        click(w, "acp-model-remove-2");
+        w.run_until_parked();
+        click(w, "acp-model-up-0");
+        w.run_until_parked();
+        shell.read_with(w, |s, cx| {
+            let form = s.editing_agent().unwrap();
+            assert_eq!(form.models.read(cx).value(), "gamma\nbeta");
+            assert!(form.status.as_deref().unwrap().contains("gamma"));
+            assert!(form.report.is_none());
+            assert_eq!(
+                cx.global::<Catalog>().local_agents(),
+                std::slice::from_ref(&saved)
+            );
+        });
+        click(w, "save-acp");
+        wait(&shell, w, |s, _| s.agent_form.is_none());
+        shell.read_with(w, |s, cx| {
+            let [agent] = s.local_agents.as_slice() else {
+                panic!("expected one local agent")
+            };
+            assert_eq!(agent.id(), saved.id());
+            assert_eq!(agent.models(), ["gamma", "beta"]);
+            let catalog = cx.global::<Catalog>();
+            assert_eq!(catalog.local_agents(), s.local_agents);
+            let unset = Model {
+                provider: Provider::Acp,
+                id: None,
+                backend: Some(saved.id()),
+            };
+            assert_eq!(catalog.settle(&unset).id.as_deref(), Some("gamma"));
+        });
+
+        click(w, "acp-duplicate-0");
+        w.run_until_parked();
+        shell.read_with(w, |s, cx| {
+            let form = s.editing_agent().unwrap();
+            assert!(form.saved.is_none());
+            assert_eq!(form.name.read(cx).value(), "Work 2");
+            assert_eq!(form.args.read(cx).value(), "acp");
+            assert_eq!(form.models.read(cx).value(), "gamma\nbeta");
+        });
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let form = s.agent_form.as_ref().unwrap();
+                form.args
+                    .update(cx, |v, cx| v.set_value("acp\n--profile=home", window, cx));
+            })
+        });
+        w.run_until_parked();
+        click(w, "save-acp");
+        wait(&shell, w, |s, _| s.agent_form.is_none());
+        shell.read_with(w, |s, cx| {
+            let [first, copy] = s.local_agents.as_slice() else {
+                panic!("expected the original and its copy")
+            };
+            assert_eq!(first.id(), saved.id());
+            assert_ne!(copy.id(), saved.id());
+            assert_eq!(copy.name(), "Work 2");
+            assert_eq!(copy.executable(), saved.executable());
+            assert_eq!(copy.arguments(), ["acp", "--profile=home"]);
+            assert_eq!(copy.models(), ["gamma", "beta"]);
+            assert!(!copy.shared());
+            assert_eq!(cx.global::<Catalog>().local_agents(), s.local_agents);
+        });
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+
+        click(w, "add-acp");
+        click(w, "acp-preset-fx");
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let form = s.agent_form.as_ref().unwrap();
+                form.models
+                    .update(cx, |v, cx| v.set_value("custom", window, cx));
+            })
+        });
+        w.run_until_parked();
+        click(w, "acp-preset-pi");
+        shell.read_with(w, |s, cx| {
+            assert_eq!(s.editing_agent().unwrap().command.read(cx).value(), "fx");
+        });
+        click(w, "acp-clear");
+        w.run_until_parked();
+        assert!(w.debug_bounds("acp-clear").is_none());
+        click(w, "acp-preset-pi");
+        w.run_until_parked();
+        shell.read_with(w, |s, cx| {
+            let form = s.editing_agent().unwrap();
+            assert_eq!(form.name.read(cx).value(), "Pi");
+            assert_eq!(form.command.read(cx).value(), "pi");
+            assert!(form.models.read(cx).value().is_empty());
+            assert_eq!(s.local_agents.len(), 2);
         });
     }
 

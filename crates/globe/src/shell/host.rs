@@ -1238,6 +1238,29 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn a_late_disconnect_cannot_reopen_a_window_that_just_left(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        assert!(!stays(&shell, cx));
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Bye);
+
+        // A fast host can close the socket on Bye before the reader detaches.
+        // Deliver that queued loss after shutdown, before the next window opens.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.lost(window, cx);
+                assert!(
+                    shell.host.reaching.is_none(),
+                    "the old window tried to reconnect"
+                );
+            })
+        });
+        let (next, cx) = served.open(cx);
+        assert_eq!(cx.read(|cx| next.read(cx).host.says), Says::Nothing);
+    }
+
+    #[gpui::test]
     fn closing_over_work_leaves_it_running(cx: &mut TestAppContext) {
         let served = Served::new();
         let (shell, cx) = served.open(cx);

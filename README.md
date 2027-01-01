@@ -14,15 +14,15 @@ Each project has its own space with pinned chats, a default model and a map of h
 
 Get a packaged build from the [releases page](https://github.com/alibaduqail/globe-ade/releases/latest). This guide describes the source tree. A release may have fewer options. You can explore a project map without signing in.
 
-**Windows with WSLg**
+**Windows**
 
-Follow the [Windows setup guide](docs/windows.md). The Windows launcher starts the Linux app in WSLg.
+Use the [native Windows client](docs/windows-native.md) to work with an existing Globe host through WebView2. To run the engine and full Linux desktop on the same PC, use the [WSLg launcher](docs/windows.md).
 
 **Mac with Apple silicon, macOS 12 or newer**
 
 1. Download `globe-…-macos-arm64.zip`, open it, and move **Globe ADE** to your Applications folder.
-2. Open it. The app is not notarized by Apple, so macOS refuses the first time.
-3. Open **System Settings → Privacy & Security**, scroll down to the message about Globe ADE, and click **Open Anyway**. macOS asks once.
+2. Open it. Mac builds use ad hoc signing by default. Distributors can enable [Developer ID signing and notarization](docs/macos-release.md).
+3. If macOS blocks a trusted ad hoc build, verify its source and checksum. You can then use **System Settings → Privacy & Security → Open Anyway**.
 
 **Linux on x86-64, with Wayland or X11**
 
@@ -342,11 +342,20 @@ Its short log is `host.log` in Globe's data folder. It holds starts and stops, a
 - To share a project with a T3 client, open **Settings → Local server**. Review [which conversations and tools the client can access](docs/serving.md).
 - To open an existing T3 environment, choose **Connect to a T3 Code server** in the command bar or run `globe --connect`. The server keeps its own files and runs the agents.
 - To use the built-in [web client](docs/web.md), serve the bundled web directory and issue a browser or guest link.
+- To continue an idle conversation with its unpushed commits, staged files and other edits, use [`globe move`](docs/move.md). Send the reviewed package over SSH or take the private file with you.
+- To use a different browser build, choose a [trusted frontend folder](docs/custom-frontends.md) under **Settings → Local server**.
 - To use another Globe computer, configure [Globe Connect](docs/globe-connect.md). The [relay guide](relay/README.md) covers self-hosting. [Globe Server](docs/server.md) runs without a desktop on Linux.
+
+## Tools and integrations
+
+- [Connect a tracker](docs/trackers.md) to work with Linear, Jira Cloud, Azure DevOps or Bitbucket Cloud in **Issues**.
+- [Use a Simlock pool](docs/simlock.md) to borrow a simulator and attach a screenshot to a draft.
+- [Check T3 workflow compatibility](docs/workflow-compatibility.md) before importing a TypeScript definition. Run `globe workflow validate FILE` to check the actual source.
+- [Pair a browser or phone](docs/web.md) with the permissions it needs for files, Git, terminal sessions, workflow controls or interactive MCP apps.
 
 ## Use Globe from your phone
 
-The [phone app](mobile/README.md) can connect through a configured Globe Connect relay or directly over Tailscale. The steps below describe direct pairing.
+The [phone app](mobile/README.md) can open a single shared project by its HTTPS link, connect through a configured Globe Connect relay or pair directly over Tailscale. The steps below describe Tailscale pairing. See [mobile releases](docs/mobile-release.md) for internal and store build profiles.
 
 **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 

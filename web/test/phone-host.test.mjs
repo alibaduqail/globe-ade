@@ -1,6 +1,8 @@
 // Exercise the native phone protocol against exactly the binary used for web
 // tests. Node supplies the I/O so no simulator or real identity is involved.
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import test from "node:test"
 import { createDirectClient } from "../../mobile/src/direct/client.ts"
 import { requested } from "../../mobile/src/direct/access.ts"
@@ -68,6 +70,30 @@ test("the direct phone keeps a narrower server grant across reconnect and revoke
   await until(() => sockets.length > 1 && state().phase === "online" && state().context, "reconnected phone", 15000)
   assert.equal(context.current(), false)
   assert.deepEqual(state().grant.permissions, access)
+  phone.launch.load()
+  await until(() => state().launch.models || state().launch.modelsProblem, "the installed phone models")
+  const choice = state().launch.models.find(m => m.selection.instanceId === "claudeAgent")
+  assert.ok(choice, "The test provider must be installed")
+  phone.launch.chooseModel(choice.selection)
+  for (const where of ["root", "worktree"]) {
+    phone.launch.chooseWorkspace(where)
+    phone.launch.write("Verify " + where)
+    assert.equal(phone.launch.start(phone.launch.target()), true)
+    await until(() => state().launch.change?.problem ||
+      (state().launch.started && state().shell.threads.has(state().launch.started)),
+      "the phone launch in " + where, 25000)
+    const id = state().launch.started
+    assert.ok(id, state().launch.change?.problem)
+    phone.launch.opened()
+    phone.select(id)
+    await until(() => state().detail?.items.at(-1)?.text === "reply 1" || state().threadProblem ||
+      state().shell.threads.get(id)?.status === "failed", "the scripted reply in " + where, 25000)
+    assert.equal(state().detail?.items.at(-1)?.text, "reply 1", state().threadProblem || where)
+    const checkout = state().context.cwd
+    assert.equal(checkout === host.project, where === "root")
+    assert.equal(readFileSync(join(checkout, "deliveries"), "utf8"), "1\n")
+  }
+  assert.equal(state().shell.threads.size, 3)
   assert.equal(await phone.disconnect(), true)
   const second = await phone.look(host.origin)
   assert.match(await phone.pair(second, host.code, scopes), /used or is too old/)

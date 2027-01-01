@@ -21,7 +21,7 @@ export type Row = {
 };
 
 export type Shell = {
-  project: { id: string; title: string; root: string };
+  project: { id: string; title: string; root: string; defaultModel: Row['model'] };
   threads: ReadonlyMap<string, Row>;
   log: string;
   sequence: number;
@@ -93,10 +93,15 @@ const number = (value: unknown): number => {
 };
 const maybe = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
 
+function readModel(value: unknown): Row['model'] {
+  if (value == null) return null;
+  const model = json(value);
+  return { instanceId: text(model.instanceId), model: text(model.model) };
+}
+
 function readRow(value: unknown, project: string): Row {
   const row = json(value);
   check(row.projectId === project);
-  const model = row.modelSelection == null ? null : json(row.modelSelection);
   return {
     id: id(row.id),
     title: text(row.title),
@@ -110,12 +115,15 @@ function readRow(value: unknown, project: string): Row {
     stopping: row.latestRunStopRequested === true,
     snoozed: !!row.snoozedUntil,
     updated: Date.parse(maybe(row.updatedAt) ?? '') || 0,
-    model: model && { instanceId: text(model.instanceId), model: text(model.model) },
+    model: readModel(row.modelSelection),
   };
 }
 
 function readProject(value: Json) {
-  return { id: id(value.id), title: text(value.title), root: id(value.workspaceRoot) };
+  return {
+    id: id(value.id), title: text(value.title), root: id(value.workspaceRoot),
+    defaultModel: readModel(value.defaultModelSelection),
+  };
 }
 
 export function updateShell(previous: Shell | null, value: unknown): Shell {

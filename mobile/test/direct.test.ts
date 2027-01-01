@@ -591,3 +591,152 @@ test('a reply that grows keeps the rows that are done', () => {
   assert.equal(after[0]!.text, 'Four');
   assert.deepEqual(after.slice(2).map((row) => row.text), before.slice(1).map((row) => row.text));
 });
+
+const LAUNCH = 'orchestration.launchThread';
+const provider = (instanceId: string, displayName: string, slugs: string[], more: Json = {}) => ({
+  instanceId, displayName, enabled: true, installed: true, status: 'ready', auth: { status: 'unknown' },
+  models: slugs.map((slug) => ({ slug, name: slug.toUpperCase() })), ...more,
+});
+const PROVIDERS = [
+  provider('codex', 'Codex', ['default', 'fast']),
+  provider('claudeAgent', 'Claude', ['default'], { installed: false }),
+  provider('orbitAcp-1', 'Agent', ['default'], { availability: 'unavailable' }),
+  provider('orbitExternal', 'Other', ['external']),
+];
+
+/** A paired phone with no threads yet, on the page of a new one. */
+async function writing(defaultModel: Json | undefined = MODEL) {
+  const r = rig();
+  await r.pair();
+  const connect = (threads: Json[] = []) => {
+    r.socket().events.open();
+    const snapshot = shell(threads);
+    snapshot.snapshot.projects = [{ ...PROJECT, defaultModelSelection: defaultModel } as typeof PROJECT];
+    r.socket().shell(snapshot, MARK);
+    r.client.launch.load();
+    const config = r.socket().last('server.getConfig');
+    r.socket().exit(config.id, success({ providers: PROVIDERS }));
+    return r.socket();
+  };
+  const line = connect();
+  const launch = () => r.state().launch;
+  const send = (text = 'Fix the\n  build') => {
+    r.client.launch.write(text);
+    assert.equal(r.client.launch.start(r.client.launch.target()), true);
+    return r.socket().last(LAUNCH);
+  };
+  return { ...r, r, line, connect, launch, send };
+}
+const launches = (line: { sent: Json[] }) => line.sent.filter((frame) => frame.tag === LAUNCH);
+const born = (id: string) => ({ ...ONE, id, status: 'running' });
+
+test('a phone with no threads starts a supervised one with an installed model', async () => {
+  const w = await writing();
+  assert.deepEqual(w.launch().models!.map(({ label }) => label), ['Codex', 'Codex · FAST']);
+  assert.deepEqual(w.launch().model!.selection, MODEL);
+  assert.equal(w.launch().workspace, 'worktree');
+  assert.equal(w.client.launch.start(w.client.launch.target()), false, 'an empty message');
+  w.client.launch.write('/clear');
+  assert.equal(w.client.launch.start(w.client.launch.target()), false);
+
+  const { id, payload } = w.send();
+  const { commandId, threadId, initialMessage, ...rest } = payload;
+  assert.equal(new Set([commandId, threadId, initialMessage.messageId]).size, 3);
+  assert.deepEqual([initialMessage.text, initialMessage.attachments], ['Fix the\n  build', []]);
+  assert.deepEqual(rest, {
+    projectId: 'project', title: 'Fix the build', modelSelection: MODEL, creationSource: 'mobile',
+    runtimeMode: 'approval-required', interactionMode: 'default', workspaceStrategy: { type: 'worktree' },
+  });
+  assert.equal(w.client.launch.canStart(), false);
+  w.line.exit(id, success({ sequence: 3, threadId, resumed: false }));
+  assert.deepEqual([w.launch().change, w.launch().draft, w.launch().started], [null, '', threadId]);
+  w.client.launch.opened();
+  assert.equal(w.launch().started, null);
+});
+
+test('a start drawn for another model, folder or connection does nothing', async () => {
+  const w = await writing();
+  w.client.launch.write('go');
+  const old = w.client.launch.target();
+  w.client.launch.chooseModel({ instanceId: 'codex', model: 'fast' });
+  assert.equal(w.client.launch.start(old), false);
+  const fast = w.client.launch.target();
+  w.client.launch.chooseWorkspace('root');
+  assert.equal(w.client.launch.start(fast), false);
+  const root = w.client.launch.target();
+  w.line.fail();
+  assert.deepEqual([w.launch().models, w.client.launch.target(), w.launch().draft], [null, null, 'go']);
+  w.clock.advance(1_000);
+  await settle();
+  const next = w.connect();
+  assert.equal(w.client.launch.start(root), false);
+  assert.equal(launches(next).length, 0);
+  assert.equal(w.client.launch.start(w.client.launch.target()), true);
+  assert.deepEqual(launches(next)[0]!.payload.workspaceStrategy, { type: 'root' });
+
+  const missing = await writing({ instanceId: 'claudeAgent', model: 'default' });
+  assert.equal(missing.launch().model, null, 'another model was put in its place');
+  missing.client.launch.write('go');
+  assert.equal(missing.client.launch.canStart(), false);
+});
+
+test('an unconfirmed start is repeated only when asked, and unchanged', async () => {
+  const w = await writing();
+  const first = w.send();
+  w.line.fail();
+  assert.equal(w.launch().change!.state, 'uncertain');
+  w.clock.advance(1_000);
+  await settle();
+  const next = w.connect();
+  assert.equal(launches(next).length, 0);
+  w.client.launch.write('something else');
+  w.client.launch.chooseWorkspace('root');
+  assert.equal(w.client.launch.canStart(), false);
+  const { key } = w.launch().change!;
+  assert.equal(w.client.launch.retry('another'), false);
+  assert.equal(w.client.launch.retry(key), true);
+  assert.equal(w.client.launch.retry(key), false);
+  assert.deepEqual(next.last(LAUNCH).payload, first.payload);
+  // A refused retry leaves it open what the first one did.
+  next.exit(next.last(LAUNCH).id, refused({ message: 'The engine or requested thread is busy.' }));
+  assert.equal(w.launch().change!.state, 'uncertain');
+  assert.match(w.launch().change!.problem!, /busy/);
+  next.shell(updated(born(first.payload.threadId), 5));
+  assert.deepEqual([w.launch().change, w.launch().started], [null, first.payload.threadId]);
+  assert.equal(w.launch().draft, 'something else');
+});
+
+test('a refused start keeps its text, and a new attempt is a new request', async () => {
+  const w = await writing();
+  const first = w.send('go');
+  w.line.exit(first.id, refused({ message: 'The requested operation is unavailable.' }));
+  assert.equal(w.launch().change!.state, 'failed');
+  assert.equal(w.client.launch.retry(w.launch().change!.key), false);
+  w.client.launch.dismiss(w.launch().change!.key);
+  assert.equal(w.launch().draft, 'go');
+  const second = w.send('go');
+  for (const field of ['commandId', 'threadId']) assert.notEqual(second.payload[field], first.payload[field]);
+  // A reply about some other thread confirms nothing.
+  w.line.exit(second.id, success({ sequence: 4, threadId: 'one' }));
+  assert.equal(w.launch().change!.state, 'uncertain');
+});
+
+test('reading access starts nothing, and a new session inherits no draft', async () => {
+  const w = await writing();
+  w.send('private');
+  w.host.session = 'session-2';
+  w.line.fail();
+  w.clock.advance(1_000);
+  await settle();
+  w.connect();
+  assert.deepEqual([w.launch().draft, w.launch().change, w.launch().started], ['', null, null]);
+
+  const read = rig({ permissions: ['orchestration:read'] });
+  await read.pair();
+  read.online([]);
+  read.client.launch.write('no');
+  read.client.launch.load();
+  assert.equal(read.state().launch.draft, '');
+  assert.equal(read.client.launch.target(), null);
+  assert.ok(!read.socket().sent.some((frame) => frame.tag === 'server.getConfig'));
+});

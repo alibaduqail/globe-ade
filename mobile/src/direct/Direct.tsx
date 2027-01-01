@@ -2,7 +2,7 @@
 // threads of that project. It works without a paired computer or an account.
 
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ago, timeLabel, visible } from '../present.ts';
@@ -11,7 +11,8 @@ import { Button, FindField, Notice } from '../ui/common.tsx';
 import { Page } from '../ui/Page.tsx';
 import { useMinute } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
-import { CHOICES, granted, requested } from './access.ts';
+import { CHOICES, granted, OPERATE, requested } from './access.ts';
+import { NewThread } from './NewThread.tsx';
 import { direct, useDirect } from './platform.ts';
 import { ordered, statusLabel, type Row } from './projection.ts';
 import { parseLink, type Host } from './session.ts';
@@ -23,7 +24,23 @@ type Props = NativeStackScreenProps<Routes, 'Direct'> & {
 };
 
 export function DirectScreen({ navigation, link, onLinkUsed }: Props) {
-  const { host } = useDirect();
+  const { host, grant } = useDirect();
+  /** The session whose new thread is being written, if that page is up. */
+  const [writing, setWriting] = useState<string | null>(null);
+  const mayStart = grant?.permissions.includes(OPERATE) ?? false;
+  const close = useCallback(() => setWriting(null), []);
+  const open = useCallback(
+    (thread: string) => {
+      setWriting(null);
+      navigation.navigate('DirectThread', { thread });
+    },
+    [navigation],
+  );
+  const start = () => {
+    // A thread that started while this page was away is already in the list.
+    direct.launch.opened();
+    setWriting(grant!.sessionId);
+  };
   // The connection lasts as long as this page is somewhere under the screen.
   useEffect(() => direct.hold(), []);
   useEffect(() => {
@@ -31,11 +48,15 @@ export function DirectScreen({ navigation, link, onLinkUsed }: Props) {
     onLinkUsed();
     Alert.alert('Globe', 'This phone already has a project open. Disconnect it before you use another link.');
   }, [link, host, onLinkUsed]);
-  return host ? (
-    <Threads open={(thread) => navigation.navigate('DirectThread', { thread })} />
-  ) : (
-    <Pairing link={link} onLinkUsed={onLinkUsed} />
-  );
+  if (!host) return <Pairing link={link} onLinkUsed={onLinkUsed} />;
+  if (mayStart && writing === grant!.sessionId) {
+    return (
+      <NewThread close={close} open={open}>
+        <DirectStrip />
+      </NewThread>
+    );
+  }
+  return <Threads open={open} start={mayStart ? start : null} />;
 }
 
 type Step =
@@ -194,8 +215,12 @@ export function DirectStrip() {
   return <Notice text="Connecting to Globe…" />;
 }
 
-function Threads({ open }: { open: (thread: string) => void }) {
-  const { host, grant, shell, phase, kept } = useDirect();
+function Threads({ open, start }: {
+  open: (thread: string) => void;
+  /** Null for access that only reads. */
+  start: (() => void) | null;
+}) {
+  const { host, grant, shell, phase, kept, launch } = useDirect();
   const [find, setFind] = useState('');
   const insets = useSafeAreaInsets();
   const now = useMinute();
@@ -251,6 +276,14 @@ function Threads({ open }: { open: (thread: string) => void }) {
             )}
             <Button label="Disconnect" tone="danger" onPress={disconnect} />
           </View>
+          {start ? (
+            <>
+              {launch.change?.state === 'uncertain' ? (
+                <Notice text="A new thread wasn’t confirmed." tone="warning" />
+              ) : null}
+              <Button label={launch.change ? 'See the new thread' : 'New thread'} tone="primary" onPress={start} />
+            </>
+          ) : null}
           {shell && shell.threads.size > 5 ? (
             <FindField label="Find a thread" text={find} write={setFind} />
           ) : null}
@@ -259,7 +292,11 @@ function Threads({ open }: { open: (thread: string) => void }) {
       ListEmptyComponent={
         phase === 'online' ? (
           <Text style={[type.small, styles.empty]}>
-            {find.trim() ? 'No thread matches.' : 'No threads yet. Start one in Globe on the computer.'}
+            {find.trim()
+              ? 'No thread matches.'
+              : start
+                ? 'No threads yet.'
+                : 'No threads yet. Start one in Globe on the computer.'}
           </Text>
         ) : undefined
       }

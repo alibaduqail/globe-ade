@@ -7,6 +7,7 @@ import type { Clock } from '../connection.ts';
 import { readJson, type Store } from '../storage.ts';
 import { OPERATE, READ } from './access.ts';
 import { DirectError, STREAM_ENDED, type DirectContext } from './context.ts';
+import { createLauncher, type LaunchState } from './launch.ts';
 import {
   isActive, prepend, readAnswers, readDetail, supervisable, updateShell,
   type Answers, type Detail, type Request, type Row, type Shell,
@@ -55,6 +56,8 @@ export type DirectState = {
   loadingEarlier: boolean;
   draft: string;
   change: Change | null;
+  /** The thread that is being written and not yet started. */
+  launch: LaunchState;
   notice: string;
   context: DirectContext | null;
 };
@@ -105,6 +108,17 @@ export function createDirectClient(deps: DirectDeps) {
   let panel: { key: string; context: DirectContext; end(): void } | null = null;
 
   const row = () => (selected === null ? undefined : shell?.threads.get(selected));
+  const mayOperate = () => !!grant?.permissions.includes(OPERATE);
+  const launcher = createLauncher({
+    newId: deps.newId,
+    changed,
+    mayOperate,
+    problem: promptProblem,
+    place: () =>
+      phase === 'online' && mayOperate() && shell && rpc
+        ? { key: JSON.stringify([attempt, permissionKey(grant)]), shell, line: rpc }
+        : null,
+  });
   let state = read();
 
   function read(): DirectState {
@@ -116,6 +130,7 @@ export function createDirectClient(deps: DirectDeps) {
       draft: (selected !== null && drafts.get(selected)) || '',
       change: change ? { kind: change.kind, state: change.state, problem: change.problem } : null,
       context: panel?.context ?? null,
+      launch: launcher.read(shell),
     };
   }
 
@@ -243,6 +258,7 @@ export function createDirectClient(deps: DirectDeps) {
     shell = detail = null;
     threadStream = page = null;
     threadProblem = '';
+    launcher.disconnected();
     phase = next;
     message = text;
     // Before the calls end, so that nothing they start finds the old place.
@@ -257,6 +273,7 @@ export function createDirectClient(deps: DirectDeps) {
     selected = null;
     drafts.clear();
     changes.clear();
+    launcher.clear();
   }
 
   function forget(text = '') {
@@ -351,6 +368,7 @@ export function createDirectClient(deps: DirectDeps) {
           return retry('This phone couldn’t read what Globe sent. Connecting again…');
         }
         if (phase !== 'online') return;
+        launcher.seen(shell!);
         if (selected !== null && !row()) {
           leaveThread();
           threadProblem = 'This thread is no longer on the computer.';
@@ -626,6 +644,8 @@ export function createDirectClient(deps: DirectDeps) {
     sendProblem,
     activeRun,
     request,
+    /** Writing and starting a new thread. */
+    launch: launcher.actions,
 
     send(from: string | null): boolean {
       const text = (selected !== null && drafts.get(selected)) || '';

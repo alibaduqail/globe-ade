@@ -24,13 +24,14 @@ The phone can also open one shared project at its own HTTPS address. This needs 
 2. Choose **Open a project by its link**, on the first page or in **Settings**. Paste the link and choose what the phone may do. Reading chats is always part of it, and everything else starts off.
 3. Compare the computer's name and address, then choose **Pair**. The link works once.
 
-Pick a thread to read it, send a message, answer the agent or stop it. Sending needs **Send and approve** and a chat that asks before it acts. The tabs over the chat open the **Terminal**, **Repository**, **Automation** and **MCP** tools, and only those that the access covers.
+Pick a thread to read it, send a message, answer the agent or stop it. With **Send and approve**, **New thread** starts one: write the first message, choose an installed model, and choose a **Separate copy** (a new Git worktree) or the **Project folder**. It asks before it acts. Sending needs **Send and approve** and a chat that asks before it acts. The tabs over the chat open the **Terminal**, **Repository**, **Automation** and **MCP** tools, and only those that the access covers.
 
 - The phone keeps the access in protected storage until you disconnect, the computer ends it, or it expires, which takes up to a day. A guest's lasts 15 minutes. **Disconnect** also asks the computer to end it, and says so if the computer didn't confirm.
 - The code goes out in a request body, and the token only in a header. Neither is ever in an address, and a redirect is refused.
 - The connection closes when the app goes to the background or you leave these pages. Drafts stay until the app closes or the access changes.
 - A message or change that got no answer is never sent again. The app says that it is unsure and looks for the message in the chat.
-- New threads start on the computer.
+- A new thread that got no answer stays on its page until the computer lists it. **Send the same request again** repeats it unchanged, which the computer starts at most once. Nothing repeats by itself.
+- The draft of a new thread, and an unconfirmed one, are kept until the app closes or the access changes.
 
 Use **Terminal**, **Repository**, **Automation** or **MCP apps** in an open thread. The [project tools guide](../docs/web.md#project-tools) lists the corresponding host permissions. Interactive apps run in a sandbox. Check the server, tool and arguments before each call. A shell can run commands as the signed-in computer user even outside the project. Grant it only to a trusted device.
 

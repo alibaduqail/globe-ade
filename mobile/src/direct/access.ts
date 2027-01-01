@@ -16,7 +16,7 @@ export const CHOICES: readonly Choice[] = [
   {
     id: 'operate',
     label: 'Send and approve',
-    detail: 'Send messages, answer agents and change automations and tools',
+    detail: 'Start threads, send messages, answer agents and change automations and tools',
     permissions: [OPERATE],
   },
   { id: 'files', label: 'Read files', detail: 'Browse the project and its changes', permissions: ['filesystem:read'] },

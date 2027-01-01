@@ -18,6 +18,7 @@ public sealed record LocalEngineOptions(
 public sealed class LocalEngine : IAsyncDisposable
 {
     readonly Dictionary<string, LocalThread> open = new(StringComparer.Ordinal);
+    readonly List<Task> closing = [];
 
     public LocalEngine(LocalStore store, LocalEngineOptions options)
     {
@@ -100,19 +101,25 @@ public sealed class LocalEngine : IAsyncDisposable
     }
 
     /// <summary>Ends every thread's agent and keeps what it wrote. Safe to call twice.</summary>
-    public async Task ShutdownAsync()
+    public Task ShutdownAsync()
     {
-        LocalThread[] threads = [.. open.Values];
+        closing.RemoveAll(task => task.IsCompletedSuccessfully);
+        closing.AddRange(open.Values.Select(thread => thread.CloseAsync()));
         open.Clear();
-        await Task.WhenAll(threads.Select(thread => thread.CloseAsync())).ConfigureAwait(false);
+        return Task.WhenAll(closing);
     }
 
     /// <summary>Ends the agents of one project's threads, keeping what they wrote.</summary>
-    public async Task CloseProjectAsync(LocalProject project)
+    public Task CloseProjectAsync(LocalProject project)
     {
         LocalThread[] threads = [.. open.Values.Where(thread => thread.Project.Equals(project))];
         foreach (LocalThread thread in threads) open.Remove(thread.Id);
-        await Task.WhenAll(threads.Select(thread => thread.CloseAsync())).ConfigureAwait(false);
+        // A window may close while this project is still flushing its replies.
+        // Retain the entire operation until a later close observes it complete.
+        closing.RemoveAll(task => task.IsCompletedSuccessfully);
+        Task drain = Task.WhenAll(threads.Select(thread => thread.CloseAsync()));
+        closing.Add(drain);
+        return drain;
     }
 
     /// <summary>True while any open thread has a turn running.</summary>

@@ -47,6 +47,8 @@ static class Json
     public static string Brief(string? text, int limit = 300)
     {
         string clean = LocalNames.Printable(text, limit + 1).Replace('\n', ' ').Replace('\t', ' ').Trim();
-        return clean.Length > limit ? clean[..limit] + "…" : clean;
+        if (clean.Length <= limit) return clean;
+        int end = limit > 0 && char.IsHighSurrogate(clean[limit - 1]) ? limit - 1 : limit;
+        return clean[..end] + "…";
     }
 }

@@ -62,12 +62,12 @@ public static class ProviderLocator
             error = "Choose an .exe file.";
             return false;
         }
-        if (!File.Exists(path))
+        if (LocalFile(path, null) is not { } executable)
         {
-            error = "That file does not exist.";
+            error = "Choose an existing executable on a local drive.";
             return false;
         }
-        command = new ProviderCommand(Path.GetFullPath(path), [], Path.GetFullPath(path));
+        command = new ProviderCommand(executable, [], executable);
         error = string.Empty;
         return true;
     }
@@ -87,9 +87,11 @@ public static class ProviderLocator
         string name = LocalNames.Provider(kind);
         if (!string.IsNullOrWhiteSpace(configuredPath))
         {
-            return TryExplicit(configuredPath, out ProviderCommand? chosen, out string error)
-                ? new ProviderResolution(chosen, $"{name}: {chosen!.Description}")
-                : new ProviderResolution(null, $"{name}: the chosen program can't be used. {error}");
+            if (!TryExplicit(configuredPath, out ProviderCommand? chosen, out string error) || chosen is null)
+                return new ProviderResolution(null, $"{name}: the chosen program can't be used. {error}");
+            if (excludedRoot is not null && LocalProject.IsInside(excludedRoot, chosen.FileName))
+                return new ProviderResolution(null, $"Choose a {name} executable outside this project.");
+            return new ProviderResolution(chosen, $"{name}: {chosen.Description}");
         }
 
         string exe = ExecutableName(kind) + (OperatingSystem.IsWindows() ? ".exe" : string.Empty);
@@ -98,9 +100,9 @@ public static class ProviderLocator
         foreach (string dir in directories)
         {
             string candidate = Path.Combine(dir, exe);
-            if (File.Exists(candidate))
+            if (LocalFile(candidate, excludedRoot) is { } file)
             {
-                return Found(name, candidate, []);
+                return Found(name, file, []);
             }
         }
 
@@ -111,13 +113,13 @@ public static class ProviderLocator
             foreach (string[] parts in NativeEntries(kind))
             {
                 string candidate = Path.GetFullPath(Path.Combine(parts.Prepend(dir).ToArray()));
-                if (File.Exists(candidate))
+                if (LocalFile(candidate, excludedRoot) is { } file)
                 {
-                    return Found(name, candidate, []);
+                    return Found(name, file, []);
                 }
             }
-            string? script = ScriptEntry(kind, dir);
-            string? node = FindNode(directories);
+            string? script = ScriptEntry(kind, dir, excludedRoot);
+            string? node = FindNode(directories, excludedRoot);
             if (script is not null && node is not null)
             {
                 return Found(name, node, [script]);
@@ -127,14 +129,37 @@ public static class ProviderLocator
         if (kind == ProviderKind.Claude && !string.IsNullOrWhiteSpace(userProfile) && Path.IsPathFullyQualified(userProfile))
         {
             string native = Path.Combine(userProfile, ".local", "bin", exe);
-            if (File.Exists(native) && (excludedRoot is null || !LocalProject.IsInside(excludedRoot, native)))
+            if (LocalFile(native, excludedRoot) is { } file)
             {
-                return Found(name, native, []);
+                return Found(name, file, []);
             }
         }
 
         return new ProviderResolution(null, $"{name} was not found. {InstallHint(kind)}");
     }
+
+    // An entry outside the project can contain a junction into it, and a
+    // package lookup may cross into a sibling directory. Check the final file.
+    static string? LocalFile(string candidate, string? excludedRoot, bool script = false)
+    {
+        if (Remote(candidate) || !File.Exists(candidate)) return null;
+        try
+        {
+            string path = LocalProject.RealPath(candidate);
+            if (Remote(path) || (excludedRoot is not null && LocalProject.IsInside(excludedRoot, path))) return null;
+            string extension = Path.GetExtension(path).ToLowerInvariant();
+            if (script) return extension == ".js" ? path : null;
+            if (OperatingSystem.IsWindows() && extension != ".exe") return null;
+            return ScriptExtensions.Contains(extension) ? null : path;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    static bool Remote(string path) =>
+        path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal);
 
     static ProviderResolution Found(string name, string file, IReadOnlyList<string> prefix)
     {
@@ -149,20 +174,20 @@ public static class ProviderLocator
         foreach (string raw in pathVariable.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             string entry = raw.Trim('"');
-            if (entry.Length == 0 || !Path.IsPathFullyQualified(entry) || entry.StartsWith(@"\\", StringComparison.Ordinal))
+            if (entry.Length == 0 || !Path.IsPathFullyQualified(entry) || Remote(entry))
             {
                 continue;
             }
             string full;
             try
             {
-                full = Path.GetFullPath(entry);
+                full = LocalProject.RealPath(entry);
             }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
             {
                 continue;
             }
-            if (excludedRoot is not null && LocalProject.IsInside(excludedRoot, full)) continue;
+            if (Remote(full) || (excludedRoot is not null && LocalProject.IsInside(excludedRoot, full))) continue;
             if (!result.Exists(seen => LocalProject.SamePath(seen, full)))
             {
                 result.Add(full);
@@ -186,22 +211,22 @@ public static class ProviderLocator
         }
     }
 
-    static string? ScriptEntry(ProviderKind kind, string dir)
+    static string? ScriptEntry(ProviderKind kind, string dir, string? excludedRoot)
     {
         string[] parts = kind == ProviderKind.Claude
             ? new[] { "node_modules", "@anthropic-ai", "claude-code", "cli.js" }
             : new[] { "node_modules", "@openai", "codex", "bin", "codex.js" };
         string candidate = Path.Combine(parts.Prepend(dir).ToArray());
-        return File.Exists(candidate) ? candidate : null;
+        return LocalFile(candidate, excludedRoot, script: true);
     }
 
-    static string? FindNode(IEnumerable<string> directories)
+    static string? FindNode(IEnumerable<string> directories, string? excludedRoot)
     {
         string node = OperatingSystem.IsWindows() ? "node.exe" : "node";
         foreach (string dir in directories)
         {
             string candidate = Path.Combine(dir, node);
-            if (File.Exists(candidate)) return candidate;
+            if (LocalFile(candidate, excludedRoot) is { } file) return file;
         }
         return null;
     }
@@ -240,6 +265,7 @@ public static class ProviderLaunch
         {
             "--print",
             "--setting-sources", "user",
+            "--settings", "{\"useAutoModeDuringPlan\":false}",
             "--strict-mcp-config",
             "--input-format", "stream-json",
             "--output-format", "stream-json",

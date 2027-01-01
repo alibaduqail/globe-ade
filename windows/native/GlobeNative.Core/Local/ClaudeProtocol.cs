@@ -8,13 +8,18 @@ namespace Globe.Native.Local;
 /// </summary>
 public sealed class ClaudeProtocol : IProviderProtocol
 {
-    readonly Dictionary<string, JsonNode?> open = new(StringComparer.Ordinal);
+    sealed record OpenRequest(string WireId, JsonNode? Input);
+
+    readonly Dictionary<string, OpenRequest> open = new(StringComparer.Ordinal);
     int interrupts;
+    long requestSerial;
+    bool interrupted;
 
     public ProviderStep Start() => ProviderStep.Empty;
 
     public ProviderStep Prompt(string text)
     {
+        interrupted = false;
         var line = new JsonObject
         {
             ["type"] = "user",
@@ -25,6 +30,7 @@ public sealed class ClaudeProtocol : IProviderProtocol
 
     public ProviderStep Interrupt()
     {
+        interrupted = true;
         interrupts++;
         var line = new JsonObject
         {
@@ -37,11 +43,12 @@ public sealed class ClaudeProtocol : IProviderProtocol
 
     public ProviderStep Answer(string key, ApprovalAnswer answer)
     {
-        if (!open.Remove(key, out JsonNode? input)) return ProviderStep.Empty;
+        if (interrupted) return ProviderStep.Empty;
+        if (!open.Remove(key, out OpenRequest? pending)) return ProviderStep.Empty;
         JsonObject decision = answer.Allow
-            ? new JsonObject { ["behavior"] = "allow", ["updatedInput"] = input?.DeepClone() ?? new JsonObject() }
+            ? new JsonObject { ["behavior"] = "allow", ["updatedInput"] = pending.Input?.DeepClone() ?? new JsonObject() }
             : new JsonObject { ["behavior"] = "deny", ["message"] = answer.Message };
-        return ProviderStep.Write(Response(key, decision));
+        return ProviderStep.Write(Response(pending.WireId, decision));
     }
 
     public ProviderStep Read(string line)
@@ -76,13 +83,27 @@ public sealed class ClaudeProtocol : IProviderProtocol
 
             case "control_cancel_request":
                 string? cancelled = Json.Str(msg, "request_id");
-                return cancelled is not null && open.Remove(cancelled)
-                    ? ProviderStep.Signal(new WithdrawnSignal(cancelled))
-                    : ProviderStep.Empty;
+                string? cancelledKey = cancelled is null ? null : FindOpenByWireId(cancelled);
+                if (cancelledKey is null) return ProviderStep.Empty;
+                open.Remove(cancelledKey);
+                return ProviderStep.Signal(new WithdrawnSignal(cancelledKey));
 
             case "result":
+                interrupted = false;
+                var denials = new List<string>(open.Count);
+                foreach (OpenRequest pending in open.Values)
+                {
+                    denials.Add(Response(pending.WireId, new JsonObject
+                    {
+                        ["behavior"] = "deny",
+                        ["message"] = "The main turn ended before this request was answered."
+                    }));
+                }
                 open.Clear();
-                return Result(msg);
+                ProviderStep result = Result(msg);
+                return denials.Count == 0
+                    ? result
+                    : new ProviderStep([.. denials, .. result.Writes], result.Signals);
 
             default:
                 return ProviderStep.Empty;
@@ -93,6 +114,10 @@ public sealed class ClaudeProtocol : IProviderProtocol
 
     static ProviderStep Assistant(JsonNode? msg)
     {
+        if (Json.Bool(Json.Get(msg, "is_api_error_message")) == true)
+        {
+            return ProviderStep.Empty;
+        }
         JsonNode? message = Json.Get(msg, "message");
         bool aborted = Json.Bool(Json.Get(msg, "aborted")) == true || Json.Bool(Json.Get(message, "aborted")) == true;
         var signals = new List<ProviderSignal>();
@@ -133,22 +158,25 @@ public sealed class ClaudeProtocol : IProviderProtocol
         JsonNode? request = Json.Get(msg, "request");
         if (Json.Str(request, "subtype") != "can_use_tool")
         {
-            var refusal = new JsonObject
+            return ProviderStep.Write(ErrorResponse(id, "Globe does not support this request."));
+        }
+        if (interrupted)
+        {
+            return ProviderStep.Write(Response(id, new JsonObject
             {
-                ["type"] = "control_response",
-                ["response"] = new JsonObject
-                {
-                    ["subtype"] = "error",
-                    ["request_id"] = id,
-                    ["error"] = "Globe does not support this request."
-                }
-            };
-            return ProviderStep.Write(refusal.ToJsonString());
+                ["behavior"] = "deny",
+                ["message"] = "The turn is stopping."
+            }));
+        }
+        if (FindOpenByWireId(id) is not null)
+        {
+            return ProviderStep.Write(ErrorResponse(id, "Duplicate request id."));
         }
 
         string tool = Json.Str(request, "tool_name") ?? "Tool";
         JsonNode? input = Json.Get(request, "input");
-        open[id] = input?.DeepClone();
+        string key = $"claude-{++requestSerial}";
+        open[key] = new OpenRequest(id, input?.DeepClone());
 
         ApprovalKind kind = tool switch
         {
@@ -158,26 +186,60 @@ public sealed class ClaudeProtocol : IProviderProtocol
             _ => ApprovalKind.Tool
         };
         var paths = new List<string>();
-        foreach (string key in new[] { "file_path", "path", "notebook_path" })
+        foreach (string field in new[] { "file_path", "path", "notebook_path" })
         {
-            if (Json.Str(input, key) is { Length: > 0 } path) paths.Add(path);
+            if (Json.Str(input, field) is { Length: > 0 } path) paths.Add(path);
         }
         if (Json.Str(request, "blocked_path") is { Length: > 0 } blocked) paths.Add(blocked);
+        List<string> uniquePaths = paths.Distinct(StringComparer.Ordinal).ToList();
 
         string title = Json.Brief(Json.Str(request, "display_name") ?? tool, 80);
         var detail = new List<string>();
         if (Json.Str(request, "description") is { Length: > 0 } description) detail.Add(Json.Brief(description));
+        if (Json.Str(request, "decision_reason") is { Length: > 0 } decisionReason
+            && decisionReason != "This command requires approval")
+        {
+            detail.Add(Json.Brief(decisionReason));
+        }
         if (Json.Str(input, "command") is { Length: > 0 } command) detail.Add(LocalNames.Printable(command, 4000));
-        foreach (string path in paths) detail.Add(Json.Brief(path, 500));
-        if (kind == ApprovalKind.Question) detail.Add(Summary(input));
+        foreach (string path in uniquePaths) detail.Add(Json.Brief(path, 500));
+        if (kind == ApprovalKind.Question || detail.Count == 0)
+        {
+            string summary = Summary(input);
+            if (summary.Length > 0) detail.Add(summary);
+        }
 
-        var approval = new ApprovalRequest(id, kind, title, string.Join("\n", detail.Distinct()), paths);
+        var approval = new ApprovalRequest(key, kind, title, string.Join("\n", detail.Distinct()), uniquePaths);
         return ProviderStep.Signal(new ApprovalSignal(approval));
+    }
+
+    string? FindOpenByWireId(string wireId)
+    {
+        foreach (var (key, entry) in open)
+        {
+            if (entry.WireId == wireId) return key;
+        }
+        return null;
+    }
+
+    static string ErrorResponse(string id, string error)
+    {
+        var refusal = new JsonObject
+        {
+            ["type"] = "control_response",
+            ["response"] = new JsonObject
+            {
+                ["subtype"] = "error",
+                ["request_id"] = id,
+                ["error"] = error
+            }
+        };
+        return refusal.ToJsonString();
     }
 
     static ProviderStep Result(JsonNode? msg)
     {
-        if (Json.Str(msg, "startup_failure_reason") == "resume_target_not_found")
+        if (Json.Str(msg, "startup_failure_reason") is "resume_target_not_found" or "resume_message_not_found")
         {
             const string missing = "Claude Code no longer has this saved session.";
             return ProviderStep.Signal(

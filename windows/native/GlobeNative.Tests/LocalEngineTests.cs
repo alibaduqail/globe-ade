@@ -12,7 +12,7 @@ namespace Globe.Native.Tests;
 /// they run real child processes, pipes, stops and kills on any CI machine
 /// without a provider installed or signed in.
 /// </summary>
-static class LocalEngineTests
+static partial class LocalEngineTests
 {
     static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
 
@@ -23,6 +23,11 @@ static class LocalEngineTests
         var context = new Context(fixtures, tempRoot);
         var tests = new (string Name, Func<Context, Task> Run)[]
         {
+            ("Approval buttons stay bound to the displayed request", GestureRegressions),
+            ("Provider wire protocol regressions", WireRegressions),
+            ("Do not send without a saved prompt", UnwritablePrompt),
+            ("Retries preserve unreadable settings", UnreadableSettings),
+            ("Automatic provider discovery excludes project files", ProviderLocations),
             ("Claude prompt and reply match the recording", ClaudeTextProtocol),
             ("Claude answers match the recorded allow and deny", ClaudeAnswersProtocol),
             ("Claude interrupt, withdrawal and errors", ClaudeEndingsProtocol),
@@ -69,7 +74,7 @@ static class LocalEngineTests
         {
             string dir = Path.Combine(tempRoot, $"{name}-{Interlocked.Increment(ref counter)}");
             Directory.CreateDirectory(dir);
-            return dir;
+            return LocalProject.RealPath(dir);
         }
     }
 
@@ -213,9 +218,8 @@ static class LocalEngineTests
             Assert(!turn["params"]!["sandboxPolicy"]!["networkAccess"]!.GetValue<bool>(), "no network access");
             long turnId = turn["id"]!.GetValue<long>();
 
-            Assert(codex.Interrupt().Writes.Count == 0, "interrupt waits for the turn id");
             ProviderStep accepted = codex.Read($"{{\"id\":{turnId},\"result\":{{\"turn\":{{\"id\":\"u1\"}}}}}}");
-            Assert(Written(accepted)["method"]!.GetValue<string>() == "turn/interrupt", "interrupt follows the turn id");
+            Assert(accepted.Writes.Count == 0, "the new turn is ready for review");
 
             var approval = codex.Read("{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t1\",\"turnId\":\"u1\",\"itemId\":\"c\",\"command\":\"make\"}}")
                 .Signals.OfType<ApprovalSignal>().Single().Request;
@@ -223,6 +227,7 @@ static class LocalEngineTests
             Assert(answer["id"]!.GetValue<long>() == 7 && answer["result"]!["decision"]!.GetValue<string>() == "accept", "accept goes to the request id");
             Assert(codex.Answer(approval.Key, ApprovalAnswer.Allowed()).Writes.Count == 0, "one answer per request");
 
+            codex.Read("""{"method":"item/started","params":{"threadId":"t1","turnId":"u1","item":{"id":"f","type":"fileChange","changes":[{"path":"file.txt","kind":{"type":"add"}}]}}}""");
             codex.Read("{\"id\":8,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"t1\",\"turnId\":\"u1\",\"itemId\":\"f\"}}");
             var resolved = codex.Read("{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t1\",\"requestId\":8}}");
             Assert(resolved.Signals.OfType<WithdrawnSignal>().Any(), "resolved request is withdrawn");
@@ -344,7 +349,8 @@ static class LocalEngineTests
         string joined = string.Join(' ', supervised);
         foreach (string required in new[]
                  {
-                     "--print", "--setting-sources user", "--strict-mcp-config", "--input-format stream-json",
+                     "--print", "--setting-sources user", "--settings {\"useAutoModeDuringPlan\":false}",
+                     "--strict-mcp-config", "--input-format stream-json",
                      "--output-format stream-json", "--permission-prompt-tool stdio", "--permission-mode manual"
                  })
         {

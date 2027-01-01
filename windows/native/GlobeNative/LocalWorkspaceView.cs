@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Text;
 using System.Windows.Forms;
@@ -32,7 +33,7 @@ internal sealed class LocalWorkspaceView : UserControl
     readonly Button newThreadButton = new() { Text = "&New thread", AutoSize = true, BackColor = AccentColor, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
     readonly Button locateButton = new() { Text = "&Locate…", AutoSize = true };
     readonly Button usePathButton = new() { Text = "Use &PATH", AutoSize = true };
-    readonly ListBox threadList = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "Threads" };
+    readonly ListBox threadList = new() { Dock = DockStyle.Fill, IntegralHeight = false, DrawMode = DrawMode.OwnerDrawFixed, AccessibleName = "Threads" };
     readonly Button closeProjectButton = new() { Text = "Close pro&ject", AutoSize = true };
 
     readonly Label threadTitle = new() { AutoSize = true, ForeColor = InkColor, Margin = new Padding(0, 0, 0, 2) };
@@ -62,8 +63,8 @@ internal sealed class LocalWorkspaceView : UserControl
     readonly Panel approvalPanel = new() { Dock = DockStyle.Fill, BackColor = AskColor, Padding = new Padding(12, 8, 12, 8), Visible = false, AutoSize = true };
     readonly Label approvalTitle = new() { AutoSize = true, ForeColor = InkColor };
     readonly TextBox approvalDetail = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = 86, Dock = DockStyle.Fill, BackColor = AskColor, BorderStyle = BorderStyle.None, AccessibleName = "Request details" };
-    readonly Button allowButton = new() { Text = "&Allow once", AutoSize = true, BackColor = AccentColor, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
-    readonly Button denyButton = new() { Text = "&Deny", AutoSize = true };
+    readonly ApprovalButton allowButton;
+    readonly ApprovalButton denyButton;
     readonly TextBox composer = new() { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Height = 84, AccessibleName = "Prompt", PlaceholderText = "Write a prompt. Ctrl+Enter sends." };
     readonly Button sendButton = new() { Text = "S&end", AutoSize = true, BackColor = AccentColor, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Dock = DockStyle.Top };
     readonly Button stopButton = new() { Text = "S&top", AutoSize = true, Dock = DockStyle.Top };
@@ -75,8 +76,10 @@ internal sealed class LocalWorkspaceView : UserControl
     int drawnEntries;
     string drawnLive = string.Empty;
     int liveStart = -1;
-    string? shownApprovalKey;
-    string? pressedApprovalKey;
+    readonly long clockStart = Stopwatch.GetTimestamp();
+    readonly ApprovalGesture approvalGesture = new();
+    string? stoppedApprovalKey;
+    bool answerSent;
     bool sending;
 
     internal LocalWorkspaceView(LocalEngine engine, LocalProject project)
@@ -87,10 +90,30 @@ internal sealed class LocalWorkspaceView : UserControl
         BackColor = PaperColor;
         ForeColor = InkColor;
 
+        allowButton = new ApprovalButton(() => approvalGesture.KeyDown(allow: true), approvalGesture.KeyRepeat)
+        {
+            Text = "&Allow once",
+            AutoSize = true,
+            BackColor = AccentColor,
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+            AccessibleName = "Allow once"
+        };
+        denyButton = new ApprovalButton(() => approvalGesture.KeyDown(allow: false), approvalGesture.KeyRepeat)
+        {
+            Text = "&Deny",
+            AutoSize = true,
+            AccessibleName = "Deny"
+        };
+
         providerBox.Items.AddRange(new object[] { LocalNames.Provider(ProviderKind.Claude), LocalNames.Provider(ProviderKind.Codex) });
         providerBox.SelectedIndex = 0;
         accessBox.Items.AddRange(new object[] { "Supervised: asks before each action", "Read-only: denies every action" });
         accessBox.SelectedIndex = 0;
+
+        UpdateThreadRowHeight();
+        threadList.DrawItem += DrawThreadItem;
+        threadList.FontChanged += (_, _) => UpdateThreadRowHeight();
 
         BuildLayout();
 
@@ -105,7 +128,13 @@ internal sealed class LocalWorkspaceView : UserControl
         threadList.SelectedIndexChanged += (_, _) => OpenSelectedThread();
         closeProjectButton.Click += async (_, _) => await CloseProjectAsync();
         sendButton.Click += async (_, _) => await SendAsync();
-        stopButton.Click += (_, _) => current?.Stop();
+        stopButton.Click += (_, _) =>
+        {
+            if (current is null) return;
+            stoppedApprovalKey = approvalGesture.ShownKey;
+            allowButton.Enabled = denyButton.Enabled = false;
+            current.Stop();
+        };
         composer.KeyDown += async (_, e) =>
         {
             if (e.Control && e.KeyCode == Keys.Enter)
@@ -114,9 +143,26 @@ internal sealed class LocalWorkspaceView : UserControl
                 await SendAsync();
             }
         };
-        // A press answers only the request that was on screen when the button went down.
-        allowButton.MouseDown += (_, _) => pressedApprovalKey = shownApprovalKey;
-        denyButton.MouseDown += (_, _) => pressedApprovalKey = shownApprovalKey;
+        // A press answers only the request that was on screen when it started,
+        // after the settle window, and never from a repeated key.
+        allowButton.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) approvalGesture.PointerDown(allow: true);
+        };
+        denyButton.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) approvalGesture.PointerDown(allow: false);
+        };
+        allowButton.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && !allowButton.ClientRectangle.Contains(e.Location)) approvalGesture.CancelPointer();
+        };
+        denyButton.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && !denyButton.ClientRectangle.Contains(e.Location)) approvalGesture.CancelPointer();
+        };
+        allowButton.Leave += (_, _) => approvalGesture.CancelKey();
+        denyButton.Leave += (_, _) => approvalGesture.CancelKey();
         allowButton.Click += (_, _) => AnswerShown(allow: true);
         denyButton.Click += (_, _) => AnswerShown(allow: false);
         frame.Tick += (_, _) => DrawFrame();
@@ -135,6 +181,12 @@ internal sealed class LocalWorkspaceView : UserControl
     ProviderKind SelectedProvider => providerBox.SelectedIndex == 1 ? ProviderKind.Codex : ProviderKind.Claude;
 
     AccessMode SelectedAccess => accessBox.SelectedIndex == 1 ? AccessMode.ReadOnly : AccessMode.Supervised;
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        UpdateThreadRowHeight();
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -345,6 +397,28 @@ internal sealed class LocalWorkspaceView : UserControl
         }
     }
 
+    void UpdateThreadRowHeight()
+    {
+        threadList.ItemHeight = Math.Max(18, TextRenderer.MeasureText("Ag", threadList.Font).Height + 6);
+    }
+
+    void DrawThreadItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= threadList.Items.Count) return;
+        e.DrawBackground();
+        string text = threadList.GetItemText(threadList.Items[e.Index]) ?? string.Empty;
+        TextRenderer.DrawText(
+            e.Graphics,
+            text,
+            e.Font ?? threadList.Font,
+            e.Bounds,
+            e.ForeColor,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        e.DrawFocusRectangle();
+    }
+
+    TimeSpan Now() => Stopwatch.GetElapsedTime(clockStart);
+
     void ShowThread(LocalThread? thread)
     {
         current = thread;
@@ -352,13 +426,15 @@ internal sealed class LocalWorkspaceView : UserControl
         drawnEntries = 0;
         drawnLive = string.Empty;
         liveStart = -1;
-        shownApprovalKey = null;
-        pressedApprovalKey = null;
+        approvalGesture.Show(null, Now());
+        stoppedApprovalKey = null;
+        answerSent = false;
         transcript.Clear();
         composerNote.Text = string.Empty;
         emptyState.Visible = thread is null;
         transcript.Visible = thread is not null;
         approvalPanel.Visible = false;
+        allowButton.Enabled = denyButton.Enabled = false;
         if (thread is null)
         {
             threadTitle.Text = "No thread open";
@@ -392,7 +468,8 @@ internal sealed class LocalWorkspaceView : UserControl
         threadTitle.Text = view.Record.Title;
         string model = view.ReportedModel ?? view.Record.Model ?? "the CLI's own model";
         threadFacts.Text = $"{LocalNames.Provider(view.Record.Provider)} · {LocalNames.Access(view.Record.Access)} · {model} · {LocalNames.Status(view.Status)}";
-        DrawApproval(view.Pending);
+        bool canAnswer = view.Pending is not null && view.Status == ThreadStatus.WaitingForApproval;
+        DrawApproval(view.Pending, canAnswer);
 
         bool running = view.Status is ThreadStatus.Working or ThreadStatus.WaitingForApproval or ThreadStatus.Stopping;
         composer.Enabled = view.Status != ThreadStatus.Closed;
@@ -409,8 +486,10 @@ internal sealed class LocalWorkspaceView : UserControl
             string summary = item.ToString();
             if (drawnSummaries.TryGetValue(item.Record.Id, out string? drawn) && drawn == summary) continue;
             drawnSummaries[item.Record.Id] = summary;
-            // Setting the item again redraws only that row.
-            threadList.Items[i] = item;
+            if (threadList.IsHandleCreated)
+            {
+                threadList.Invalidate(threadList.GetItemRectangle(i));
+            }
         }
     }
 
@@ -439,34 +518,51 @@ internal sealed class LocalWorkspaceView : UserControl
         drawnLive = live;
     }
 
-    void DrawApproval(ApprovalRequest? request)
+    void DrawApproval(ApprovalRequest? request, bool canAnswer)
     {
-        if (request?.Key == shownApprovalKey) return;
-        shownApprovalKey = request?.Key;
-        pressedApprovalKey = null;
-        approvalPanel.Visible = request is not null;
-        allowButton.Enabled = denyButton.Enabled = request is not null;
-        if (request is null) return;
-        string what = request.Kind switch
+        bool keyChanged = !string.Equals(request?.Key, approvalGesture.ShownKey, StringComparison.Ordinal);
+        approvalGesture.Show(request?.Key, Now());
+        if (keyChanged)
         {
-            ApprovalKind.Command => "wants to run a command",
-            ApprovalKind.FileChange => "wants to change files",
-            ApprovalKind.Question => "has a question",
-            ApprovalKind.Tool => "wants to use a tool",
-            _ => "wants to act"
-        };
-        approvalTitle.Text = $"{request.Title}: the agent {what}";
-        approvalDetail.Text = Windows(request.Detail);
-        allowButton.Focus();
+            answerSent = false;
+            if (!string.Equals(request?.Key, stoppedApprovalKey, StringComparison.Ordinal))
+            {
+                stoppedApprovalKey = null;
+            }
+            approvalPanel.Visible = request is not null;
+            if (request is not null)
+            {
+                string what = request.Kind switch
+                {
+                    ApprovalKind.Command => "wants to run a command",
+                    ApprovalKind.FileChange => "wants to change files",
+                    ApprovalKind.Question => "has a question",
+                    ApprovalKind.Tool => "wants to use a tool",
+                    _ => "wants to act"
+                };
+                approvalTitle.Text = $"{request.Title}: the agent {what}";
+                approvalDetail.Text = Windows(request.Detail);
+            }
+        }
+        bool allowAnswers = canAnswer && request is not null && !answerSent
+            && !string.Equals(request.Key, stoppedApprovalKey, StringComparison.Ordinal);
+        allowButton.Enabled = denyButton.Enabled = allowAnswers;
     }
 
     void AnswerShown(bool allow)
     {
-        string? key = pressedApprovalKey ?? shownApprovalKey;
-        pressedApprovalKey = null;
-        if (current is null || key is null || key != shownApprovalKey) return;
+        LocalThread? thread = current;
+        if (thread is null) return;
+        ThreadView view = thread.View;
+        bool canAnswer = view.Status == ThreadStatus.WaitingForApproval
+            && view.Pending is not null
+            && !answerSent
+            && !string.Equals(view.Pending.Key, stoppedApprovalKey, StringComparison.Ordinal);
+        string? key = approvalGesture.TryAnswer(allow, view.Pending?.Key, canAnswer, Now());
+        if (key is null) return;
+        answerSent = true;
         allowButton.Enabled = denyButton.Enabled = false;
-        current.Answer(key, allow);
+        thread.Answer(key, allow);
     }
 
     async Task SendAsync()
@@ -541,6 +637,28 @@ internal sealed class LocalWorkspaceView : UserControl
     }
 
     static string Windows(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal);
+
+    sealed class ApprovalButton(Action onKeyDown, Action onKeyRepeat) : Button
+    {
+        const int WmKeyDown = 0x0100;
+        const long VkReturn = 0x0D;
+        const long VkSpace = 0x20;
+        const long RepeatBit = 1L << 30;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmKeyDown && m.WParam.ToInt64() is VkReturn or VkSpace)
+            {
+                if ((m.LParam.ToInt64() & RepeatBit) != 0)
+                {
+                    onKeyRepeat();
+                    return;
+                }
+                onKeyDown();
+            }
+            base.WndProc(ref m);
+        }
+    }
 
     sealed class ThreadItem(ThreadRecord record, LocalThread? thread)
     {

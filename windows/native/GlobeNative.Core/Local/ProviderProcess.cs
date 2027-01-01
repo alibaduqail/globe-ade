@@ -20,6 +20,7 @@ public sealed class ProviderProcess : IDisposable
     static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
 
     readonly Process process;
+    Task watcher = Task.CompletedTask;
     readonly Channel<string> writes = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
     int killed;
 
@@ -80,17 +81,20 @@ public sealed class ProviderProcess : IDisposable
             throw new InvalidOperationException($"Could not start {command.Description}: {ex.Message}", ex);
         }
 
-        if (OperatingSystem.IsWindows())
+        var child = new ProviderProcess(process);
+        if (OperatingSystem.IsWindows() && !KillOnCloseJob.Assign(process) && !child.HasExited)
         {
-            KillOnCloseJob.Assign(process);
+            // Never write a prompt to a process we cannot supervise.
+            child.Kill();
+            process.Dispose();
+            throw new InvalidOperationException("Windows could not assign the provider to Globe's process job.");
         }
 
-        var child = new ProviderProcess(process);
         Task reader = Task.Run(() => child.ReadLinesAsync(onLine));
         // Diagnostics can contain credentials, so they are read and dropped.
         _ = Task.Run(() => DrainAsync(process.StandardError.BaseStream));
         _ = Task.Run(() => child.WriteLoopAsync());
-        _ = Task.Run(() => child.WatchExitAsync(reader, onExit));
+        child.watcher = Task.Run(() => child.WatchExitAsync(reader, onExit));
         return child;
     }
 
@@ -120,17 +124,12 @@ public sealed class ProviderProcess : IDisposable
     public async Task EndAsync(TimeSpan grace)
     {
         CloseInput();
-        using var timeout = new CancellationTokenSource(grace);
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
+        if (await Task.WhenAny(watcher, Task.Delay(grace)).ConfigureAwait(false) != watcher)
         {
             Kill();
-        }
-        catch (InvalidOperationException)
-        {
+            // The reader allows one second for a pipe inherited by a grandchild.
+            // Bound this last wait even if the OS refuses to terminate the process.
+            await Task.WhenAny(watcher, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
         }
     }
 
@@ -248,17 +247,18 @@ static class KillOnCloseJob
 
     static readonly Lazy<SafeJobHandle?> Job = new(Create);
 
-    public static void Assign(Process process)
+    public static bool Assign(Process process)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsWindows()) return false;
         SafeJobHandle? job = Job.Value;
-        if (job is null || job.IsInvalid) return;
+        if (job is null || job.IsInvalid) return false;
         try
         {
-            _ = AssignProcessToJobObject(job, process.SafeHandle);
+            return AssignProcessToJobObject(job, process.SafeHandle);
         }
         catch (InvalidOperationException)
         {
+            return false;
         }
     }
 

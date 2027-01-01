@@ -370,16 +370,19 @@ internal sealed class MainForm : Form
 
     void LoadSavedOrigins()
     {
+        HostOrigin? previous = savedList.SelectedItem as HostOrigin;
         CatalogReadResult catalog = profiles.ReadOrigins();
+        savedList.BeginUpdate();
         savedList.Items.Clear();
+        int selected = -1;
         foreach (HostOrigin origin in catalog.Origins)
         {
-            savedList.Items.Add(origin);
+            int index = savedList.Items.Add(origin);
+            if (previous is not null && origin.Equals(previous)) selected = index;
         }
-        if (savedList.Items.Count > 0)
-        {
-            savedList.SelectedIndex = 0;
-        }
+        if (selected < 0 && savedList.Items.Count > 0) selected = 0;
+        if (selected >= 0) savedList.SelectedIndex = selected;
+        savedList.EndUpdate();
         if (!string.IsNullOrEmpty(catalog.Warning))
         {
             connectMessage.ForeColor = MutedColor;
@@ -390,10 +393,19 @@ internal sealed class MainForm : Form
 
     void LoadProjects()
     {
+        LocalProject? previous = projectList.SelectedItem as LocalProject;
         ProjectList list = engine.Store.ReadProjects();
+        projectList.BeginUpdate();
         projectList.Items.Clear();
-        foreach (LocalProject project in list.Projects) projectList.Items.Add(project);
-        if (projectList.Items.Count > 0) projectList.SelectedIndex = 0;
+        int selected = -1;
+        foreach (LocalProject project in list.Projects)
+        {
+            int index = projectList.Items.Add(project);
+            if (previous is not null && project.Equals(previous)) selected = index;
+        }
+        if (selected < 0 && projectList.Items.Count > 0) selected = 0;
+        if (selected >= 0) projectList.SelectedIndex = selected;
+        projectList.EndUpdate();
         if (!string.IsNullOrEmpty(list.Warning))
         {
             localMessage.ForeColor = MutedColor;
@@ -425,6 +437,12 @@ internal sealed class MainForm : Form
     void ForgetSelectedProject()
     {
         if (busy || projectList.SelectedItem is not LocalProject project) return;
+        if (!engine.Store.TryAcquire(out string ownershipError))
+        {
+            localMessage.ForeColor = DangerColor;
+            localMessage.Text = ownershipError;
+            return;
+        }
         try
         {
             engine.Store.ForgetProject(project);

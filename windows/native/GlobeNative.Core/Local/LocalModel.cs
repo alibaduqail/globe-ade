@@ -171,6 +171,7 @@ public static partial class LocalNames
                 builder.Append(c);
             }
         }
+        if (builder.Length > 0 && char.IsHighSurrogate(builder[^1])) builder.Length--;
         return builder.ToString();
     }
 

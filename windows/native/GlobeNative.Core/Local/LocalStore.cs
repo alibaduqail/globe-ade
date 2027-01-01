@@ -95,9 +95,11 @@ public sealed class LocalStore : IDisposable
         ownership = null;
     }
 
-    public ProjectList ReadProjects()
+    public ProjectList ReadProjects() => ReadProjects(forUpdate: false);
+
+    ProjectList ReadProjects(bool forUpdate)
     {
-        JsonNode? doc = ReadDocument(ProjectsFile, out string? warning);
+        JsonNode? doc = ReadDocument(ProjectsFile, out string? warning, forUpdate);
         var projects = new List<LocalProject>();
         foreach (JsonNode item in Json.Items(Json.Get(doc, "projects")))
         {
@@ -113,7 +115,7 @@ public sealed class LocalStore : IDisposable
 
     public void RememberProject(LocalProject project)
     {
-        ProjectList current = ReadProjects();
+        ProjectList current = ReadProjects(forUpdate: true);
         var updated = new List<LocalProject> { project };
         updated.AddRange(current.Projects.Where(p => !p.Equals(project)).Take(MaxProjects - 1));
         WriteProjects(updated);
@@ -122,7 +124,7 @@ public sealed class LocalStore : IDisposable
     /// <summary>Removes a project from the list. Its threads stay on disk.</summary>
     public void ForgetProject(LocalProject project)
     {
-        ProjectList current = ReadProjects();
+        ProjectList current = ReadProjects(forUpdate: true);
         WriteProjects(current.Projects.Where(p => !p.Equals(project)).ToList());
     }
 
@@ -139,7 +141,7 @@ public sealed class LocalStore : IDisposable
 
     public void WriteProviderPath(ProviderKind kind, string? path)
     {
-        var doc = ReadDocument(ProvidersFile, out _) as JsonObject ?? new JsonObject();
+        var doc = ReadDocument(ProvidersFile, out _, forUpdate: true) as JsonObject ?? new JsonObject();
         var updated = new JsonObject { ["version"] = Version };
         foreach (ProviderKind other in Enum.GetValues<ProviderKind>())
         {
@@ -254,8 +256,18 @@ public sealed class LocalStore : IDisposable
         stream.Seek(0, SeekOrigin.End);
         string text = (needsBreak ? "\n" : string.Empty) + FormatEntry(entry) + "\n";
         byte[] bytes = Encoding.UTF8.GetBytes(text);
-        stream.Write(bytes, 0, bytes.Length);
-        stream.Flush(flushToDisk: true);
+        long start = stream.Position;
+        try
+        {
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush(flushToDisk: true);
+        }
+        catch (IOException)
+        {
+            // A retry must not append an entry whose flush failed a second time.
+            stream.SetLength(start);
+            throw;
+        }
     }
 
     public static string FormatEntry(TranscriptEntry entry)
@@ -318,18 +330,22 @@ public sealed class LocalStore : IDisposable
         return Path.Combine(threadsDirectory, id, "transcript.jsonl");
     }
 
-    JsonNode? ReadDocument(string name, out string? warning)
+    JsonNode? ReadDocument(string name, out string? warning, bool forUpdate = false)
     {
         warning = null;
         string path = Path.Combine(Root, name);
-        if (!File.Exists(path)) return null;
         try
         {
             JsonNode? doc = Json.Parse(File.ReadAllText(path, Encoding.UTF8));
             if (doc is JsonObject) return doc;
         }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (forUpdate) throw;
             warning = $"Globe could not read {name}.";
             return null;
         }
@@ -340,6 +356,9 @@ public sealed class LocalStore : IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (forUpdate) throw;
+            warning = $"Globe could not set aside the damaged {name}.";
+            return null;
         }
         warning = $"Globe could not read {name} and set it aside.";
         return null;

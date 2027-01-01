@@ -65,6 +65,7 @@ public sealed class LocalThread
     readonly List<TranscriptEntry> entries;
     readonly List<ApprovalRequest> pending = [];
     readonly List<TranscriptEntry> unsaved = [];
+    bool saveFailed;
     readonly List<TaskCompletionSource> closeWaiters = [];
     readonly StringBuilder live = new();
     readonly Task loop;
@@ -187,6 +188,7 @@ public sealed class LocalThread
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
             {
+                if (input is PromptInput refused) refused.Done.TrySetResult("Globe could not start this turn.");
                 lock (gate)
                 {
                     AddNotice(Json.Brief(ex.Message, 500), persist: false);
@@ -233,7 +235,13 @@ public sealed class LocalThread
             version++;
         }
         // The prompt is saved before it can reach the agent.
-        Persist();
+        if (!Persist())
+        {
+            const string problem = "Globe could not save this prompt. Nothing was sent.";
+            lock (gate) EndTurn(TurnOutcome.Failed, problem);
+            input.Done.TrySetResult(problem);
+            return;
+        }
         input.Done.TrySetResult(null);
 
         if (child is null)
@@ -296,7 +304,7 @@ public sealed class LocalThread
 
             case AnswerInput answer:
                 int index = pending.FindIndex(r => r.Key == answer.Key);
-                if (index < 0 || life != Life.Open) return;
+                if (index < 0 || life != Life.Open || turn != TurnPhase.Running) return;
                 ApprovalRequest request = pending[index];
                 pending.RemoveAt(index);
                 version++;
@@ -476,7 +484,7 @@ public sealed class LocalThread
     {
         string? outside = request.Paths.FirstOrDefault(path => !project.Contains(path));
         string? denial =
-            !TurnOpen ? "No turn is running."
+            turn != TurnPhase.Running ? "No turn is running."
             : request.Kind == ApprovalKind.Question ? "Globe for Windows can't show questions yet. Ask it in your reply instead."
             : outside is not null ? $"Globe keeps this thread inside {project.Root}."
             : record.Access == AccessMode.ReadOnly ? "This thread is read-only."
@@ -546,7 +554,7 @@ public sealed class LocalThread
     }
 
     /// <summary>Writes new entries and the header. Runs on the loop, outside the lock.</summary>
-    void Persist()
+    bool Persist()
     {
         TranscriptEntry[] batch;
         ThreadRecord? header = null;
@@ -560,18 +568,24 @@ public sealed class LocalThread
                 recordDirty = false;
             }
         }
+        int written = 0;
         try
         {
-            foreach (TranscriptEntry entry in batch) store.Append(record.Id, entry);
+            for (; written < batch.Length; written++) store.Append(record.Id, batch[written]);
             if (header is not null) store.SaveRecord(header);
+            saveFailed = false;
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             lock (gate)
             {
+                if (written < batch.Length) unsaved.InsertRange(0, batch[written..]);
                 if (header is not null) recordDirty = true;
-                AddNotice($"Globe could not save this thread: {Json.Brief(ex.Message, 300)}", persist: false);
+                if (!saveFailed) AddNotice($"Globe could not save this thread: {Json.Brief(ex.Message, 300)}", persist: false);
+                saveFailed = true;
             }
+            return false;
         }
     }
 

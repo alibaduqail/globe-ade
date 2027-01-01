@@ -3,7 +3,6 @@
 
 import * as Crypto from 'expo-crypto';
 import * as Network from 'expo-network';
-import * as SecureStore from 'expo-secure-store';
 import { deleteDatabaseSync, openDatabaseSync } from 'expo-sqlite';
 import { Alert, AppState, Platform } from 'react-native';
 import { android } from './android.ts';
@@ -12,7 +11,7 @@ import { createClient, type Client } from './client.ts';
 import type { RelayDeps } from './connect/relay.ts';
 import type { Clock, OpenSocket } from './connection.ts';
 import { sealedStore } from './sealed.ts';
-import type { Store } from './storage.ts';
+import { secrets } from './protected.ts';
 
 /**
  * The relay of Globe Connect, as `https://` and a host. While it is empty,
@@ -80,19 +79,6 @@ const open: OpenSocket = (url, events) => {
   socket.onclose = () => events.close();
   socket.onerror = () => events.close();
   return { send: (text) => socket.send(text), close: () => socket.close() };
-};
-
-/** Readable only on this phone while it is unlocked, and in no backup of it. */
-const protection = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
-
-const secrets: Store = {
-  get: (key) => SecureStore.getItem(key, protection) || null,
-  set: (key, value) => SecureStore.setItem(key, value, protection),
-  delete(key) {
-    // Emptied at once, because removal finishes later.
-    SecureStore.setItem(key, '', protection);
-    void SecureStore.deleteItemAsync(key, protection).catch(() => {});
-  },
 };
 
 const data = sealedStore({

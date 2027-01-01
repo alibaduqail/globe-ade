@@ -95,8 +95,11 @@ pnpm exec expo export --platform all --output-dir /tmp/globe-phone-export
 3. Inspect the build archive once to confirm secrets and unrelated repo folders stay excluded:
 
 ```sh
-eas build:inspect --platform all --stage archive --output /tmp/globe-eas-archive --profile production
+eas build:inspect --platform android --stage archive --output /tmp/globe-android-archive --profile production
+eas build:inspect --platform ios --stage archive --output /tmp/globe-ios-archive --profile production
 ```
+
+Inspect each [build archive](https://docs.expo.dev/eas/cli/#eas-buildinspect) separately. Keep the module under `mobile/modules/globe-android/android/src` in the archive. Only the generated top-level native folders are excluded. Choose an [Android application ID](https://developer.android.com/build/configure-app-module) with at least two segments. Start each segment with a letter and use letters, digits and underscores. Google Play caps the [Android version code](https://developer.android.com/studio/publish/versioning) at 2,100,000,000.
 
 4. Run internal QA builds first (`--profile preview`), then store builds (`--profile production`):
 

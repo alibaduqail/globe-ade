@@ -15,6 +15,12 @@ The arrangement of the screens follows T3 Code's phone app: the tab bar with a s
 - The icons are Ionicons, from `@expo/vector-icons`, under the MIT license. The three in `assets/tabs/` are pictures of them for Android's tab bar.
 - `assets/providers/claude.png` and `assets/providers/chatgpt.png` are pictures of the files in [`assets/providers/`](../assets/providers/README.md), in the colors the desktop app draws them. The same trademark note applies to them.
 
+## Interactive apps
+
+The direct project view uses [React Native WebView](https://github.com/react-native-webview/react-native-webview) under its [MIT license](https://github.com/react-native-webview/react-native-webview/blob/master/LICENSE). Copyright (c) 2015-present, Facebook, Inc.
+
+The MCP app handshake and the isolated document relay follow the interfaces in [T3 Code's client runtime](https://github.com/pingdotgg/t3code/tree/ccb36da29a00c5a8ae1b4bf7355655cd8b016ee3/packages/client-runtime/src/mcpApps) and its mobile app. Globe implements the protocol locally.
+
 ## SQLCipher
 
 [SQLCipher](https://www.zetetic.net/sqlcipher/) seals the database of the app. It comes with `expo-sqlite` and is built into the native app. On Android it uses OpenSSL, under the Apache License 2.0. A copy of the app has to show this notice:

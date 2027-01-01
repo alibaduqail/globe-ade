@@ -134,13 +134,13 @@ test('operator bundle and package overrides update GlobeAlerts extension and app
       platform: 'all',
       env: baseEnv({
         GLOBE_IOS_BUNDLE_IDENTIFIER: 'net.example-operator.globe',
-        GLOBE_ANDROID_PACKAGE: 'net.example-operator.globe.android',
+        GLOBE_ANDROID_PACKAGE: 'net.example_operator.globe.android',
       }),
       requireEasProject: true,
     });
     assert.equal(report.ok, true, JSON.stringify(report.errors));
     assert.equal(report.resolved.iosBundleIdentifier, 'net.example-operator.globe');
-    assert.equal(report.resolved.androidPackage, 'net.example-operator.globe.android');
+    assert.equal(report.resolved.androidPackage, 'net.example_operator.globe.android');
 
     const { exp } = runAndGetConfig(dir, baseEnv({ GLOBE_IOS_BUNDLE_IDENTIFIER: 'net.example-operator.globe' }));
     assert.deepEqual(exp.extra.eas.build.experimental.ios.appExtensions, [
@@ -242,6 +242,9 @@ test('rejects invalid operator env overrides and missing EAS project ID when req
     { GLOBE_APPLE_TEAM: 'bad-team' },
     { EAS_PROJECT_ID: 'not-a-uuid' },
     { GLOBE_ANDROID_VERSION_CODE: '0' },
+    { GLOBE_ANDROID_VERSION_CODE: '2100000001' },
+    { GLOBE_ANDROID_PACKAGE: 'net.bad-name.globe' },
+    { GLOBE_ANDROID_PACKAGE: 'net.3bad.globe' },
     { GLOBE_IOS_USES_NON_EXEMPT_ENCRYPTION: 'maybe' },
   ]) {
     const res = runPreflight({
@@ -253,6 +256,14 @@ test('rejects invalid operator env overrides and missing EAS project ID when req
     assert.equal(res.ok, false);
     assert.ok(codes(res.errors).includes('expo_config_error'));
   }
+});
+
+test('an unanchored Android ignore would drop the native module from the archive', () => {
+  withSyntheticProject((dir) => {
+    writeFileSync(join(dir, '.easignore'), 'android/\n', { flag: 'a' });
+    const result = runPreflight({ projectDir: dir, profile: 'production', platform: 'all', env: baseEnv() });
+    assert.ok(codes(result.errors).includes('easignore_native_module'));
+  });
 });
 
 test('detects broken eas.json, missing .easignore rules, local versioning gaps, and dropped static config', () => {

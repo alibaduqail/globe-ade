@@ -2,13 +2,11 @@
 // Everything else is tested in Node with these passed in.
 
 import * as Crypto from 'expo-crypto';
-import * as SecureStore from 'expo-secure-store';
 import { useSyncExternalStore } from 'react';
 import { AppState, Platform } from 'react-native';
+import { secrets } from '../protected.ts';
 import { createDirectClient, type DirectState } from './client.ts';
 
-/** Readable only on this phone while it is unlocked, and in no backup of it. */
-const protection = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 const PATIENCE = 15_000;
 
 /** React Native takes headers for a WebSocket, which the types leave out. */
@@ -55,15 +53,7 @@ export const direct = createDirectClient({
     },
   },
   newId: () => Crypto.randomUUID(),
-  secrets: {
-    get: (key) => SecureStore.getItem(key, protection) || null,
-    set: (key, value) => SecureStore.setItem(key, value, protection),
-    delete(key) {
-      // Emptied at once, because removal finishes later.
-      SecureStore.setItem(key, '', protection);
-      void SecureStore.deleteItemAsync(key, protection).catch(() => {});
-    },
-  },
+  secrets,
   os: Platform.OS === 'ios' ? 'iOS' : 'Android',
   dev: __DEV__,
 });

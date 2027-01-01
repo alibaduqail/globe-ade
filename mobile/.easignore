@@ -2,8 +2,8 @@
 # Keep existing mobile/.gitignore and root mobile ignore rules intact.
 /modules/*/android/build/
 .expo/
-android/
-ios/
+/android/
+/ios/
 dist/
 expo-env.d.ts
 node_modules/

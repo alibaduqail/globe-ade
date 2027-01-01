@@ -60,8 +60,8 @@ const NON_PUBLIC_HOST_PATTERN =
 const REQUIRED_EASIGNORE_PATTERNS = [
   '/modules/*/android/build/',
   '.expo/',
-  'android/',
-  'ios/',
+  '/android/',
+  '/ios/',
   'dist/',
   '.env',
   '.env.*',
@@ -156,8 +156,8 @@ function validateRelayForProfile(
       code: 'relay_invalid',
       message:
         profile === 'development'
-          ? `EXPO_PUBLIC_GLOBE_RELAY="${rawRelay}" is invalid. Use https://<host>[:port] or http://localhost[:port] / http://127.0.0.1[:port].`
-          : `EXPO_PUBLIC_GLOBE_RELAY="${rawRelay}" is invalid for ${profile}. Release builds require https://<lowercase-host>[:port] with no path or query.`,
+          ? 'EXPO_PUBLIC_GLOBE_RELAY is invalid. Use https://<host>[:port] or a local development origin.'
+          : `EXPO_PUBLIC_GLOBE_RELAY is invalid for ${profile}. Use https://<lowercase-host>[:port] with no path or query.`,
     });
     return null;
   }
@@ -168,7 +168,7 @@ function validateRelayForProfile(
       push({
         severity: 'error',
         code: 'relay_non_public_host',
-        message: `EXPO_PUBLIC_GLOBE_RELAY="${rawRelay}" points to a local or example host, which cannot be reached by ${profile} builds.`,
+        message: `EXPO_PUBLIC_GLOBE_RELAY points to a local or example host. Set the ${profile} relay address.`,
       });
       return null;
     }
@@ -271,6 +271,12 @@ function checkEasIgnore(projectDir: string, push: (finding: PreflightFinding) =>
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'));
   const lineSet = new Set(lines);
+  if (lineSet.has('android/') || lineSet.has('android')) {
+    push({
+      severity: 'error', code: 'easignore_native_module',
+      message: 'Use /android/ to exclude only the generated project. android/ also drops the local Globe module.',
+    });
+  }
 
   for (const required of REQUIRED_EASIGNORE_PATTERNS) {
     if (!lineSet.has(required)) {
@@ -578,11 +584,11 @@ export function runPreflight(options: PreflightOptions): PreflightReport {
     }
 
     if (includesAndroid(options.platform)) {
-      if (!androidPackage || !REVERSE_DNS_PATTERN.test(androidPackage)) {
+      if (!androidPackage || !/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(androidPackage)) {
         push({
           severity: 'error',
           code: 'android_package_invalid',
-          message: `android.package "${androidPackage ?? ''}" must be a reverse-DNS identifier.`,
+          message: 'Use an Android application ID with at least two dot-separated names starting with a letter.',
         });
       }
       if (android?.allowBackup !== false) {

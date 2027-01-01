@@ -1,4 +1,5 @@
 //! One local thread owns the panel. A server path never selects a local checkout or login.
+mod connect;
 mod editor;
 mod filters;
 mod saved;
@@ -18,8 +19,8 @@ use globe_core::{
     git::{
         Stop, Workspace,
         issues::{
-            Change, Client, Detail, Fields, Filter, Host, Involvement, Issue, Page, Review, Sort,
-            State,
+            Change, Client, Detail, Fields, Filter, Host, Involvement, Issue, Page, Review,
+            Service, Sort, State,
         },
     },
     readable::visible,
@@ -53,11 +54,13 @@ enum Job {
     Review,
     Publish,
     Save,
+    Connect,
+    Disconnect,
 }
 
 impl Job {
     fn writing(self) -> bool {
-        matches!(self, Self::Publish | Self::Save)
+        matches!(self, Self::Publish | Self::Save | Self::Disconnect)
     }
 
     fn title(self) -> &'static str {
@@ -68,6 +71,8 @@ impl Job {
             Self::Review => "Checking the repository and account…",
             Self::Publish => "Sending the reviewed change…",
             Self::Save => "Saving views…",
+            Self::Connect => "Signing in to the tracker…",
+            Self::Disconnect => "Removing the saved token…",
         }
     }
 }
@@ -92,6 +97,8 @@ pub(super) struct Issues {
     detail: Option<(u32, Detail)>,
     editor: Option<Editor>,
     review: Option<Review>,
+    connect: Option<connect::Form>,
+    suggestion: Option<connect::Place>,
     error: Option<String>,
     notice: Option<String>,
     #[cfg(test)]
@@ -164,6 +171,8 @@ impl Shell {
             stop.now();
         }
         self.issues.bump();
+        // A typed token goes away with the page.
+        self.issues.connect = None;
         if self.issues.editor.is_none() {
             self.issues.detail = None;
             self.issues.listing = None;
@@ -206,37 +215,20 @@ impl Shell {
         };
         let controls = Controls::new(window, cx);
         self.issues.controls = Some(controls);
-        let root = self
-            .preferences
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_owned);
+        let root = self.tracker_root();
         #[cfg(test)]
         let program = self.issues.program.clone();
         self.issue_job(
             Job::Open,
             move |_| {
-                #[cfg(test)]
-                let client = Client::with_program(
-                    &subject.workspace,
-                    program.ok_or("A tracker fixture is required.")?,
-                )?;
-                #[cfg(not(test))]
-                let client = Client::open(&subject.workspace)?;
-                let views = root
-                    .as_deref()
-                    .ok_or_else(|| "Save views after setting up a local profile.".to_owned())
-                    .and_then(|root| Views::load(root, client.target()));
-                Ok((client, views))
+                Ok(connect::open(
+                    &subject,
+                    root.as_deref(),
+                    #[cfg(test)]
+                    program,
+                ))
             },
-            |s, (client, views), cx| {
-                s.issues.client = Some(client);
-                match views {
-                    Ok(views) => s.issues.views = Some(views),
-                    Err(why) => s.issues.views_error = Some(why),
-                }
-                s.list_issues(Filter::default(), 1, cx);
-            },
+            |s, opened, cx| s.tracker_opened(opened, cx),
             cx,
         );
     }
@@ -323,13 +315,23 @@ impl Shell {
         self.issues.notice = None;
         self.issues.bump();
         self.page_scroll.set_offset(Point::default());
-        if let Some(controls) = &self.issues.controls {
-            controls.clear_direct_lookup(window, cx);
+        if let (Some(controls), Some(client)) = (&self.issues.controls, &self.issues.client) {
+            controls.clear_direct_lookup(client.target(), window, cx);
         }
         if self.issues.listing.is_none() {
             self.search_issues(cx);
         }
         cx.notify();
+    }
+
+    /// Bitbucket's items are pull requests, and a thread keeps them as such.
+    fn issue_link(&self, url: &str) -> Result<Item, &'static str> {
+        let pulls = self
+            .issues
+            .client
+            .as_ref()
+            .is_some_and(|client| client.service() == Some(Service::Bitbucket));
+        Item::parse(if pulls { Kind::Pull } else { Kind::Issue }, url)
     }
 
     fn link_issue(&mut self, url: &str, link: bool, cx: &mut Context<Self>) {
@@ -339,9 +341,10 @@ impl Shell {
         let Some(thread) = self.issue_thread(cx) else {
             return;
         };
-        let Ok(item) = Item::parse(Kind::Issue, url) else {
+        let Ok(item) = self.issue_link(url) else {
             return;
         };
+        let kind = item.kind;
         let allowed = thread.read(|t| {
             t.open()
                 && t.record().delegation().is_none()
@@ -353,15 +356,9 @@ impl Shell {
         }
         let urls = vec![item.url];
         let edit = if link {
-            Edit::Link {
-                kind: Kind::Issue,
-                urls,
-            }
+            Edit::Link { kind, urls }
         } else {
-            Edit::Unlink {
-                kind: Kind::Issue,
-                urls,
-            }
+            Edit::Unlink { kind, urls }
         };
         self.issues.notice = None;
         self.issues.error = match thread.desk(Action::Links(Box::new(edit))) {

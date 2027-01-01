@@ -1,4 +1,5 @@
 use super::*;
+use globe_core::git::issues::Target;
 
 pub(super) fn column() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap(px(9.))
@@ -28,6 +29,10 @@ fn status(issue: &Issue) -> Div {
     } else {
         ("Closed", ui::MUTED)
     };
+    let title = issue
+        .status
+        .as_deref()
+        .map_or_else(|| title.to_owned(), |name| visible(name).into_owned());
     div()
         .flex()
         .items_center()
@@ -35,11 +40,11 @@ fn status(issue: &Issue) -> Div {
         .text_size(px(12.))
         .text_color(ink)
         .child(div().size(px(7.)).rounded_full().bg(ink))
-        .child(title)
+        .child(div().min_w_0().truncate().child(title))
 }
 
-fn metadata(issue: &Issue) -> String {
-    let mut parts = vec![format!("#{}", issue.number)];
+fn metadata(target: &Target, issue: &Issue) -> String {
+    let mut parts = vec![target.label(issue.number)];
     if let Some(author) = &issue.author {
         parts.push(format!("by @{}", visible(author)));
     }
@@ -90,8 +95,19 @@ impl Shell {
         if let Some(message) = &state.notice {
             view = view.child(hint(message.clone()).text_color(ui::GOOD));
         }
+        if let Some(form) = &state.connect {
+            return view.child(self.tracker_form(form, cx));
+        }
         let Some(client) = &state.client else {
-            return view.when(!state.busy(), |v| v.child(self.reload_issues(cx)));
+            return view.when(!state.busy(), |v| {
+                v.child(
+                    row()
+                        .child(self.reload_issues(cx))
+                        .when(state.subject.is_some(), |d| {
+                            d.child(self.tracker_button(cx))
+                        }),
+                )
+            });
         };
         let target = client.target();
         let listing = state.detail.is_none() && state.editor.is_none() && state.review.is_none();
@@ -107,36 +123,39 @@ impl Shell {
                         .child(title),
                 )
                 .when(listing, |d| {
-                    d.child(
-                        button("issue-refresh", "Refresh")
-                            .small()
-                            .quiet()
-                            .when(state.busy(), |b| b.off("Waiting for the tracker…"))
-                            .acts_on(Serial(state.revision))
-                            .on_click(cx.listener(|s, _, _, cx| s.search_issues(cx))),
-                    )
-                    .child(
-                        button("issue-new", "New issue")
-                            .small()
-                            .main()
-                            .when(state.busy(), |b| b.off("Waiting for the tracker…"))
-                            .acts_on(Serial(state.revision))
-                            .on_click(cx.listener(|s, _, w, cx| s.start_issue_edit(false, w, cx))),
-                    )
+                    d.child(self.tracker_button(cx))
+                        .child(
+                            button("issue-refresh", "Refresh")
+                                .small()
+                                .quiet()
+                                .when(state.busy(), |b| b.off("Waiting for the tracker…"))
+                                .acts_on(Serial(state.revision))
+                                .on_click(cx.listener(|s, _, _, cx| s.search_issues(cx))),
+                        )
+                        .child(
+                            button("issue-new", format!("New {}", target.host.noun()))
+                                .small()
+                                .main()
+                                .when(state.busy(), |b| b.off("Waiting for the tracker…"))
+                                .acts_on(Serial(state.revision))
+                                .on_click(
+                                    cx.listener(|s, _, w, cx| s.start_issue_edit(false, w, cx)),
+                                ),
+                        )
                 }),
         );
         if let Some(review) = &state.review {
-            return view.child(self.issue_review(review, cx));
+            return view.child(self.issue_review(client, review, cx));
         }
         if let Some(editor) = &state.editor {
             return view.child(self.issue_editor(client, editor, cx));
         }
         if let Some((page, detail)) = &state.detail {
-            return view.child(self.issue_detail(*page, detail, cx));
+            return view.child(self.issue_detail(target, *page, detail, cx));
         }
         view = view.child(self.issue_filters(client, cx));
         if let Some(list) = &state.listing {
-            view = view.child(self.issue_list(list, cx));
+            view = view.child(self.issue_list(target, list, cx));
         }
         view
     }
@@ -149,7 +168,7 @@ impl Shell {
             .on_click(cx.listener(|s, _, w, cx| s.open_issues(w, cx)))
     }
 
-    fn issue_list(&self, list: &Listing, cx: &Context<Self>) -> Div {
+    fn issue_list(&self, target: &Target, list: &Listing, cx: &Context<Self>) -> Div {
         let busy = self.issues.busy();
         let rev = Serial(self.issues.revision);
         let mut column = column()
@@ -175,18 +194,22 @@ impl Shell {
             } else {
                 format!(" · {}", visible(&issue.labels.join(", ")))
             };
-            let byline = format!("{}{extra}", metadata(issue));
+            let byline = format!("{}{extra}", metadata(target, issue));
             column = column.child(
                 button(
                     format!("issue-open-{number}"),
-                    format!("Open #{number} · {title}"),
+                    format!("Open {} · {title}", target.label(number)),
                 )
                 .quiet()
                 .h(px(62.))
                 .w_full()
                 .justify_start()
                 .gap(px(13.))
-                .child(status(issue).w(px(54.)).flex_shrink_0())
+                .child(
+                    status(issue)
+                        .w(px(if issue.status.is_some() { 96. } else { 54. }))
+                        .flex_shrink_0(),
+                )
                 .child(
                     div()
                         .flex()
@@ -235,7 +258,7 @@ impl Shell {
         column
     }
 
-    fn issue_detail(&self, page: u32, detail: &Detail, cx: &Context<Self>) -> Div {
+    fn issue_detail(&self, target: &Target, page: u32, detail: &Detail, cx: &Context<Self>) -> Div {
         let issue = &detail.issue;
         let number = issue.number;
         let busy = self.issues.busy();
@@ -298,7 +321,11 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(visible(&issue.title).into_owned()),
                     )
-                    .child(row().child(status(issue)).child(hint(metadata(issue))))
+                    .child(
+                        row()
+                            .child(status(issue))
+                            .child(hint(metadata(target, issue))),
+                    )
                     .when(!issue.labels.is_empty(), |d| {
                         d.child(row().children(issue.labels.iter().map(|name| {
                             hint(visible(name).into_owned())
@@ -327,7 +354,21 @@ impl Shell {
                             .acts_on(rev)
                             .on_click(cx.listener(|s, _, w, cx| s.start_issue_edit(false, w, cx))),
                     )
-                    .child(
+                    .children(detail.moves.iter().enumerate().map(|(index, to)| {
+                        button(
+                            format!("issue-move-{index}"),
+                            format!("{}…", visible(&to.name)),
+                        )
+                        .small()
+                        .quiet()
+                        .when(busy, |b| b.off("Waiting for the tracker…"))
+                        .acts_on((rev, to.name.clone()))
+                        .on_click(cx.listener({
+                            let to = to.clone();
+                            move |s, _, _, cx| s.review_issue(Change::Move(to.clone()), cx)
+                        }))
+                    }))
+                    .children((!matches!(target.host, Host::Service(_))).then(|| {
                         action(
                             "issue-state",
                             if next == State::Open {
@@ -339,11 +380,11 @@ impl Shell {
                         .acts_on(rev)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.review_issue(Change::SetState(next), cx)
-                        })),
-                    ),
+                        }))
+                    })),
             );
         if let Some(thread) = self.issue_thread(cx)
-            && let Ok(item) = Item::parse(Kind::Issue, &issue.url)
+            && let Ok(item) = self.issue_link(&issue.url)
         {
             let (linked, allowed, name) = thread.read(|t| {
                 (
@@ -428,7 +469,12 @@ impl Shell {
                 row()
                     .pt(px(10.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Comments"))
-                    .child(hint(format!("{}", issue.comment_count))),
+                    .child(hint(match issue.comment_count {
+                        // Linear and Jira do not say how many there are.
+                        0 if detail.more || page > 1 => String::new(),
+                        0 => detail.comments.len().to_string(),
+                        count => count.to_string(),
+                    })),
             );
         if detail.comments_unavailable {
             content = content.child(

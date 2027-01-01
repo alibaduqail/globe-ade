@@ -18,11 +18,13 @@ pub mod browse;
 mod read;
 mod related;
 pub mod remote;
+mod service;
 #[cfg(test)]
 mod tests;
 mod write;
 
 pub use related::{Related, RelatedPull};
+pub use service::{Connection, Service, WorkItem, curl, work_item};
 pub use write::{Change, Fields, Review};
 
 const ORIGIN: &str = "Issues need a GitHub.com, GitLab.com, Codeberg.org or Gitea.com origin.";
@@ -42,6 +44,8 @@ pub enum Host {
     GitLab,
     Codeberg,
     Gitea,
+    /// Connected to one project on this computer, and never chosen by its remote.
+    Service(Service),
 }
 
 impl Host {
@@ -50,6 +54,7 @@ impl Host {
             Self::GitHub => "github",
             Self::GitLab => "gitlab",
             Self::Codeberg | Self::Gitea => "forgejo",
+            Self::Service(service) => service.tracker(),
         }
     }
 
@@ -72,6 +77,14 @@ impl Host {
             Self::GitLab => "gitlab.com",
             Self::Codeberg => "codeberg.org",
             Self::Gitea => "gitea.com",
+            Self::Service(service) => service.domain(),
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Service(service) => service.noun(),
+            _ => "issue",
         }
     }
 }
@@ -134,7 +147,30 @@ impl Target {
         })
     }
 
+    /// How people name the item there, such as `#12` or `ENG-12`.
+    pub fn label(&self, number: u64) -> String {
+        match self.host {
+            Host::Service(service) => service.label(&self.repository, number),
+            _ => format!("#{number}"),
+        }
+    }
+
+    /// Reads `#12`, or a name that [`Self::label`] gave.
+    pub fn number(&self, text: &str) -> Option<u64> {
+        let digits = text.rsplit(['#', '-']).next()?;
+        if digits == text || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let number = digits.parse().ok()?;
+        (text.starts_with('#') && text.len() == digits.len() + 1
+            || self.label(number).eq_ignore_ascii_case(text))
+        .then_some(number)
+    }
+
     pub fn url(&self, number: u64) -> String {
+        if let Host::Service(service) = self.host {
+            return service.url(&self.repository, number);
+        }
         let marker = if self.host == Host::GitLab {
             "/-/"
         } else {
@@ -153,6 +189,7 @@ pub struct Client {
     workspace: Workspace,
     target: Target,
     program: PathBuf,
+    link: Option<Box<service::Link>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,12 +252,14 @@ impl Default for Filter {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
-    id: u64,
+    id: String,
     pub number: u64,
     pub url: String,
     pub title: String,
     pub body: String,
     pub state: State,
+    /// The tracker's own name for the state, where a project chooses its names.
+    pub status: Option<String>,
     pub author: Option<String>,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
@@ -258,6 +297,7 @@ impl Client {
             workspace: workspace.clone(),
             target,
             program,
+            link: None,
         })
     }
 
@@ -267,6 +307,7 @@ impl Client {
             workspace: workspace.clone(),
             target: Target::resolve(workspace)?,
             program,
+            link: None,
         })
     }
 
@@ -275,6 +316,9 @@ impl Client {
     }
 
     pub fn verify(&self) -> Result<(), String> {
+        if let Some(link) = &self.link {
+            return link.verify(&self.workspace);
+        }
         if Target::resolve(&self.workspace)? != self.target {
             return Err(STALE.into());
         }
@@ -390,10 +434,18 @@ impl Requests<'_> {
 
 #[derive(Clone, Debug)]
 pub struct Comment {
-    pub id: u64,
+    pub id: String,
     pub author: Option<String>,
     pub body: String,
     pub created_at: String,
+}
+
+/// One state that an item can go to from where it stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Move {
+    id: String,
+    pub name: String,
+    pub state: State,
 }
 
 pub struct Detail {
@@ -402,4 +454,6 @@ pub struct Detail {
     pub comments: Vec<Comment>,
     pub more: bool,
     pub comments_unavailable: bool,
+    /// Empty where an issue is only open or closed.
+    pub moves: Vec<Move>,
 }

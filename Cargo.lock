@@ -2565,6 +2565,7 @@ dependencies = [
  "httparse",
  "jiff 0.2.46",
  "rustix",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

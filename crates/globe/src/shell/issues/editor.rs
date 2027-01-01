@@ -125,17 +125,21 @@ impl Shell {
             return;
         };
         let verb = match review.change() {
-            Change::Comment(_) => "Comment posted on",
-            Change::Create(_) => "Created",
-            Change::Edit(_) => "Updated",
-            Change::SetState(State::Open) => "Reopened",
-            Change::SetState(State::Closed) => "Closed",
+            Change::Comment(_) => "Comment posted on".to_owned(),
+            Change::Create(_) => "Created".into(),
+            Change::Edit(_) => "Updated".into(),
+            Change::SetState(State::Open) => "Reopened".into(),
+            Change::SetState(State::Closed) => "Closed".into(),
+            Change::Move(to) => format!("Set “{}” on", visible(&to.name)),
+        };
+        let Some(target) = self.issues.client.as_ref().map(|c| c.target().clone()) else {
+            return;
         };
         self.issue_job(
             Job::Publish,
             move |_| review.publish(),
             move |s, number, cx| {
-                s.issues.notice = Some(format!("{verb} #{number}."));
+                s.issues.notice = Some(format!("{verb} {}.", target.label(number)));
                 s.issues.editor = None;
                 s.issues.listing = None;
                 s.issues.detail = None;
@@ -150,12 +154,17 @@ impl Shell {
     pub(super) fn issue_editor(&self, client: &Client, editor: &Editor, cx: &Context<Self>) -> Div {
         let state = &self.issues;
         let busy = state.busy();
+        let pulls = client.service() == Some(Service::Bitbucket);
         let title = match (editor, state.issue()) {
             (Editor::Comment(_), Some(i)) => {
-                format!("Comment on #{} · {}", i.number, visible(&i.title))
+                format!(
+                    "Comment on {} · {}",
+                    client.target().label(i.number),
+                    visible(&i.title)
+                )
             }
-            (_, Some(i)) => format!("Edit #{}", i.number),
-            _ => "New issue".into(),
+            (_, Some(i)) => format!("Edit {}", client.target().label(i.number)),
+            _ => format!("New {}", client.target().host.noun()),
         };
         let field = |name: &'static str, area: &Entity<TextareaState>| {
             column()
@@ -187,7 +196,12 @@ impl Shell {
                         ),
                     )
                     .child(field("Description", body))
-                    .child(field("Labels", labels))
+                    .when(!pulls, |d| d.child(field("Labels", labels)))
+                    .when(pulls && state.issue().is_none(), |d| {
+                        d.child(hint(
+                            "This proposes the branch of this thread’s checkout. Push it first.",
+                        ))
+                    })
                     .when(
                         state.issue().is_some()
                             && matches!(client.target().host, Host::Codeberg | Host::Gitea),
@@ -197,7 +211,7 @@ impl Shell {
                             ))
                         },
                     )
-                    .child(field("Assignees", assignees));
+                    .when(!pulls, |d| d.child(field("Assignees", assignees)));
             }
         }
         form.child(
@@ -233,14 +247,16 @@ impl Shell {
         )
     }
 
-    pub(super) fn issue_review(&self, review: &Review, cx: &Context<Self>) -> Div {
+    pub(super) fn issue_review(&self, client: &Client, review: &Review, cx: &Context<Self>) -> Div {
         let state = &self.issues;
+        let noun = client.target().host.noun();
         let verb = match review.change() {
-            Change::Comment(_) => "Post comment",
-            Change::Create(_) => "Create issue",
-            Change::Edit(_) => "Save changes",
-            Change::SetState(State::Open) => "Reopen issue",
-            Change::SetState(State::Closed) => "Close issue",
+            Change::Comment(_) => "Post comment".to_owned(),
+            Change::Create(_) => format!("Create {noun}"),
+            Change::Edit(_) => "Save changes".into(),
+            Change::SetState(State::Open) => format!("Reopen {noun}"),
+            Change::SetState(State::Closed) => format!("Close {noun}"),
+            Change::Move(to) => format!("Set “{}”", visible(&to.name)),
         };
         let mut card = column().gap(px(14.)).child(
             div()
@@ -249,8 +265,17 @@ impl Shell {
                 .child(format!("{verb} as @{}", review.viewer())),
         );
         if let Some(issue) = state.issue() {
-            card =
-                card.child(div().child(format!("#{} · {}", issue.number, visible(&issue.title))));
+            card = card.child(div().child(format!(
+                "{} · {}",
+                client.target().label(issue.number),
+                visible(&issue.title)
+            )));
+            if let (Change::Move(_), Some(status)) = (review.change(), &issue.status) {
+                card = card.child(hint(format!("It is “{}” now.", visible(status))));
+            }
+        }
+        if let Some(note) = review.note() {
+            card = card.child(hint(visible(note).into_owned()));
         }
         let field = |name: &'static str, value: &str| {
             column().gap(px(5.)).child(hint(name)).child(
@@ -267,7 +292,7 @@ impl Shell {
         };
         match review.change() {
             Change::Comment(body) => card = card.child(field("Comment", body)),
-            Change::SetState(_) => {}
+            Change::SetState(_) | Change::Move(_) => {}
             Change::Create(fields) | Change::Edit(fields) => {
                 let old = state.issue();
                 if old.is_none_or(|i| i.title != fields.title) {
@@ -316,7 +341,8 @@ impl Shell {
                         .small()
                         .main()
                         .when(
-                            matches!(review.change(), Change::SetState(State::Closed)),
+                            matches!(review.change(), Change::SetState(State::Closed))
+                                || matches!(review.change(), Change::Move(to) if to.state == State::Closed),
                             |b| b.danger(),
                         )
                         .acts_on(Serial(state.revision))

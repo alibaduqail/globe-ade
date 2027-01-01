@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-const CHANGED: &str =
+pub(super) const CHANGED: &str =
     "The issue, repository or signed-in account changed. Refresh and review the change again.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,24 +28,27 @@ pub enum Change {
     Edit(Fields),
     Comment(String),
     SetState(State),
+    /// To one of the tracker's own states, as [`Detail`] offered it.
+    Move(Move),
 }
 
 #[derive(PartialEq, Eq)]
-struct Identity {
-    repository: u64,
-    viewer: (u64, String),
+pub(super) struct Identity {
+    pub(super) repository: String,
+    pub(super) viewer: (String, String),
 }
 
 /// Consuming a review can submit its exact change once. A retry needs a fresh review.
 pub struct Review {
-    client: Client,
-    identity: Identity,
-    issue: Option<Issue>,
-    change: Change,
-    payload: Value,
+    pub(super) client: Client,
+    pub(super) identity: Identity,
+    pub(super) issue: Option<Issue>,
+    pub(super) change: Change,
+    pub(super) payload: Value,
+    pub(super) note: Option<String>,
 }
 
-fn validate_body(body: &str) -> Result<(), String> {
+pub(super) fn validate_body(body: &str) -> Result<(), String> {
     if body.len() > 65_536 || body.contains('\0') {
         return Err("Use at most 65,536 bytes and remove any null characters.".into());
     }
@@ -59,7 +62,7 @@ fn same_names(first: &[String], second: &[String]) -> bool {
             .all(|a| second.iter().any(|b| a.eq_ignore_ascii_case(b)))
 }
 
-fn repeated(names: &[String]) -> bool {
+pub(super) fn repeated(names: &[String]) -> bool {
     names.iter().enumerate().any(|(at, name)| {
         names[..at]
             .iter()
@@ -85,7 +88,11 @@ impl Requests<'_> {
             return Err("This repository moved, is archived or has issues turned off.".into());
         }
         Ok(Identity {
-            repository: repo["id"].as_u64().filter(|n| *n > 0).ok_or(INVALID)?,
+            repository: repo["id"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(INVALID)?
+                .to_string(),
             viewer: self.viewer()?,
         })
     }
@@ -251,7 +258,10 @@ impl Requests<'_> {
 impl Client {
     /// A write review needs the issue itself without its comments and related pull requests.
     pub fn issue(&self, number: u64, stop: &Stop) -> Result<Issue, String> {
-        let issue = self.requests(stop).issue(number)?;
+        let issue = match self.web(stop)? {
+            Some(web) => web.issue(number)?,
+            None => self.requests(stop).issue(number)?,
+        };
         self.verify()?;
         Ok(issue)
     }
@@ -265,6 +275,9 @@ impl Client {
         if issue.is_some_and(|i| i.url != self.target.url(i.number)) {
             return Err(CHANGED.into());
         }
+        if let Some(web) = self.web(stop)? {
+            return web.review(issue, change);
+        }
         let requests = self.requests(stop);
         let payload = requests.payload(issue, &change)?;
         let identity = requests.identity()?;
@@ -275,6 +288,7 @@ impl Client {
             issue: issue.cloned(),
             change,
             payload,
+            note: None,
         })
     }
 }
@@ -288,12 +302,20 @@ impl Review {
         &self.change
     }
 
+    /// What the change decides beyond the fields, such as the type of a new issue.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
     pub fn publish(self) -> Result<u64, String> {
         self.publish_if(|| Ok(()))
     }
 
     pub fn publish_if(self, authorize: impl FnOnce() -> Result<(), String>) -> Result<u64, String> {
         let stop = Stop::default();
+        if let Some(web) = self.client.web(&stop)? {
+            return web.publish(&self, authorize);
+        }
         let requests = self.client.requests(&stop);
         let target = &self.client.target;
         let gitlab = target.host == Host::GitLab;
@@ -335,6 +357,7 @@ impl Review {
                 path.push_str(if gitlab { "/notes" } else { "/comments" });
                 "POST"
             }
+            Change::Move(_) => return Err(CHANGED.into()),
             Change::Edit(_) | Change::SetState(_) => {
                 if gitlab {
                     "PUT"

@@ -64,6 +64,50 @@ fn links_distinguish_the_host_repository_number_and_kind_and_discard_tracking_da
 }
 
 #[test]
+fn work_items_keep_their_service_scope_and_number() {
+    for (address, url, scope, number) in [
+        (
+            "https://linear.app/acme/issue/eng-12/fix-the-search?x=1#comment",
+            "https://linear.app/acme/issue/ENG-12",
+            "acme/ENG",
+            12,
+        ),
+        (
+            "https://acme.atlassian.net/browse/OPS-7?focusedCommentId=3",
+            "https://acme.atlassian.net/browse/OPS-7",
+            "acme.atlassian.net/OPS",
+            7,
+        ),
+        (
+            "https://dev.azure.com/acme/Web%20App/_workitems/edit/44/",
+            "https://dev.azure.com/acme/Web%20App/_workitems/edit/44",
+            "acme/Web App",
+            44,
+        ),
+    ] {
+        let item = Item::parse(Kind::Issue, address).unwrap();
+        assert_eq!(
+            (item.url.as_str(), item.repository.as_str(), item.number),
+            (url, scope, number)
+        );
+        // A saved link is read again before it is shown.
+        assert!(Item::parse(Kind::Issue, &item.url).unwrap().same(&item));
+        assert!(Item::parse(Kind::Pull, address).is_err());
+    }
+    for address in [
+        "https://linear.app.evil.invalid/acme/issue/ENG-12",
+        "https://atlassian.net.evil.invalid/browse/OPS-7",
+        "https://acme.atlassian.net/browse/OPS-0",
+        "https://acme.atlassian.net:8443/browse/OPS-7",
+        "http://acme.atlassian.net/browse/OPS-7",
+        "https://dev.azure.com/acme/%2e%2e/_workitems/edit/44",
+        "https://linear.app/acme/project/ENG-12",
+    ] {
+        assert!(Item::parse(Kind::Issue, address).is_err(), "{address}");
+    }
+}
+
+#[test]
 fn a_watch_is_edge_triggered_and_terminal_events_stop_future_reads() {
     let mut item = item();
     item.start(false);

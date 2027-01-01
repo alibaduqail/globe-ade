@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{ffi::OsStr, fs};
 use tempfile::TempDir;
 
-fn fixture(remote: &str) -> (TempDir, Workspace) {
+pub(super) fn fixture(remote: &str) -> (TempDir, Workspace) {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().canonicalize().unwrap();
     text(
@@ -243,13 +243,17 @@ fn github_comments_page_back_from_the_newest_without_gaps_or_repeated_rows() {
     let latest = client.read(17, 1, &stop).unwrap();
     assert!(latest.more);
     assert_eq!(
-        latest.comments.iter().map(|row| row.id).collect::<Vec<_>>(),
-        (2..=21).collect::<Vec<_>>()
+        latest
+            .comments
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        (2..=21).map(|id| id.to_string()).collect::<Vec<_>>()
     );
     let oldest = client.read(17, 2, &stop).unwrap();
     assert!(!oldest.more);
     assert_eq!(oldest.comments.len(), 1);
-    assert_eq!(oldest.comments[0].id, 1);
+    assert_eq!(oldest.comments[0].id, "1");
     assert!(client.read(17, 3, &stop).unwrap().comments.is_empty());
 }
 

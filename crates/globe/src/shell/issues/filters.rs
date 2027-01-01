@@ -1,8 +1,5 @@
 use super::*;
-
-fn issue_number(query: &str) -> Option<u64> {
-    query.strip_prefix('#')?.parse().ok()
-}
+use globe_core::git::issues::Target;
 
 pub(super) struct Controls {
     query: Entity<InputState>,
@@ -21,7 +18,7 @@ impl Controls {
         let mut field = |placeholder: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
-        let query = field("Search issues or open #123");
+        let query = field("Search, or open an item by its number, such as #123");
         let labels = field("Labels, separated by commas");
         let assignee = field("Assignee");
         let name = field("View name");
@@ -89,9 +86,9 @@ impl Controls {
         }
     }
 
-    pub(super) fn clear_direct_lookup(&self, window: &mut Window, cx: &mut App) {
+    pub(super) fn clear_direct_lookup(&self, target: &Target, window: &mut Window, cx: &mut App) {
         let query = self.query.read(cx).value();
-        if issue_number(query.trim()).is_some() || query.trim().starts_with("https://") {
+        if target.number(query.trim()).is_some() || query.trim().starts_with("https://") {
             self.query
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -121,10 +118,10 @@ impl Shell {
         };
         let f = controls.filter(cx);
         self.issues.notice = None;
-        if let Some(number) = issue_number(&f.query) {
+        if let Some(number) = client.target().number(&f.query) {
             self.read_issue(number, 1, cx);
         } else if f.query.starts_with("https://") {
-            match Item::parse(Kind::Issue, &f.query) {
+            match self.issue_link(&f.query) {
                 Ok(item)
                     if client
                         .target()
@@ -297,7 +294,8 @@ impl Shell {
                         ]
                         .into_iter()
                         .filter(|(_, _, i)| {
-                            *i != Involvement::Mentioned || client.target().host != Host::GitLab
+                            *i != Involvement::Mentioned
+                                || !matches!(client.target().host, Host::GitLab | Host::Service(_))
                         })
                         .map(|(id, label, involvement)| {
                             choice(id, label, controls.involvement == involvement).on_click(

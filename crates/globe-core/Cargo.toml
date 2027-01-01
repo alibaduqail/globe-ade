@@ -31,6 +31,9 @@ unicode-segmentation = "1"
 url = "2"
 zeroize = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
 [dev-dependencies]
 globe-core = { path = ".", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }

@@ -338,7 +338,9 @@ fn confirmation(
         }
         Change::SetState(State::Closed) => "Close issue",
         Change::SetState(State::Open) => "Reopen issue",
-        Change::Edit(_) => return Err("Issue editing is unavailable to agents.".into()),
+        Change::Edit(_) | Change::Move(_) => {
+            return Err("Issue editing is unavailable to agents.".into());
+        }
     };
     if details.chars().any(|ch| {
         (ch.is_control() && !matches!(ch, '\n' | '\t'))

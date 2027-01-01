@@ -206,3 +206,91 @@ fn saved_filters_and_reviewed_changes_can_be_reversed(cx: &mut TestAppContext) {
         assert!(w.debug_bounds("issues-error").is_none());
     }
 }
+
+#[gpui::test]
+fn a_tracker_is_connected_used_and_removed_from_the_panel(cx: &mut TestAppContext) {
+    let (scratch, shell, w) = gitlab(cx);
+    let base = scratch.path();
+    let program = base.canonicalize().unwrap().join("curl");
+    // The same program stands in for the forge's own tool, which answers nothing here.
+    globe_testing::script(
+        &program,
+        r#"#!/bin/sh
+set -eu
+dir="${0%/*}"
+test "$1" = -q
+cat > "$dir/config"
+issue='{"id":"i","identifier":"ENG-12","number":12,"title":"Search fails","description":"Steps","url":"https://linear.app/acme/issue/ENG-12/x","createdAt":"2026-09-14T14:00:00Z","updatedAt":"2026-09-15T14:00:00Z","state":{"name":"STATE","type":"KIND"},"team":{"key":"ENG"},"creator":null,"assignee":null,"labels":{"nodes":[]}}'
+issue() { echo "$issue" | sed "s/STATE/$1/; s/KIND/$2/"; }
+now() { if test -e "$dir/moved"; then issue Shipped completed; else issue Todo unstarted; fi; }
+case "$(cat "$dir/config")" in
+  *issueUpdate*) touch "$dir/moved"; printf '{"data":{"issueUpdate":{"success":true,"issue":%s}}}' "$(now)" ;;
+  *"viewer {"*) printf '{"data":{"viewer":{"id":"me","displayName":"ada"},"organization":{"id":"o","urlKey":"acme"},"teams":{"nodes":[{"id":"t","key":"ENG"}]}}}' ;;
+  *urlKey*) printf '{"data":{"organization":{"urlKey":"acme"}}}' ;;
+  *"issues(first"*) printf '{"data":{"issues":{"nodes":[%s],"pageInfo":{"hasNextPage":false}}}}' "$(now)" ;;
+  *"states(first"*) printf '{"data":{"issue":{"state":{"id":"a"},"team":{"states":{"nodes":[{"id":"b","name":"Shipped","type":"completed","position":1}]}}}}}' ;;
+  *"comments(first"*) printf '{"data":{"issue":{"identifier":"ENG-12","comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}' ;;
+  *"attachments(first"*) printf '{"data":{"issue":{"attachments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}' ;;
+  *) printf '{"data":{"issue":%s}}' "$(now)" ;;
+esac
+printf '\n200'
+"#,
+    );
+    w.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.issues.program = Some(program);
+            s.show_issues(window, cx);
+        });
+    });
+    w.run_until_parked();
+    let saved = base.join("support/issue-trackers.json");
+    click(w, "issue-tracker");
+    click(w, "linear");
+    w.simulate_input("eng");
+    click(w, "tracker-token");
+    w.simulate_input("example-token-123");
+    assert!(!saved.exists());
+    click(w, "tracker-connect");
+    w.run_until_parked();
+    assert!(saved.exists());
+    assert!(
+        !fs::read_to_string(&saved)
+            .unwrap()
+            .contains("example-token-123")
+    );
+    assert!(w.debug_bounds("tracker-form").is_none());
+    assert!(w.debug_bounds("issue-open-12").is_some());
+
+    click(w, "issue-query");
+    w.simulate_input("ENG-12");
+    click(w, "issue-search");
+    w.run_until_parked();
+    assert!(w.debug_bounds("issue-state").is_none());
+    click(w, "issue-link");
+    w.run_until_parked();
+    let thread = w.update(|window, cx| {
+        let s = shell.read(cx);
+        let chat = s.focused_chat(window, cx);
+        s.engine.thread(chat.read(cx).id()).unwrap()
+    });
+    assert!(thread.read(|t| {
+        t.links()
+            .iter()
+            .any(|i| i.url == "https://linear.app/acme/issue/ENG-12")
+    }));
+    click(w, "issue-move-0");
+    w.run_until_parked();
+    assert!(!base.join("moved").exists());
+    click(w, "issue-submit");
+    w.run_until_parked();
+    assert!(base.join("moved").exists());
+
+    click(w, "issues-back");
+    w.run_until_parked();
+    click(w, "issue-tracker");
+    click(w, "tracker-disconnect");
+    assert!(fs::read_to_string(&saved).unwrap().contains("linear"));
+    click(w, "tracker-disconnect");
+    w.run_until_parked();
+    assert!(!fs::read_to_string(&saved).unwrap().contains("linear"));
+}

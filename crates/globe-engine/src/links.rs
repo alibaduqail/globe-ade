@@ -123,6 +123,12 @@ impl Item {
         {
             return Err(INVALID);
         }
+        // Linear, Jira and Azure DevOps name an issue by its team or project.
+        if kind == Kind::Issue
+            && let Some(item) = globe_core::git::issues::work_item(&url)
+        {
+            return Ok(Self::new(kind, item.url, item.scope, item.number));
+        }
         let path = url.path().trim_end_matches('/');
         let mut parts: Vec<_> = path[1..].split('/').collect();
         if kind == Kind::Pull
@@ -179,8 +185,12 @@ impl Item {
         url.set_path(&path);
         url.set_fragment(None);
         url.set_query(None);
-        Ok(Self {
-            url: url.to_string(),
+        Ok(Self::new(kind, url.to_string(), repository, number))
+    }
+
+    fn new(kind: Kind, url: String, repository: String, number: u64) -> Self {
+        Self {
+            url,
             repository,
             number,
             kind,
@@ -192,7 +202,7 @@ impl Item {
             watch: None,
             delivery: None,
             pending: None,
-        })
+        }
     }
 
     pub fn same(&self, other: &Self) -> bool {

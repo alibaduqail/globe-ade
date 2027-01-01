@@ -56,7 +56,10 @@ impl Target {
         match self.host {
             Host::GitLab => {
                 (row["noteable_iid"].is_null() || row["noteable_iid"] == issue.number)
-                    && (row["noteable_id"].is_null() || row["noteable_id"] == issue.id)
+                    && (row["noteable_id"].is_null()
+                        || row["noteable_id"]
+                            .as_u64()
+                            .is_some_and(|id| id.to_string() == issue.id))
             }
             Host::GitHub => {
                 row["issue_url"].is_null()
@@ -76,6 +79,7 @@ impl Target {
                             .is_some_and(|base| base.eq_ignore_ascii_case(&issue.url))
                     })
             }
+            Host::Service(_) => false,
         }
     }
 
@@ -112,7 +116,11 @@ impl Target {
             return Err("This issue is too large. Open it on the tracker.".into());
         }
         Ok(Issue {
-            id: raw["id"].as_u64().filter(|id| *id > 0).ok_or(INVALID)?,
+            id: raw["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or(INVALID)?
+                .to_string(),
             number,
             url,
             title: string(&raw["title"], 4096)?,
@@ -122,6 +130,7 @@ impl Target {
                 Some("closed") => State::Closed,
                 _ => return Err(INVALID.into()),
             },
+            status: None,
             author: self.actor(raw),
             labels: names(&raw["labels"], "name")?,
             assignees: names(&raw["assignees"], if gitlab { "username" } else { "login" })?,
@@ -140,7 +149,7 @@ impl Target {
 }
 
 impl Requests<'_> {
-    pub(super) fn viewer(&self) -> Result<(u64, String), String> {
+    pub(super) fn viewer(&self) -> Result<(String, String), String> {
         let raw = self.get("user")?;
         let key = if self.client.target.host == Host::GitLab {
             "username"
@@ -154,7 +163,8 @@ impl Requests<'_> {
         {
             return Err(INVALID.into());
         }
-        Ok((raw["id"].as_u64().filter(|n| *n > 0).ok_or(INVALID)?, login))
+        let id = raw["id"].as_u64().filter(|n| *n > 0).ok_or(INVALID)?;
+        Ok((id.to_string(), login))
     }
 
     fn search(
@@ -284,6 +294,11 @@ impl Client {
         if !(1..=10_000).contains(&page) || !(1..=50).contains(&limit) {
             return Err("Choose a page from 1 to 10,000 and 1 to 50 issues.".into());
         }
+        if let Some(web) = self.web(stop)? {
+            let found = web.list(filter, page, limit)?;
+            self.verify()?;
+            return Ok(found);
+        }
         let requests = self.requests(stop);
         let (path, also_assigned) = requests.search(filter, page, limit)?;
         let raw = requests.get(&path)?;
@@ -386,6 +401,7 @@ impl Requests<'_> {
                 rows.truncate(end);
                 (rows.split_off(start), start != 0)
             }
+            Host::Service(_) => return Err(INVALID.into()),
         };
         if rows.len() > COMMENTS {
             return Err(INVALID.into());
@@ -403,7 +419,11 @@ impl Requests<'_> {
                 .filter(|s| s.len() <= 512 * 1024)
                 .ok_or(INVALID)?;
             comments.push(Comment {
-                id: row["id"].as_u64().filter(|n| *n > 0).ok_or(INVALID)?,
+                id: row["id"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or(INVALID)?
+                    .to_string(),
                 author: target.actor(row),
                 body: body.into(),
                 created_at: string(&row["created_at"], 60)?,
@@ -441,6 +461,11 @@ impl Client {
         if !(1..=10_000).contains(&page) {
             return Err("Choose a valid comment page.".into());
         }
+        if let Some(web) = self.web(stop)? {
+            let detail = web.detail(number, page, include_related)?;
+            self.verify()?;
+            return Ok(detail);
+        }
         let requests = self.requests(stop);
         let issue = requests.issue(number)?;
         let (comments, more, comments_unavailable) = match requests.comments(&issue, page) {
@@ -466,6 +491,7 @@ impl Client {
             comments,
             more,
             comments_unavailable,
+            moves: Vec::new(),
         })
     }
 }

@@ -5,5 +5,5 @@
     // The MCP client's own types want those of a browser.
     "skipLibCheck": true
   },
-  "include": ["test", "../mobile/scripts/practice-connect.ts"]
+  "include": ["test", "scripts", "../mobile/scripts/practice-connect.ts"]
 }

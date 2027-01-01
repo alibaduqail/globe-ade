@@ -46,7 +46,7 @@ Do this before setting up sign-in. Use an unused name, such as `relay.example.co
 "routes": [{ "pattern": "relay.example.com", "custom_domain": true }],
 ```
 
-Run `pnpm wrangler deploy` again. Cloudflare creates the DNS record and HTTPS certificate. Check **Workers & Pages > globe-relay > Settings > Domains & Routes** and wait for HTTPS to work. Keep the change to `wrangler.jsonc` for future deploys. Check your registrar's purchase and renewal prices if you need to buy a domain.
+Run `pnpm check` and then `pnpm wrangler deploy` again. The check fails if the domain is there and `workers_dev` is still `true`. Cloudflare creates the DNS record and HTTPS certificate. Check **Workers & Pages > globe-relay > Settings > Domains & Routes** and wait for HTTPS to work. Keep the change to `wrangler.jsonc` for future deploys. With a route in the file, run the relay on your computer with `pnpm dev --local-upstream localhost:8787`, or it takes your computer's requests for plain `http` to your domain and refuses them. Check your registrar's purchase and renewal prices if you need to buy a domain.
 
 The rest of this page writes your final address as `<relay>`. Substitute the full address starting with `https://`, without angle brackets or a slash at the end.
 
@@ -155,30 +155,39 @@ To replace the key, make a new one, put its `APNS_KEY_ID` and `APNS_KEY` in the 
 ### 7. Check it
 
 ```sh
-curl -i '<relay>/v1/device?serves=0'
+pnpm run verify <relay>
 ```
 
-Expect HTTP 401 and `"code":"not_listed"` in the response. This request has no device signed in. For each provider you set up, run both lines below to make a fresh link. Copy the printed link into your browser, click the provider's button, and finish in that same browser.
+It needs no account, signs nobody in and changes nothing. It fails, and says why, unless all of this holds:
+
+- `<relay>/health` finds no mistake in the settings: a missing account key, only some of a provider's or Apple's alert values, a `.p8` file that is not a key, an `ALLOWED` entry of the wrong shape or a setting that only the tests use.
+- A request with no device is refused.
+- Each sign-in button leads to its provider and back to `<relay>`.
+- The relay calls itself `<relay>`, which is what cloud assistants check.
+- Plain `http` is refused or sent on to `https`.
+
+It also says if anyone may sign in, or if alerts are off. Right after a deploy with a new domain, the certificate can take a few minutes. Each run counts against your address's limit, so wait a minute if it says `429`.
+
+It can't tell whether GitHub or Apple accept your secrets, or whether Apple takes your alerts. So sign in once. For each provider you set up, run both lines below to make a fresh link. Copy the printed link into your browser, click the provider's button, and finish in that same browser.
 
 ```sh
 c=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
 echo "<relay>/sign-in?c=$c&name=Test"
 ```
 
-It ends on "Go back to Globe". Close the page. This test checks browser sign-in. It creates no device list and does not check joining or connections between devices. Its temporary sign-in expires 15 minutes after you click the provider's button.
+It ends on "Go back to Globe". Close the page. This creates no device list and does not check joining or connections between devices. Its temporary sign-in expires 15 minutes after you click the provider's button.
 
-### 8. Build Globe with its address
+### 8. Use it from Globe
 
-Write `<relay>` into the source in two places, then build the apps again:
+**Computers and servers.** Start Globe or Globe Server with `GLOBE_RELAY=<relay>` in its environment. To build the address in, so that you don't have to, write it into `ADDRESS` in `crates/globe-connect/src/relay.rs` and build again. `GLOBE_RELAY` goes before it.
 
-- `ADDRESS` in `crates/globe-connect/src/relay.rs`, for the computer and the server.
-- `RELAY_ADDRESS` in `mobile/src/platform.ts`, for the phone.
+**Phones.** Set `EXPO_PUBLIC_GLOBE_RELAY=<relay>` in the environment of every build of the app, also a production one. The address is fixed in the app at that time, so a new one needs a new build. For your own iPhone, [`scripts/iphone.sh`](../mobile/README.md#connected-iphone) takes it this way. The source needs no change.
 
-To try it first, start a computer or a server with `GLOBE_RELAY=<relay>` in its environment. That goes before the address in the source. A released phone app takes only the one in the source.
+Then sign in on the computer, sign in on the phone with the same account, compare the two codes and approve. Open a thread from the phone to see that the two are connected.
 
 ### Later
 
-To update, get the new code. Keep your Worker name, domain settings and account key. In `relay`, run `pnpm install --frozen-lockfile`, `pnpm check` and `pnpm wrangler deploy`. A deploy can interrupt connections. Devices can connect again.
+To update, get the new code. Keep your Worker name, domain settings and account key. In `relay`, run `pnpm install --frozen-lockfile`, `pnpm check`, `pnpm wrangler deploy` and `pnpm run verify <relay>`. A deploy can interrupt connections. Devices can connect again.
 
 To take the relay down for good, check the account with `pnpm wrangler whoami`, then run `pnpm wrangler delete --name globe-relay` from `relay`. If you changed the Worker name, use the name in your configuration. Confirm only if the command names the intended Worker. Deletion removes the device lists and ends access through the relay. Remove its OAuth credentials at GitHub and Apple if you no longer use them. If you paid for Workers or bought a domain, manage those renewals separately.
 
@@ -223,4 +232,4 @@ The configuration turns Workers Logs off. Keep observability off and avoid live 
 
 ## Settings
 
-The secrets are above. Two more settings are optional: `DAY_BYTES` and `DAY_MESSAGES` change what one account may pass on in a day. The others in `src/env.ts` are for the tests.
+The secrets are above. Two more settings are optional: `DAY_BYTES` and `DAY_MESSAGES` change what one account may pass on in a day. Each is a plain number, and anything else leaves the usual limit. The others in `src/env.ts` are for the tests.

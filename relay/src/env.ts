@@ -52,6 +52,12 @@ export type Env = {
   WAKE_SECONDS?: string;
 };
 
+/** A setting that counts something: a number, not below nothing. */
+export const isCount = (text: string) => text.trim() !== '' && Number(text) >= 0;
+/** The number that a setting gives, or `usual`. A mistyped one lifts no limit. */
+export const count = (text: string | undefined, usual: number) =>
+  text !== undefined && isCount(text) ? Number(text) : usual;
+
 /** A refusal, in the shape that `docs/globe-connect.md` gives it. */
 export function refusal(status: number, code: string, message: string, more?: object): Response {
   return Response.json({ code, message, ...more }, { status });

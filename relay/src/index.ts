@@ -7,6 +7,7 @@ import { JOIN_HEADER, type Joins } from './account.ts';
 import { refusal, type Env } from './env.ts';
 import { authorize, isMakerPage, makerPages } from './oauth.ts';
 import { serves } from './secrets.ts';
+import { setup } from './setup.ts';
 import { signInPages } from './sign-in.ts';
 import { isLoopback } from './web.ts';
 
@@ -72,19 +73,30 @@ async function connect(request: Request, env: Env, url: URL): Promise<Response> 
   return env.ACCOUNT.getByName(account).fetch(new Request(url, { headers }));
 }
 
+const isLocal = (url: URL) => isLoopback(url) || url.hostname === '[::1]';
+
+async function health(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== 'GET') return refusal(405, 'invalid', 'Only GET here.');
+  const found = await setup(env, isLocal(url));
+  return Response.json(found, { status: found.ok ? 200 : 503, headers: { 'cache-control': 'no-store' } });
+}
+
 /** The part that answers for an address, and the limit it has. */
 function route(request: Request, env: Env, url: URL) {
   const { pathname } = url;
+  // A key, a code or a ticket must not cross the network in the open.
+  if (url.protocol !== 'https:' && !isLocal(url)) return null;
+  if (pathname === '/health') {
+    return { near: env.CONNECT_LIMIT, wide: env.CONNECT_WIDE_LIMIT, answer: () => health(request, env, url) };
+  }
   if (pathname === '/sign-in' || pathname.startsWith('/sign-in/')) {
     return { near: env.SIGN_IN_LIMIT, wide: env.SIGN_IN_WIDE_LIMIT, answer: () => signInPages(request, env, url) };
   }
   if (pathname.startsWith('/v1/')) {
     return { near: env.CONNECT_LIMIT, wide: env.CONNECT_WIDE_LIMIT, answer: () => connect(request, env, url) };
   }
-  // A key or a code must not cross the network in the open. And no id of a
-  // program and no code is safe without the key of this relay.
-  const sealed = url.protocol === 'https:' || isLoopback(url);
-  if (!sealed || !env.ACCOUNT_KEY || env.ACCOUNT_KEY.length < 32) return null;
+  // No id of a program and no code is safe without the key of this relay.
+  if (!env.ACCOUNT_KEY || env.ACCOUNT_KEY.length < 32) return null;
   if (pathname === '/authorize') {
     const mayTry = () => isFree(request, env.CODE_LIMIT, env.CODE_WIDE_LIMIT);
     const answer = () => authorize(request, env, url, mayTry);

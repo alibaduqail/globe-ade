@@ -66,8 +66,9 @@ function started(held: Uint8Array, lasts: number, changes: Json = {}) {
     state: sealed.state,
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
   });
-  const back = relay.providers.approve(`${relay.providers.url}/authorize?${asked}`, person());
-  return { back, cookie: cookie(sealed) };
+  const user = person();
+  const back = relay.providers.approve(`${relay.providers.url}/authorize?${asked}`, user);
+  return { back, cookie: cookie(sealed), user };
 }
 
 describe('signing in', { concurrency: true }, () => {
@@ -264,7 +265,8 @@ describe('signing in', { concurrency: true }, () => {
     const device = new Device(relay, 'computer');
     open.send({ type: 'append', id: 1, entry: device.sign({ add: device.listed }) });
     assert.equal((await open.closed).code, 4401);
-    assert.deepEqual((await who(await signIn(relay, { id: people }))).who, `person-${people}`);
+    // Other tests can begin a new sign-in while this ticket expires.
+    assert.equal((await who(await signIn(relay, soon.user))).who, `person-${soon.user.id}`);
   });
 
   test('headers that the Worker adds cannot be sent from outside', async () => {

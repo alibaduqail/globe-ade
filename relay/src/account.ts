@@ -15,7 +15,7 @@ import {
 } from '../../mobile/src/connect/list.ts';
 import { readDeviceAuthorization } from '../../mobile/src/connect/relay-auth.ts';
 import { offersAlerts, push, readSealed, readWanted, type Wanted } from './alerts.ts';
-import { refusal, type Env } from './env.ts';
+import { count, refusal, type Env } from './env.ts';
 import { SeatError, Seats } from './seats.ts';
 
 /** Set by the Worker alone, on a request that it makes itself. */
@@ -651,8 +651,8 @@ export class Account extends DurableObject<Env> {
 
   #limits() {
     return {
-      bytes: Number(this.env.DAY_BYTES ?? 2 * 1024 ** 3),
-      messages: Number(this.env.DAY_MESSAGES ?? 1_000_000),
+      bytes: count(this.env.DAY_BYTES, 2 * 1024 ** 3),
+      messages: count(this.env.DAY_MESSAGES, 1_000_000),
     };
   }
 

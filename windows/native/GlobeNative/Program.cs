@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Windows.Forms;
 using Globe.Native;
+using Globe.Native.Local;
 
 namespace Globe.Native.Desktop;
 
@@ -42,7 +43,11 @@ static class Program
             Application.SetCompatibleTextRenderingDefault(false);
 
             var profiles = new ProfileStore(ProfileStore.DefaultRootDirectory());
-            using var form = new MainForm(options, profiles);
+            string version = typeof(Program).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
+            using var store = new LocalStore(LocalStore.DefaultRoot());
+            var engine = new LocalEngine(store, LocalEngineOptions.For(version));
+            using var form = new MainForm(options, profiles, engine);
             Application.Run(form);
             return 0;
         }

@@ -7,8 +7,12 @@ static class PolicyTests
 {
     const string SampleToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    static int Main()
+    static int Main(string[] args)
     {
+        // The local engine tests start this program again as a stand-in provider CLI.
+        if (args.Length > 0 && args[0] == FakeProviders.ClaudeFlag) return FakeProviders.Claude(args);
+        if (args.Length > 0 && args[0] == FakeProviders.CodexFlag) return FakeProviders.Codex(args);
+
         string tempRoot = Path.Combine(Path.GetTempPath(), "globe-native-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
         try
@@ -20,9 +24,11 @@ static class PolicyTests
             TestAllPermissionsDenied();
             TestHardeningDefaults();
             TestProfileSeparationAndClearing(tempRoot);
-            TestLaunchOptions();
+            TestLaunchOptions(tempRoot);
 
             Console.WriteLine("Globe native policy tests passed (origins, navigation, bridges, permissions, profiles, CLI).");
+
+            LocalEngineTests.RunAsync(FindFixtures(args), Path.Combine(tempRoot, "local")).GetAwaiter().GetResult();
             return 0;
         }
         catch (Exception ex)
@@ -32,11 +38,39 @@ static class PolicyTests
         }
         finally
         {
-            if (Directory.Exists(tempRoot))
+            // A stand-in that was just killed can hold its folder for a moment.
+            for (int attempt = 0; Directory.Exists(tempRoot); attempt++)
             {
-                Directory.Delete(tempRoot, recursive: true);
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 20)
+                {
+                    Thread.Sleep(100);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"Could not remove {tempRoot}: {ex.Message}");
+                    break;
+                }
             }
         }
+    }
+
+    /// <summary>fixtures/claude-code, from --fixtures, GLOBE_NATIVE_FIXTURES, or found above the test program.</summary>
+    static string FindFixtures(string[] args)
+    {
+        int at = Array.IndexOf(args, "--fixtures");
+        if (at >= 0 && at + 1 < args.Length) return Path.GetFullPath(args[at + 1]);
+        string? configured = Environment.GetEnvironmentVariable("GLOBE_NATIVE_FIXTURES");
+        if (!string.IsNullOrWhiteSpace(configured)) return Path.GetFullPath(configured);
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            string candidate = Path.Combine(dir.FullName, "fixtures", "claude-code");
+            if (File.Exists(Path.Combine(candidate, "README.md"))) return candidate;
+        }
+        throw new InvalidOperationException("Cannot find fixtures/claude-code. Pass --fixtures <folder>.");
     }
 
     static void Assert(bool condition, string message)
@@ -326,7 +360,7 @@ static class PolicyTests
         Assert(!Directory.Exists(dirB) && !Directory.Exists(dirC), "All profile directories removed");
     }
 
-    static void TestLaunchOptions()
+    static void TestLaunchOptions(string tempRoot)
     {
         LaunchOptions empty = LaunchOptions.Parse();
         Assert(empty.Action == LaunchAction.ShowConnect && empty.Origin is null, "Empty args opens Connect view");
@@ -348,6 +382,20 @@ static class PolicyTests
             "WSL --distro flag rejected");
         AssertThrows<ArgumentException>(() => LaunchOptions.Parse("--origin", "http://evil.example"),
             "Unsafe HTTP origin rejected on CLI");
+
+        string folder = Path.Combine(tempRoot, "launch-project");
+        Directory.CreateDirectory(folder);
+        LaunchOptions local = LaunchOptions.Parse("--project", folder);
+        Assert(local.Action == LaunchAction.OpenProject && local.Project is not null && local.Origin is null,
+            "--project opens a local project");
+        AssertThrows<ArgumentException>(() => LaunchOptions.Parse("--project"), "--project needs a folder");
+        AssertThrows<ArgumentException>(() => LaunchOptions.Parse("--project", "relative"), "--project needs a full path");
+        AssertThrows<ArgumentException>(() => LaunchOptions.Parse("--project", Path.Combine(folder, "missing")),
+            "--project needs an existing folder");
+        AssertThrows<ArgumentException>(() => LaunchOptions.Parse("--project", folder, "--origin", "https://studio.ts.net:8443"),
+            "--project and --origin are exclusive");
+        AssertThrows<ArgumentException>(() => LaunchOptions.Parse("--project", folder, "--project", folder),
+            "--project only once");
 
         try
         {

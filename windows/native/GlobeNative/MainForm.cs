@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Windows.Forms;
 using Globe.Native;
+using Globe.Native.Local;
 
 namespace Globe.Native.Desktop;
 
@@ -15,6 +16,7 @@ internal sealed class MainForm : Form
 
     readonly ProfileStore profiles;
     readonly LaunchOptions initialOptions;
+    readonly LocalEngine engine;
 
     readonly Panel topBar = new() { Dock = DockStyle.Top, Height = 44, BackColor = PanelColor, Visible = false, Padding = new Padding(10, 6, 10, 6) };
     readonly Label originBadge = new() { AutoSize = true, ForeColor = InkColor, TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill };
@@ -36,18 +38,28 @@ internal sealed class MainForm : Form
     readonly Button forgetSavedButton = new() { Text = "&Forget host", AutoSize = true };
     readonly Button clearAllButton = new() { Text = "Clear &all profiles", AutoSize = true };
 
+    readonly ListBox projectList = new() { Dock = DockStyle.Fill, Height = 96, IntegralHeight = false, AccessibleName = "Recent projects" };
+    readonly Button openFolderButton = new() { Text = "Open fo&lder…", AutoSize = true, BackColor = AccentColor, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    readonly Button openProjectButton = new() { Text = "Open pro&ject", AutoSize = true };
+    readonly Button forgetProjectButton = new() { Text = "Forget projec&t", AutoSize = true };
+    readonly Label localMessage = new() { AutoSize = true, ForeColor = DangerColor, MaximumSize = new Size(520, 0), Margin = new Padding(0, 8, 0, 0) };
+
     readonly Label errorTitle = new() { AutoSize = true, ForeColor = InkColor };
     readonly Label errorDetail = new() { AutoSize = true, ForeColor = MutedColor, MaximumSize = new Size(520, 0), Margin = new Padding(0, 8, 0, 14) };
     readonly Button retryButton = new() { Text = "&Retry", AutoSize = true, BackColor = AccentColor, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
 
     WebViewHost? activeHost;
     HostOrigin? activeOrigin;
+    LocalWorkspaceView? localView;
     bool busy;
+    bool closingStarted;
+    bool agentsEnded;
 
-    internal MainForm(LaunchOptions initialOptions, ProfileStore profiles)
+    internal MainForm(LaunchOptions initialOptions, ProfileStore profiles, LocalEngine engine)
     {
         this.initialOptions = initialOptions;
         this.profiles = profiles;
+        this.engine = engine;
 
         Text = WorkspacePolicy.FormatWindowTitle(null, null);
         StartPosition = FormStartPosition.CenterScreen;
@@ -68,10 +80,15 @@ internal sealed class MainForm : Form
 
         BuildLayout();
         LoadSavedOrigins();
+        LoadProjects();
 
         Shown += async (_, _) =>
         {
-            if (initialOptions.Action == LaunchAction.ConnectOrigin && initialOptions.Origin is not null)
+            if (initialOptions.Action == LaunchAction.OpenProject && initialOptions.Project is not null)
+            {
+                OpenLocalProject(initialOptions.Project.Root);
+            }
+            else if (initialOptions.Action == LaunchAction.ConnectOrigin && initialOptions.Origin is not null)
             {
                 originBox.Text = initialOptions.Origin.Canonical;
                 await ConnectAsync(initialOptions.Origin);
@@ -82,7 +99,34 @@ internal sealed class MainForm : Form
             }
         };
 
-        FormClosing += (_, _) => DisposeActiveHost();
+        FormClosing += OnFormClosing;
+    }
+
+    /// <summary>
+    /// Agents get to stop and their partial replies are saved before the window
+    /// closes. The first close waits for that, then closes again.
+    /// </summary>
+    async void OnFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (agentsEnded || engine.OpenThreads.Count == 0)
+        {
+            DisposeActiveHost();
+            return;
+        }
+        e.Cancel = true;
+        if (closingStarted) return;
+        closingStarted = true;
+        Enabled = false;
+        Text = "Stopping agents… · Globe ADE";
+        try
+        {
+            await engine.ShutdownAsync();
+        }
+        finally
+        {
+            agentsEnded = true;
+            Close();
+        }
     }
 
     void BuildLayout()
@@ -121,6 +165,11 @@ internal sealed class MainForm : Form
         openSavedButton.Click += async (_, _) => await ConnectFromSavedListAsync();
         savedList.DoubleClick += async (_, _) => await ConnectFromSavedListAsync();
         savedList.SelectedIndexChanged += (_, _) => UpdateConnectButtons();
+        openFolderButton.Click += (_, _) => ChooseLocalFolder();
+        openProjectButton.Click += (_, _) => OpenSelectedProject();
+        projectList.DoubleClick += (_, _) => OpenSelectedProject();
+        projectList.SelectedIndexChanged += (_, _) => UpdateConnectButtons();
+        forgetProjectButton.Click += (_, _) => ForgetSelectedProject();
         forgetSavedButton.Click += async (_, _) => await ForgetSelectedOriginAsync();
         clearAllButton.Click += async (_, _) => await ClearAllProfilesAsync();
 
@@ -180,6 +229,50 @@ internal sealed class MainForm : Form
             Margin = new Padding(0, 0, 0, 6)
         };
         AddFullRow(card, heading);
+
+        var localHeading = new Label
+        {
+            Text = "On this PC",
+            AutoSize = true,
+            ForeColor = InkColor,
+            Font = new Font(Font, FontStyle.Bold),
+            Margin = new Padding(0, 4, 0, 4)
+        };
+        AddFullRow(card, localHeading);
+        var localNote = new Label
+        {
+            Text = "Open a project folder and run the Claude Code or Codex CLI installed on this PC. " +
+                   "No WSL and no Globe host are needed.",
+            AutoSize = true,
+            ForeColor = MutedColor,
+            MaximumSize = new Size(520, 0),
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        AddFullRow(card, localNote);
+        AddFullRow(card, projectList);
+        var localActions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Margin = new Padding(0, 8, 0, 0)
+        };
+        openFolderButton.FlatAppearance.BorderSize = 0;
+        localActions.Controls.Add(openFolderButton);
+        localActions.Controls.Add(openProjectButton);
+        localActions.Controls.Add(forgetProjectButton);
+        AddFullRow(card, localActions);
+        AddFullRow(card, localMessage);
+
+        var remoteHeading = new Label
+        {
+            Text = "On a Globe host",
+            AutoSize = true,
+            ForeColor = InkColor,
+            Font = new Font(Font, FontStyle.Bold),
+            Margin = new Padding(0, 18, 0, 4)
+        };
+        AddFullRow(card, remoteHeading);
 
         var subtitle = new Label
         {
@@ -295,8 +388,118 @@ internal sealed class MainForm : Form
         UpdateConnectButtons();
     }
 
+    void LoadProjects()
+    {
+        ProjectList list = engine.Store.ReadProjects();
+        projectList.Items.Clear();
+        foreach (LocalProject project in list.Projects) projectList.Items.Add(project);
+        if (projectList.Items.Count > 0) projectList.SelectedIndex = 0;
+        if (!string.IsNullOrEmpty(list.Warning))
+        {
+            localMessage.ForeColor = MutedColor;
+            localMessage.Text = list.Warning;
+        }
+        UpdateConnectButtons();
+    }
+
+    void ChooseLocalFolder()
+    {
+        if (busy) return;
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "Choose the project folder for Claude Code or Codex",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = false
+        };
+        if (projectList.SelectedItem is LocalProject recent) dialog.InitialDirectory = recent.Root;
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        OpenLocalProject(dialog.SelectedPath);
+    }
+
+    void OpenSelectedProject()
+    {
+        if (busy || projectList.SelectedItem is not LocalProject project) return;
+        OpenLocalProject(project.Root);
+    }
+
+    void ForgetSelectedProject()
+    {
+        if (busy || projectList.SelectedItem is not LocalProject project) return;
+        try
+        {
+            engine.Store.ForgetProject(project);
+            localMessage.ForeColor = MutedColor;
+            localMessage.Text = $"Removed {project.Name} from the list. Its saved threads stay on this PC.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            localMessage.ForeColor = DangerColor;
+            localMessage.Text = ex.Message;
+        }
+        LoadProjects();
+    }
+
+    void OpenLocalProject(string folder)
+    {
+        if (!engine.Store.TryAcquire(out string ownershipError))
+        {
+            localMessage.ForeColor = DangerColor;
+            localMessage.Text = ownershipError;
+            return;
+        }
+        LocalProject? project;
+        string error;
+        try
+        {
+            if (!engine.TryAddProject(folder, out project, out error) || project is null)
+            {
+                localMessage.ForeColor = DangerColor;
+                localMessage.Text = error;
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            localMessage.ForeColor = DangerColor;
+            localMessage.Text = ex.Message;
+            return;
+        }
+
+        DisposeActiveHost();
+        activeOrigin = null;
+        localMessage.Text = string.Empty;
+        var view = new LocalWorkspaceView(engine, project);
+        view.ProjectClosed += (_, _) => CloseLocalProject();
+        localView = view;
+        contentHost.Controls.Add(view);
+        view.BringToFront();
+        topBar.Visible = false;
+        connectPanel.Visible = false;
+        webContainer.Visible = false;
+        errorOverlay.Visible = false;
+        AcceptButton = null;
+        Text = $"{project.Name} · Globe ADE";
+    }
+
+    void CloseLocalProject()
+    {
+        LocalWorkspaceView? view = localView;
+        localView = null;
+        if (view is not null)
+        {
+            contentHost.Controls.Remove(view);
+            view.Dispose();
+        }
+        DisconnectToConnectView(null, isError: false);
+        LoadProjects();
+    }
+
     void UpdateConnectButtons()
     {
+        bool hasProject = projectList.SelectedItem is LocalProject;
+        openFolderButton.Enabled = !busy;
+        openProjectButton.Enabled = !busy && hasProject;
+        forgetProjectButton.Enabled = !busy && hasProject;
         bool hasSelection = savedList.SelectedItem is HostOrigin;
         openSavedButton.Enabled = !busy && hasSelection;
         forgetSavedButton.Enabled = !busy && hasSelection;

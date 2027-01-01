@@ -1,18 +1,22 @@
+using Globe.Native.Local;
+
 namespace Globe.Native;
 
 public enum LaunchAction
 {
     ShowConnect,
     ConnectOrigin,
+    OpenProject,
     ShowHelp
 }
 
-public sealed record LaunchOptions(LaunchAction Action, HostOrigin? Origin, bool Quiet)
+public sealed record LaunchOptions(LaunchAction Action, HostOrigin? Origin, bool Quiet, LocalProject? Project = null)
 {
     public const string Usage =
-        "GlobeNative.exe [--origin ORIGIN] [--quiet]\n" +
+        "GlobeNative.exe [--origin ORIGIN | --project FOLDER] [--quiet]\n" +
         "GlobeNative.exe --help\n\n" +
-        "Connects to a private Globe --web-dist server over HTTPS or loopback.\n" +
+        "--project opens a folder on this PC and runs Claude Code or Codex there.\n" +
+        "--origin connects to a private Globe --web-dist server over HTTPS or loopback.\n" +
         "Pass only the server origin (for example https://host:8443 or http://127.0.0.1:8790).\n" +
         "Never pass a one-time pairing link or token on the command line.";
 
@@ -23,6 +27,7 @@ public sealed record LaunchOptions(LaunchAction Action, HostOrigin? Origin, bool
         bool quiet = false;
         bool help = false;
         string? rawOrigin = null;
+        string? rawProject = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -48,6 +53,14 @@ public sealed record LaunchOptions(LaunchAction Action, HostOrigin? Origin, bool
                 }
                 rawOrigin = args[++i];
             }
+            else if (arg == "--project")
+            {
+                if (rawProject is not null || i + 1 >= args.Length)
+                {
+                    throw new ArgumentException(Usage);
+                }
+                rawProject = args[++i];
+            }
             else if (!arg.StartsWith('-'))
             {
                 if (rawOrigin is not null)
@@ -65,6 +78,19 @@ public sealed record LaunchOptions(LaunchAction Action, HostOrigin? Origin, bool
         if (help)
         {
             return new LaunchOptions(LaunchAction.ShowHelp, null, quiet);
+        }
+
+        if (rawProject is not null)
+        {
+            if (rawOrigin is not null)
+            {
+                throw new ArgumentException(Usage);
+            }
+            if (!LocalProject.TryOpen(rawProject, out LocalProject? project, out string projectError) || project is null)
+            {
+                throw new ArgumentException(projectError);
+            }
+            return new LaunchOptions(LaunchAction.OpenProject, null, quiet, project);
         }
 
         if (rawOrigin is null)

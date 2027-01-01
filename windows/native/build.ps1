@@ -144,12 +144,18 @@ try {
 
     if ($Test) {
         Invoke-CliCheck $program @('--quiet', '--check-version', 'invalid') ''
+        # Policy tests, then the local engine: recorded Claude Code sessions and a
+        # scripted Codex app server, each run as a real child process.
+        $env:GLOBE_NATIVE_FIXTURES = Join-Path $root 'fixtures\claude-code'
         & dotnet run --project (Join-Path $PSScriptRoot 'GlobeNative.Tests\GlobeNative.Tests.csproj') -c Release
-        if ($LASTEXITCODE -ne 0) { throw 'Globe native policy tests failed.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Globe native policy or local engine tests failed.' }
 
         $sampleToken = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
         Invoke-CliCheck $program @('--quiet', '--origin', 'http://evil.example') ''
         Invoke-CliCheck $program @('--quiet', '--origin', "https://studio.ts.net:8443/pair#token=$sampleToken") $sampleToken
+        Invoke-CliCheck $program @('--quiet', '--project', (Join-Path $work ([IO.Path]::GetRandomFileName()))) ''
+        Invoke-CliCheck $program @('--quiet', '--project', 'relative\folder') ''
+        Invoke-CliCheck $program @('--quiet', '--project', $root, '--origin', 'https://studio.ts.net:8443') ''
         # Repeat the native loader probe on the EXE alone. A loose DLL left
         # beside the published file would be missing from the downloaded ZIP.
         $verify = Join-Path $work ([IO.Path]::GetRandomFileName())

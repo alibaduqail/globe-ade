@@ -15,7 +15,7 @@
     <AssemblyTitle>Globe ADE</AssemblyTitle>
     <Product>Globe ADE</Product>
     <Description>Native Windows workspace client for Globe ADE</Description>
-    <IncludeSourceRevisionIdInInformationalVersion>false</IncludeSourceRevisionIdInInformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationIcon Condition="'$(ApplicationIcon)' != '' and Exists('$(ApplicationIcon)')">$(ApplicationIcon)</ApplicationIcon>
   </PropertyGroup>
 

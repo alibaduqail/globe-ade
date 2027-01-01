@@ -350,6 +350,11 @@ impl Shell {
 
     /// The link is gone. Starts a new host at once, unless they keep dying.
     pub(super) fn lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A disconnect queued before shutdown must not reclaim the host from
+        // the next window.
+        if self.notify.closing {
+            return;
+        }
         self.close_computer(cx);
         self.host.working = 0;
         self.host.pending_boards.clear();

@@ -90,9 +90,14 @@ fn handoff_queues_the_reviewed_job_once_over_the_host_link(cx: &mut TestAppConte
     project.root = checkout.path().canonicalize().unwrap();
     globe_core::git::init(&project.root).unwrap();
     let env = &mut project.profile.environment;
-    env.actions=serde_json::from_value(json!([
+    // Opening the log and writing the first bytes are separate events.
+    let watch = format!(
+        "test -s prepared && {{ {}; printf started; }} >> running && : > written",
+        globe_testing::until("continue")
+    );
+    env.actions = serde_json::from_value(json!([
         {"name":"Prepare","command":"printf ready > prepared","runOnWorktreeCreate":true,"async":false},
-        {"name":"Watch","command":"test -s prepared && printf started >> running","runOnWorktreeCreate":true,"async":true}
+        {"name":"Watch","command":watch,"runOnWorktreeCreate":true,"async":true}
     ])).unwrap();
     env.automatic = env
         .actions
@@ -129,6 +134,8 @@ fn handoff_queues_the_reviewed_job_once_over_the_host_link(cx: &mut TestAppConte
     assert_eq!(result["setupScript"]["status"], "queued", "{result}");
     assert_eq!(result["setupScript"]["background"], 1);
     until(view, |_| root.join("running").exists());
+    assert!(fs::read(root.join("running")).unwrap().is_empty());
+    fs::write(root.join("continue"), "").unwrap();
     assert_eq!(fs::read_to_string(root.join("running")).unwrap(), "started");
     assert!(!checkout.path().join("running").exists());
     assert!(shell.read_with(view, |s, _| s.approved_setup.is_none()));

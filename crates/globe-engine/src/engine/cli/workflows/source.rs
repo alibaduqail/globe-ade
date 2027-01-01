@@ -7,6 +7,7 @@ mod evaluate;
 mod expression;
 mod methods;
 mod modules;
+mod retry;
 mod schema;
 mod syntax;
 mod triggers;
@@ -40,6 +41,8 @@ pub(super) struct Program {
     pub(super) modules: BTreeMap<String, String>,
     pub(super) version: Range<usize>,
     schedules: Vec<Schedule>,
+    pub(super) resume_after: Vec<u32>,
+    pub(super) retries: BTreeMap<String, Vec<u32>>,
     payload: Schema,
     returns: Option<Schema>,
     outputs: BTreeMap<String, Schema>,
@@ -270,6 +273,7 @@ struct Parser<'a> {
     params: Vec<Schema>,
     // Only a thunk inside a named step may observe the time of its attempt.
     recording_step: bool,
+    retries: BTreeMap<String, Vec<u32>>,
     schema_nodes: usize,
     steps: Vec<Step>,
     // The pools around the current statement.
@@ -393,6 +397,7 @@ impl Parser<'_> {
         let mut version = None;
         let mut returns = None;
         let mut schedules = Vec::new();
+        let mut resume_after = Vec::new();
         let mut concurrency = None;
         self.fields(|p, key| {
             match key {
@@ -405,6 +410,7 @@ impl Parser<'_> {
                 "payload" => p.payload = Some(p.schema(0)?),
                 "triggers" => schedules = p.schedules()?,
                 "returns" => returns = Some(p.schema(0)?),
+                "resumeAfter" => resume_after = p.resume_delays()?,
                 "concurrency" => concurrency = Some(p.places()?),
                 "asks" => p.fields(|p, kind| {
                     let title = p.string()?;
@@ -477,6 +483,8 @@ impl Parser<'_> {
                 modules,
                 version: range,
                 schedules,
+                resume_after,
+                retries: std::mem::take(&mut self.retries),
                 payload: self.payload.take().ok_or("Declare the payload schema.")?,
                 returns,
                 outputs: std::mem::take(&mut self.outputs),

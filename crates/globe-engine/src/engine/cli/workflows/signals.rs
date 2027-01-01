@@ -408,7 +408,9 @@ impl Book {
                         match value {
                             Ok(value) => value,
                             Err(error) => {
-                                run.fail(&error, false, now);
+                                if !run.defer_retry(&def, &error, now) {
+                                    run.pause_step(&def, &error, now);
+                                }
                                 run.touch(now)?;
                                 break;
                             }

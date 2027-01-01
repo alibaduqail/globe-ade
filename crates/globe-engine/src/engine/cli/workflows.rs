@@ -9,6 +9,7 @@ mod hooks;
 mod machine;
 mod pools;
 mod project;
+mod retry;
 mod returns;
 mod run;
 mod shared;

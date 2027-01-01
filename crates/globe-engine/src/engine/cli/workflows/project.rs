@@ -79,6 +79,10 @@ impl Step {
 impl Definition {
     pub(super) fn allows_project_start(&self) -> bool {
         !self.has_input_loops()
+            && self
+                .program
+                .as_ref()
+                .is_none_or(|p| p.retries.is_empty() && p.resume_after.is_empty())
             && self.declared_schedules().is_empty()
             && self.steps.iter().all(Step::allows_project_control)
     }

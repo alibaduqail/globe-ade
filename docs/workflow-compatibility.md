@@ -38,6 +38,7 @@ workflow(
 |---|---|
 | Steps | `step`, `step.try`, `agent`, `agent.try`, `ask`, `wait`, `sleep`, `invoke`, `within`, `title`, `tags`, `subject`, `stop`, `skip` |
 | Limits | `concurrency` on the workflow, `within(pool, { limit }, …)` around one step, an `Effect.all`, another `within` or an `Effect.gen` |
+| Recovery | `retry` on a step, with optional `Schedule.spaced` or `Schedule.exponential` delays. Explicit `resumeAfter` on the workflow for failed calculations and store operations. |
 | Triggers | `every`, `daily`. Create webhooks in Globe instead of in the file. |
 | Control flow | `if`, `else if` and `else` with steps inside, early `return`, `for…of` over a literal, constant or payload array, `Effect.all` with an array or an object |
 | Names | `const` for values, schemas and store entries, in the workflow body or above it. Object and array destructuring. |
@@ -68,6 +69,22 @@ const started = yield* step("read-time", { returns: Schema.Number }, Effect.sync
 ```
 
 `Date.now()` gives the start of that step attempt in milliseconds since the Unix epoch. A later wait or restart keeps the recorded value. Use `Effect.sync` or `Effect.try` inside `step` or `step.try`. Reading the clock in the workflow body or in `Effect.succeed` fails validation.
+
+## Retry a failed step
+
+```ts
+const slots = T3.store.entry("slots", Schema.Number);
+const count = yield* step("read", {
+  returns: Schema.Number,
+  retry: { times: 3, schedule: Schedule.exponential("2 seconds") },
+}, slots.get.pipe(Effect.map(Option.getOrNull)));
+```
+
+Here the read fails until the key holds a number. Globe tries again after 2, 4 and 8 seconds. Use `Schedule.spaced("2 seconds")` for equal delays. Without a schedule, the next attempt is eligible at the next poll. A retry keeps its place in any enclosing pool, and its deadline survives a restart. `step.try` returns a failure only once the attempts run out.
+
+A failed `step` pauses after its last attempt. The workflow option `resumeAfter: ["5 minutes", "20 minutes"]` resumes it after the first and second pause in that run. A resume reacquires pool places and starts a fresh series of attempts at the failed step. An owner can also resume immediately. Globe requires explicit delays for automatic resumption. A failed or unconfirmed agent turn always needs a person to decide what happens next.
+
+Use up to eight retries and eight resume delays. Write positive whole seconds, minutes, hours or days. Disabling automation suspends retries and resumes. Cancelling a run stops them permanently.
 
 ## Limit how many runs work at once
 
@@ -102,7 +119,7 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 - **`Effect.all` runs one step at a time**, in the order you wrote them. Globe accepts `concurrency` for steps, agents and child workflows, and the results are the same. It rejects `concurrency` above 1 when the group has an `ask`, `wait` or `sleep`, because their time limits would start at different moments.
 - **Pools have a fixed order.** Globe refuses a definition when two saved workflows could wait for each other forever, for example if one enters `a` inside `b` and another enters `b` inside `a`. The same goes for a child that needs a pool its parent holds. Older saved versions count too. The name and limit of a pool must be written out or come from a constant.
 - **Steps of one run never hold two places in the same pool**, because `Effect.all` runs them one at a time.
-- **Only you, a schedule, a webhook or an agent's approved request can start a workflow that uses pools.** An outside tool with workflow access to the project can't.
+- **Only you, a schedule, a webhook or an agent's approved request can start a workflow that uses pools or automatic retries.** An outside tool with workflow access to the project can't.
 - **While a project is shared without the desktop app**, only the runs of its own triggers go on. Other waiting runs are passed over until Globe opens, and a place that another run holds stays taken.
 - **Step names are unique in the whole file**, including between an `if` and its `else`.
 - **Loops over earlier results can't contain steps.** Globe plans the steps of a loop before the run starts. Use `map` or `filter` to work on an agent's results.
@@ -115,9 +132,9 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 
 ## Not supported
 
-- `onEnd` and `resumeAfter` options, and `retry` on a step
+- The `onEnd` cleanup hook and custom retry schedules
 - `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and date operations beyond the step timestamp
-- `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read, `Duration` and `Schedule`
+- `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read, `Duration` and `Schedule` outside retries
 - Node modules, commands, `fetch`, and any other access to the computer
 - `thread`, `quiet`, `environment` and `issue` on an agent, model options, and every `runtimeMode` except `approval-required`
 - `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `update`, `entries` and `transaction` on the store

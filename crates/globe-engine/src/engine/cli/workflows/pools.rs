@@ -163,7 +163,7 @@ pub(super) fn queued(pools: &str) -> String {
 }
 
 impl Book {
-    fn plan<'a>(&'a self, run: &'a Entry) -> Option<&'a Definition> {
+    pub(super) fn plan<'a>(&'a self, run: &'a Entry) -> Option<&'a Definition> {
         run.expanded
             .as_deref()
             .or_else(|| self.definition(&run.workflow, Some(run.version)).ok())

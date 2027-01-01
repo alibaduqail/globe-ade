@@ -100,7 +100,7 @@ impl Entry {
         match self.phase {
             Phase::Agent { stop: Some(_), .. } => Some(0),
             Phase::Agent { .. } | Phase::Ready if enabled => Some(0),
-            Phase::Sleep { until } if enabled => Some(until),
+            Phase::Sleep { until } | Phase::Retry { until } if enabled => Some(until),
             Phase::Ask { until, .. } | Phase::Wait { until, .. } if enabled => until,
             _ => None,
         }
@@ -229,6 +229,7 @@ impl Book {
             .filter_map(|run| run.due(self.enabled))
             .chain(self.timer_due().filter(|_| project.is_none()))
             .chain(self.next_admission(project).map(|_| 0))
+            .chain(self.next_resume(project).map(|(due, _)| due))
             .min()
     }
 }
@@ -290,6 +291,7 @@ impl Engine {
                 registry.fire_timer(now, &TimeZone::system())?;
             }
             registry.admit(now)?;
+            registry.resume_due(now)?;
             let project = registry.hook_project.as_deref();
             let book = &registry.book;
             let active = book
@@ -316,6 +318,7 @@ impl Engine {
         };
         for (mut run, definition) in jobs {
             match &run.phase {
+                Phase::Retry { .. } => run.retry_step(&definition, now)?,
                 Phase::Sleep { .. } => {
                     run.complete(None, now);
                     run.advance(&definition, now);

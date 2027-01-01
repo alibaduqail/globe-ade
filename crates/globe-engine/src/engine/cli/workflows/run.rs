@@ -151,6 +151,10 @@ impl StepRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Failure {
+    // A manual resume begins a new series of attempts. Old failures
+    // predate automatic retries and always mark an explicit resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) retrying: bool,
     pub thread_id: Option<String>,
     pub detail: String,
     pub ended_at: String,
@@ -269,6 +273,9 @@ pub(super) enum Phase {
     Queue {
         returning: bool,
     },
+    Retry {
+        until: i64,
+    },
     Paused {
         uncertain: bool,
     },
@@ -298,6 +305,7 @@ impl Phase {
             | Self::Ask { .. }
             | Self::Sleep { .. }
             | Self::Queue { .. }
+            | Self::Retry { .. }
             | Self::Wait { .. } => Status::Waiting,
             Self::Paused { .. } => Status::Paused,
             Self::Completed | Self::Returned(_) => Status::Completed,
@@ -331,7 +339,9 @@ impl Entry {
                 None => "Waiting for a JSON signal.".into(),
             }),
             Phase::Ask { request, .. } => Some(request.title.chars().take(256).collect()),
-            Phase::Queue { .. } => self.steps.last().and_then(|step| step.detail.clone()),
+            Phase::Queue { .. } | Phase::Retry { .. } => {
+                self.steps.last().and_then(|step| step.detail.clone())
+            }
             Phase::Paused { .. } | Phase::Sleep { .. } => self
                 .steps
                 .iter()
@@ -411,10 +421,10 @@ impl Entry {
                 .map(|step| Current {
                     name: step.name.clone(),
                     // A resumed run waits for its places, not for this step.
-                    kind: if matches!(self.phase, Phase::Queue { .. }) {
-                        super::pools::KIND.into()
-                    } else {
-                        step.kind.clone()
+                    kind: match self.phase {
+                        Phase::Queue { .. } => super::pools::KIND.into(),
+                        Phase::Retry { .. } => "retry".into(),
+                        _ => step.kind.clone(),
                     },
                     status: step.status,
                     started_at: step.started_at.clone(),

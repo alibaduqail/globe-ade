@@ -76,7 +76,9 @@ Use Schema for payloads and results, Effect.succeed for calculations,
 and ask or wait with Option.isNone for answers. Use if/else to choose steps,
 sleep for a delay or agent for a supervised turn. Use step.try or agent.try
 to handle a known failure as a result. Limit how many runs work at once
-with concurrency or T3.within. Return a JSON value
+with concurrency or T3.within. Use retry on a calculation or store step
+and resumeAfter for pauses. The host never retries an agent automatically.
+Record Date.now() with Effect.sync inside a named step. Return a JSON value
 or yield* stop or skip. List skipped runs with --status skipped.
 Register schedules and hooks separately using the commands above.
 Unsupported syntax fails validation. Globe never executes the file as a script.

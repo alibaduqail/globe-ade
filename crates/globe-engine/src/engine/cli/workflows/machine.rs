@@ -431,7 +431,7 @@ impl Entry {
         while let Some(step) = definition.steps.get(self.steps.len()) {
             self.steps.push(StepRecord::open(step, now));
             if let Err(error) = self.evaluate(definition, step, now) {
-                self.fail(&error, false, now);
+                self.pause_step(definition, &error, now);
                 return;
             }
             if !matches!(self.phase, Phase::Ready)
@@ -447,11 +447,11 @@ impl Entry {
     }
 
     // Evaluate the current step again after a pause.
-    fn repeat(&mut self, definition: &Definition, now: Timestamp) -> Result<(), String> {
+    pub(super) fn repeat(&mut self, definition: &Definition, now: Timestamp) -> Result<(), String> {
         let index = self.steps.len().checked_sub(1).ok_or(STALE)?;
         let step = definition.steps.get(index).ok_or(STALE)?;
         if let Err(error) = self.evaluate(definition, step, now) {
-            self.fail(&error, false, now);
+            self.pause_step(definition, &error, now);
         } else if self.steps[index].status == StepStatus::Completed
             && matches!(self.phase, Phase::Ready)
         {
@@ -512,6 +512,7 @@ impl Entry {
                     Ok::<_, String>(value)
                 };
                 let value = match evaluate() {
+                    Err(reason) if self.defer_retry(def, &reason, now) => return Ok(()),
                     Err(reason) if *catch => failed(&reason),
                     result => result?,
                 };
@@ -677,6 +678,7 @@ impl Entry {
                 let step = self.steps.last_mut().ok_or(STALE)?;
                 step.attempts = step.attempts.checked_add(1).ok_or(STALE)?;
                 step.failures.push(Failure {
+                    retrying: false,
                     thread_id: step.thread_id.take(),
                     detail: step.detail.take().unwrap_or_default(),
                     ended_at: step.ended_at.take().unwrap_or_default(),

@@ -5,11 +5,9 @@ use globe_engine::engine::cli::workflows::{Choice, Detail, Question, Run, Status
 fn needs_input(run: &Run) -> bool {
     run.status == Status::Paused
         || (run.status == Status::Waiting
-            && run
-                .progress
-                .step
-                .as_ref()
-                .is_some_and(|step| !matches!(step.kind.as_str(), "sleep" | "invoke" | "queue")))
+            && run.progress.step.as_ref().is_some_and(|step| {
+                !matches!(step.kind.as_str(), "sleep" | "invoke" | "queue" | "retry")
+            }))
 }
 
 pub(super) fn card() -> Div {

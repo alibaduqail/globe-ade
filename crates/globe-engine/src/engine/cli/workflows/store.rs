@@ -481,6 +481,9 @@ impl Entry {
         match (&self.phase, step) {
             (Phase::Child { .. }, Step::Invoke { .. }) => current.child_run_id.is_some(),
             (Phase::Queue { .. }, _) => self.valid_queue(definition),
+            (Phase::Retry { until }, Step::Value { .. } | Step::Store { .. }) => {
+                current.valid_retry(definition, *until)
+            }
             (
                 Phase::Wait { channel, until },
                 Step::Wait {

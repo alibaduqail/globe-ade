@@ -695,6 +695,7 @@ impl Parser<'_> {
                         shape = Some(p.schema(0)?);
                         Ok(())
                     }
+                    "retry" => p.step_retries(&name),
                     _ => Err(format!("Unsupported step option {key}.")),
                 })?;
                 self.expect(",")?;

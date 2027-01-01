@@ -406,7 +406,7 @@ fn request_projection(ask: Ask) -> Value {
         ask,
     };
     let mut rows = Rows::default();
-    Pending::read(&request).project(
+    Pending::read(&request, true).project(
         &Run {
             thread: "t",
             index: 0,
@@ -489,6 +489,10 @@ fn choice_cards_need_an_explicit_answer_and_keep_the_provider_label() {
     });
     let item = &projected["turnItems"][0];
     assert_eq!(item["type"], "user_input_request");
+    assert_eq!(
+        projected["runtimeRequests"][0]["responseCapability"]["supportsFeedback"],
+        false
+    );
     assert_eq!(item["questions"][0]["id"], "0");
     assert_eq!(item["questions"][0]["multiSelect"], true);
     assert_eq!(item["questions"][0]["required"], true);

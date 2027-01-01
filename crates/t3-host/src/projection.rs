@@ -513,7 +513,8 @@ fn render(
                             && header.model.provider == globe_engine::accounts::Provider::Acp
                     })
                     .map(|shared| shared.engine.models());
-                operations::direct_request(thread, catalog.as_ref()).map(Pending::read)
+                operations::direct_request(thread, catalog.as_ref())
+                    .map(|request| Pending::read(request, thread.decline_carries_reply()))
             } else {
                 None
             };

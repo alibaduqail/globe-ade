@@ -10,10 +10,14 @@ use globe_engine::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(crate) fn permission(run: &str, id: &globe_core::session::RequestId, opened_at: u64) -> String {
+    request(&format!("{run}:permission:{opened_at}"), id)
+}
+
 pub(crate) fn live_request(run: &str, opened: &Request) -> String {
     match &opened.ask {
         Ask::Question { .. } => question(run, &opened.id, opened.opened_at),
-        Ask::Permission { .. } => request(run, &opened.id),
+        Ask::Permission { .. } => permission(run, &opened.id, opened.opened_at),
     }
 }
 

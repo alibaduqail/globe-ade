@@ -221,6 +221,7 @@ enum Dispatch {
         thread_id: String,
         request_id: String,
         decision: Option<String>,
+        feedback: Option<String>,
         answers: Option<HashMap<String, requests::Choice>>,
         attachments_by_question_id: Option<BTreeMap<String, Vec<Value>>>,
     },
@@ -748,12 +749,19 @@ pub(crate) async fn dispatch_request(
             thread_id,
             request_id,
             decision,
+            feedback,
             answers,
             attachments_by_question_id,
         } => {
             identity(request_id)?;
             if decision.is_some() == answers.is_some()
                 || (attachments_by_question_id.is_some() && answers.is_none())
+                || feedback.as_ref().is_some_and(|text| {
+                    decision.as_deref() != Some("decline")
+                        || text.trim().is_empty()
+                        || text.len() > 4096
+                        || text.contains('\0')
+                })
             {
                 return Err(Fault::Invalid);
             }
@@ -947,6 +955,7 @@ impl Dispatch {
             Dispatch::Respond {
                 request_id,
                 decision,
+                feedback,
                 answers,
                 ..
             } => requests::answer(
@@ -954,6 +963,7 @@ impl Dispatch {
                 catalog,
                 request_id,
                 decision.as_deref(),
+                feedback.as_deref(),
                 answers.as_ref(),
                 files,
             ),

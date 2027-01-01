@@ -19,6 +19,7 @@ enum Form {
         tool: String,
         description: Option<String>,
         allow_once: bool,
+        feedback: bool,
     },
     Questions(Vec<Question>),
 }
@@ -73,7 +74,7 @@ impl Rows {
 }
 
 impl Pending {
-    pub(super) fn read(request: &Request) -> Self {
+    pub(super) fn read(request: &Request, decline_carries_reply: bool) -> Self {
         let form = match &request.ask {
             Ask::Permission {
                 tool, description, ..
@@ -81,6 +82,7 @@ impl Pending {
                 tool: tool.clone(),
                 description: description.clone(),
                 allow_once: operations::can_accept(&request.ask),
+                feedback: decline_carries_reply,
             },
             Ask::Question { questions, .. } => Form::Questions(questions.clone()),
         };
@@ -93,7 +95,7 @@ impl Pending {
 
     pub(super) fn project(&self, run: &Run, rows: &mut Rows) {
         let id = match &self.form {
-            Form::Permission { .. } => ids::request(&run.id, &self.id),
+            Form::Permission { .. } => ids::permission(&run.id, &self.id, self.opened_at),
             Form::Questions(_) => ids::question(&run.id, &self.id, self.opened_at),
         };
         let node = format!("{id}:node");
@@ -105,6 +107,7 @@ impl Pending {
                 tool,
                 description,
                 allow_once,
+                ..
             } => {
                 let kind = match tool.as_str() {
                     "Shell" | "Bash" => "command",
@@ -140,7 +143,7 @@ impl Pending {
             "id":id, "nodeId":node, "providerTurnId":null, "nativeRequestRef":null,
             "kind":kind, "status":"pending", "createdAt":run.updated, "resolvedAt":null,
             "responseCapability":{"type":"live", "providerSessionId":format!("{}:live",run.id),
-                                  "supportsFeedback":false}
+                                  "supportsFeedback":matches!(self.form, Form::Permission { feedback: true, .. })}
         }));
         rows.nodes.push(json!({
             "id":node, "threadId":run.thread, "runId":run.prompted.then_some(&run.id),

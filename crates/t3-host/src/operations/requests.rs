@@ -69,6 +69,7 @@ pub(super) fn answer(
     catalog: &Catalog,
     id: &str,
     decision: Option<&str>,
+    feedback: Option<&str>,
     answers: Option<&HashMap<String, Choice>>,
     files: Option<AnswerBatch>,
 ) -> Result<SupervisedAction<'static>, Rejection> {
@@ -81,7 +82,14 @@ pub(super) fn answer(
     let answer = match (&request.ask, decision, answers) {
         (ask, Some("accept"), None) if files.is_none() && can_accept(ask) => Answer::Allow,
         (Ask::Permission { .. }, Some("decline"), None) if files.is_none() => {
-            Answer::Deny { message: None }
+            // A direct review must never enqueue a follow-up when the provider
+            // cannot carry the explanation in its denial.
+            if feedback.is_some() && !thread.decline_carries_reply() {
+                return Err(invalid);
+            }
+            Answer::Deny {
+                message: feedback.map(str::to_owned),
+            }
         }
         (Ask::Question { questions, .. }, None, Some(answers)) => Answer::Question {
             choices: selected(questions, answers).ok_or(invalid)?,

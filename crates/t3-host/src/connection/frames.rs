@@ -110,6 +110,7 @@ pub(super) enum Method {
     ReviewCopy,
     Launch(String),
     Dispatch { command: String, kind: String },
+    Guest(crate::guest::Call),
     Unknown,
 }
 
@@ -190,6 +191,9 @@ impl Method {
             "orbit.issues.browse" => Self::Read(Read::Issues),
             "orbit.thread.copy" => Self::CopyThread,
             "orbit.thread.reviewCopy" => Self::ReviewCopy,
+            "orbit.guest.proposals" => Self::Guest(crate::guest::Call::Watch),
+            "orbit.guest.propose" => Self::Guest(crate::guest::Call::Propose),
+            "orbit.guest.withdraw" => Self::Guest(crate::guest::Call::Withdraw),
             "orchestration.launchThread" => Self::Launch(identity(payload, "commandId")),
             "orchestration.dispatchCommand" => Self::Dispatch {
                 command: identity(payload, "commandId"),
@@ -294,6 +298,7 @@ impl Method {
             Self::Workflow | Self::WorkflowCapabilities => {
                 json!({"_tag":"OrbitWorkflowError","message":message})
             }
+            Self::Guest(_) => crate::guest::failure(fault, message),
             Self::HomeWidgets if fault == Denied => {
                 json!({"_tag":"EnvironmentAuthorizationError","requiredScope":"orchestration:read","message":message})
             }

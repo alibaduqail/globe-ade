@@ -51,7 +51,7 @@ enum Feed {
         refresh: Sender<()>,
         changes: SnapshotUpdates,
     },
-    HomeWidgets(SnapshotUpdates),
+    Snapshots(SnapshotUpdates),
     Shell {
         changes: Changes<ListChange>,
         visible: HashSet<String>,
@@ -224,11 +224,9 @@ impl Subscription {
         }
     }
 
-    pub(super) fn home_widgets(
-        changes: impl Stream<Item = Result<Value, Fault>> + 'static,
-    ) -> Self {
+    pub(super) fn snapshots(changes: impl Stream<Item = Result<Value, Fault>> + 'static) -> Self {
         Self {
-            feed: Feed::HomeWidgets(Box::pin(changes)),
+            feed: Feed::Snapshots(Box::pin(changes)),
             sent: None,
         }
     }
@@ -330,7 +328,7 @@ impl Subscription {
                 refresh: Some(refresh),
                 ..
             } => Pin::new(refresh).poll_next(cx).map(|_| Progress::Config),
-            Feed::Vcs { changes, .. } | Feed::HomeWidgets(changes) => changes
+            Feed::Vcs { changes, .. } | Feed::Snapshots(changes) => changes
                 .as_mut()
                 .poll_next(cx)
                 .map(|update| update.map_or(Progress::Finished, Progress::Snapshot)),
@@ -369,7 +367,7 @@ impl Subscription {
         let space = shared.space().ok_or(Fault::Denied)?;
         let mut updates = Vec::new();
         match (&mut self.feed, progress) {
-            (Feed::Vcs { .. } | Feed::HomeWidgets(_), Progress::Snapshot(result)) => {
+            (Feed::Vcs { .. } | Feed::Snapshots(_), Progress::Snapshot(result)) => {
                 updates.push(result?)
             }
             (Feed::Config { .. }, Progress::Groups) => {

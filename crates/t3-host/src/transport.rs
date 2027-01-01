@@ -94,6 +94,7 @@ pub(super) async fn serve(
         let mut scope = shared.for_session(session);
         scope.draft_author = auth.draft_author(session);
         scope.apps = auth.apps(session);
+        scope.proposer = auth.proposer(session);
         let peer = connection::run(Arc::new(scope), socket);
         if let Some(expiry) = session.expiry {
             let Some(watch) = auth.watch(session) else {
@@ -538,6 +539,9 @@ impl<'a> Request<'a> {
                 let mut features = Vec::new();
                 if session.guest {
                     features.push("guest-v1");
+                    if auth.proposer(session).is_some() {
+                        features.push("guest-proposals-v1");
+                    }
                 } else if session.access.changes {
                     features.push("saved-changes-v1");
                 }

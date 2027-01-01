@@ -10,6 +10,8 @@ mod endpoint;
 pub use endpoint::{Endpoint, Prepared};
 mod files;
 mod gateway;
+mod guest;
+pub use guest::{Decision, Suggestion, SuggestionState};
 mod identity;
 mod ids;
 mod inspect;
@@ -157,6 +159,7 @@ struct Shared {
     gateway: Arc<gateway::Session>,
     draft_author: Option<workflows::Author>,
     apps: Option<Arc<apps::Session>>,
+    proposer: Option<guest::Proposer>,
     grant: Option<outside::Grant>,
     uploads: Arc<uploads::Store>,
     uploading: Arc<AtomicBool>,
@@ -186,6 +189,7 @@ impl Shared {
             gateway: Default::default(),
             draft_author: None,
             apps: None,
+            proposer: None,
             grant: None,
             uploads: Default::default(),
             uploading: Default::default(),
@@ -196,6 +200,7 @@ impl Shared {
         Self {
             draft_author: None,
             apps: None,
+            proposer: None,
             access: session.access,
             guest: session.guest,
             git: self.git.fork(),
@@ -223,6 +228,7 @@ impl Shared {
 /// Already accepted work stays with the engine and continues in the desktop.
 pub struct Listener {
     credentials: Arc<auth::Store>,
+    shared: Arc<Shared>,
     label: Arc<Mutex<String>>,
     environment_id: Option<String>,
     can_receive: bool,
@@ -299,6 +305,7 @@ impl Listener {
         let shared = Arc::new(shared);
         let credentials = Arc::new(auth::Store::new(options.token_digest, options.access));
         let auth = credentials.clone();
+        let owner = shared.clone();
         let accepting = thread::Builder::new()
             .name("globe-t3-listener".into())
             .spawn(move || {
@@ -313,6 +320,7 @@ impl Listener {
             })?;
         Ok(Self {
             credentials,
+            shared: owner,
             label,
             environment_id,
             can_receive,
@@ -355,6 +363,49 @@ impl Listener {
     /// access to conversations in this project. Replaces any unspent code.
     pub fn issue_guest_code(&self) -> io::Result<String> {
         self.issue_code(auth::Grant::Guest)
+    }
+
+    /// Mint a five-minute single-use guest code that can also queue text for
+    /// one visible thread on Manual approvals. Only [`Self::review`] sends it.
+    pub fn issue_suggestion_code(&self, thread: &str) -> io::Result<String> {
+        if self.is_closed() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let invite = guest::Invite::check(&self.shared, thread)?;
+        self.issue_code(auth::Grant::Suggest(invite))
+    }
+
+    pub fn suggestions(&self) -> Vec<Suggestion> {
+        self.credentials.board.list()
+    }
+
+    /// Decide a pending suggestion whose text has this digest. A send runs in
+    /// the background. Its outcome appears in [`Self::suggestions`].
+    pub fn review(
+        &self,
+        id: &str,
+        digest: &str,
+        decision: Decision,
+    ) -> io::Result<SuggestionState> {
+        if self.is_closed() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let Some(approved) = self.credentials.board.review(id, digest, decision)? else {
+            return Ok(SuggestionState::Declined);
+        };
+        let key = approved.id();
+        let board = self.credentials.board.clone();
+        let shared = self.shared.clone();
+        let sending = thread::Builder::new()
+            .name("globe-t3-suggestion".into())
+            .spawn(move || {
+                let outcome = async_io::block_on(guest::deliver(&shared, &approved));
+                board.finish(approved.id(), outcome);
+            });
+        if sending.is_err() {
+            self.credentials.board.finish(key, Err(Fault::Busy));
+        }
+        Ok(SuggestionState::Sending)
     }
 
     pub fn credentials(&self, kind: CredentialKind) -> io::Result<Vec<Credential>> {
@@ -558,6 +609,7 @@ fn accept(
     });
     stopping.close();
     let _ = credentials.outside.revoke_all();
+    credentials.board.close();
     #[cfg(target_os = "linux")]
     globe_core::process::stop_accepting(socket.get_ref());
     drop(socket);

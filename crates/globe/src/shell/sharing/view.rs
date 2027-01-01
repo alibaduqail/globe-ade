@@ -197,6 +197,9 @@ impl Shell {
                 Some(CopyItem::Pair(Pairing::Guest)) => {
                     "Guest link copied. Guests can read conversations for 15 minutes."
                 }
+                Some(CopyItem::Pair(Pairing::Suggestions(_))) => {
+                    "Suggestion link copied. For 15 minutes the guest can read conversations and suggest messages for this chat. You send or decline each one here."
+                }
                 Some(CopyItem::Pair(_)) => {
                     "Pairing link copied. The paired session lasts up to 24 hours."
                 }
@@ -250,6 +253,7 @@ impl Shell {
                                 .when(grant.access().edit_issues, |b| b.off("Web links cannot grant issue editing.")))
                             .child(copy("local-server-guest", "Read-only guest link", CopyItem::Pair(Pairing::Guest))),
                     )
+                    .child(self.suggestions_section(id, cx))
                     .child(div().font_weight(FontWeight::SEMIBOLD).mt(px(8.)).child("Connect an outside app"))
                     .child(detail(if grant.access().operate {
                         "Add the MCP URL in your app and sign in with OAuth. You can allow read-only access or supervised turns."
@@ -333,10 +337,12 @@ impl Shell {
 
     pub(in crate::shell) fn local_server_note(&self, cx: &Context<Self>) -> Option<Div> {
         let grant = self.sharing.pinned()?;
-        let label = match self.sharing.state {
-            State::Starting(_) => "Starting local server…",
-            State::Serving { .. } => "Local server on",
-            State::Stopping(_) => "Stopping local server…",
+        let label = match (&self.sharing.state, self.sharing.suggestions.pending()) {
+            (State::Starting(_), _) => "Starting local server…",
+            (State::Serving { .. }, 0) => "Local server on",
+            (State::Serving { .. }, 1) => "Local server on · 1 suggestion",
+            (State::Serving { .. }, _) => "Local server on · suggestions waiting",
+            (State::Stopping(_), _) => "Stopping local server…",
             _ => return None,
         };
         let open =

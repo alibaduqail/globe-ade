@@ -240,6 +240,7 @@ pub(crate) fn reserved(id: &str) -> bool {
     [
         "mcp:",
         "orbit.launch.",
+        "orbit.guest.",
         "orbit.send.",
         "orbit.schedule.",
         "orbit.workflow.",

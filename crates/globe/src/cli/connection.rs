@@ -36,7 +36,7 @@ For a TLS certificate or Tailscale, see globe serve --help.
 These commands do not install services, set up tunnels or sign in to T3 Connect.";
 
 const PAIR_HELP: &str =
-    "globe pair [--web | --guest] [--tailscale] [--scope NAME]... [--qr | --no-qr] [--json]
+    "globe pair [--web | --guest | --suggestions THREAD] [--tailscale] [--scope NAME]... [--qr | --no-qr] [--json]
 
 Issue a single-use link for the current share. It expires in five minutes and
 replaces the previous unused link. Keep the URL and QR code private.
@@ -44,6 +44,10 @@ replaces the previous unused link. Keep the URL and QR code private.
   --web        Pair the hosted web client or app.t3.codes without --web-dist
   --guest      Give a browser 15 minutes of read-only access to conversations
                across the shared project. Guest links take no --scope flags.
+  --suggestions THREAD
+               Give the same guest access and let the guest propose messages
+               on one thread by ID. Review them in Settings > Local server.
+               Use the Globe phone app or serve the web companion with --web-dist.
   --tailscale  Require an existing Tailscale HTTPS share
   --scope      Restrict the share's permissions. Repeat for each scope.
   --qr         Show a QR code even when output is piped. JSON omits the QR.
@@ -226,6 +230,14 @@ pub(super) fn pair(data: &Path, args: &[OsString], json: bool) -> Result<(), Str
         match arg.to_str() {
             Some("--web" | "--web-pair") if kind.is_none() => kind = Some(Pairing::Web),
             Some("--guest") if kind.is_none() => kind = Some(Pairing::Guest),
+            Some("--suggestions") if kind.is_none() => {
+                let thread = args
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|id| uuid::Uuid::try_parse(id).ok())
+                    .ok_or("Pass the thread ID after --suggestions.")?;
+                kind = Some(Pairing::Suggestions(thread));
+            }
             Some("--tailscale") if !tailscale => tailscale = true,
             Some("--scope") => scopes.push(args.next().and_then(|v| v.to_str()).ok_or(PAIR_HELP)?),
             Some("--json") if !format => format = true,
@@ -235,8 +247,8 @@ pub(super) fn pair(data: &Path, args: &[OsString], json: bool) -> Result<(), Str
         }
     }
     let kind = kind.unwrap_or(Pairing::Native);
-    if kind == Pairing::Guest && !scopes.is_empty() {
-        return Err("Guest links only allow reading project conversations. Omit --scope.".into());
+    if matches!(kind, Pairing::Guest | Pairing::Suggestions(_)) && !scopes.is_empty() {
+        return Err("Guest links cannot grant extra permissions. Omit --scope.".into());
     }
     let access = requested_access(&scopes)?;
     if kind == Pairing::Web && access.is_some_and(|a| a.edit_issues) {
@@ -254,15 +266,18 @@ pub(super) fn pair(data: &Path, args: &[OsString], json: bool) -> Result<(), Str
 fn pair_output(link: &PairLink, kind: Pairing, json: bool, qr: bool) -> String {
     let share = &link.target;
     let scopes = share.access.scopes();
-    let guest = kind == Pairing::Guest;
+    let guest = matches!(kind, Pairing::Guest | Pairing::Suggestions(_));
     if json {
-        return json!({
+        let mut output = json!({
             "pairingUrl": link.url, "origin": share.origin, "route": share.route,
             "id": link.id, "expiresAt": link.expires_at,
             "guest": guest, "scopes": scopes, "changes": share.access.changes,
             "expiresInSeconds": 300, "sessionSeconds": if guest { 900 } else { 86400 },
-        })
-        .to_string();
+        });
+        if let Pairing::Suggestions(thread) = kind {
+            output["suggestionsFor"] = json!(thread);
+        }
+        return output.to_string();
     }
     let lifetime = if guest {
         "Guest access covers all conversations in this project for up to 15 minutes."
@@ -280,6 +295,11 @@ fn pair_output(link: &PairLink, kind: Pairing, json: bool, qr: bool) -> String {
             ""
         },
     );
+    if let Pairing::Suggestions(thread) = kind {
+        result.push_str(&format!(
+            "Suggestions for thread {thread} require your review in Globe.\n"
+        ));
+    }
     for warning in warnings(share.access) {
         result.push_str(warning);
         result.push('\n');

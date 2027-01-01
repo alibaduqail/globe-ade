@@ -613,7 +613,9 @@ fn web_dist_pairs_on_the_listener_and_issues_read_only_guests() {
         let link = service::pair(data, kind, None, false).unwrap();
         check(&link.url);
         let action = AuthAction::List(CredentialKind::Pairing);
-        let AuthResult::Listed(pending) = service::manage_auth(data, action).unwrap() else {
+        let AuthResult::Listed(pending) =
+            service::manage_auth(data, &globe_host::build_id(), action).unwrap()
+        else {
             panic!("expected a pairing grant");
         };
         assert_eq!(pending.len(), 1);

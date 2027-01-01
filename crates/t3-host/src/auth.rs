@@ -22,6 +22,7 @@ pub(super) struct Store {
     owner: StoredSession,
     credentials: Mutex<Credentials>,
     pub(super) outside: crate::outside::Grants,
+    pub(super) board: std::sync::Arc<crate::guest::Board>,
 }
 
 #[derive(Default)]
@@ -41,6 +42,8 @@ struct Code {
 pub(super) enum Grant {
     Paired(Access),
     Guest,
+    /// A guest who can also queue suggestions for the invited thread.
+    Suggest(crate::guest::Invite),
 }
 
 struct StoredSession {
@@ -284,12 +287,13 @@ impl Store {
             },
             credentials: Default::default(),
             outside: Default::default(),
+            board: Default::default(),
         }
     }
 
     pub(super) fn pairing_code(&self, grant: Grant) -> io::Result<String> {
-        if let Grant::Paired(access) = grant
-            && !self.owner.session.access.includes(access)
+        if let Grant::Paired(access) = &grant
+            && !self.owner.session.access.includes(*access)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -345,18 +349,35 @@ impl Store {
             .as_ref()
             .filter(|c| c.expiry.live() && bool::from(c.digest.ct_eq(&digest)))
             .ok_or(Invalid)?;
-        let guest = matches!(code.grant, Grant::Guest);
-        let (access, lifetime) = match code.grant {
+        let guest = !matches!(code.grant, Grant::Paired(_));
+        let (access, lifetime) = match &code.grant {
             Grant::Paired(access) if method == Method::Browser && access.edit_issues => {
                 return Err(Invalid);
             }
             Grant::Paired(access) => (access.restrict(scope)?, SESSION_LIFETIME),
-            Grant::Guest => (Access::default().restrict(scope)?, GUEST_LIFETIME),
+            Grant::Guest | Grant::Suggest(_) => {
+                (Access::default().restrict(scope)?, GUEST_LIFETIME)
+            }
         };
         let issued = state
             .create_session(access, lifetime, guest, method, replace)
             .ok_or(Busy)?;
+        if let Some(Code {
+            grant: Grant::Suggest(invite),
+            ..
+        }) = state.code.take()
+            && let Some(Session {
+                id,
+                expiry: Some(expiry),
+                ..
+            }) = state.sessions.last().map(|stored| stored.session)
+        {
+            self.board.admit(id, invite, expiry);
+        }
         state.code = None;
+        if let Some(previous) = replace {
+            self.board.end(previous);
+        }
         Ok((issued, lifetime))
     }
 
@@ -392,9 +413,9 @@ impl Store {
                 .iter()
                 .filter(|code| code.expiry.live())
                 .map(|code| {
-                    let (access, guest) = match code.grant {
-                        Grant::Paired(access) => (access, false),
-                        Grant::Guest => (Access::default(), true),
+                    let (access, guest) = match &code.grant {
+                        Grant::Paired(access) => (*access, false),
+                        Grant::Guest | Grant::Suggest(_) => (Access::default(), true),
                     };
                     Credential::new(code.id, access, guest, code.expiry)
                 })
@@ -422,8 +443,21 @@ impl Store {
             .map_err(|_| io::Error::other("Session unavailable."))?;
         match kind {
             CredentialKind::Pairing => Ok(state.code.take_if(|code| code.id == id).is_some()),
-            CredentialKind::Session => Ok(state.revoke_session(id)),
+            CredentialKind::Session => {
+                let revoked = state.revoke_session(id);
+                if revoked {
+                    self.board.end(id);
+                }
+                Ok(revoked)
+            }
         }
+    }
+
+    pub(super) fn proposer(&self, session: Session) -> Option<crate::guest::Proposer> {
+        if !session.guest || !session.live() {
+            return None;
+        }
+        self.board.proposer(session.id)
     }
 
     pub(super) fn apps(&self, session: Session) -> Option<std::sync::Arc<crate::apps::Session>> {

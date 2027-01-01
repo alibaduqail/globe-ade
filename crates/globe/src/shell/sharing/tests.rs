@@ -227,3 +227,196 @@ fn a_custom_frontend_needs_agreement_grants_nothing_and_can_be_undone(cx: &mut T
     w.run_until_parked();
     assert_eq!(frontend(w), None);
 }
+
+mod suggestions {
+    use super::super::{State, suggestions::Suggestions};
+    use crate::shell::{
+        Panel,
+        host::tests::{Served, until},
+        tests::click,
+    };
+    use async_tungstenite::tungstenite::{Message, WebSocket, client, client::IntoClientRequest};
+    use globe_host::service::SuggestionState;
+    use gpui::{TestAppContext, VisualTestContext, px, size};
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpStream,
+        time::Duration,
+    };
+
+    fn text(w: &mut VisualTestContext) -> String {
+        w.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    }
+
+    fn settle(w: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+        until(w, |w| {
+            w.executor().advance_clock(Duration::from_millis(500));
+            done(w)
+        });
+    }
+
+    fn post(address: &str, path: &str, body: &str) -> Value {
+        let authority = address.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(authority).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        let mut json = String::new();
+        reader.read_to_string(&mut json).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn guest(address: &str, code: &str) -> WebSocket<TcpStream> {
+        let form = format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap&requested_token_type=urn:ietf:params:oauth:token-type:access_token&subject_token={code}"
+        );
+        let grant = post(address, "/oauth/token", &form);
+        assert_eq!(grant["scope"], "orchestration:read");
+        let bearer = grant["access_token"].as_str().unwrap();
+        let authority = address.strip_prefix("http://").unwrap();
+        let tcp = TcpStream::connect(authority).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut request = format!("ws://{authority}/ws?orchestrationProtocol=2")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        client(request, tcp).unwrap().0
+    }
+
+    fn propose(ws: &mut WebSocket<TcpStream>, thread: &str, id: &str, text: &str) -> Value {
+        let payload = json!({"threadId":thread,"proposalId":id,"text":text});
+        let frame = json!({"_tag":"Request","id":id,"tag":"orbit.guest.propose","payload":payload});
+        ws.send(Message::text(frame.to_string())).unwrap();
+        loop {
+            let reply: Value = serde_json::from_slice(&ws.read().unwrap().into_data()).unwrap();
+            if reply["requestId"] == id {
+                return reply["exit"]["value"]["proposal"].clone();
+            }
+        }
+    }
+
+    fn listed(shell: &gpui::Entity<crate::shell::Shell>, w: &VisualTestContext) -> Suggestions {
+        shell.read_with(w, |s, _| Suggestions::copy_of(&s.sharing.suggestions))
+    }
+
+    #[gpui::test]
+    fn the_owner_sends_or_declines_each_suggestion_a_guest_queued(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let data = served.engine.archive().unwrap().root().to_owned();
+        // One-shot owner commands require the same private profile as a real host.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host_lock = std::fs::File::create(data.join("lock")).unwrap();
+        host_lock.try_lock().unwrap();
+        globe_host::serve_window_for_test(&served.engine);
+        // Load this chat through the same project listing as the first window.
+        let project = data.join("project").canonicalize().unwrap();
+        let mut record = globe_engine::history::Record::new(project.clone());
+        record.title = "Guest chat".into();
+        record
+            .session
+            .import_exchange("Earlier prompt".into(), "Earlier answer".into());
+        record.sources.insert(0, Default::default());
+        served
+            .engine
+            .archive()
+            .unwrap()
+            .save(&record, Vec::new())
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        let thread = record.id;
+        let (shell, w) = served.open(cx);
+        w.simulate_resize(size(px(1200.), px(1600.)));
+        until(w, |_| {
+            served
+                .engine
+                .service_ready(&globe_engine::engine::space_id(&project))
+        });
+        let chat = |s: &crate::shell::Shell, cx: &gpui::App| {
+            let threads = &s.spaces[s.active].threads;
+            let found = threads.iter().find(|chat| chat.read(cx).id() == thread);
+            found.map(|chat| chat.entity_id())
+        };
+        until(w, |w| shell.read_with(w, |s, cx| chat(s, cx).is_some()));
+        let id = shell.read_with(w, |s, cx| chat(s, cx)).unwrap();
+        w.update(|window, cx| shell.update(cx, |s, cx| s.select_thread(id, window, cx)));
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| s.open_panel(Panel::LocalServer, window, cx));
+        });
+        settle(w, |w| w.debug_bounds("local-server-start").is_some());
+        click(w, "local-server-start");
+        settle(w, |w| w.debug_bounds("local-server-address").is_some());
+        click(w, "local-server-address");
+        let address = text(w);
+        click(w, "local-server-suggest");
+        settle(w, |w| text(w).contains("#token="));
+        let link = text(w);
+        let code = link.split_once("#token=").unwrap().1.to_owned();
+        let mut ws = guest(&address, &code);
+        let send = "Please run the Linux tests.";
+        let refuse = "Delete the build folder.";
+        assert_eq!(propose(&mut ws, &thread, "send", send)["state"], "pending");
+        assert_eq!(
+            propose(&mut ws, &thread, "drop", refuse)["state"],
+            "pending"
+        );
+
+        let globe_host::service::AuthResult::Suggestions(queued) =
+            globe_host::service::manage_auth(
+                &data,
+                "test",
+                globe_host::service::AuthAction::Suggestions,
+            )
+            .unwrap()
+        else {
+            panic!("The owner must receive the list of suggestions");
+        };
+        assert_eq!(queued.len(), 2);
+        settle(w, |w| listed(&shell, w).pending() == 2);
+        assert!(shell.read_with(w, |s, _| matches!(s.sharing.state, State::Serving { .. })));
+        let button = |prefix: &str, body: &str| -> &'static str {
+            let list = listed(&shell, w);
+            let id = list.id_of(body).unwrap();
+            Box::leak(format!("local-server-{prefix}-{id}").into_boxed_str())
+        };
+        let decline = button("decline", refuse);
+        let accept = button("send", send);
+        click(w, decline);
+        settle(w, |w| {
+            listed(&shell, w).state_of(refuse) == Some(SuggestionState::Declined)
+        });
+        click(w, accept);
+        settle(w, |w| {
+            !matches!(
+                listed(&shell, w).state_of(send),
+                Some(SuggestionState::Pending) | None
+            )
+        });
+        assert_ne!(
+            listed(&shell, w).state_of(send),
+            Some(SuggestionState::Declined)
+        );
+
+        click(w, "local-server-stop");
+        settle(w, |w| w.debug_bounds("local-server-start").is_some());
+        assert_eq!(listed(&shell, w).pending(), 0);
+        settle(w, |_| ws.read().is_err());
+    }
+}

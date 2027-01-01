@@ -24,7 +24,8 @@ use std::{
     time::Duration,
 };
 pub use t3_host::{
-    Access, Credential, CredentialKind, DEFAULT_ENVIRONMENT_NAME, Endpoint, Options, token_digest,
+    Access, Credential, CredentialKind, DEFAULT_ENVIRONMENT_NAME, Endpoint, Options, Suggestion,
+    SuggestionState, token_digest,
 };
 use t3_host::{Listener, Prepared};
 pub use window::WindowShare;
@@ -74,6 +75,7 @@ pub enum Pairing {
     Native,
     Web,
     Guest,
+    Suggestions(uuid::Uuid),
     Agent,
     InteractiveWidgets,
     WorkflowAuthor,
@@ -99,6 +101,7 @@ impl Pairing {
             Self::Web if access.edit_issues => return Err("Use a native link for issue editing or remove issue editing from the web grant.".into()),
             Self::Native | Self::Web => listener.issue_pairing_code(access),
             Self::Guest => listener.issue_guest_code(),
+            Self::Suggestions(thread) => listener.issue_suggestion_code(&thread.to_string()),
             Self::Agent => listener.issue_agent_code(access.operate),
             Self::InteractiveWidgets => listener.issue_interactive_widgets_code(),
             Self::WorkflowAuthor => listener.issue_workflow_author_code(),
@@ -113,6 +116,12 @@ impl Pairing {
                 "Use the environment ID of a different Globe sender.",
             io::ErrorKind::PermissionDenied if matches!(self, Self::Receive(_) | Self::ReceivePatches(_)) =>
                 "Receiving requires a writable native project, supervised access and permission to link environments.",
+            io::ErrorKind::PermissionDenied if matches!(self, Self::Suggestions(_)) =>
+                "Select a thread with a built-in provider and manual approvals for suggestions.",
+            io::ErrorKind::NotFound if matches!(self, Self::Suggestions(_)) =>
+                "Open a thread in the shared project before inviting suggestions.",
+            io::ErrorKind::WouldBlock if matches!(self, Self::Suggestions(_)) =>
+                "The thread is still loading. Try again in a moment.",
             io::ErrorKind::PermissionDenied => "The requested permissions exceed the active share.",
             _ => "Could not issue a pairing link.",
         })?;
@@ -126,13 +135,17 @@ impl Pairing {
             | Self::Receive(_)
             | Self::ReceivePatches(_)
             | Self::RevokeAgents => code,
+            // The hosted T3 client does not understand Globe's suggestion
+            // receipts. A native phone can also open the direct link.
             Self::Web | Self::Guest if web == WebClient::External => {
                 let query = url::form_urlencoded::Serializer::new(String::new())
                     .append_pair("host", &format!("{origin}/"))
                     .finish();
                 format!("https://app.t3.codes/pair?{query}#token={code}")
             }
-            Self::Native | Self::Web | Self::Guest => format!("{origin}/pair#token={code}"),
+            Self::Native | Self::Web | Self::Guest | Self::Suggestions(_) => {
+                format!("{origin}/pair#token={code}")
+            }
         })
     }
 }

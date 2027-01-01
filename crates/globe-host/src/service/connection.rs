@@ -7,7 +7,7 @@ use globe_core::policy::{Capability, current};
 use globe_engine::engine::request_service;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, os::unix::net::UnixStream, path::Path, sync::mpsc};
-use t3_host::{Credential, CredentialKind, IssuedSession};
+use t3_host::{Credential, CredentialKind, Decision, IssuedSession, Suggestion, SuggestionState};
 
 const OFF: &str = "Start sharing a project first. See globe setup.";
 
@@ -105,7 +105,7 @@ impl PairRequest {
         }
         target.access = match self.kind {
             Pairing::Native | Pairing::Web => self.access.unwrap_or(target.access),
-            Pairing::Guest if self.access.is_none() => Access::default(),
+            Pairing::Guest | Pairing::Suggestions(_) if self.access.is_none() => Access::default(),
             _ => return Err("Invalid pairing request.".into()),
         };
         let url = self.kind.issue(listener, target.access, web)?;
@@ -127,7 +127,16 @@ impl PairRequest {
 pub enum AuthAction {
     List(CredentialKind),
     Revoke(CredentialKind, String),
-    Issue { access: Access, seconds: u64 },
+    Issue {
+        access: Access,
+        seconds: u64,
+    },
+    Suggestions,
+    Review {
+        id: String,
+        digest: String,
+        send: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +144,8 @@ pub enum AuthResult {
     Listed(Vec<Credential>),
     Revoked(bool),
     Issued(IssuedSession),
+    Suggestions(Vec<Suggestion>),
+    Reviewed(SuggestionState),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,7 +156,9 @@ pub(crate) struct AuthRequest {
     allow_remote: bool,
 }
 
-pub fn manage_auth(data: &Path, action: AuthAction) -> Result<AuthResult, String> {
+/// `build` names the caller's build, which the host must share. A window
+/// passes the build it linked with, and the command line its own.
+pub fn manage_auth(data: &Path, build: &str, action: AuthAction) -> Result<AuthResult, String> {
     let request = AuthRequest {
         action,
         allow_local: current().allows(Capability::LocalBrowser),
@@ -154,7 +167,7 @@ pub fn manage_auth(data: &Path, action: AuthAction) -> Result<AuthResult, String
     if !crate::taken(data) {
         return request.apply(None);
     }
-    lookup(data, Control::Auth(request))?
+    lookup_as(data, build, Control::Auth(request))?
 }
 
 impl AuthRequest {
@@ -166,12 +179,30 @@ impl AuthRequest {
             return match self.action {
                 AuthAction::List(_) => Ok(AuthResult::Listed(Vec::new())),
                 AuthAction::Revoke(..) => Ok(AuthResult::Revoked(false)),
-                AuthAction::Issue { .. } => Err(OFF.into()),
+                AuthAction::Suggestions => Ok(AuthResult::Suggestions(Vec::new())),
+                AuthAction::Issue { .. } | AuthAction::Review { .. } => Err(OFF.into()),
             };
         };
         // Always allow the local owner to review or withdraw an existing grant.
         match self.action {
             AuthAction::List(kind) => listener.credentials(kind).map(AuthResult::Listed),
+            AuthAction::Suggestions => Ok(AuthResult::Suggestions(listener.suggestions())),
+            AuthAction::Review { id, digest, send } => {
+                let decision = if send {
+                    share.route.check(self.allow_local, self.allow_remote)?;
+                    Decision::Send
+                } else {
+                    Decision::Decline
+                };
+                return listener.review(&id, &digest, decision)
+                    .map(AuthResult::Reviewed)
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::PermissionDenied => "The guest session ended.".into(),
+                        io::ErrorKind::NotFound => "That suggestion is no longer pending.".into(),
+                        io::ErrorKind::InvalidData => "The suggestion changed. Review it again.".into(),
+                        _ => "Check the thread and the suggestion before trying again.".into(),
+                    });
+            }
             AuthAction::Revoke(kind, id) => listener.revoke(kind, &id).map(AuthResult::Revoked),
             AuthAction::Issue { access, seconds } => {
                 share.route.check(self.allow_local, self.allow_remote)?;
@@ -186,9 +217,13 @@ impl AuthRequest {
 }
 
 pub(super) fn lookup<T: DeserializeOwned>(data: &Path, request: Control) -> Result<T, String> {
+    lookup_as(data, &crate::build_id(), request)
+}
+
+fn lookup_as<T: DeserializeOwned>(data: &Path, build: &str, request: Control) -> Result<T, String> {
     let stream =
         crate::socket::query(data).map_err(|_| "Cannot reach the private Globe ADE host.")?;
-    let mut input = request_service(stream, crate::build_id()).map_err(|_| UNAVAILABLE)?;
+    let mut input = request_service(stream, build.into()).map_err(|_| UNAVAILABLE)?;
     read::<Hello>(&mut input, HANDSHAKE).map_err(|_| UNAVAILABLE)?;
     write(input.get_ref(), &request).map_err(|_| UNAVAILABLE)?;
     read(&mut input, HANDSHAKE).map_err(|_| UNAVAILABLE.into())

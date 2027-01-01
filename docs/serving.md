@@ -11,6 +11,10 @@ The local server shares one project with T3 protocol 2 clients. The host owns th
 5. On the client, choose **Connect to a T3 Code server**, enter the address and select **Session token**. For a direct one-use link, choose the pairing option instead.
 6. Choose **Stop server** to disconnect clients. A new share requires new credentials.
 
+To receive suggestions, open a chat that uses manual approvals and a built-in provider. In **Settings → Local server**, copy its suggestion link. The guest can read visible conversations across the shared project for 15 minutes and can suggest text only in that chat. Review each message under **Guest suggestions** and choose **Send** or **Decline**. Revoking the guest or stopping the share ends access and closes pending suggestions.
+
+Use the [web companion](web.md) or the Globe phone app for these direct links. A standard read-only guest link cannot queue suggestions.
+
 ## Start a share from the command line
 
 Open a saved project with the same build as the desktop. In a terminal at the root of the source checkout, run the following commands.

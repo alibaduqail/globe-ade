@@ -228,6 +228,22 @@ async fn execute(
         Method::CopyThread => crate::operations::copy::import(&shared, space, payload)
             .await
             .map(Reply::Value),
+        Method::Guest(call) => {
+            let proposer = shared.proposer.clone().ok_or(Fault::Denied)?;
+            match call {
+                crate::guest::Call::Watch => {
+                    let (snapshot, changes) = proposer.watch()?;
+                    Ok(Reply::Watch(
+                        Subscription::snapshots(changes),
+                        vec![snapshot],
+                    ))
+                }
+                crate::guest::Call::Propose => {
+                    proposer.propose(&shared, payload).await.map(Reply::Value)
+                }
+                crate::guest::Call::Withdraw => proposer.withdraw(payload).map(Reply::Value),
+            }
+        }
         Method::Launch(_) | Method::Dispatch { .. } => {
             let launch = matches!(method, Method::Launch(_));
             let value = dispatch::change(&shared, launch, payload).await?;

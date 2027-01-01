@@ -10,6 +10,7 @@ use std::{
 };
 
 mod frontend;
+mod suggestions;
 mod view;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,6 +92,7 @@ pub(super) struct Sharing {
     issuing: Option<Task<()>>,
     link_failed: bool,
     frontend: frontend::Choice,
+    suggestions: suggestions::Suggestions,
 }
 
 impl Sharing {
@@ -124,6 +126,7 @@ impl Sharing {
         self.task = None;
         self.issuing = None;
         self.link_failed = false;
+        self.suggestions = Default::default();
     }
 
     fn stop(&mut self, id: Serial) {
@@ -133,6 +136,7 @@ impl Sharing {
             // Drop the socket now. Wait for the host to release it before offering Start.
             self.state = State::Stopping(grant.clone());
             self.issuing = None;
+            self.suggestions = Default::default();
         }
     }
 
@@ -248,6 +252,7 @@ impl Shell {
         self.sharing.generation += 1;
         let id = self.sharing.generation;
         self.sharing.state = State::Starting(shown.clone());
+        let followed = (data.clone(), build.clone());
         self.sharing.task = Some(cx.spawn(async move |this, cx| {
             let (end, ended) = async_channel::bounded(1);
             let result = cx
@@ -274,6 +279,9 @@ impl Shell {
                     .pinned()
                     .is_some_and(|grant| shell.share_target_open(grant));
                 shell.sharing.started(result, current);
+                if matches!(shell.sharing.state, State::Serving { .. }) {
+                    shell.watch_suggestions(id, followed, cx);
+                }
                 cx.notify();
             });
             // A failed start drops its sender without sending anything.

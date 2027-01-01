@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use std::{ffi::OsString, path::Path, process::ExitCode};
 use uuid::Uuid;
 
-const HELP: &str = "globe auth pairing create (--scope NAME ... | --guest) [--web] [--json]
+const HELP: &str =
+    "globe auth pairing create (--scope NAME ... | --guest | --suggestions THREAD) [--web] [--json]
 globe auth pairing list [--json]
 globe auth pairing revoke ID [--json]
 globe auth session issue --scope NAME ... [--ttl 1h] [--token-only | --json]
@@ -106,9 +107,12 @@ fn execute(data: &Path, args: &[OsString], json: bool) -> Result<(), String> {
     };
     let (action, token_only) = match (kind, verb.to_str()) {
         (CredentialKind::Pairing, Some("create")) => {
-            if !flags.iter().any(|arg| arg == "--guest" || arg == "--scope") {
+            if !flags
+                .iter()
+                .any(|arg| arg == "--guest" || arg == "--suggestions" || arg == "--scope")
+            {
                 return Err(
-                    "Specify --scope orchestration:read or --guest to create a pairing link."
+                    "Specify --scope orchestration:read, --guest or --suggestions THREAD for a pairing link."
                         .into(),
                 );
             }
@@ -131,7 +135,10 @@ fn execute(data: &Path, args: &[OsString], json: bool) -> Result<(), String> {
         }
         _ => return Err(HELP.into()),
     };
-    match manage_auth(data, action)? {
+    match manage_auth(data, &globe_host::build_id(), action)? {
+        AuthResult::Suggestions(_) | AuthResult::Reviewed(_) => {
+            Err("Unexpected reply to a credential request.".into())
+        }
         AuthResult::Listed(entries) if json => {
             let rows: Vec<_> = entries.iter().map(|row| metadata(kind, row)).collect();
             print(&Value::Array(rows).to_string())

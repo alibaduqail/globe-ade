@@ -199,7 +199,7 @@ pub(super) async fn subscribe(shared: Arc<Shared>) -> Result<Reply, Fault> {
         }
     });
     Ok(Reply::Watch(
-        Subscription::home_widgets(changes),
+        Subscription::snapshots(changes),
         vec![initial],
     ))
 }

@@ -1224,6 +1224,19 @@ struct Stop {
     told: Vec<TaskId>,
 }
 
+// Claude normally cancels each permission before acknowledging Stop. Some
+// interruptions only send the result. A regular turn result can leave a
+// background agent waiting, so only drain after a confirmed global stop.
+async fn withdraw_after_stop(
+    requests: &mut HashSet<crate::session::RequestId>,
+    output: &Sender<Update>,
+) -> io::Result<()> {
+    for request in requests.drain() {
+        emit(output, Event::RequestWithdrawn { request }).await?;
+    }
+    Ok(())
+}
+
 async fn exchange(
     (mut stdin, mut reader): (Async<ChildStdin>, Reader),
     mut decoder: Decoder,
@@ -1403,6 +1416,14 @@ async fn exchange(
             under_way.note(&event);
             if matches!(event, Event::TurnFinished { .. }) && stopping.take().is_some() {
                 *deadline.lock().expect("stop deadline") = None;
+                if matches!(
+                    event,
+                    Event::TurnFinished {
+                        outcome: crate::session::Outcome::Interrupted
+                    }
+                ) {
+                    withdraw_after_stop(&mut requests, output).await?;
+                }
             }
             emit(output, event).await?;
         }
@@ -1425,6 +1446,7 @@ async fn exchange(
         } else if under_way.tasks.is_empty() {
             stopping = None;
             *deadline.lock().expect("stop deadline") = None;
+            withdraw_after_stop(&mut requests, output).await?;
             emit(output, Event::Stopped).await?;
         } else {
             for task in &under_way.tasks {

@@ -381,6 +381,52 @@ fn interrupt_then_continue_in_one_process() {
 }
 
 #[test]
+fn an_interrupted_permission_without_a_cancel_cannot_block_the_next_prompt() {
+    let dir = tempdir().unwrap();
+    // Some versions send the interruption result without control_cancel_request.
+    let program = executable(
+        dir.path(),
+        r#"
+        IFS= read -r prompt
+        echo '{"type":"system","subtype":"init","session_id":"test","model":"mock","cwd":"/"}'
+        echo '{"type":"control_request","request_id":"first","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool","input":{}}}'
+        IFS= read -r interrupt
+        echo '{"type":"result","terminal_reason":"aborted_tools"}'
+        IFS= read -r next
+        printf '%s\n' "$next" > received
+    "#,
+    );
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    runtime.send(Command::Prompt("start".into())).unwrap();
+    while session.requests().is_empty() {
+        session.apply(event(&updates));
+    }
+    let stale = Command::Answer {
+        request: session.requests()[0].id.clone(),
+        decision: globe_core::session::Decision::Allow {
+            input: serde_json::json!({}),
+        },
+    };
+    runtime.send(Command::Interrupt).unwrap();
+    while session.turn_open() {
+        session.apply(event(&updates));
+    }
+    assert!(session.requests().is_empty());
+    assert_eq!(session.status(), Status::Idle);
+    runtime.send(stale).unwrap();
+    let next = Command::Prompt("continue".into());
+    runtime.send(next.clone()).unwrap();
+    assert_eq!(event(&updates), Event::Sent(next));
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+    assert!(
+        fs::read_to_string(dir.path().join("received"))
+            .unwrap()
+            .contains("continue")
+    );
+}
+
+#[test]
 fn resume_preserves_existing_items() {
     let mut session = Session::new();
     play(&mut session, "resume-1");

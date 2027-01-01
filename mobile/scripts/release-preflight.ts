@@ -58,25 +58,35 @@ const NON_PUBLIC_HOST_PATTERN =
   /^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$|\.(local|internal|localhost|example|test)(:\d+)?$/i;
 
 const REQUIRED_EASIGNORE_PATTERNS = [
-  '/modules/*/android/build/',
-  '.expo/',
-  '/android/',
-  '/ios/',
-  'dist/',
+  '/modules/*/android/build',
+  '/android',
+  '/ios',
+  'node_modules',
+  '.git',
   '.env',
   '.env.*',
+  '.npmrc',
   '*.jks',
+  '*.keystore',
   '*.p8',
   '*.p12',
+  '*.pfx',
   '*.key',
   '*.mobileprovision',
+  '*.pem',
+  'credentials.json',
+  'google-service-account*.json',
 ];
 
 const CRITICAL_BUILD_PATHS = [
+  'App.tsx',
+  'index.ts',
   'app.json',
   'app.config.ts',
   'eas.json',
   'package.json',
+  'pnpm-lock.yaml',
+  'tsconfig.json',
   'src',
   'assets',
   'plugins',
@@ -255,6 +265,13 @@ function checkPlaceholders(
   }
 }
 
+function archiveRules(path: string): string[] {
+  return readFileSync(path, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+}
+
 function checkEasIgnore(projectDir: string, push: (finding: PreflightFinding) => void): void {
   const ignorePath = join(projectDir, '.easignore');
   if (!existsSync(ignorePath)) {
@@ -266,15 +283,34 @@ function checkEasIgnore(projectDir: string, push: (finding: PreflightFinding) =>
     return;
   }
 
-  const lines = readFileSync(ignorePath, 'utf8')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  const lines = archiveRules(ignorePath);
   const lineSet = new Set(lines);
+  // EAS reads one ignore file at the Git root, not both. Express the
+  // standalone rules relative to that root, preserving their order.
+  const root = dirname(projectDir);
+  if (projectDir === join(root, 'mobile') && (existsSync(join(root, '.git')) || existsSync(join(root, 'Cargo.toml')))) {
+    const rootPath = join(root, '.easignore');
+    const expected = ['*', '!/mobile', ...lines.slice(1).map((line) => line.replace(/^(!?)\//, '$1/mobile/'))];
+    if (!existsSync(rootPath) || archiveRules(rootPath).join('\n') !== expected.join('\n')) {
+      push({
+        severity: 'error',
+        code: 'easignore_root',
+        message: 'Keep the repository .easignore limited to mobile/ and in sync with mobile/.easignore.',
+      });
+    }
+  }
+  if (lines[0] !== '*' || lines.slice(1).some((line) => line.startsWith('!') && !line.startsWith('!/'))) {
+    push({
+      severity: 'error',
+      code: 'easignore_scope',
+      message: 'Start .easignore with * and include build inputs with rooted !/ patterns.',
+    });
+  }
   if (lineSet.has('android/') || lineSet.has('android')) {
     push({
-      severity: 'error', code: 'easignore_native_module',
-      message: 'Use /android/ to exclude only the generated project. android/ also drops the local Globe module.',
+      severity: 'error',
+      code: 'easignore_native_module',
+      message: 'Use /android to exclude only the generated project. android/ also drops the local Globe module.',
     });
   }
 
@@ -290,6 +326,8 @@ function checkEasIgnore(projectDir: string, push: (finding: PreflightFinding) =>
 
   for (const critical of CRITICAL_BUILD_PATHS) {
     if (
+      !lineSet.has(`!/${critical}`) ||
+      (['src', 'assets', 'plugins', 'modules'].includes(critical) && !lineSet.has(`!/${critical}/**`)) ||
       lineSet.has(critical) ||
       lineSet.has(`/${critical}`) ||
       lineSet.has(`${critical}/`) ||

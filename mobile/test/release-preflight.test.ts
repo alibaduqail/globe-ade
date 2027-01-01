@@ -33,8 +33,10 @@ function baseEnv(overrides: Record<string, string | undefined> = {}): Record<str
 }
 
 function withSyntheticProject(run: (dir: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), 'globe-release-fixture-'));
+  const root = mkdtempSync(join(tmpdir(), 'globe-release-fixture-'));
+  const dir = join(root, 'mobile');
   try {
+    mkdirSync(dir);
     for (const file of ['app.json', 'app.config.ts', 'eas.json', '.easignore', 'package.json']) {
       cpSync(join(MOBILE_DIR, file), join(dir, file));
     }
@@ -45,7 +47,7 @@ function withSyntheticProject(run: (dir: string) => void): void {
     mkdirSync(join(dir, 'src'), { recursive: true });
     run(dir);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -255,6 +257,52 @@ test('rejects invalid operator env overrides and missing EAS project ID when req
     });
     assert.equal(res.ok, false);
     assert.ok(codes(res.errors).includes('expo_config_error'));
+  }
+});
+
+test('a checkout requires the same exclusions at the Git root, including in linked worktrees', () => {
+  withSyntheticProject((dir) => {
+    const check = () => runPreflight({ projectDir: dir, profile: 'production', platform: 'all', env: baseEnv() });
+    writeFileSync(join(dir, '..', '.git'), 'gitdir: elsewhere\n');
+    assert.ok(codes(check().errors).includes('easignore_root'));
+    const rootRules = join(dir, '..', '.easignore');
+    cpSync(join(MOBILE_DIR, '..', '.easignore'), rootRules);
+    assert.deepEqual(check().errors, []);
+    writeFileSync(rootRules, '!/web/**\n', { flag: 'a' });
+    assert.ok(codes(check().errors).includes('easignore_root'));
+  });
+});
+
+test('both archive layouts keep native source, omit unrelated projects and exclude local credentials', () => {
+  const included = [
+    'app.config.ts', 'App.tsx', 'index.ts', 'package.json', 'pnpm-lock.yaml', 'src/client.ts',
+    'modules/globe-android/android/src/main/AndroidManifest.xml', 'plugins/alerts/index.cjs',
+  ];
+  const excluded = [
+    '.env.local', 'unknown.txt', 'credentials.json', 'test/example.ts', 'scripts/practice-host.ts',
+    'android/local.properties', 'ios/Globe.xcodeproj', 'modules/globe-android/android/build/output',
+    'src/private.key', 'plugins/alerts/.env', 'assets/signing.keystore', 'src/node_modules/lib/index.js',
+  ];
+  for (const prefix of ['', 'mobile/']) {
+    const cwd = mkdtempSync(join(tmpdir(), 'globe-ignore-'));
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: cwd,
+      NODE_ENV: 'test',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    try {
+      execFileSync('git', ['init', '--quiet', '--template='], { cwd, env });
+      cpSync(join(MOBILE_DIR, prefix ? '..' : '.', '.easignore'), join(cwd, '.gitignore'));
+      const omit = excluded.map((path) => prefix + path);
+      if (prefix) omit.push('crates/globe/src/main.rs', 'relay/src/index.ts', 'web/index.html', 'Cargo.toml');
+      const input = [...included.map((path) => prefix + path), ...omit].join('\n') + '\n';
+      const ignored = execFileSync('git', ['check-ignore', '--no-index', '--stdin'], { cwd, env, input, encoding: 'utf8' });
+      assert.deepEqual(ignored.trim().split('\n'), omit);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   }
 });
 

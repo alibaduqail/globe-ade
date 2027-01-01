@@ -64,7 +64,9 @@ Before the first production iOS build:
 
 ### Archive ignores
 
-[mobile/.easignore](../mobile/.easignore) excludes `.env*`, signing keys and keystores (`*.jks`, `*.p8`, `*.p12`, `*.key`, `*.mobileprovision`, `*.pem`), local generated `ios/` and `android/` directories, `test/`, and `scripts/practice-*.ts`. When running `eas build` from inside a Git checkout whose `.git` folder is at the repository root, EAS CLI reads `.easignore` from the Git root unless `EAS_NO_VCS=1` is set. Inspect the generated archive with `eas build:inspect` before uploading from a full monorepo checkout.
+When you run EAS inside the Git checkout, it reads the [repository archive rules](../.easignore). They include only the phone's build inputs and omit Git history, tests, local credentials and generated native projects. Keep the [standalone rules](../mobile/.easignore) in sync. To use the standalone rules from inside the checkout, run from `mobile/` with both `EAS_NO_VCS=1` and `EAS_PROJECT_ROOT="$PWD"`. The path must be absolute.
+
+After adding a new build input at the top level of `mobile/`, add it to both lists. The preflight check compares the two files. Inspect each archive before the first upload.
 
 ## Preflight verification
 

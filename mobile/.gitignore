@@ -1,1 +1,14 @@
 /modules/*/android/build/
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.p8
+*.p12
+*.pfx
+*.key
+*.mobileprovision
+*.pem
+credentials.json
+google-service-account*.json

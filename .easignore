@@ -1,0 +1,48 @@
+# EAS CLI uses the Git root even when the build starts in mobile/.
+# Include only the phone project inputs listed in mobile/.easignore.
+*
+!/mobile
+!/mobile/App.tsx
+!/mobile/index.ts
+!/mobile/app.config.ts
+!/mobile/app.json
+!/mobile/eas.json
+!/mobile/package.json
+!/mobile/pnpm-lock.yaml
+!/mobile/tsconfig.json
+!/mobile/THIRD_PARTY.md
+!/mobile/assets
+!/mobile/assets/**
+!/mobile/src
+!/mobile/src/**
+!/mobile/plugins
+!/mobile/plugins/**
+!/mobile/modules
+!/mobile/modules/**
+
+# Keep the Android module's sources. Only the generated projects are at the root.
+/mobile/modules/*/android/build
+/mobile/android
+/mobile/ios
+.expo
+dist
+node_modules
+.DS_Store
+.git
+*.log
+*.tsbuildinfo
+
+# Also exclude local credentials inside included directories.
+.env
+.env.*
+.npmrc
+*.jks
+*.keystore
+*.p8
+*.p12
+*.pfx
+*.key
+*.mobileprovision
+*.pem
+credentials.json
+google-service-account*.json

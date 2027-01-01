@@ -8,6 +8,7 @@ mod common;
 pub mod forge;
 pub mod issues;
 mod links;
+pub mod moves;
 mod output;
 pub mod renders;
 pub mod schedules;
@@ -97,6 +98,7 @@ pub enum Command {
     },
     Schedules(Box<schedules::Action>),
     Workflows(Box<workflows::Action>),
+    Move(Box<moves::Action>),
     Agent {
         thread: String,
         key: String,
@@ -245,6 +247,7 @@ impl Command {
             }
             Self::Schedules(action) => engine.schedule(*action).map(Reply::Schedules),
             Self::Workflows(action) => engine.workflow(*action).map(Reply::Workflows),
+            Self::Move(action) => action.run(engine).map(Reply::Tool),
             Self::Agent { thread, key, tool } => tool.run(&handle(&thread)?, &key, change, peer),
             Self::Delegate { parent, request } => request.start(&handle(&parent)?, change, None),
             Self::Threads { project, all } => {

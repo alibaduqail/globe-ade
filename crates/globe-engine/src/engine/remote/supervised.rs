@@ -398,7 +398,7 @@ impl Engine {
             let generated = record.id.clone();
             prepare(&mut record);
             let _reservation = (record.id != generated)
-                .then(|| self.reserve_draft(&record))
+                .then(|| self.reserve_draft(&record, false))
                 .transpose()?;
             record.deliveries.push(Delivery {
                 id: key.clone(),

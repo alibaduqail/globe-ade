@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Run the move CLI between two disposable Git repositories and local Globe hosts."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+BINARY = Path(sys.argv[1]).resolve()
+
+
+def env(home):
+    return dict(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), PATH="/usr/bin:/bin",
+                GLOBE_FROM_TERMINAL="1", GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
+                GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
+                GIT_AUTHOR_EMAIL="user@example.invalid", GIT_COMMITTER_EMAIL="user@example.invalid")
+
+
+def git(path, *args):
+    return subprocess.check_output(["/usr/bin/git", *args], cwd=path, env=env(path.parent), timeout=20)
+
+
+def run(home, *args, stdin=b""):
+    return subprocess.run([BINARY, *args], env=env(home), cwd=home, input=stdin,
+                          capture_output=True, timeout=60, check=True).stdout.decode().strip()
+
+
+def confirm(home, args, word, required, cancel=False):
+    master, slave = pty.openpty()
+    with contextlib.ExitStack() as stack:
+        stack.callback(os.close, master)
+        proc = subprocess.Popen([BINARY, "move", *args], cwd=home, env=env(home),
+                                stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        end = time.monotonic() + 120
+        output = b""
+        answered = False
+        try:
+            while time.monotonic() < end:
+                if not select.select([master], [], [], 0.5)[0]:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                try:
+                    block = os.read(master, 16384)
+                except OSError:
+                    break
+                if not block:
+                    break
+                output += block
+                if not answered and ("Type " + word + " to continue").encode() in output:
+                    for token in required:
+                        assert token.encode() in output, (token, output)
+                    os.write(master, b"\n" if cancel else (word + "\n").encode())
+                    answered = True
+            result = output.decode(errors="replace").replace("\r", "")
+            assert proc.wait(timeout=3) == 0 and answered, result
+            return result
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+@contextlib.contextmanager
+def host(home, project, seed=False):
+    folder = home / ("Library/Application Support" if sys.platform == "darwin" else ".config") / "Globe ADE"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    thread = str(uuid.uuid4())
+    if not (folder / "spaces.json").exists():
+        (folder / "spaces.json").write_text(json.dumps({"projects": [{
+            "root": str(project), "profile": {"name": "Review project", "model": {"provider": "Claude"}},
+            "theme": {"top": "Rose", "bottom": "Iris", "grain": 50}
+        }]}))
+    if seed:
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL, str(project)))
+        thread_dir = folder / "threads/v2" / key / thread
+        thread_dir.mkdir(parents=True)
+        state = {"Finished": "Completed"}
+        (thread_dir / "meta.json").write_text(json.dumps({
+            "project": str(project), "id": thread, "title": "Move fixture", "history_off": False,
+            "updated_ms": int(time.time() * 1000), "outline": {"turns": 1, "last": state}
+        }))
+        (thread_dir / "snapshot.json").write_text(json.dumps({
+            "next_seq": 4, "info": None, "process": {"Exited": {"code": 0}},
+            "turns": [{"prompt": "Review my edits", "state": state, "items": [
+                {"block": 1, "state": "Completed", "content": {"Text": "Reviewed the file"}}]}],
+            "diagnostics": {"discrepancies": 0, "unrecognized": 0, "unmatched": 0}
+        }))
+    proc = subprocess.Popen([BINARY, "serve", "--project", ".", "--pair", "--operate"], cwd=project,
+                            env=env(home), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        assert select.select([proc.stdout], [], [], 45)[0], "No local host"
+        assert proc.stdout.readline(), "The fixture host stopped without a pairing link."
+        yield thread
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+def verify(root):
+    origin, a, b, first, second = [root / name for name in ("origin", "A", "B", "first", "second")]
+    for path in [origin, a, b]:
+        path.mkdir()
+    git(origin, "init", "-q", "--template=", "-b", "main")
+    (origin / "doc.txt").write_text("original\n")
+    (origin / ".gitignore").write_text("ignored\n")
+    git(origin, "add", ".")
+    git(origin, "commit", "-qm", "Base")
+    for path in [first, second]:
+        git(root, "clone", "-q", "--no-local", str(origin), str(path))
+    (first / "unpushed.txt").write_text("not on the remote\n")
+    git(first, "add", ".")
+    git(first, "commit", "-qm", "Unpushed")
+    (first / "doc.txt").write_text("index version\n")
+    git(first, "add", "doc.txt")
+    (first / "doc.txt").write_text("working version\n")
+    (first / "picture.bin").write_bytes(bytes(range(256)))
+    (first / "ignored").write_text("stay behind\n")
+    status = git(first, "status", "--porcelain")
+    output = root / "move.globe-move"
+    required = ["Reviewed the file", "doc.txt", "picture.bin"]
+    with host(a, first, True) as thread:
+        args = ["export", thread, str(output)]
+        assert "Cancelled" in confirm(a, args, "export", required, True)
+        assert not output.exists()
+        message = confirm(a, args, "export", required)
+        assert output.stat().st_mode & 0o777 == 0o600
+        assert git(first, "status", "--porcelain") == status
+        files = json.loads(output.read_bytes())["payload"]["manifest"]["files"]
+        assert {row["path"] for row in files} == {"doc.txt", "picture.bin"}
+        print("Reviewed, cancelled and exported the sample conversation and Git edits", flush=True)
+    receipt = run(b, "--ssh-receive-move", stdin=output.read_bytes())
+    assert receipt.startswith("received ")
+    fingerprint = receipt.split()[1]
+    assert fingerprint in message and fingerprint in run(b, "move", "inbox")
+    assert run(b, "--ssh-receive-move", stdin=output.read_bytes()) == receipt
+    with host(b, second):
+        args = ["accept", fingerprint, "--project", str(second)]
+        assert "Cancelled" in confirm(b, args, "import", required, True)
+        assert git(second, "status", "--porcelain") == b""
+        imported = confirm(b, args, "import", required)
+        checkout = Path(re.search(r"(?m)^Checkout\s+(.+)$", imported)[1])
+        assert (checkout / "picture.bin").read_bytes() == bytes(range(256))
+        assert git(checkout, "show", ":doc.txt") == b"index version\n"
+        assert (checkout / "doc.txt").read_text() == "working version\n"
+        assert (checkout / "unpushed.txt").read_text() == "not on the remote\n"
+        assert not (checkout / "ignored").exists()
+        assert git(checkout, "status", "--porcelain") == status
+        assert git(second, "status", "--porcelain") == b""
+        assert git(first, "status", "--porcelain") == status
+        print("Verified separate checkout, unpushed commit, index, edits, binary, ignores and both originals", flush=True)
+    with host(b, second):
+        replay = confirm(b, ["import", str(output), "--project", str(second)], "import", required)
+        assert "already imported" in replay and str(checkout) in replay
+        print("Verified an idempotent retry after restarting the recipient", flush=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="globe-move-", dir="/tmp") as folder:
+        verify(Path(folder).resolve())

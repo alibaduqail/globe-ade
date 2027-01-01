@@ -49,6 +49,9 @@ impl Command {
             if matches!(tool.as_ref(), super::Tool::RequestSecret(_) | super::Tool::DevicePair { .. } | super::Tool::T3ProjectClone(_)))
         {
             Some(Duration::from_secs(3620))
+        } else if matches!(&self, Self::Move(_)) {
+            // Git stops an import after ten minutes. Nobody is asked meanwhile.
+            Some(Duration::from_secs(660))
         } else if matches!(&self, Self::Agent { tool, .. } if matches!(tool.as_ref(), super::Tool::T3ThreadHandoff(_)))
         {
             // The destination, per-turn access and final copy are separate reviews.

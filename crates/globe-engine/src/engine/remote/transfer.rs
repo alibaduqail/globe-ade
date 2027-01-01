@@ -354,7 +354,7 @@ impl Grant<'_> {
                 .as_ref()
                 .and_then(|a| a.writable_root())
                 .ok_or(Rejection::CouldNotSave)?;
-            let _reservation = engine.reserve_draft(&record)?;
+            let _reservation = engine.reserve_draft(&record, false)?;
             let stage = tempfile::tempdir_in(root).map_err(|_| Rejection::CouldNotSave)?;
             History::new(stage.path().to_owned())
                 .save(&record)

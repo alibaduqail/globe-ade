@@ -507,6 +507,28 @@ impl Thread {
             && self.keeping.is_none()
     }
 
+    /// Whether nothing runs, waits or will start by itself, in a checkout that
+    /// belongs to this conversation alone. See [`crate::engine::cli::moves`].
+    pub(crate) fn can_move(&self) -> bool {
+        !self.held()
+            && !self.at_work()
+            && self.comparison_pin().is_none()
+            && self.on_finish.is_none()
+            && self.pending_answer.is_none()
+            && self.keeping.is_none()
+            && self.record.queue.is_empty()
+            && self.goes_on_ms().is_none()
+            && !self.goal().is_some_and(globe_core::goals::Goal::active)
+            && self.record.side_chat().is_none()
+            && self.record.delegation().is_none()
+            && self.record.board_agent().is_none()
+            && self.record.repository_fork().is_none()
+            && self
+                .record
+                .worktree()
+                .is_none_or(|tree| tree.companions.is_empty())
+    }
+
     pub(crate) fn stop_for_handoff(
         &mut self,
         turn: usize,

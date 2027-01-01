@@ -105,7 +105,7 @@ pub(super) fn project(value: &str) -> Result<ProjectRef, String> {
     Ok(ProjectRef::Path(path))
 }
 
-fn thread(value: &str) -> Result<String, String> {
+pub(super) fn thread(value: &str) -> Result<String, String> {
     Uuid::try_parse(value)
         .map(|id| id.to_string())
         .map_err(|_| "Expected a thread ID. See globe thread list.".into())

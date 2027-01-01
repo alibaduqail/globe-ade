@@ -18,6 +18,7 @@ mod history;
 mod hooks;
 pub mod issues;
 mod keep;
+pub mod move_checkout;
 mod project;
 mod repositories;
 pub mod rewind;

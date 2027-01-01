@@ -8,6 +8,7 @@ pub mod changes;
 mod copy;
 mod images;
 mod management;
+mod moves;
 mod supervised;
 mod transfer;
 pub use board::BoardCall;
@@ -254,7 +255,13 @@ impl Record {
 impl Engine {
     /// Reserve before we create a picture directory. No filesystem work may
     /// hold the thread list lock. Exact retries bypass this via `once`.
-    fn reserve_draft(&self, record: &Record) -> Result<Reservation<'_>, Rejection> {
+    /// A move makes its checkout before its record. Only its retry may find the
+    /// checkout of an interrupted attempt, which Git then verifies.
+    fn reserve_draft(
+        &self,
+        record: &Record,
+        resumes_checkout: bool,
+    ) -> Result<Reservation<'_>, Rejection> {
         let id = &record.id;
         if !record.valid_id() || id == "00000000-0000-0000-0000-000000000000" {
             return Err(Rejection::Invalid("Choose a canonical thread UUID."));
@@ -288,6 +295,7 @@ impl Engine {
             }
             for top in ["worktrees", "kept"] {
                 match root.join(top).join(id).symlink_metadata() {
+                    Ok(_) if resumes_checkout && top == "worktrees" => {}
                     Ok(_) => return Err(Rejection::SettingsChanged),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => return Err(Rejection::CouldNotSave),
@@ -516,7 +524,7 @@ impl Engine {
                 return Some(Err(Rejection::SettingsChanged));
             }
             let _draft = if record.id != generated {
-                match self.reserve_draft(&record) {
+                match self.reserve_draft(&record, false) {
                     Ok(hold) => Some(hold),
                     Err(error) => return Some(Err(error)),
                 }

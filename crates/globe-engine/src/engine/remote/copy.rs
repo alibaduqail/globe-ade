@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
 
-fn check_destination(lists: &Lists, space: &Space) -> Result<(), Rejection> {
+pub(super) fn check_destination(lists: &Lists, space: &Space) -> Result<(), Rejection> {
     if lists.closed || !lists.spaces.contains(space) {
         return Err(Rejection::NotFound);
     }
@@ -56,7 +56,7 @@ impl Engine {
             && policy::current().check_mode(Permissions::Manual).is_ok()
     }
 
-    fn local_copy_root(&self, space: &Space) -> Result<&Path, Rejection> {
+    pub(super) fn local_copy_root(&self, space: &Space) -> Result<&Path, Rejection> {
         if self.0.linked.is_some() || !self.accepts_copy(space) {
             return Err(Rejection::SettingsChanged);
         }
@@ -193,7 +193,7 @@ impl Engine {
             if let Some(text) = continuation {
                 record.draft = text.to_owned();
             }
-            let _reservation = self.reserve_draft(&record)?;
+            let _reservation = self.reserve_draft(&record, false)?;
             // Publish the complete folder at once. An interrupted write must
             // not leave an empty directory reserving this deterministic ID.
             let stage = tempfile::tempdir_in(root).map_err(|_| Rejection::CouldNotSave)?;
@@ -232,7 +232,12 @@ impl Engine {
     }
 }
 
-fn copy_record(space: &Space, copy: ThreadCopy, title: String, change: String) -> Record {
+pub(super) fn copy_record(
+    space: &Space,
+    copy: ThreadCopy,
+    title: String,
+    change: String,
+) -> Record {
     let mut record = portable_record(space, &space.model, copy, title);
     record.deliveries.push(Delivery {
         id: change,

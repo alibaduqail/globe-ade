@@ -5,6 +5,7 @@ mod diagnostics;
 mod doctor;
 mod environment;
 mod mcp;
+mod moves;
 mod policy;
 mod serve;
 pub(crate) mod service;
@@ -34,6 +35,7 @@ const HELP: &str = "Globe ADE · unofficial Rust and GPUI desktop port of T3 Cod
   globe --connect                        Connect to an existing T3 Code server
   globe project list [--json]            List native projects
   globe thread --help                    Read and control local threads
+  globe move --help                      Take an idle conversation to another computer
   globe workflow --help                  Manage local workflows
   globe schedule --help                  Manage local scheduled prompts
   globe service --help                   Install and manage the background host
@@ -127,6 +129,7 @@ pub(crate) fn run() -> ExitCode {
         [command, args @ ..] if command == "environment" => return environment::run(args),
         [command, args @ ..] if command == "doctor" => return doctor::run(args),
         [command, args @ ..] if command == "usage" => return usage::run(args),
+        [command, args @ ..] if command == "move" => return moves::run(args),
         [command, args @ ..] if command == "workflow" => return workflows::run(args),
         [command, args @ ..] if command == "mcp" => {
             return match args {
@@ -143,6 +146,7 @@ pub(crate) fn run() -> ExitCode {
         }
         [flag] if flag == "--ssh-serve" => return ssh::run(),
         [flag] if flag == "--ssh-projects" => return ssh::projects(),
+        [flag] if flag == "--ssh-receive-move" => return moves::receive(),
         [command, args @ ..] if command == "service" => return service::run(args),
         [command, args @ ..]
             if matches!(command.to_str(), Some("status" | "setup" | "up" | "pair")) =>

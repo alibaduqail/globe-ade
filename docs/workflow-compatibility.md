@@ -2,7 +2,7 @@
 
 Globe runs T3 Code workflow files written in TypeScript. It doesn't run them as JavaScript. Globe compiles a defined part of the language into named steps, saves each result, and rejects everything else when you define the workflow. The error names the line and column.
 
-A compiled workflow can't read files, call the network, read the clock or reach a secret. Only agents act on your project, and they always run with approval required.
+A compiled workflow can't read files, call the network or reach a secret. Only agents act on your project, and they always run with approval required. Write one workflow per file. Globe accepts both a direct definition and `export default [workflow(…)]`.
 
 ## What you can write
 
@@ -61,6 +61,14 @@ yield* step("save", { returns: Schema.Void }, runs.set(before + 1));
 
 `runs.delete` removes the key. A run that an agent started uses the store of its own conversation.
 
+To record a time once, read it inside a named step.
+
+```ts
+const started = yield* step("read-time", { returns: Schema.Number }, Effect.sync(() => Date.now()));
+```
+
+`Date.now()` gives the start of that step attempt in milliseconds since the Unix epoch. A later wait or restart keeps the recorded value. Use `Effect.sync` or `Effect.try` inside `step` or `step.try`. Reading the clock in the workflow body or in `Effect.succeed` fails validation.
+
 ## Limit how many runs work at once
 
 ```ts
@@ -108,7 +116,7 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 ## Not supported
 
 - `onEnd` and `resumeAfter` options, and `retry` on a step
-- `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and dates
+- `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and date operations beyond the step timestamp
 - `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read, `Duration` and `Schedule`
 - Node modules, commands, `fetch`, and any other access to the computer
 - `thread`, `quiet`, `environment` and `issue` on an agent, model options, and every `runtimeMode` except `approval-required`

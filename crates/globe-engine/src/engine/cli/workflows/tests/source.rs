@@ -1,6 +1,62 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn a_time_read_in_a_step_survives_a_wait_and_restart() {
+    let mut host = Host::new(TEXT);
+    let source = r#"const { workflow, step, wait, stop } = T3;
+        export default [
+          workflow("stamp", {
+            version: 1, payload: Schema.Struct({ name: Schema.String }), returns: Schema.String
+          }, Effect.fn(function* (payload) {
+            const when = yield* step("stamp", { returns: Schema.Number }, Effect.sync(() => Date.now()));
+            const reply = yield* wait("resume", { returns: Schema.String });
+            if (Option.isNone(reply)) return yield* stop("no answer");
+            return `${payload.name}:${when}:${reply.value}`;
+          })),
+        ];"#;
+    host.request(define(source));
+    let initial = host
+        .engine
+        .workflow_at(
+            start("stamp", "only", None),
+            Timestamp::from_millisecond(1_730_013_123_456).unwrap(),
+        )
+        .unwrap()
+        .detail
+        .unwrap();
+    assert_eq!(initial.run.status, Status::Waiting);
+    assert_eq!(initial.steps[0].result, Some(json!(1_730_013_123_456_i64)));
+    host.restart();
+    let later = Timestamp::from_millisecond(1_730_023_456_789).unwrap();
+    let signal = initial.run.change(Change::Deliver {
+        name: "resume".into(),
+        value: json!("ok"),
+    });
+    let done = host
+        .engine
+        .workflow_at(signal, later)
+        .unwrap()
+        .detail
+        .unwrap();
+    assert_eq!(done.run.result, Some(json!("Globe:1730013123456:ok")));
+    host.restart();
+    let again = host.request(start("stamp", "only", None)).detail.unwrap();
+    assert_eq!(again.run.run_id, done.run.run_id);
+    assert_eq!(again.run.result, done.run.result);
+    assert_eq!(again.steps[0].attempts, 1);
+    let def = Definition::parse(source).unwrap();
+    assert_eq!(
+        def.source_for_version(2).unwrap(),
+        source.replace("version: 1", "version: 2")
+    );
+    assert!(Definition::parse(&source.replace("})),", "}))")).is_ok());
+    for ending in [", T3.workflow()", ",,", ", ...tasks"] {
+        let more = source.replace("})),", &format!("}})){ending}"));
+        assert!(Definition::parse(&more).is_err(), "{more}");
+    }
+}
+
 fn release() -> &'static str {
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

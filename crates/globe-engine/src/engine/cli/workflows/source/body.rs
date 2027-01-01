@@ -13,7 +13,7 @@ impl Parser<'_> {
                 return Err("Keep () and => on the same line.".into());
             }
             self.expect("=>")?;
-            let value = self.effect()?;
+            let value = self.effect(false)?;
             self.control(None, Action::Return(value));
             return Ok(());
         }
@@ -46,7 +46,7 @@ impl Parser<'_> {
     }
 
     // The supported effects only compute a value, so none needs an executor.
-    fn effect(&mut self) -> Result<Expr> {
+    fn effect(&mut self, recorded: bool) -> Result<Expr> {
         self.expect("Effect")?;
         self.expect(".")?;
         let value = match self.ident()?.as_str() {
@@ -57,7 +57,10 @@ impl Parser<'_> {
             }
             "sync" | "try" => {
                 self.expect("(")?;
-                self.thunk(0)?.0
+                self.recording_step = recorded;
+                let thunk = self.thunk(0);
+                self.recording_step = false;
+                thunk?.0
             }
             other => {
                 return Err(format!(
@@ -714,7 +717,7 @@ impl Parser<'_> {
                 } else {
                     Step::Value {
                         name: name.clone(),
-                        value: Text::source(self.effect()?),
+                        value: Text::source(self.effect(true)?),
                         catch,
                     }
                 };

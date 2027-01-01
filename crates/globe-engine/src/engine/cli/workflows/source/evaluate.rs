@@ -122,6 +122,17 @@ impl Expr {
         let value = match &self.0 {
             Node::Literal(value) => Some(value.clone()),
             Node::Undefined => None,
+            Node::StepTime => {
+                // Use the timestamp supplied by the step machine. A restart
+                // reads the stored result, never a fresh wall clock value.
+                let start = entry
+                    .steps
+                    .last()
+                    .filter(|s| s.kind == "step" && s.status == StepStatus::Running)
+                    .and_then(|s| s.started_at.parse::<jiff::Timestamp>().ok())
+                    .ok_or("The step has no start time.")?;
+                Some(Value::from(start.as_millisecond()))
+            }
             Node::Read(Binding::Run, _) => Some(Value::String(entry.run_id.clone())),
             Node::Read(Binding::Param(index), fields) => {
                 let params = scope.params.borrow();

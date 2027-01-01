@@ -1,5 +1,6 @@
 //! Parse the expression part of a T3 workflow into a fixed tree. The tree can
-//! only read the run's input and earlier results, so replaying it is safe.
+//! read the run's input and earlier results. A named code step may also read
+//! its own timestamp.
 use super::{
     Parser, Result, SOURCE_LIMIT,
     evaluate::{read_field, template},
@@ -51,6 +52,7 @@ pub struct Expr(pub(super) Node);
 pub(super) enum Node {
     Literal(Value),
     Undefined,
+    StepTime,
     Read(Binding, Vec<String>),
     Template(Vec<Expr>),
     // An entry without a key spreads another object.
@@ -348,6 +350,19 @@ impl Parser<'_> {
         match variable.as_str() {
             "undefined" => Ok((Expr(Node::Undefined), Schema::Any)),
             "Option" => self.option(depth),
+            "Date" if !self.aliases.contains_key("Date") => {
+                if !self.recording_step {
+                    return Err(
+                        "Read Date.now() inside a step with Effect.sync so the time is saved."
+                            .into(),
+                    );
+                }
+                self.expect(".")?;
+                self.expect("now")?;
+                self.expect("(")?;
+                self.expect(")")?;
+                Ok((Expr(Node::StepTime), Schema::Number))
+            }
             "JSON" | "Math" | "String" => {
                 let name = if variable == "String" {
                     variable

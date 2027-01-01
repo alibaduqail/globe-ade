@@ -268,6 +268,8 @@ struct Parser<'a> {
     shapes: BTreeMap<String, Schema>,
     // The values of the enclosing array callbacks.
     params: Vec<Schema>,
+    // Only a thunk inside a named step may observe the time of its attempt.
+    recording_step: bool,
     schema_nodes: usize,
     steps: Vec<Step>,
     // The pools around the current statement.
@@ -376,9 +378,12 @@ impl Parser<'_> {
             self.expect("T3")?;
             self.expect(";")?;
         }
-        if self.eat("export") {
+        let exported_list = if self.eat("export") {
             self.expect("default")?;
-        }
+            self.eat("[")
+        } else {
+            false
+        };
         if self.t3()? != "workflow" {
             return Err("Define one T3.workflow per file.".into());
         }
@@ -450,6 +455,12 @@ impl Parser<'_> {
             }
         }
         self.close()?;
+        if exported_list {
+            self.eat(",");
+            if !self.eat("]") {
+                return Err("Export one T3 workflow per file.".into());
+            }
+        }
         self.eat(";");
         self.trivia();
         if !self.rest().is_empty() {

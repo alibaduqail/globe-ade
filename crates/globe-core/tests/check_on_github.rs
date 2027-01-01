@@ -92,9 +92,14 @@ esac
 
     /// How the script ended, and what it printed.
     fn check(&self) -> (Option<i32>, String) {
+        self.check_with(&[])
+    }
+
+    fn check_with(&self, args: &[&str]) -> (Option<i32>, String) {
         let path = std::env::var("PATH").expect("PATH");
         let output = Command::new("python3")
             .arg(self.repo().join(SCRIPT))
+            .args(args)
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
             .output()
             .expect("run the script");
@@ -141,6 +146,40 @@ fn a_branch_without_a_run_gets_one_and_a_missing_mac_is_named() {
         "{printed}"
     );
     assert!(project.asked().contains("workflow run ci.yml --ref work\n"));
+}
+
+#[test]
+fn the_iphone_check_is_requested_in_the_same_run_and_reused() {
+    let project = Project::new();
+    let ios = PASSED.replace("linux", "ios");
+    project.answer("completed", "success", &[PASSED, &ios]);
+    for _ in 0..2 {
+        let (code, printed) = project.check_with(&["--ios-simulator"]);
+        assert_eq!(code, Some(0), "{printed}");
+        assert!(printed.contains("Passed: linux, ios"), "{printed}");
+    }
+    let asked = project.asked();
+    assert_eq!(asked.matches("workflow run").count(), 1, "{asked}");
+    assert!(asked.contains("workflow run ci.yml --ref work -f ios_simulator=true\n"));
+}
+
+#[test]
+fn a_run_without_the_requested_iphone_result_is_kept_but_cannot_pass() {
+    let skipped = PASSED.replace("linux", "ios").replace("success", "skipped");
+    for jobs in [vec![PASSED], vec![PASSED, skipped.as_str()]] {
+        let project = Project::new();
+        project.write(
+            "runs",
+            r#"[{"databaseId":7,"conclusion":"success","url":"the-run"}]"#,
+        );
+        project.answer("completed", "success", &jobs);
+        let (code, printed) = project.check_with(&["--ios-simulator"]);
+        assert_eq!(code, Some(2), "{printed}");
+        assert!(printed.contains("iOS simulator"), "{printed}");
+        assert!(!printed.contains("Passed:"), "{printed}");
+        assert!(!project.asked().contains("workflow run"));
+        assert_eq!(project.check().0, Some(0));
+    }
 }
 
 #[test]

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Runs every check on GitHub's computers, waits, and prints only what failed.
 
-    scripts/check-on-github.py
+    scripts/check-on-github.py [--ios-simulator]
 
 It checks the commit you are on. It never pushes, because everyone can read what is
 pushed here, so push the branch first. If a pull request already started a run for the
 commit, it waits for that one. Stop it at any time: the run goes on, and the next call
-finds it again.
+finds it again. With --ios-simulator a new run includes the iPhone check. An
+existing run is kept, and a skipped or absent simulator job is not a pass.
 
 It ends with 0 if Linux passed and nothing failed, 1 if a job failed, and 2 if there is
 no result.
 """
 
+import argparse
 import json
 import re
 import subprocess
@@ -80,12 +82,15 @@ def find_run(commit, seconds=0):
         time.sleep(3)
 
 
-def start_run(branch, commit):
+def start_run(branch, commit, ios_simulator):
     # GitHub starts none by itself for a pull request that conflicts with its base.
     pulls = read("gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number")
     if json.loads(pulls) and (found := find_run(commit, 30)):
         return found
-    read("gh", "workflow", "run", "ci.yml", "--ref", branch)
+    # A second dispatch cancels the first run on this branch. Request the
+    # simulator in the same dispatch as the workspace checks.
+    inputs = ["-f", "ios_simulator=true"] if ios_simulator else []
+    read("gh", "workflow", "run", "ci.yml", "--ref", branch, *inputs)
     return find_run(commit, 60) or stop("GitHub took the request but shows no run. Try again.")
 
 
@@ -170,8 +175,14 @@ def show_failure(job):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Check the pushed commit on GitHub.")
+    parser.add_argument(
+        "--ios-simulator", action="store_true",
+        help="Include the iPhone simulator in a new run and require its result.",
+    )
+    args = parser.parse_args()
     branch, commit = pushed_commit()
-    found = find_run(commit) or start_run(branch, commit)
+    found = find_run(commit) or start_run(branch, commit, args.ios_simulator)
     print(f"Checking {commit[:8]} on GitHub: {found['url']}", flush=True)
     jobs, failed = wait(found["databaseId"])
     for job in failed:
@@ -179,6 +190,10 @@ def main():
     if failed:
         print("\nIf GitHub is to blame and not the change: gh run rerun --failed", found["databaseId"])
         sys.exit(1)
+    if args.ios_simulator and not any(
+        j["name"] == "ios" and j["conclusion"] == "success" for j in jobs
+    ):
+        stop("No iOS simulator result. Run CI manually with the iPhone simulator selected.")
     print("Passed:", ", ".join(j["name"] for j in jobs if j["conclusion"] == "success"))
     if missing := [j["name"] for j in jobs if says_nothing(j)]:
         print("No result, so nothing is known yet from:", ", ".join(missing))

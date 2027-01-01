@@ -77,7 +77,11 @@ After adding a new build input at the top level of `mobile/`, add it to both lis
 
 ## Preflight verification
 
-To verify iOS without a signing account, run the **CI** workflow manually with **Also build and launch the phone app in an iPhone simulator** selected. Leave the desktop-only option off. The job uses a [macOS runner with simulator runtimes](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md#installed-simulators), checks the embedded JavaScript and notification extension, then opens the app on a fresh simulator. Inspect the `globe-ios-simulator` artifact for the first screen. Device signing, push delivery and store submission need separate checks.
+To verify iOS without a signing account on a newly pushed branch, use `scripts/check-on-github.py --ios-simulator` from the repository root. It requests the iPhone simulator and the workspace checks in one run. Repeating the command uses the same run. If a run already exists without the simulator, the command reports the missing result and leaves that run alone.
+
+You can also start **CI** manually with **Also build and launch the phone app in an iPhone simulator** selected. Leave the desktop-only option off. Wait for any current checks on the branch to finish first, since a new run cancels them.
+
+The job uses a [macOS runner with simulator runtimes](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md#installed-simulators), checks the embedded JavaScript and notification extension, then opens the app on a fresh simulator. Inspect the `globe-ios-simulator` artifact for the first screen. Device signing, push delivery and store submission need separate checks.
 
 Run local checks from `mobile/` before starting a remote build or submitting:
 

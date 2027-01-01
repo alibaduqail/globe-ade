@@ -123,6 +123,47 @@ fn up_with_another_relay_reaches_the_globe_that_runs() {
     assert_ne!(machine.pid(), old);
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn up_recognizes_a_replacement_even_if_the_socket_never_looks_down() {
+    use globe_engine::engine::{Engine, Left};
+    use std::os::unix::net::UnixListener;
+
+    let mut machine = Machine::new(NOBODY, QUIET);
+    let unit = machine
+        .project(".config/systemd/user")
+        .join("globe-server.service");
+    fs::write(unit, "old settings").unwrap();
+    machine.mark("enabled");
+    let data = machine.data();
+    fs::create_dir_all(&data).unwrap();
+    let old = UnixListener::bind(globe_host::socket_path(&data).unwrap()).unwrap();
+    old.set_nonblocking(true).unwrap();
+    let engine = Engine::new(None);
+    let mut up = machine.start(PROGRAM, &["up"]);
+
+    // Let the replacement start before the command sees the old host hang up.
+    // It will never observe a refused connection, even on its first poll.
+    let mut ending = None;
+    until("the restart request", || {
+        let Ok((stream, _)) = old.accept() else {
+            return false;
+        };
+        stream.set_nonblocking(false).unwrap();
+        let held = stream.try_clone().unwrap();
+        if !matches!(engine.serve(stream, "old"), Ok(Left::End { now: true })) {
+            return false;
+        }
+        ending = Some(held);
+        true
+    });
+    drop(old);
+    machine.run_by_hand();
+    drop(ending);
+    up.shows("to sign in:\n  http://127.0.0.1:9/sign-in?c=");
+    engine.shutdown();
+}
+
 #[test]
 fn spaces_are_added_and_removed_with_and_without_a_host() {
     let machine = Machine::new("", QUIET);

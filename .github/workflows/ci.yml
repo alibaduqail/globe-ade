@@ -117,7 +117,9 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         # A base that git can't read, as after a new branch, counts as a change.
-        run: git diff --quiet "$BASE...HEAD" -- .easignore mobile fixtures/remote-protocol fixtures/globe-connect relay || echo "mobile=true" >> "$GITHUB_OUTPUT"
+        run: |
+          git diff --quiet "$BASE...HEAD" -- .easignore mobile fixtures/remote-protocol fixtures/globe-connect relay \
+            .github/workflows/mobile-distribution.yml .github/workflows/relay-deploy.yml || echo "mobile=true" >> "$GITHUB_OUTPUT"
       - if: github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile
         uses: actions/setup-node@v4
         with:

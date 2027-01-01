@@ -111,7 +111,11 @@ export async function runHost(t, guest, { extra = [], prepare } = {}) {
   t.after(async () => {
     service.client?.close()
     if (service.child) await closeService(service.child)
-    rmSync(home, { recursive: true, force: true })
+    // The detached profile host removes its socket, then flushes the last
+    // archive writes. Those writes can race a recursive directory removal.
+    if (service.data) await until(() => !existsSync(join(service.data, "host", "globe.sock")),
+      "the disposable profile's host to stop", 15000)
+    rmSync(home, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
   })
   const { project, id, data } = fixture(home)
   await prepare?.({ project, id, data, home })

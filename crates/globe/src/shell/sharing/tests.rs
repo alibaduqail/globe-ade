@@ -320,8 +320,7 @@ mod suggestions {
         let served = Served::new();
         let data = served.engine.archive().unwrap().root().to_owned();
         // One-shot owner commands require the same private profile as a real host.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        globe_testing::make_private(&data);
         let host_lock = std::fs::File::create(data.join("lock")).unwrap();
         host_lock.try_lock().unwrap();
         globe_host::serve_window_for_test(&served.engine);

@@ -287,18 +287,19 @@ impl Shell {
         let commands = shortcuts::label(&OpenCommands, cx);
         let shortcut_label = shortcuts::label(&NewThread, cx);
         let short_keys = commands.chars().count() <= 2 && shortcut_label.chars().count() <= 2;
-        let inbox_label = if width >= px(320.) {
+        let inbox_label = if width >= px(340.) || (width >= px(320.) && short_keys) {
             Some("All projects")
-        } else if hints && short_keys {
+        } else if width >= px(320.) || (hints && short_keys) {
             Some("Inbox")
         } else {
             None
         };
+        // At 264px with the inbox icon, both hints have up to 50px each.
         let mut bar = div()
             .flex()
             .items_center()
             .flex_shrink_0()
-            .gap(px(3.))
+            .gap(px(2.))
             .mx(px(2.))
             .h(px(42.))
             .mb(px(5.));
@@ -311,8 +312,8 @@ impl Shell {
                     .flex_1()
                     .flex_shrink_1()
                     .justify_start()
-                    .px(px(6.))
-                    .gap(px(7.))
+                    .px(px(3.))
+                    .gap(px(3.))
                     .h(px(30.))
                     .text_color(ui::SIDE_MUTED)
                     .text_size(ui::pt(14.))
@@ -405,8 +406,8 @@ impl Shell {
             button("new-thread", "New thread")
                 .quiet()
                 .h(px(27.))
-                .px(px(4.))
-                .gap(px(4.))
+                .px(px(3.))
+                .gap(px(3.))
                 .child(glyph::COMPOSE.draw(px(17.), ui::SIDE_MUTED))
                 .when(hints && !shortcut_label.is_empty(), |s| {
                     s.child(shortcut("new-thread-shortcut", shortcut_label))
@@ -469,7 +470,7 @@ impl Shell {
 fn shortcut(selector: &'static str, keys: String) -> Div {
     div()
         .debug_selector(move || selector.into())
-        .min_w_0()
+        .flex_shrink_0()
         .max_w(px(50.))
         .truncate()
         .text_size(ui::pt(12.))

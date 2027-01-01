@@ -39,9 +39,9 @@ using System.Reflection;
     $flags = @(
         '/nologo', '/optimize+', '/warnaserror+', '/codepage:65001', '/platform:x64',
         "/target:$Kind", "/main:Globe.$Entry", "/out:$Output", "/win32icon:$icon",
-        '/resource:wsl.py,Globe.wsl.py', '/reference:Microsoft.CSharp.dll',
+        '/resource:wsl.py,Globe.wsl.py',
         '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll',
-        'Launcher.cs', 'Program.cs', $metadata
+        'Launcher.cs', 'Program.cs', 'Shortcut.cs', $metadata
     )
     & $compiler @flags @Sources
     if ($LASTEXITCODE -ne 0) { throw "Could not compile $Entry." }
@@ -65,20 +65,28 @@ try {
         [void][IO.Directory]::CreateDirectory($dist)
         $archive = Join-Path $dist "globe-$version-windows-x86_64.zip"
         $temporary = Join-Path $dist ([IO.Path]::GetRandomFileName())
+        $files = [ordered]@{
+            'Globe.exe' = $program
+            'LICENSE' = Join-Path $root 'LICENSE'
+            'README.txt' = Join-Path $root 'docs\windows.md'
+        }
         try {
             $zip = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
             try {
-                foreach ($file in @($program, (Join-Path $root 'LICENSE'), (Join-Path $root 'docs\windows.md'))) {
-                    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, [IO.Path]::GetFileName($file))
+                foreach ($name in $files.Keys) {
+                    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $files[$name], $name)
                 }
             } finally { $zip.Dispose() }
             $zip = [IO.Compression.ZipFile]::OpenRead($temporary)
             try {
-                $stream = $zip.GetEntry('Globe.exe').Open()
-                try { $packaged = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
-                finally { $stream.Dispose() }
-                if ($packaged -ne (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash) {
-                    throw 'The packaged launcher does not match Globe.exe.'
+                if ($zip.Entries.Count -ne $files.Count) { throw 'Unexpected Windows package contents.' }
+                foreach ($name in $files.Keys) {
+                    $stream = $zip.GetEntry($name).Open()
+                    try { $packaged = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+                    finally { $stream.Dispose() }
+                    if ($packaged -ne (Get-FileHash -LiteralPath $files[$name] -Algorithm SHA256).Hash) {
+                        throw "The packaged $name does not match its source."
+                    }
                 }
             } finally { $zip.Dispose() }
             if ([IO.File]::Exists($archive)) { [IO.File]::Replace($temporary, $archive, $null) }

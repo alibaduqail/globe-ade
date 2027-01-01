@@ -813,9 +813,8 @@ pub(super) mod test_pair {
         window
     }
 
-    /// The windows of this thread, which is one test. Both ends of a link keep
-    /// threads that hold their engine, and few tests quit. Without this, a whole run
-    /// adds up to more threads than macOS allows a process.
+    /// A test view can retain both engines after the test thread exits.
+    /// Ending only the socket leaves their reply workers waiting forever.
     struct Open(RefCell<Vec<Weak<Shared>>>);
 
     thread_local! {
@@ -825,9 +824,7 @@ pub(super) mod test_pair {
     impl Drop for Open {
         fn drop(&mut self) {
             for window in self.0.take().iter().filter_map(Weak::upgrade) {
-                if let Some(conn) = Engine(window).conn() {
-                    conn.wire.end();
-                }
+                Engine(window).shutdown();
             }
         }
     }
@@ -864,6 +861,9 @@ pub(super) mod test_pair {
                     let _ = serving.join();
                 }
                 peer.engine.shutdown();
+                // Drain queued replies even if a view keeps a sender alive.
+                peer.engine.0.replies.close();
+                self.0.replies.close();
             }
         }
     }
@@ -898,6 +898,26 @@ mod tests {
         link::write(&mut &far, &Down::Acted { ask, acted }).unwrap();
         window.connect(near, "test").unwrap();
         far
+    }
+
+    #[test]
+    fn a_linked_test_ends_both_engines_while_views_still_hold_them() {
+        let held = std::thread::spawn(|| {
+            let window = super::test_pair::open(None, None);
+            let host = window.test_owner();
+            assert!(host.has_window());
+            [window, host].map(|engine| (engine.feed(), engine))
+        })
+        .join()
+        .unwrap();
+
+        for (feed, engine) in held {
+            assert!(feed.is_closed(), "a view is still listening");
+            assert!(
+                engine.0.replies.is_closed(),
+                "a reply worker is still waiting"
+            );
+        }
     }
 
     #[test]

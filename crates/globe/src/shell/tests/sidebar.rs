@@ -97,12 +97,22 @@ fn wait(w: &mut VisualTestContext, ms: u64) {
 #[gpui::test]
 fn the_new_thread_shortcut_makes_room_for_commands_in_a_narrow_sidebar(cx: &mut TestAppContext) {
     let (_, w) = setup(cx);
-    for width in [1210., 680., 1210.] {
-        w.simulate_resize(size(px(width), px(660.)));
+    w.simulate_resize(size(px(1210.), px(660.)));
+    w.run_until_parked();
+    super::drag_sidebar(w, 480.);
+    w.run_until_parked();
+    // Each letter can have a different width. Compare each hint with itself.
+    let search_width = w.debug_bounds("commands-shortcut").unwrap().size.width;
+    let new_width = w.debug_bounds("new-thread-shortcut").unwrap().size.width;
+    assert!(search_width > px(0.) && new_width > px(0.));
+    for width in [480., 390., 340., 320., 264., 263., 220., 264.] {
+        super::drag_sidebar(w, width);
         w.run_until_parked();
+        let sidebar = w.debug_bounds("sidebar").unwrap();
+        assert_eq!(sidebar.size.width, px(width));
         let new = w.debug_bounds("new-thread").unwrap();
         let commands = w.debug_bounds("command-bar").unwrap();
-        assert!(commands.right() < new.left());
+        assert!(sidebar.left() <= commands.left() && new.right() <= sidebar.right());
         let filter = w.debug_bounds("space-menu").unwrap();
         let inbox = w.debug_bounds("all-projects").unwrap();
         let folder = w.debug_bounds("open-project").unwrap();
@@ -112,19 +122,16 @@ fn the_new_thread_shortcut_makes_room_for_commands_in_a_narrow_sidebar(cx: &mut 
         assert!(folder.right() < new.left());
         let search = w.debug_bounds("commands-shortcut");
         let shortcut = w.debug_bounds("new-thread-shortcut");
-        if width == 680. {
+        if width < 264. {
             assert!(shortcut.is_none());
             assert!(search.is_none());
         } else {
             let shortcut = shortcut.unwrap();
-            assert!(shortcut.right() <= new.right());
+            assert!(new.left() <= shortcut.left() && shortcut.right() <= new.right());
             let search = search.unwrap();
-            assert!(search.right() <= commands.right());
-            // Both default hints have a modifier and one letter. Only Search can shrink.
-            assert!(
-                search.size.width >= shortcut.size.width,
-                "search hint {search:?} shrank below the new thread hint {shortcut:?}"
-            );
+            assert!(commands.left() <= search.left() && search.right() <= commands.right());
+            assert_eq!(search.size.width, search_width, "Search at {width}px");
+            assert_eq!(shortcut.size.width, new_width, "New thread at {width}px");
         }
     }
 }

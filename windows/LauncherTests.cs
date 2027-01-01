@@ -3,7 +3,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Globe
@@ -66,10 +69,10 @@ namespace Globe
             throw new Exception("Expected " + typeof(T).Name);
         }
 
-        static string[] Received(string root)
+        static string[] Received(string root, string distro = Distro)
         {
             string[] args = File.ReadAllLines(Path.Combine(root, "args"));
-            string[] prefix = { "--distribution", Distro, "--cd", "~", "--exec",
+            string[] prefix = { "--distribution", distro, "--cd", "~", "--exec",
                 "/usr/bin/python3", "-I", "-S", "-B", "-X", "utf8", "-" };
             Check(args.Take(prefix.Length).SequenceEqual(prefix), "Unexpected WSL invocation: " + String.Join(" ", args));
             return args.Skip(prefix.Length).ToArray();
@@ -78,6 +81,28 @@ namespace Globe
         static string Decode(string value)
         {
             return Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+
+        static void CheckShortcut(string file, string program, string arguments)
+        {
+            Check(File.Exists(file), "Start menu shortcut missing: " + file);
+            var link = (IShellLinkW)new ShellLink();
+            try
+            {
+                ((IPersistFile)link).Load(file, 0);
+                var value = new StringBuilder(1024);
+                link.GetPath(value, value.Capacity, IntPtr.Zero, 0);
+                Check(String.Equals(value.ToString(), program, StringComparison.OrdinalIgnoreCase),
+                    "Wrong shortcut target: " + value);
+                link.GetWorkingDirectory(value, value.Capacity);
+                Check(String.Equals(value.ToString(), Path.GetDirectoryName(program), StringComparison.OrdinalIgnoreCase),
+                    "Wrong shortcut working directory: " + value);
+                link.GetArguments(value, value.Capacity);
+                Check(value.ToString() == arguments, "Wrong shortcut arguments: " + value);
+                link.GetDescription(value, value.Capacity);
+                Check(value.ToString() == "Globe ADE via WSLg", "Wrong shortcut description: " + value);
+            }
+            finally { Marshal.ReleaseComObject(link); }
         }
 
         static void Run(string root)
@@ -106,7 +131,8 @@ namespace Globe
             const string sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
             Reject<InvalidDataException>(() => launcher.Execute(Request.Parse("install", "--distro", Distro,
                 "--archive", archive, "--sha256", new string('0', 64))));
-            Check(!File.Exists(link) && !File.Exists(Path.Combine(root, "args")), "Bad digest reached WSL or changed Start.");
+            Check((!Directory.Exists(menu) || Directory.GetFiles(menu).Length == 0) &&
+                  !File.Exists(Path.Combine(root, "args")), "Bad digest reached WSL or changed Start.");
 
             launcher.Execute(Request.Parse("install", "--distro", Distro, "--archive", archive, "--sha256", sha.ToUpperInvariant(), "--quiet"));
             var received = Received(root);
@@ -119,12 +145,20 @@ namespace Globe
                 Check(expected.ToArray().SequenceEqual(File.ReadAllBytes(Path.Combine(root, "args.py"))),
                     "The Windows payload does not match the embedded helper.");
             }
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-            Check(File.Exists(link), "Start menu shortcut missing.");
-            dynamic shortcut = shell.CreateShortcut(link);
             string launchArgs = "launch --distro \"" + Distro + "\"";
-            Check(String.Equals((string)shortcut.TargetPath, program, StringComparison.OrdinalIgnoreCase) &&
-                  (string)shortcut.Arguments == launchArgs, "Shortcut did not keep the launcher and distribution.");
+            CheckShortcut(link, program, launchArgs);
+
+            // These two names collapse to the same text in a Western ANSI code page.
+            const string second = "Ubuntu 開始 24.04";
+            string secondLink = Path.Combine(menu, "Globe ADE (" + second + ").lnk");
+            var firstLink = File.ReadAllBytes(link);
+            Task.Run(() => launcher.Execute(Request.Parse("install", "--distro", second, "--installed")))
+                .GetAwaiter().GetResult();
+            Check(Received(root, second).SequenceEqual(new[] { "check" }), "Setup checked another distribution.");
+            CheckShortcut(secondLink, program, "launch --distro \"" + second + "\" --installed");
+            launcher.Execute(Request.Parse("uninstall", "--distro", second));
+            Check(Received(root, second).SequenceEqual(new[] { "uninstall" }) && !File.Exists(secondLink) &&
+                  firstLink.SequenceEqual(File.ReadAllBytes(link)), "Setup changed another distribution's shortcut.");
 
             launcher.Execute(Request.Parse("launch", "--distro", Distro));
             Check(Received(root).SequenceEqual(new[] { "launch" }), "Launch invented a project.");
@@ -145,23 +179,23 @@ namespace Globe
             Reject<InvalidOperationException>(() => launcher.Execute(reuse));
             Environment.SetEnvironmentVariable(Failure, "no-acknowledgement");
             Reject<InvalidOperationException>(() => launcher.Execute(reuse));
-            Check((string)shell.CreateShortcut(link).Arguments == launchArgs && Directory.GetFiles(menu).Length == 1,
+            Check(firstLink.SequenceEqual(File.ReadAllBytes(link)) && Directory.GetFiles(menu).Length == 1,
                 "Failed update changed the shortcut or left a partial file.");
             Environment.SetEnvironmentVariable(Failure, null);
             launcher.Execute(reuse);
-            Check(Received(root).SequenceEqual(new[] { "check" }) &&
-                  (string)shell.CreateShortcut(link).Arguments == launchArgs + " --installed", "Existing install was not selected.");
+            Check(Received(root).SequenceEqual(new[] { "check" }), "Existing install was not selected.");
+            CheckShortcut(link, program, launchArgs + " --installed");
             var uninstall = Request.Parse("uninstall", "--distro", Distro, "--quiet");
             launcher.Execute(uninstall);
             launcher.Execute(uninstall);
             Check(Received(root).SequenceEqual(new[] { "uninstall" }) && !File.Exists(link), "Uninstall failed.");
-            dynamic other = shell.CreateShortcut(link);
-            other.TargetPath = program;
-            other.Description = "An unrelated shortcut";
-            other.Save();
+            Shortcut.Save(link, program, "An unrelated shortcut", "--help");
+            var unrelated = File.ReadAllBytes(link);
+            File.Delete(Path.Combine(root, "args"));
             Reject<IOException>(() => launcher.Execute(uninstall));
             Reject<IOException>(() => launcher.Execute(reuse));
-            Check(File.Exists(link), "Unrelated shortcut was removed.");
+            Check(unrelated.SequenceEqual(File.ReadAllBytes(link)) && !File.Exists(Path.Combine(root, "args")),
+                "An unrelated shortcut was changed or setup reached WSL.");
 
             using (var setup = new Setup(launcher, new[] { Distro, "Debian" }))
             {

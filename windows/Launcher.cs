@@ -254,10 +254,9 @@ namespace Globe
         {
             if (String.IsNullOrEmpty(programs)) throw new IOException("Windows could not find your Start menu.");
             string link = Path.Combine(programs, "Globe ADE (" + request.Distro + ").lnk");
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
             bool exists = File.Exists(link);
             if (exists && ((File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0 ||
-                (string)shell.CreateShortcut(link).Description != Description))
+                Shortcut.Description(link) != Description))
                 throw new IOException("Another shortcut already uses " + link + ". Rename it before running setup.");
             if (request.Action == Operation.Uninstall)
             {
@@ -269,13 +268,8 @@ namespace Globe
             string temporary = Path.Combine(programs, Guid.NewGuid().ToString("N") + ".lnk");
             try
             {
-                dynamic shortcut = shell.CreateShortcut(temporary);
-                shortcut.TargetPath = executable;
-                shortcut.WorkingDirectory = Path.GetDirectoryName(executable);
-                shortcut.Description = Description;
-                shortcut.Arguments = "launch --distro \"" + request.Distro + "\"" +
-                    (request.Action == Operation.Link ? " --installed" : "");
-                shortcut.Save();
+                Shortcut.Save(temporary, executable, Description, "launch --distro \"" + request.Distro + "\"" +
+                    (request.Action == Operation.Link ? " --installed" : ""));
                 if (!File.Exists(temporary)) throw new IOException("Windows could not create a Start menu shortcut.");
                 run(request);
                 if (exists) File.Replace(temporary, link, null);

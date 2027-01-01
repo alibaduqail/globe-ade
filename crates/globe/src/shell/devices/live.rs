@@ -110,6 +110,7 @@ pub(super) enum Event {
 #[derive(Default)]
 pub(super) struct Stopper {
     stopped: AtomicBool,
+    decoder_ended: AtomicBool,
     leaders: Mutex<Vec<Pid>>,
 }
 
@@ -123,8 +124,14 @@ impl Stopper {
     }
 
     pub fn stop(&self) {
-        let leaders = self.leaders.lock().unwrap_or_else(PoisonError::into_inner);
         self.stopped.store(true, Ordering::Relaxed);
+        self.end_video();
+    }
+
+    /// The stream and decoder depend on one another. Ending just these two
+    /// leaves the input socket and screenshot fallback running.
+    fn end_video(&self) {
+        let leaders = self.leaders.lock().unwrap_or_else(PoisonError::into_inner);
         for leader in leaders.iter() {
             let _ = kill_process_group(*leader, Signal::KILL);
         }
@@ -456,6 +463,9 @@ fn stream(
         }
         pending.clear();
         match body.read(&mut read) {
+            Ok(0) | Err(_) if stopper.decoder_ended.load(Ordering::Relaxed) => {
+                return Event::Stills(NO_DECODER);
+            }
             Ok(0) | Err(_) => return Event::Stills(STOPPED_EARLY),
             Ok(n) => pending.extend_from_slice(&read[..n]),
         }
@@ -483,6 +493,19 @@ struct Decoder {
     avc: Option<Avc>,
     scratch: Vec<u8>,
     decoded: Arc<AtomicBool>,
+    stopper: Arc<Stopper>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // Only the media worker drops this. Finish the reader before the
+        // first screenshot, so a late frame can't replace it.
+        self.stopper.end_video();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
 }
 
 impl Decoder {
@@ -529,10 +552,9 @@ impl Decoder {
         let input = input.ok_or(NO_DECODER)?;
         let decoded = Arc::new(AtomicBool::new(false));
         let (shown, latest, events) = (decoded.clone(), latest.clone(), events.clone());
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("globe-simlock-decoder".into())
             .spawn(move || {
-                let _owned = owned;
                 let mut pictures = Pictures::default();
                 let mut read = vec![0; 256 << 10];
                 while let Ok(n @ 1..) = output.read(&mut read) {
@@ -542,9 +564,13 @@ impl Decoder {
                             latest.show(DynamicImage::ImageRgb8(rgb), &events);
                         }
                         Ok(None) => {}
-                        Err(_) => return,
+                        Err(_) => break,
                     }
                 }
+                // An idle device may send nothing more. Wake the stream
+                // reader now instead of waiting for another write to fail.
+                owned.stopper.decoder_ended.store(true, Ordering::Relaxed);
+                owned.stopper.end_video();
             })
             .map_err(|_| NO_DECODER)?;
         Ok(Self {
@@ -552,6 +578,8 @@ impl Decoder {
             avc: None,
             scratch: Vec::new(),
             decoded,
+            stopper: stopper.clone(),
+            reader: Some(reader),
         })
     }
 

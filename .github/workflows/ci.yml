@@ -59,7 +59,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig1-dev libfreetype-dev libxcb1-dev dbus-daemon dbus-bin dunst \
-            libglib2.0-bin xvfb xauth jq
+            libglib2.0-bin xvfb xauth jq ffmpeg
       - name: Install the window manager for manual desktop checks
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -74,6 +74,10 @@ jobs:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
+      - name: Decode the opening H.264 picture before the stream closes
+        run: |
+          GLOBE_TEST_FFMPEG="$(command -v ffmpeg)" cargo test --workspace --locked --lib \
+            the_first_h264_picture_is_visible_before_the_stream_closes -- --ignored --test-threads=1
       - name: Test web pairing, guest access and reconnect against Globe
         run: GLOBE_WEB_BINARY="$PWD/target/debug/globe" node --test web/test/*.test.mjs
       - name: Move an idle thread between two isolated profiles

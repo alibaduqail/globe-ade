@@ -73,29 +73,38 @@ echo '{{}}'
 "#
             ),
         );
-        // Writes one picture once video arrives, then reads the rest.
-        script(
-            &path("ffmpeg"),
-            &format!(
-                r#"#!/bin/sh
-printf 'ffmpeg %s\n' "$*" >> '{root}/calls'
-head -c 1 > /dev/null
-cat '{root}/picture.ppm'
-exec cat > /dev/null
-"#
-            ),
-        );
-        let mut ppm = b"P6\n4 6\n255\n".to_vec();
-        ppm.extend([200; 4 * 6 * 3]);
-        std::fs::write(path("picture.ppm"), ppm).expect("ppm");
         let gateway = Gateway::parse(url, TOKEN).expect("synthetic gateway");
         let client = Client::scripted(path("curl"), path("agent-device"), None, gateway);
         Self { folder, client }
     }
 
-    /// Lets the client decode H.264 with the stand-in `ffmpeg`.
-    pub fn decoding(mut self) -> Self {
-        self.client.ffmpeg = Some(self.folder.path().join("ffmpeg"));
+    /// Accept the complete Annex B header and first picture before producing
+    /// output. The reader owns the child and reaps it on EOF, so closing
+    /// stdout while the stream is active would race the next input write.
+    pub fn decoding(mut self, picture: &[u8]) -> Self {
+        let root = self.folder.path().display().to_string();
+        let executable = self.folder.path().join("ffmpeg");
+        let bytes = picture.len();
+        std::fs::write(self.folder.path().join("expected.h264"), picture).expect("expected video");
+        script(
+            &executable,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf 'ffmpeg %s\n' "$*" >> '{root}/calls'
+printf '%s\n' "$$" >> '{root}/streams'
+head -c {bytes} > '{root}/received.h264'
+cmp '{root}/expected.h264' '{root}/received.h264'
+[ ! -e '{root}/fail-decoder' ] || exit 1
+cat '{root}/picture.ppm'
+exec /bin/sleep 600
+"#
+            ),
+        );
+        let mut ppm = b"P6\n4 6\n255\n".to_vec();
+        ppm.extend([200; 4 * 6 * 3]);
+        std::fs::write(self.folder.path().join("picture.ppm"), ppm).expect("ppm");
+        self.client.ffmpeg = Some(executable);
         self
     }
 
@@ -106,7 +115,7 @@ exec cat > /dev/null
         std::fs::write(self.folder.path().join("stream"), bytes).expect("stream");
     }
 
-    /// The process ids of the streams `curl` opened, oldest first.
+    /// The process ids of the stream and its optional decoder, oldest first.
     pub fn streams(&self) -> Vec<u32> {
         std::fs::read_to_string(self.folder.path().join("streams"))
             .unwrap_or_default()

@@ -63,26 +63,26 @@ fn jpeg() -> Vec<u8> {
 
 /// A stand-in for the gateway's input socket. It admits input, says the
 /// screen's size, and keeps what it hears.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Gate {
-    opened: Arc<Mutex<Vec<String>>>,
-    heard: Arc<Mutex<Vec<serde_json::Value>>>,
-    closed: Arc<AtomicUsize>,
+    opened: Mutex<Vec<String>>,
+    heard: Mutex<Vec<serde_json::Value>>,
+    closed: AtomicUsize,
     /// A close the gateway sends next, as when Simlock ends the lease.
-    end: Arc<Mutex<Option<(u16, &'static str)>>>,
+    end: Mutex<Option<(u16, &'static str)>>,
     /// What the gateway says first, in place of `0x83` and an upright `0x82`.
-    greeting: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    greeting: Mutex<Option<Vec<Vec<u8>>>>,
     /// The status and body the gateway refuses the socket with.
-    refusal: Arc<Mutex<Option<(u16, &'static str)>>>,
+    refusal: Mutex<Option<(u16, &'static str)>>,
 }
 
 impl Gate {
-    fn greeting(self, messages: Vec<Vec<u8>>) -> Self {
+    fn greeting(self: Arc<Self>, messages: Vec<Vec<u8>>) -> Arc<Self> {
         *self.greeting.lock().unwrap() = Some(messages);
         self
     }
 
-    fn refusing(self, status: u16, body: &'static str) -> Self {
+    fn refusing(self: Arc<Self>, status: u16, body: &'static str) -> Arc<Self> {
         *self.refusal.lock().unwrap() = Some((status, body));
         self
     }
@@ -92,15 +92,32 @@ impl Gate {
         self.heard().last().cloned().unwrap_or_default()
     }
 
-    /// Serves a few sockets on a free port and returns the port.
-    fn start(&self) -> u16 {
+    /// Stop accepting when the test drops its gate. Waiting for a fixed
+    /// number of connections left a listener behind after single-watch tests.
+    fn start(self: &Arc<Self>) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let port = listener.local_addr().expect("address").port();
-        let gate = self.clone();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let owner = Arc::downgrade(self);
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(4).flatten() {
-                let gate = gate.clone();
-                std::thread::spawn(move || gate.serve(stream));
+            while let Some(gate) = owner.upgrade() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking test socket");
+                        std::thread::spawn(move || gate.serve(stream));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Err(error) => panic!("test socket: {error}"),
+                }
             }
         });
         port
@@ -188,6 +205,7 @@ impl Gate {
 
 /// Runs the app until `done` holds. Workers run on their own threads, so this
 /// waits for them in short steps.
+#[track_caller]
 fn settle(view: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -337,7 +355,7 @@ fn close_to(value: &serde_json::Value, expected: f64) -> bool {
 fn a_watched_device_shows_its_screen_and_takes_touches_and_text_until_devices_closes(
     cx: &mut TestAppContext,
 ) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     let mut body = frame(4, &jpeg());
     body.extend(frame(2, &jpeg()));
@@ -393,7 +411,7 @@ fn a_watched_device_shows_its_screen_and_takes_touches_and_text_until_devices_cl
 
 #[gpui::test]
 fn watching_another_lease_ends_the_first_watch_and_drops_its_late_reports(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -428,7 +446,7 @@ fn watching_another_lease_ends_the_first_watch_and_drops_its_late_reports(cx: &m
 
 #[gpui::test]
 fn a_lease_the_stream_says_ended_is_forgotten_and_its_watch_stops(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     let mut body = frame(4, &jpeg());
     body.extend(frame(7, br#"{"reason":"expired"}"#));
@@ -445,7 +463,7 @@ fn a_lease_the_stream_says_ended_is_forgotten_and_its_watch_stops(cx: &mut TestA
 
 #[gpui::test]
 fn the_gateway_closing_input_for_an_ended_lease_stops_the_watch(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -465,7 +483,7 @@ fn the_gateway_closing_input_for_an_ended_lease_stops_the_watch(cx: &mut TestApp
 
 #[gpui::test]
 fn returning_a_watched_device_stops_the_watch_before_the_lease_ends(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -486,7 +504,7 @@ fn returning_a_watched_device_stops_the_watch_before_the_lease_ends(cx: &mut Tes
 
 #[gpui::test]
 fn without_ffmpeg_an_h264_screen_says_why_and_shows_screenshots(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     let mut body = frame(1, RECORD);
     body.extend(frame(2, &[0, 2, 0x65, 0x88]));
@@ -509,19 +527,59 @@ fn without_ffmpeg_an_h264_screen_says_why_and_shows_screenshots(cx: &mut TestApp
     close(&shell, view, &fake);
 }
 
-#[gpui::test]
-fn ffmpeg_turns_an_h264_screen_into_pictures(cx: &mut TestAppContext) {
-    let gate = Gate::default();
-    let fake = Fake::local(gate.start()).decoding();
+fn h264(gate: &Arc<Gate>) -> Fake {
+    // Parameter sets from RECORD followed by the IDR unit in frame 2.
+    let expected = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\0\0\0\x01\x65\x88";
+    let fake = Fake::local(gate.start()).decoding(expected);
     let mut body = frame(1, RECORD);
     body.extend(frame(2, &[0, 2, 0x65, 0x88]));
     fake.stream(H264, &body);
+    fake
+}
+
+#[gpui::test]
+fn a_decoder_that_exits_while_the_screen_is_idle_falls_back_to_stills(cx: &mut TestAppContext) {
+    let gate = Arc::<Gate>::default();
+    let fake = h264(&gate);
+    fake.set("fail-decoder", "yes");
+    let (_dir, shell, view) = open(cx, &fake);
+    press(view, "device-pool-lease-0");
+    press(view, "device-pool-live-0");
+    // The gateway keeps stdout open and sends nothing after the first picture.
+    // Recovery cannot depend on a second frame reaching the broken pipe.
+    settle(view, ready(&shell));
+    assert_eq!(
+        live(&shell, view, |watch| watch.map(|w| w.stage)),
+        Some(Stage::Stills(super::NO_DECODER))
+    );
+    assert_eq!(fake.count("ffmpeg "), 1);
+    assert!(fake.count("agent screenshot") >= 1);
+    assert_eq!(fake.streams().len(), 2);
+    assert!(fake.streams().iter().all(|pid| !running(*pid)));
+    assert_eq!(leases(&shell, view), 1);
+    let center = on_screen(view, 0.5, 0.5);
+    view.simulate_click(center, Modifiers::default());
+    settle(view, |_| gate.heard().len() >= 2);
+    assert_eq!(gate.heard()[1]["type"], "end");
+    close(&shell, view, &fake);
+}
+
+#[gpui::test]
+fn ffmpeg_turns_an_h264_screen_into_pictures(cx: &mut TestAppContext) {
+    let gate = Arc::<Gate>::default();
+    let fake = h264(&gate);
     let (_dir, shell, view) = open(cx, &fake);
     press(view, "device-pool-lease-0");
     press(view, "device-pool-live-0");
     settle(view, |view| {
-        live(&shell, view, |l| {
-            l.is_some_and(|l| l.picture.as_ref().is_some_and(|p| p.size == (4, 6)))
+        live(&shell, view, |live| {
+            let live = live.expect("watch ended before the decoder returned a picture");
+            assert!(
+                !matches!(live.stage, Stage::Stills(_)),
+                "unexpected fallback: {:?}",
+                live.stage
+            );
+            live.picture.as_ref().is_some_and(|p| p.size == (4, 6))
         })
     });
     assert_eq!(
@@ -596,7 +654,7 @@ fn a_stopper_ends_what_it_adopted_and_anything_adopted_after_it_stopped() {
 fn input_is_ready_when_the_gateway_admits_it_without_describing_the_screen(
     cx: &mut TestAppContext,
 ) {
-    let gate = Gate::default().greeting(vec![vec![0x83]]);
+    let gate = Arc::<Gate>::default().greeting(vec![vec![0x83]]);
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -614,7 +672,7 @@ fn input_is_ready_when_the_gateway_admits_it_without_describing_the_screen(
 fn a_drag_that_leaves_the_screen_goes_on_at_its_edge_until_the_button_comes_up(
     cx: &mut TestAppContext,
 ) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -655,7 +713,7 @@ fn a_drag_that_leaves_the_screen_goes_on_at_its_edge_until_the_button_comes_up(
 fn the_pressed_screen_takes_the_keyboard_and_lifts_held_keys_when_the_focus_leaves(
     cx: &mut TestAppContext,
 ) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -716,7 +774,7 @@ fn the_pressed_screen_takes_the_keyboard_and_lifts_held_keys_when_the_focus_leav
 
 #[gpui::test]
 fn leaving_the_window_ends_the_touch_and_lifts_held_keys(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -754,7 +812,7 @@ fn leaving_the_window_ends_the_touch_and_lifts_held_keys(cx: &mut TestAppContext
 
 #[gpui::test]
 fn stopping_the_watch_lifts_a_held_key_before_input_closes(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -778,7 +836,7 @@ fn stopping_the_watch_lifts_a_held_key_before_input_closes(cx: &mut TestAppConte
 fn a_gateway_that_no_longer_knows_the_lease_refuses_input_and_the_lease_is_forgotten(
     cx: &mut TestAppContext,
 ) {
-    let gate = Gate::default().refusing(404, UNKNOWN_LEASE);
+    let gate = Arc::<Gate>::default().refusing(404, UNKNOWN_LEASE);
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -792,7 +850,7 @@ fn a_gateway_that_no_longer_knows_the_lease_refuses_input_and_the_lease_is_forgo
 
 #[gpui::test]
 fn a_refused_token_stops_the_watch_and_keeps_the_lease(cx: &mut TestAppContext) {
-    let gate = Gate::default().refusing(401, "");
+    let gate = Arc::<Gate>::default().refusing(401, "");
     let fake = Fake::local(gate.start());
     fake.stream(MJPEG, &frame(4, &jpeg()));
     let (_dir, shell, view) = open(cx, &fake);
@@ -810,7 +868,7 @@ fn a_refused_token_stops_the_watch_and_keeps_the_lease(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn input_that_is_off_at_the_worker_leaves_the_screen_watched(cx: &mut TestAppContext) {
-    let gate = Gate::default().refusing(
+    let gate = Arc::<Gate>::default().refusing(
         503,
         r#"{"error":{"code":"INPUT_UNAVAILABLE","message":"Worker w1 does not take input"}}"#,
     );
@@ -838,7 +896,7 @@ fn input_that_is_off_at_the_worker_leaves_the_screen_watched(cx: &mut TestAppCon
 
 #[gpui::test]
 fn a_stream_refused_for_an_unknown_lease_ends_the_watch_and_the_lease(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     let head = "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\r\n";
     fake.stream(head, UNKNOWN_LEASE.as_bytes());
@@ -854,7 +912,7 @@ fn a_stream_refused_for_an_unknown_lease_ends_the_watch_and_the_lease(cx: &mut T
 
 #[gpui::test]
 fn a_stream_route_that_is_off_shows_screenshots_and_keeps_the_lease(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     let head = "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\r\n";
     let body = r#"{"error":{"code":"UNKNOWN_DEVICE","message":"This path names no stream"}}"#;
@@ -874,7 +932,7 @@ fn a_stream_route_that_is_off_shows_screenshots_and_keeps_the_lease(cx: &mut Tes
 
 #[gpui::test]
 fn an_mjpeg_stream_framed_as_simlock_s_capture_sends_it_is_drawn(cx: &mut TestAppContext) {
-    let gate = Gate::default();
+    let gate = Arc::<Gate>::default();
     let fake = Fake::local(gate.start());
     let head = "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.simlock.stream+mjpeg\r\n\r\n";
     let mut body = frame(5, br#"{"codec":"mjpeg","width":18,"height":32,"fps":30}"#);
@@ -897,7 +955,7 @@ fn an_mjpeg_stream_framed_as_simlock_s_capture_sends_it_is_drawn(cx: &mut TestAp
 #[gpui::test]
 fn a_sideways_ios_screen_is_turned_and_a_press_lands_in_its_upright_frame(cx: &mut TestAppContext) {
     let sideways = r#"{"width":18,"height":32,"orientation":"landscape_left"}"#;
-    let gate = Gate::default().greeting(vec![vec![0x83], tagged(0x82, sideways)]);
+    let gate = Arc::<Gate>::default().greeting(vec![vec![0x83], tagged(0x82, sideways)]);
     let fake = Fake::local(gate.start());
     // Screenshots keep coming, so one arrives after the socket described the screen.
     let mut body = frame(1, RECORD);

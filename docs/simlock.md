@@ -39,7 +39,7 @@ The watch also ends when the gateway no longer knows the lease. Globe then forge
 When the pool can't send video, the watch says why and shows a screenshot every few seconds instead:
 
 - The pool or the lease's worker doesn't stream screens.
-- The screen is H.264 and `ffmpeg` isn't installed.
+- The screen is H.264 and `ffmpeg` is missing or stops decoding. Globe switches to screenshots even if the device is idle. Taps and typing still work when the input connection is available.
 - The stream stopped. Press **Watch live** again to retry.
 
 Globe reads the stream's format from its `simlock-stream-codec` header, or from its content type when that header is missing.

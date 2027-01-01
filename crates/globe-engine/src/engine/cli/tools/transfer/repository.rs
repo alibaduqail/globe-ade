@@ -121,11 +121,7 @@ impl RepositoryFork {
         source.record().session.turns().get(..count) == Some(prefix.turns())
     }
 
-    pub(super) fn verify_return(
-        &self,
-        caller: &ThreadHandle,
-        project: &Path,
-    ) -> Result<(), Rejection> {
+    pub(super) fn verify(&self, caller: &ThreadHandle, project: &Path) -> Result<(), Rejection> {
         if &resolve(caller, project, self.destination.path())? != self {
             return Err(Rejection::Invalid(CHANGED));
         }

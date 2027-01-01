@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     engine::{Feed, Inner, Rejection, Space, SupervisedId, cli, serve, transfer_locks},
-    history::{ContextTransfer, TransferCheckout, TransferState},
+    history::{ContextTransfer, RepositoryFork, TransferCheckout, TransferState},
 };
 use globe_core::{
     git::{Checked, Target, Workspace},
@@ -402,8 +402,18 @@ impl Request {
             if let Some(target) = &destination {
                 let _ = target.opened().recv_blocking();
             }
-            let authorize = || {
-                let (owner, other, target) = transfer_locks::acquire(|| {
+            let authorize = |checkout: Option<&TransferCheckout>,
+                             repository: Option<&RepositoryFork>| {
+                let verify = || {
+                    if let Some(checkout) = checkout {
+                        checkout.verify(caller, &space.root)?;
+                    }
+                    if let Some(fork) = repository {
+                        fork.verify(caller, &space.root)?;
+                    }
+                    Ok(())
+                };
+                let (owner, other, target) = transfer_locks::acquire(verify, || {
                     let owner = caller.try_for_transfer()?;
                     let other = (selected != caller.id())
                         .then(|| source.try_for_transfer())
@@ -436,8 +446,8 @@ impl Request {
                 Ok((owner, other, target))
             };
             if let Some(target) = &destination {
-                let proposal = || {
-                    let (owner, other, inner) = authorize()?;
+                let proposal = |checkout, repository| {
+                    let (owner, other, inner) = authorize(checkout, repository)?;
                     let source = &other.as_ref().ok_or(Rejection::Invalid(MISSING))?.thread;
                     let inner = inner.ok_or(Rejection::Invalid(MISSING))?;
                     check(target, caller, &space, &inner)?;
@@ -448,7 +458,7 @@ impl Request {
                     Ok::<_, Rejection>((owner, other, inner, transfer, repository))
                 };
                 let joining = engine.0.profile_saves.joining();
-                let (owner, other, inner, transfer, repository) = proposal()?;
+                let (owner, other, inner, transfer, repository) = proposal(None, None)?;
                 let (_joining, _profile, owner, other, mut inner) = if transfer.checkout.is_some()
                     || repository.is_some()
                 {
@@ -461,7 +471,6 @@ impl Request {
                             &space.root,
                             Some(&transfer.source_run),
                         )?;
-                        checkout.verify(caller, &space.root)?;
                     }
                     let reviewed = repository
                         .as_ref()
@@ -478,10 +487,8 @@ impl Request {
                         .transpose()?;
                     let joining = engine.0.profile_saves.joining();
                     let profile = reviewed.as_ref().map(|_| engine.0.profile_saves.stable());
-                    if let Some(fork) = reviewed {
-                        fork.verify_return(caller, &space.root)?;
-                    }
-                    let (owner, other, inner, current, from) = proposal()?;
+                    let (owner, other, inner, current, from) =
+                        proposal(transfer.checkout.as_deref(), reviewed.as_ref())?;
                     if current != transfer || from != repository || !peer.is_some_and(serve::there)
                     {
                         return Err(Rejection::Invalid(
@@ -512,7 +519,7 @@ impl Request {
                 target.carry_out(&mut inner, crate::engine::By::Client);
                 return Ok(reply);
             }
-            let (owner, other, _) = authorize()?;
+            let (owner, other, _) = authorize(None, None)?;
             let thread = other.as_ref().map_or(&owner.thread, |guard| &guard.thread);
             let through = self.turn(thread)?;
             if thread.delivery_checkout().is_some() {
@@ -575,16 +582,11 @@ impl Request {
                     );
                 })
                 .map_err(Rejection::Failed)?;
-            if let Some(checkout) = &checkout {
-                checkout.verify(caller, &space.root)?;
-            }
-            if let Some((fork, _)) = &repository
-                && &repository::resolve(caller, &space.root, fork.destination.path())? != fork
-            {
-                return Err(Rejection::Invalid(repository::CHANGED));
-            }
             let profile = repository.as_ref().map(|_| engine.0.profile_saves.stable());
-            let (owner, other, _) = authorize()?;
+            let (owner, other, _) = authorize(
+                checkout.as_deref(),
+                repository.as_ref().map(|(fork, _)| fork),
+            )?;
             let thread = other.as_ref().map_or(&owner.thread, |guard| &guard.thread);
             if thread.choice() != &model
                 || self.turn(thread)? != through

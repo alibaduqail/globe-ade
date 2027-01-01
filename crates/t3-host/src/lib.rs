@@ -1,5 +1,6 @@
 //! A controller leases a direct T3 endpoint from the native engine. Only the
 //! chosen project is in scope. No listener exists until a lease is acquired.
+mod apps;
 mod auth;
 pub use auth::{Credential, CredentialKind, IssuedSession};
 mod changes;
@@ -21,6 +22,7 @@ mod terminal;
 mod transport;
 mod uploads;
 mod vcs;
+mod workflows;
 
 use async_channel::{Receiver, Sender};
 use async_io::Async;
@@ -49,6 +51,12 @@ pub use globe_engine::engine::cli::environment::DEFAULT_ENVIRONMENT_NAME;
 pub struct Access {
     pub operate: bool,
     pub changes: bool,
+    /// Explicit access to project workflow metadata. Controls also require operate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflows: bool,
+    /// Includes interactive tool calls only on enabled, project-local MCP endpoints.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_apps: bool,
     #[serde(default)]
     pub issues: bool,
     /// Allows changes through the host's tracker account and includes issue reads.
@@ -69,6 +77,15 @@ impl Access {
     /// The host CLI can name native grants outside the shared T3 permission schema.
     pub fn scopes(self) -> Vec<&'static str> {
         let mut scopes = self.permissions();
+        if self.operate && self.mcp_apps {
+            scopes.push("mcp-apps:operate");
+        }
+        if self.workflows {
+            scopes.push("workflows:read");
+            if self.operate {
+                scopes.push("workflows:operate");
+            }
+        }
         if self.read_issues() {
             scopes.push("issues:read");
         }
@@ -138,6 +155,8 @@ struct Shared {
     git: vcs::Session,
     issue_reviews: Arc<issues::Reviews>,
     gateway: Arc<gateway::Session>,
+    draft_author: Option<workflows::Author>,
+    apps: Option<Arc<apps::Session>>,
     grant: Option<outside::Grant>,
     uploads: Arc<uploads::Store>,
     uploading: Arc<AtomicBool>,
@@ -165,6 +184,8 @@ impl Shared {
             git: Default::default(),
             issue_reviews: Default::default(),
             gateway: Default::default(),
+            draft_author: None,
+            apps: None,
             grant: None,
             uploads: Default::default(),
             uploading: Default::default(),
@@ -173,6 +194,8 @@ impl Shared {
 
     fn for_session(&self, session: auth::Session) -> Self {
         Self {
+            draft_author: None,
+            apps: None,
             access: session.access,
             guest: session.guest,
             git: self.git.fork(),

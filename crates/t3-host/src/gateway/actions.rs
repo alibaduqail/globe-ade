@@ -39,7 +39,7 @@ pub(crate) struct Session {
     pub(crate) context_transfers: bool,
     pub(crate) context_merge: bool,
     pub(crate) workflow_author: Option<Uuid>,
-    pub(crate) workflow_drafts: globe_engine::engine::cli::workflows::ProjectDrafts,
+    pub(crate) workflow_drafts: std::sync::Arc<globe_engine::engine::cli::workflows::ProjectDrafts>,
     requests: Mutex<HashMap<(Change, String), Receipt>>,
     pub(super) output_grant: std::sync::OnceLock<Uuid>,
     draft_owner: std::sync::OnceLock<String>,

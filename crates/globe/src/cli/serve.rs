@@ -23,7 +23,7 @@ const HELP: &str = "Serve one Globe ADE project in the foreground
               [--web-dist DIR]
               [--interactive-widgets | --workflow-author | --context-transfers |
                --context-merge | --receive-from orbit-UUID [--receive-patches]]
-              [--operate] [--changes] [--issues] [--edit-issues]
+              [--operate] [--changes] [--workflows] [--mcp-apps] [--issues] [--edit-issues]
               [--files] [--edit-files] [--git-write] [--terminal]
               [--tailscale | --https-origin URL --proxy-port N |
                --https-origin URL --bind IP --cert FILE --key FILE]
@@ -93,6 +93,11 @@ Choose at most one extra permission with --mcp --operate.
 Paired clients can read sent messages in visible project conversations,
 even when agent history sharing is off.
   --operate   Allow supervised turns, queued messages, answers and stops
+  --workflows Read project workflow status. With --operate, allow compatible
+              starts, signals, cancellation and private calculation drafts
+              when host policy limits agents to manual approvals.
+  --mcp-apps  With --operate, allow interactive tools on this project's
+              enabled HTTP MCP servers that require no custom headers.
   --changes   Share saved worktree patches and public tool activity
   --issues    Read issues and comments for this project’s origin, including private issues
   --edit-issues  Read, create, close and reopen issues and post public comments
@@ -203,6 +208,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             }
             Some("--operate") if !access.operate => access.operate = true,
             Some("--changes") if !access.changes => access.changes = true,
+            Some("--workflows") if !access.workflows => access.workflows = true,
+            Some("--mcp-apps") if !access.mcp_apps => access.mcp_apps = true,
             Some("--issues") if !access.issues => access.issues = true,
             Some("--edit-issues") if !access.edit_issues => access.edit_issues = true,
             Some("--files") if !access.files => access.files = true,
@@ -212,6 +219,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
     }
     let target = target.filter(|_| stdin != pairing.is_some()).ok_or(USAGE)?;
+    if access.mcp_apps {
+        if !access.operate || matches!(pairing, Some(Pairing::Agent | Pairing::Guest)) {
+            return Err("MCP apps require --operate and a direct client.".into());
+        }
+        current().require(Capability::McpGateway)?;
+        eprintln!("{}", super::connection::APPS_WARNING);
+    }
     if access.edit_issues
         && (web_dist.is_some() || !matches!(pairing, None | Some(Pairing::Native)))
     {
@@ -259,6 +273,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     if pairing == Some(Pairing::Guest)
         && (access.operate
+            || access.workflows
             || access.changes
             || access.files
             || access.edit_files
@@ -270,6 +285,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     if pairing == Some(Pairing::Agent)
         && (access.changes
+            || access.workflows
             || access.files
             || access.edit_files
             || access.issues
@@ -287,6 +303,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     };
     if access.edit_issues {
         eprintln!("{}", super::connection::ISSUE_WARNING);
+    }
+    if access.workflows && access.operate {
+        eprintln!("{}", super::connection::WORKFLOW_WARNING);
     }
     if access.edit_files {
         eprintln!(

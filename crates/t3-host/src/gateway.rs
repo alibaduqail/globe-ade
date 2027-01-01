@@ -789,23 +789,9 @@ async fn theme(shared: &Shared, space: &Space, mut args: Value) -> Reply {
     Ok(value)
 }
 
-fn draft_action(args: &Value) -> bool {
-    matches!(
-        args["action"].as_str(),
-        Some("define" | "get" | "delete" | "startDraft")
-    )
-}
-
-pub(crate) fn workflow_control(args: &Value) -> bool {
-    draft_action(args) || matches!(args["action"].as_str(), Some("cancel" | "signal" | "start"))
-}
+pub(crate) use crate::workflows::workflow_control;
 
 async fn workflow(shared: &Shared, space: &Space, mut args: Value) -> Reply {
-    use globe_engine::engine::cli::workflows::{ProjectAuthor, ProjectControl, ProjectQuery};
-
-    if args["limit"].as_u64().is_some_and(|limit| limit > 500) {
-        return Err(INVALID);
-    }
     let fields = args.as_object_mut().ok_or(INVALID)?;
     fields.remove("environmentId");
     for key in ["runId", "before", "signalId"] {
@@ -815,58 +801,13 @@ async fn workflow(shared: &Shared, space: &Space, mut args: Value) -> Reply {
                 .to_owned();
         }
     }
-    let engine = shared.engine.clone();
-    let value = if draft_action(&args) {
-        let writer = workflow_author(shared).ok_or(DENIED)?;
-        let command: ProjectAuthor = serde_json::from_value(args).map_err(|_| INVALID)?;
-        let target = space.clone();
-        let session = shared.gateway.clone();
-        shared
-            .reads
-            .perform(move |stop| {
-                engine
-                    .author_project_workflow(
-                        &target,
-                        writer,
-                        &session.workflow_drafts,
-                        command,
-                        stop,
-                    )
-                    .map_err(crate::operations::rejection)
-            })
-            .await
-    } else if workflow_control(&args) {
-        if !can_control_workflows(shared) || (args["action"] == "start" && !shared.managed) {
-            return Err(DENIED);
-        }
-        let command: ProjectControl = serde_json::from_value(args).map_err(|_| INVALID)?;
-        let target = space.clone();
-        shared
-            .reads
-            .perform(move |stop| {
-                engine
-                    .control_project_workflow(&target, command, stop)
-                    .map_err(crate::operations::rejection)
-            })
-            .await
-    } else {
-        let query: ProjectQuery = serde_json::from_value(args).map_err(|_| INVALID)?;
-        let project = shared.project.clone();
-        shared
-            .reads
-            .perform(move |_| {
-                engine
-                    .project_workflows(&project, query)
-                    .map_err(|_| Fault::Unavailable)?
-                    .ok_or(Fault::Missing)
-            })
-            .await
-    }
-    .map_err(error)?;
-    if shared.space().as_ref() != Some(space) {
-        return Err(MISSING);
-    }
-    Ok(value)
+    let author = workflow_author(shared).map(|id| crate::workflows::Author {
+        id,
+        drafts: shared.gateway.workflow_drafts.clone(),
+    });
+    crate::workflows::run(shared, space, args, can_control_workflows(shared), author)
+        .await
+        .map_err(error)
 }
 
 // Leave time for the HTTP response. A provider can accept a command after

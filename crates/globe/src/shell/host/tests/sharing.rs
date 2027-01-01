@@ -3,6 +3,7 @@ use super::{Panel, Served, until};
 use crate::shell::tests::click;
 use gpui::{ClipboardItem, TestAppContext, VisualTestContext, px, size};
 use std::{
+    io::{Read, Write},
     net::{SocketAddr, TcpStream},
     time::Duration,
 };
@@ -119,4 +120,75 @@ fn the_window_owns_the_local_server_and_only_copies_the_requested_credential(
     until(w, |_| {
         TcpStream::connect_timeout(&second, Duration::from_millis(50)).is_err()
     });
+}
+
+fn page(address: &str) -> String {
+    let authority = address.strip_prefix("http://").unwrap();
+    let mut socket = TcpStream::connect(authority).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(socket, "GET /pair HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[gpui::test]
+fn a_trusted_frontend_opens_on_the_shared_address_until_the_owner_switches_back(
+    cx: &mut TestAppContext,
+) {
+    let served = Served::new();
+    let host_lock = std::fs::File::create(served.dir.path().join("lock")).unwrap();
+    host_lock.try_lock().unwrap();
+    globe_host::serve_window_for_test(&served.engine);
+    let build = tempfile::tempdir().unwrap();
+    // One beside the threads, which Globe must refuse to publish.
+    for folder in [build.path(), served.dir.path()] {
+        std::fs::create_dir(folder.join("assets")).unwrap();
+        std::fs::write(folder.join("index.html"), "<main>my frontend</main>").unwrap();
+    }
+    let (shell, w) = served.open(cx);
+    w.simulate_resize(size(px(1200.), px(1600.)));
+    let project = served.engine.spaces()[0].id();
+    until(w, |_| served.engine.service_ready(&project));
+    w.update(|window, cx| {
+        shell.update(cx, |s, cx| s.open_panel(Panel::LocalServer, window, cx));
+    });
+    let pick = |w: &mut VisualTestContext, folder: &std::path::Path| {
+        wait(w, "local-server-frontend-choose");
+        click(w, "local-server-frontend-choose");
+        let folder = folder.to_owned();
+        w.simulate_path_prompt_response(|_| Some(vec![folder]));
+        w.run_until_parked();
+    };
+    pick(w, served.dir.path());
+    assert!(w.debug_bounds("local-server-frontend-trust").is_none());
+    pick(w, build.path());
+    click(w, "local-server-frontend-trust");
+    w.run_until_parked();
+
+    click(w, "local-server-start");
+    let address = copy(w, "local-server-address");
+    assert!(page(&address).ends_with("<main>my frontend</main>"));
+    assert!(w.opened_url().is_none(), "nothing opens without a click");
+    click(w, "local-server-open");
+    until(w, |w| w.opened_url().is_some());
+    let link = w.opened_url().unwrap();
+    assert!(link.starts_with(&format!("{address}/pair#token=")));
+    assert_eq!(clipboard(w), address, "the link is not copied");
+    w.run_until_parked();
+    click(w, "local-server-guest");
+    until(w, |w| {
+        clipboard(w).starts_with(&format!("{address}/pair#token="))
+    });
+
+    click(w, "local-server-stop");
+    wait(w, "local-server-start");
+    click(w, "local-server-frontend-restore");
+    w.run_until_parked();
+    click(w, "local-server-start");
+    let address = copy(w, "local-server-address");
+    assert!(w.debug_bounds("local-server-open").is_none());
+    assert!(!page(&address).contains("my frontend"));
 }

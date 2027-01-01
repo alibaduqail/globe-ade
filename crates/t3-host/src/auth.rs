@@ -46,6 +46,8 @@ pub(super) enum Grant {
 struct StoredSession {
     digest: [u8; 32],
     session: Session,
+    drafts: std::sync::Arc<globe_engine::engine::cli::workflows::ProjectDrafts>,
+    apps: std::sync::Arc<crate::apps::Session>,
     // The store holds the sole sender. Removing a session wakes every socket,
     // including an idle one, without a timer or an entry per connection.
     revocation: (async_channel::Sender<()>, async_channel::Receiver<()>),
@@ -164,6 +166,8 @@ impl Access {
 
     fn includes(self, other: Self) -> bool {
         (!other.operate || self.operate)
+            && (!other.mcp_apps || (self.mcp_apps && other.operate))
+            && (!other.workflows || self.workflows)
             && (!other.changes || self.changes)
             && (!other.read_issues() || self.read_issues())
             && (!other.edit_issues || self.edit_issues)
@@ -188,7 +192,16 @@ impl Access {
             edit_files: files && self.edit_files && has("filesystem:write"),
             git_write: self.git_write && has("source-control:write"),
             terminal: self.terminal && has("terminal:read") && has("terminal:operate"),
-            // Explicit T3 scope requests omit native extensions.
+            mcp_apps: self.operate
+                && self.mcp_apps
+                && has("orchestration:operate")
+                && has("mcp-apps:operate"),
+            // A client requesting chat controls and workflow reads must also
+            // explicitly ask for workflow controls to combine these grants.
+            workflows: self.workflows
+                && has("workflows:read")
+                && (!self.operate || !has("orchestration:operate") || has("workflows:operate")),
+            // Explicit T3 scope requests omit the remaining native extensions.
             issues: false,
             edit_issues: false,
             changes: false,
@@ -224,6 +237,8 @@ impl Credentials {
         let id = Uuid::new_v4();
         let stored = StoredSession {
             digest: token_digest(&token)?,
+            drafts: Default::default(),
+            apps: Default::default(),
             revocation: async_channel::bounded(1),
             session: Session {
                 id,
@@ -256,6 +271,8 @@ impl Store {
         Self {
             owner: StoredSession {
                 digest,
+                drafts: Default::default(),
+                apps: Default::default(),
                 revocation: async_channel::bounded(1),
                 session: Session {
                     id: Uuid::new_v4(),
@@ -407,6 +424,46 @@ impl Store {
             CredentialKind::Pairing => Ok(state.code.take_if(|code| code.id == id).is_some()),
             CredentialKind::Session => Ok(state.revoke_session(id)),
         }
+    }
+
+    pub(super) fn apps(&self, session: Session) -> Option<std::sync::Arc<crate::apps::Session>> {
+        if session.guest || !session.access.operate || !session.access.mcp_apps {
+            return None;
+        }
+        if session.id == self.owner.session.id {
+            return Some(self.owner.apps.clone());
+        }
+        self.credentials
+            .lock()
+            .ok()?
+            .sessions
+            .iter()
+            .find(|s| s.session.id == session.id && s.session.live())
+            .map(|s| s.apps.clone())
+    }
+
+    // Keep definitions and idempotency receipts across reconnects, but never
+    // share either with another login on this listener.
+    pub(super) fn draft_author(&self, session: Session) -> Option<crate::workflows::Author> {
+        if session.guest || !session.access.operate || !session.access.workflows {
+            return None;
+        }
+        let drafts = if session.id == self.owner.session.id {
+            self.owner.drafts.clone()
+        } else {
+            self.credentials
+                .lock()
+                .ok()?
+                .sessions
+                .iter()
+                .find(|s| s.session.id == session.id && s.session.live())?
+                .drafts
+                .clone()
+        };
+        Some(crate::workflows::Author {
+            id: session.id,
+            drafts,
+        })
     }
 
     pub(super) fn watch(&self, session: Session) -> Option<async_channel::Receiver<()>> {

@@ -32,6 +32,9 @@ mod session;
 #[path = "direct/web.rs"]
 mod web;
 
+#[path = "direct/workflows.rs"]
+mod workflows;
+
 #[path = "direct/copy.rs"]
 mod copy;
 
@@ -752,6 +755,8 @@ fn upstream_schemas_accept_the_native_protocol() {
         let listener = fixture.grant(Access {
             operate,
             changes: operate,
+            workflows: false,
+            mcp_apps: false,
             files: operate,
             edit_files: operate,
             terminal: operate,

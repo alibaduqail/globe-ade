@@ -85,6 +85,9 @@ pub(super) enum Method {
     Lifecycle,
     ProjectClones,
     HomeWidgets,
+    WorkflowCapabilities,
+    Workflow,
+    App(crate::apps::Method, String),
     ChangeWidget(widgets::Change),
     Shell,
     ThreadTitles,
@@ -123,6 +126,7 @@ impl Method {
         let terminal = |method| Self::Terminal(Call::new(method, payload));
         let checkout = |method| Self::Vcs(method, identity(payload, "cwd"));
         let git = |method| Self::Git(method, identity(payload, "cwd"));
+        let app = |method| Self::App(method, identity(payload, "threadId"));
         match tag {
             UPLOAD => Self::Upload,
             "server.probe" => Self::Probe,
@@ -134,6 +138,13 @@ impl Method {
             "subscribeServerLifecycle" => Self::Lifecycle,
             "subscribeProjectClones" => Self::ProjectClones,
             "homeWidgets.subscribe" => Self::HomeWidgets,
+            "orbit.workflows.capabilities" => Self::WorkflowCapabilities,
+            "orbit.workflows.run" => Self::Workflow,
+            "orbit.mcpApps.servers" => app(crate::apps::Method::Servers),
+            "orbit.mcpApps.tools" => app(crate::apps::Method::Tools),
+            "mcpApps.callTool" => app(crate::apps::Method::Call),
+            "mcpApps.readResource" => app(crate::apps::Method::Read),
+            "mcpApps.toolInfo" => app(crate::apps::Method::Info),
             "homeWidgets.applyEdits" => Self::ChangeWidget(widgets::Change::Edit),
             "homeWidgets.delete" => Self::ChangeWidget(widgets::Change::Delete),
             "scheduledTasks.runNow" => Self::ChangeWidget(widgets::Change::RunTask),
@@ -271,6 +282,18 @@ impl Method {
                 json!({"_tag":"EnvironmentAuthorizationError","requiredScope":"terminal:read","message":message})
             }
             Self::Terminal(call) => call.failure(fault, message),
+            Self::App(_, thread) => {
+                let reason = match fault {
+                    Denied => "tool-not-callable",
+                    Stale | Missing => "session-stopped",
+                    Invalid => "unsupported-content",
+                    _ => "request-failed",
+                };
+                json!({"_tag":"McpAppRequestError","threadId":thread,"reason":reason,"cause":message})
+            }
+            Self::Workflow | Self::WorkflowCapabilities => {
+                json!({"_tag":"OrbitWorkflowError","message":message})
+            }
             Self::HomeWidgets if fault == Denied => {
                 json!({"_tag":"EnvironmentAuthorizationError","requiredScope":"orchestration:read","message":message})
             }

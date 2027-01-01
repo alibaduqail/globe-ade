@@ -6,6 +6,14 @@ use crate::{
 use serde_json::json;
 
 pub(super) const PAIR: &str = "/api/auth/browser-session";
+pub(super) const LOGOUT: &str = "/api/auth/browser-logout";
+pub(super) const FRAME: &str = "/api/mcp-apps/frame/";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Logout {
+    session_id: String,
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +65,83 @@ impl Request<'_> {
         }
     }
 
+    pub(super) async fn app_frame(&self, shared: &Shared, auth: &Store) -> Result<Response, Error> {
+        // Resource HTML runs with an opaque origin. A top-level navigation,
+        // cross-site embed, bearer request or copied URL cannot open it.
+        if !self.same_origin_browser(shared)?
+            || self.one("sec-fetch-dest")? != Some("iframe")
+            || self.one("sec-fetch-site")? != Some("same-origin")
+        {
+            return Err(Error::Forbidden);
+        }
+        let session = self.browser_cookie(shared, auth)?.ok_or(Error::Forbidden)?;
+        let id = self
+            .path
+            .strip_prefix(FRAME)
+            .and_then(|s| uuid::Uuid::try_parse(s).ok())
+            .ok_or(Error::Missing)?;
+        let mut scope = shared.for_session(session);
+        scope.apps = auth.apps(session);
+        let body = crate::apps::frame(scope, id)
+            .await
+            .map_err(|_| Error::Missing)?;
+        if self
+            .browser_cookie(shared, auth)?
+            .is_none_or(|now| now.id != session.id)
+        {
+            return Err(Error::Forbidden);
+        }
+        let headers = concat!(
+            "Content-Security-Policy: sandbox allow-scripts; frame-ancestors 'self'; default-src 'none'; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; ",
+            "connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'\r\n",
+            "Permissions-Policy: camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), payment=(), usb=()\r\n",
+            "Cross-Origin-Resource-Policy: same-origin\r\n"
+        );
+        Ok(Response::Http(Reply {
+            status: "200 OK",
+            content_type: "text/html; charset=utf-8",
+            headers: headers.into(),
+            body,
+        }))
+    }
+
+    pub(super) async fn logout_browser(
+        &self,
+        shared: &Shared,
+        auth: &Store,
+        socket: &mut Stream,
+        rest: &[u8],
+    ) -> Result<Response, Error> {
+        if !self.same_origin_browser(shared)? {
+            return Err(Error::Forbidden);
+        }
+        let body = self
+            .read_entity("application/json", 256, socket, rest)
+            .await?;
+        let logout: Logout = serde_json::from_slice(&body).map_err(|_| Error::Bad)?;
+        // Another tab can have replaced the cookie since this page connected.
+        // A stale page must neither revoke nor clear the replacement session.
+        let session = self
+            .browser_cookie(shared, auth)?
+            .ok_or(Error::Unauthorized("invalid_credential"))?;
+        if session.id.to_string() != logout.session_id {
+            return Err(Error::Forbidden);
+        }
+        if !auth
+            .revoke(crate::CredentialKind::Session, &logout.session_id)
+            .map_err(|_| Error::Busy)?
+        {
+            return Err(Error::Unauthorized("invalid_credential"));
+        }
+        Ok(Response::Http(Reply {
+            status: "200 OK",
+            content_type: "application/json",
+            headers: cookie(shared, "", 0),
+            body: json!({"authenticated":false}).to_string(),
+        }))
+    }
+
     pub(super) async fn pair_browser(
         &self,
         shared: &Shared,
@@ -73,17 +158,7 @@ impl Request<'_> {
         let pair: Pairing = serde_json::from_slice(&body).map_err(|_| Error::Bad)?;
         let previous = self.browser_cookie(shared, auth)?;
         let (issued, lifetime) = auth.exchange_browser(&pair.credential, previous)?;
-        let secure = if shared.public_origin.is_some() {
-            "; Secure"
-        } else {
-            ""
-        };
-        let headers = format!(
-            "Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n",
-            shared.cookie_name(),
-            issued.token,
-            lifetime.as_secs()
-        );
+        let headers = cookie(shared, &issued.token, lifetime.as_secs());
         let mut body = issued.credential.access.grants(Method::Browser);
         body["expiresAt"] = json!(issued.credential.expires_at);
         Ok(Response::Http(Reply {
@@ -93,4 +168,16 @@ impl Request<'_> {
             body: body.to_string(),
         }))
     }
+}
+
+fn cookie(shared: &Shared, value: &str, seconds: u64) -> String {
+    let secure = if shared.public_origin.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "Set-Cookie: {}={value}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Strict{secure}\r\n",
+        shared.cookie_name(),
+    )
 }

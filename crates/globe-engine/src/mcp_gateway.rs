@@ -1,5 +1,6 @@
 //! The host keeps upstream grants. Each provider gets a local route for the
 //! lifetime of one agent, with authority over that project's servers only.
+pub mod apps;
 mod auth;
 mod discovery;
 mod messages;

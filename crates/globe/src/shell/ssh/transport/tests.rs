@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
 fn ssh_accepts_one_destination_and_an_optional_nonzero_port() {

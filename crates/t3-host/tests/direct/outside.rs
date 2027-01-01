@@ -368,7 +368,7 @@ fn receiving_patches_allows_imports_without_supervised_turns() {
     );
 }
 
-fn managed_workflows(f: &Fixture) -> impl Fn(Action) -> Box<Snapshot> + '_ {
+pub(super) fn managed_workflows(f: &Fixture) -> impl Fn(Action) -> Box<Snapshot> + '_ {
     use globe_core::policy::Policy;
     use globe_engine::engine::cli::{Command as LocalCommand, Reply};
     let file = f._dir.path().join("policy.json");

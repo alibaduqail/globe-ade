@@ -91,7 +91,10 @@ pub(super) async fn serve(
         start(&shared, &auth, stream, &waiting).await
     };
     if let Some((socket, session)) = timeout.or(connect).await {
-        let peer = connection::run(Arc::new(shared.for_session(session)), socket);
+        let mut scope = shared.for_session(session);
+        scope.draft_author = auth.draft_author(session);
+        scope.apps = auth.apps(session);
+        let peer = connection::run(Arc::new(scope), socket);
         if let Some(expiry) = session.expiry {
             let Some(watch) = auth.watch(session) else {
                 return;
@@ -391,7 +394,7 @@ impl<'a> Request<'a> {
             || req.one("dpop")?.is_some()
             || (!matches!(req.one("content-length")?, None | Some("0"))
                 && !(req.method == "POST"
-                    && (matches!(req.path, "/oauth/token" | browser::PAIR)
+                    && (matches!(req.path, "/oauth/token" | browser::PAIR | browser::LOGOUT)
                         || mcp::accepts_body(req.path)))
                 && !(matches!(req.method, "POST" | "PUT" | "PATCH") && hooks::matches(req.path)))
         {
@@ -518,6 +521,12 @@ impl<'a> Request<'a> {
             ("POST", browser::PAIR) if shared.web.is_some() => {
                 self.pair_browser(shared, auth, socket, rest).await
             }
+            ("POST", browser::LOGOUT) if shared.web.is_some() => {
+                self.logout_browser(shared, auth, socket, rest).await
+            }
+            ("GET", path) if path.starts_with(browser::FRAME) && shared.web.is_some() => {
+                self.app_frame(shared, auth).await
+            }
             ("GET", SESSION) => {
                 let Some(session) = self.client_session(shared, auth)? else {
                     return Ok(Response::Json(
@@ -527,6 +536,17 @@ impl<'a> Request<'a> {
                 // Standard clients validate the full descriptor with excess keys rejected.
                 // Negotiate native extensions only for this authenticated session.
                 let mut features = Vec::new();
+                if session.guest {
+                    features.push("guest-v1");
+                } else if session.access.changes {
+                    features.push("saved-changes-v1");
+                }
+                if session.access.workflows && !session.guest {
+                    features.push("project-workflows-v1");
+                }
+                if session.access.mcp_apps && session.access.operate && !session.guest {
+                    features.push("mcp-apps-v1");
+                }
                 if session.access.operate {
                     features.extend(["question-uploads-v1", "message-files-v1", "topic-snooze-v1"]);
                     if shared.permits_copy() {
@@ -550,6 +570,19 @@ impl<'a> Request<'a> {
                     headers,
                     body: session.grants(shared).to_string(),
                 }))
+            }
+            ("POST", "/api/auth/logout") => {
+                // Native clients can end their own temporary login. The
+                // controller, unlike a paired device, owns the listener.
+                let session = self.bearer(auth)?;
+                if session.expiry.is_none()
+                    || !auth
+                        .revoke(crate::CredentialKind::Session, &session.id.to_string())
+                        .map_err(|_| Error::Busy)?
+                {
+                    return Err(Error::Forbidden);
+                }
+                Ok(Response::Json(json!({"authenticated":false})))
             }
             ("POST", TICKET | RPC) => {
                 let session = self.bearer(auth)?;

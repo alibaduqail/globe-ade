@@ -587,6 +587,9 @@ fn prepare(
         Endpoint::Proxy { .. } if tailscale => ShareRoute::Tailscale,
         _ => ShareRoute::Https,
     };
+    if web_dist.is_some() && access.edit_issues {
+        return Err("A custom frontend can’t edit issues. Turn off issue editing first.".into());
+    }
     let mut endpoint = endpoint.prepare()?;
     if let Some(directory) = web_dist {
         endpoint = endpoint.with_web_dist(&directory)?;

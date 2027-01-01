@@ -9,12 +9,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod frontend;
 mod view;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 enum Permission {
     Operate,
     Changes,
+    Workflows,
+    McpApps,
     Issues,
     EditIssues,
     Files,
@@ -31,6 +34,8 @@ struct Grant {
     root: PathBuf,
     name: String,
     host: Option<(PathBuf, String)>,
+    /// The build folder that browser links open. `None` opens app.t3.codes.
+    frontend: Option<PathBuf>,
     extras: BTreeSet<Permission>,
 }
 
@@ -41,6 +46,8 @@ impl Grant {
         Access {
             operate: self.extras.contains(&Permission::Operate),
             changes: self.extras.contains(&Permission::Changes),
+            workflows: self.extras.contains(&Permission::Workflows),
+            mcp_apps: self.extras.contains(&Permission::McpApps),
             issues: self.extras.contains(&Permission::Issues),
             edit_issues: self.extras.contains(&Permission::EditIssues),
             files: self.extras.contains(&Permission::Files),
@@ -57,6 +64,8 @@ enum CopyItem {
     AgentUrl,
     Token,
     Pair(Pairing),
+    /// Opens a one-use link to the custom frontend instead of copying it.
+    Browser,
 }
 
 #[derive(Default)]
@@ -81,6 +90,7 @@ pub(super) struct Sharing {
     task: Option<Task<()>>,
     issuing: Option<Task<()>>,
     link_failed: bool,
+    frontend: frontend::Choice,
 }
 
 impl Sharing {
@@ -94,6 +104,7 @@ impl Sharing {
     }
 
     pub(super) fn reset_draft(&mut self) {
+        self.frontend.abandon();
         self.issuing = None;
         self.link_failed = false;
         if self.pinned().is_none() {
@@ -167,6 +178,7 @@ impl Shell {
             root: project.root.clone(),
             name: project.name(),
             host,
+            frontend: self.sharing.frontend.trusted(space.id()),
             extras,
         })
     }
@@ -185,6 +197,10 @@ impl Shell {
         if self.panel != Some(Panel::LocalServer) || self.share_draft().as_ref() != Some(shown) {
             return;
         }
+        // The host refuses this pair, because a web page never edits issues.
+        if permission == Permission::EditIssues && shown.frontend.is_some() {
+            return;
+        }
         let mut draft = shown.clone();
         if !draft.extras.remove(&permission) {
             draft.extras.insert(permission);
@@ -192,7 +208,11 @@ impl Shell {
                 draft.extras.insert(Permission::Files);
             } else if permission == Permission::EditIssues {
                 draft.extras.insert(Permission::Issues);
+            } else if permission == Permission::McpApps {
+                draft.extras.insert(Permission::Operate);
             }
+        } else if permission == Permission::Operate {
+            draft.extras.remove(&Permission::McpApps);
         } else if permission == Permission::Files {
             draft.extras.remove(&Permission::EditFiles);
         } else if permission == Permission::Issues {
@@ -219,6 +239,7 @@ impl Shell {
         }
         let project_id = space_id(&shown.root);
         let access = shown.access();
+        let web_dist = shown.frontend.clone();
         let route = if shown.extras.contains(&Permission::Tailnet) {
             Publication::PrivateNetwork { https: 8443 }
         } else {
@@ -231,9 +252,17 @@ impl Shell {
             let (end, ended) = async_channel::bounded(1);
             let result = cx
                 .background_spawn(async move {
-                    WindowShare::start_on(&data, &build, &project_id, access, &route, move || {
-                        let _ = end.try_send(());
-                    })
+                    WindowShare::start_on(
+                        &data,
+                        &build,
+                        &project_id,
+                        access,
+                        &route,
+                        web_dist.as_deref(),
+                        move || {
+                            let _ = end.try_send(());
+                        },
+                    )
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
@@ -270,7 +299,12 @@ impl Shell {
         {
             return;
         }
-        let State::Serving { share, copied, .. } = &mut self.sharing.state else {
+        let State::Serving {
+            grant,
+            share,
+            copied,
+        } = &mut self.sharing.state
+        else {
             return;
         };
         let Some(token) = share.token() else {
@@ -281,7 +315,14 @@ impl Shell {
             CopyItem::Address => share.origin().to_owned(),
             CopyItem::AgentUrl => format!("{}/mcp", share.origin()),
             CopyItem::Token => token.to_owned(),
-            CopyItem::Pair(kind) => {
+            CopyItem::Browser if grant.frontend.is_none() => return,
+            CopyItem::Pair(_) | CopyItem::Browser => {
+                let kind = match item {
+                    CopyItem::Pair(kind) => kind,
+                    _ => Pairing::Web,
+                };
+                // The code may only reach the page that this listener serves.
+                let served = format!("{}/pair#token=", share.origin());
                 let issue = share.pairing(kind);
                 *copied = None;
                 self.sharing.issuing = Some(cx.spawn(async move |this, cx| {
@@ -303,14 +344,20 @@ impl Shell {
                         if let State::Serving { copied, share, .. } = &mut shell.sharing.state
                             && share.token().is_some()
                         {
-                            if let Ok(link) = result {
-                                if kind != Pairing::RevokeAgents {
+                            match (item, result) {
+                                (CopyItem::Browser, Ok(link)) if link.starts_with(&served) => {
+                                    cx.open_url(&link);
+                                }
+                                (CopyItem::Browser, _) | (_, Err(_)) => {
+                                    shell.sharing.link_failed = true;
+                                    return;
+                                }
+                                (CopyItem::Pair(Pairing::RevokeAgents), Ok(_)) => {}
+                                (_, Ok(link)) => {
                                     cx.write_to_clipboard(ClipboardItem::new_string(link));
                                 }
-                                *copied = Some(item);
-                            } else {
-                                shell.sharing.link_failed = true;
                             }
+                            *copied = Some(item);
                         }
                     });
                 }));

@@ -5,7 +5,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-const PERMISSIONS: [(Permission, &str, &str, &str); 9] = [
+const PERMISSIONS: [(Permission, &str, &str, &str); 11] = [
     (
         Permission::Tailnet,
         "local-server-tailscale",
@@ -29,6 +29,18 @@ const PERMISSIONS: [(Permission, &str, &str, &str); 9] = [
         "local-server-changes",
         "Saved changes",
         "Read recorded patches and recent tool activity.",
+    ),
+    (
+        Permission::McpApps,
+        "local-server-mcp-apps",
+        "Interactive MCP apps",
+        "Enables Supervise agents and calls to interactive tools on this project’s HTTP servers. Those tools can change external data.",
+    ),
+    (
+        Permission::Workflows,
+        "local-server-workflows",
+        "Project workflows",
+        "Read run status. With Supervise agents, also allow starts, signals, cancellation and private drafts when host policy permits.",
     ),
     (
         Permission::Issues,
@@ -62,7 +74,7 @@ const PERMISSIONS: [(Permission, &str, &str, &str); 9] = [
     ),
 ];
 
-fn detail(text: impl Into<SharedString>) -> Div {
+pub(super) fn detail(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(pt(13.))
         .line_height(pt(18.))
@@ -179,6 +191,9 @@ impl Shell {
                 Some(CopyItem::Pair(Pairing::RevokeAgents)) => {
                     "Outside apps disconnected. Their codes have expired."
                 }
+                Some(CopyItem::Browser) => {
+                    "Opened in your browser. The paired session lasts up to 24 hours."
+                }
                 Some(CopyItem::Pair(Pairing::Guest)) => {
                     "Guest link copied. Guests can read conversations for 15 minutes."
                 }
@@ -220,10 +235,16 @@ impl Shell {
                             .child(copy("local-server-token", "Copy token", CopyItem::Token)),
                     )
                     .child(
-                        detail("One-use links expire after five minutes. A new link replaces the previous unused link. Web and guest links open app.t3.codes."),
+                        detail(format!(
+                            "One-use links expire after five minutes. A new link replaces the previous unused link. Web and guest links open {}.",
+                            if grant.frontend.is_some() { "your custom frontend at this address" } else { "app.t3.codes" },
+                        )),
                     )
                     .child(
                         div().flex().flex_wrap().gap(px(8.))
+                            .when(grant.frontend.is_some(), |row| {
+                                row.child(copy("local-server-open", "Open in browser", CopyItem::Browser))
+                            })
                             .child(copy("local-server-pair", "Pair Globe", CopyItem::Pair(Pairing::Native)))
                             .child(copy("local-server-web-pair", "Pair web", CopyItem::Pair(Pairing::Web))
                                 .when(grant.access().edit_issues, |b| b.off("Web links cannot grant issue editing.")))
@@ -256,6 +277,8 @@ impl Shell {
                 matches!(
                     permission,
                     Permission::EditIssues
+                        | Permission::Workflows
+                        | Permission::McpApps
                         | Permission::EditFiles
                         | Permission::Terminal
                         | Permission::GitWrite
@@ -280,6 +303,10 @@ impl Shell {
                 row = row.child(
                     ui::switch(selector, label, on)
                         .name(format!("{label}. {help}"))
+                        .when(
+                            permission == Permission::EditIssues && grant.frontend.is_some(),
+                            |s| s.off("A custom frontend can’t edit issues."),
+                        )
                         .acts_on(grant.clone())
                         .on_click(cx.listener(move |shell, shown, _, cx| {
                             shell.edit_grant(shown, permission, cx)
@@ -300,6 +327,7 @@ impl Shell {
         page.when(draft.is_some() || !grant.extras.is_empty(), |page| {
             page.child(permissions)
         })
+        .child(self.frontend_section(grant, draft.is_some(), cx))
         .child(detail(note))
     }
 

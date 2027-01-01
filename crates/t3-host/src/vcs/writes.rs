@@ -235,6 +235,7 @@ pub(crate) async fn write(
     let space = shared.space().ok_or(Fault::Denied)?;
     let engine = shared.engine.clone();
     let session = shared.git.clone();
+    let include_working = shared.access.read_files() && !shared.guest;
     let (target, mutation) = parse(kind, payload)?;
     shared
         .reads
@@ -242,7 +243,7 @@ pub(crate) async fn write(
             let checkout = Checkout::open(&engine, &space, &target, stop)?;
             let Some(mutation) = mutation else {
                 let review = checkout.review(stop)?;
-                let mut preview = review.preview(&checkout, stop)?;
+                let mut preview = review.preview(&checkout, stop, include_working)?;
                 checkout.verify(&engine, &space, &target, stop)?;
                 if let Some(id) = &target.repository_id {
                     preview["orbitRepositoryId"] = json!(id);

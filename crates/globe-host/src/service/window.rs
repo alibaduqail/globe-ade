@@ -1,5 +1,6 @@
 use super::{
-    Access, Endpoint, HANDSHAKE, Link, Pairing, Publication, UNAVAILABLE, acquire_on, token_digest,
+    Access, Endpoint, HANDSHAKE, Link, Options, Pairing, Publication, UNAVAILABLE,
+    acquire_configured, token_digest,
 };
 use std::{
     net::Shutdown,
@@ -44,16 +45,20 @@ impl WindowShare {
             project_id,
             access,
             &Publication::Direct(Endpoint::Local),
+            None,
             ended,
         )
     }
 
+    /// `web_dist` is code the owner agreed to run on this listener's origin.
+    /// The host opens and checks the folder itself.
     pub fn start_on(
         data: &Path,
         build: &str,
         project_id: &str,
         access: Access,
         route: &Publication,
+        web_dist: Option<&Path>,
         ended: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         if !crate::taken(data) {
@@ -62,10 +67,14 @@ impl WindowShare {
         let token = super::fresh_token()?;
         let digest = token_digest(&token).ok_or(UNAVAILABLE)?;
         let stream = crate::connect(data).map_err(|_| UNAVAILABLE)?;
-        let mut controller = acquire_on(stream, build, project_id, access, digest, route, || {
-            Ok(None)
-        })?
-        .ok_or(UNAVAILABLE)?;
+        let options = Options {
+            project_id: project_id.into(),
+            access,
+            token_digest: digest,
+        };
+        let mut controller =
+            acquire_configured(stream, build, options, route, web_dist, || Ok(None))?
+                .ok_or(UNAVAILABLE)?;
         let stream = controller
             .input
             .get_ref()

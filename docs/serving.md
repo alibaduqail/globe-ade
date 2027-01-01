@@ -32,6 +32,8 @@ The default listener uses loopback. For another device, use `--tailscale` or con
 | --- | --- |
 | `--operate` | Start supervised turns, send messages, answer requests and stop runs. |
 | `--changes` | Read saved changes and exposed tool activity. |
+| `--workflows` | Read shared project run status. With `--operate`, control eligible runs and use private drafts where allowed by the host policy. |
+| `--mcp-apps` | With `--operate`, invoke interactive tools on enabled project HTTP MCP servers. These tools may change external data. |
 | `--files` | Read tracked text and inspect Git status. |
 | `--edit-files` | Read and replace tracked text, including scripts and configuration. |
 | `--git-write` | Stage, unstage and commit in the project and repositories shared for Git changes. |

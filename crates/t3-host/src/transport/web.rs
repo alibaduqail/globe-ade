@@ -17,7 +17,6 @@ const MAX_HTML: u64 = 1024 * 1024;
 pub(crate) struct WebApp {
     path: PathBuf,
     root: File,
-    assets: File,
 }
 
 impl WebApp {
@@ -27,14 +26,24 @@ impl WebApp {
         }
         let path = directory.canonicalize()?;
         let root = open_physical_root(&path)?;
-        let assets = File::from(openat(
-            &root,
+        Asset::open(&root, "index.html", HTML, false)?;
+        let build = Self { path, root };
+        build.assets()?;
+        Ok(build)
+    }
+
+    // A rebuild can replace the complete assets directory. Always resolve it
+    // under the originally approved folder, without following replacements
+    // that are symbolic links.
+    fn assets(&self) -> io::Result<File> {
+        openat(
+            &self.root,
             "assets",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )?);
-        Asset::open(&root, "index.html", HTML, false)?;
-        Ok(Self { path, root, assets })
+        )
+        .map(File::from)
+        .map_err(io::Error::from)
     }
 
     pub(crate) fn check_profile(&self, profile: &Path) -> io::Result<()> {
@@ -71,7 +80,10 @@ impl WebApp {
                 let media = asset_type(name)
                     .filter(|_| !path.ends_with('/'))
                     .ok_or(Error::Missing)?;
-                return Asset::open(&self.assets, name, media, head).map_err(|_| Error::Missing);
+                return self
+                    .assets()
+                    .and_then(|assets| Asset::open(&assets, name, media, head))
+                    .map_err(|_| Error::Missing);
             }
             _ => {}
         }

@@ -632,6 +632,24 @@ fn web_dist_pairs_on_the_listener_and_issues_read_only_guests() {
     until("share to stop", || {
         matches!(service::share_status(data), Ok(None))
     });
+    // The window only hides this combination. The host is what refuses it.
+    let refused = service::acquire_configured(
+        globe_host::connect(data).unwrap(),
+        &build_id(),
+        Options {
+            project_id: globe_engine::engine::space_id(&root),
+            access: Access {
+                issues: true,
+                edit_issues: true,
+                ..Access::default()
+            },
+            token_digest: service::token_digest(&service::fresh_token().unwrap()).unwrap(),
+        },
+        &route,
+        Some(dist.path()),
+        || panic!("a linked window already owns the project list"),
+    );
+    assert!(refused.err().unwrap().contains("issue"));
     window.leave(Left::Bye);
     assert!(fixture.ended(host));
 }

@@ -158,6 +158,8 @@ fn review_diffs_are_immutable_and_live_text_requires_the_file_grant() {
         operate: true,
         changes: true,
         files: false,
+        workflows: false,
+        mcp_apps: false,
         edit_files: false,
         terminal: false,
         git_write: false,

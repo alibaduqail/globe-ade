@@ -129,11 +129,47 @@ fn exchange_form(code: &str) -> String {
 }
 
 #[test]
+fn direct_logout_revokes_only_the_temporary_bearer_and_all_its_tickets() {
+    let f = Fixture::new();
+    let server = f.listen(true);
+    let alice = server.issue_session(Access::default(), 60).unwrap();
+    let bob = server.issue_session(Access::default(), 60).unwrap();
+    let auth = |secret: &str| format!("Authorization: Bearer {secret}\r\n");
+    let logout = |secret: &str| request(&server, "POST /api/auth/logout", &auth(secret), "");
+    let (status, ticket) = request(
+        &server,
+        "POST /api/auth/websocket-ticket/rpc",
+        &auth(&alice.token),
+        "",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(logout(&token()).0, 403);
+    assert_eq!(
+        logout(&alice.token),
+        (200, serde_json::json!({"authenticated":false}))
+    );
+    assert_eq!(logout(&alice.token).0, 401);
+    let endpoint = format!(
+        "GET /ws?wsTicket={}&orchestrationProtocol=2",
+        ticket["ticket"].as_str().unwrap()
+    );
+    assert_eq!(request(&server, &endpoint, UPGRADE, "").0, 401);
+    for secret in [&token(), &bob.token] {
+        assert_eq!(
+            request(&server, "GET /api/auth/session", &auth(secret), "").1["authenticated"],
+            true
+        );
+    }
+}
+
+#[test]
 fn a_guest_gets_only_fifteen_minutes_of_conversation_reads() {
     let fixture = Fixture::new();
     let server = fixture.grant(Access {
         operate: true,
         changes: true,
+        workflows: true,
+        mcp_apps: true,
         issues: true,
         edit_issues: false,
         files: true,

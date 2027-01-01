@@ -25,7 +25,8 @@ fn each_destination_stays_reachable_in_the_shortest_settings_window(cx: &mut Tes
 #[gpui::test]
 fn each_switch_grants_only_its_own_access_until_settings_close(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
-    w.simulate_resize(size(px(720.), px(760.)));
+    // Tall enough to press every switch without scrolling.
+    w.simulate_resize(size(px(720.), px(1600.)));
     let open = |w: &mut VisualTestContext| {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| s.open_panel(Panel::LocalServer, window, cx));
@@ -79,8 +80,6 @@ fn each_switch_grants_only_its_own_access_until_settings_close(cx: &mut TestAppC
         click(w, selector);
         assert!(shell.read_with(w, |s, _| s.share_draft().unwrap().extras.is_empty()));
     }
-    w.simulate_keystrokes("pagedown");
-    w.run_until_parked();
     for (selector, expected) in [
         ("local-server-operate", [true, false, false, false, false]),
         ("local-server-changes", [false, true, false, false, false]),
@@ -140,4 +139,91 @@ fn switching_projects_discards_access_and_a_pending_press(cx: &mut TestAppContex
         w.run_until_parked();
         assert!(w.debug_bounds("local-server-start").is_none());
     }
+}
+
+#[gpui::test]
+fn a_custom_frontend_needs_agreement_grants_nothing_and_can_be_undone(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(900.), px(1600.)));
+    let open = |w: &mut VisualTestContext| {
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| s.open_panel(Panel::LocalServer, window, cx));
+        });
+        w.run_until_parked();
+    };
+    let frontend = |w: &VisualTestContext| {
+        shell.read_with(w, |s, _| {
+            let grant = s.share_draft().unwrap();
+            assert_eq!(grant.access().scopes(), ["orchestration:read"]);
+            grant.frontend
+        })
+    };
+    let pick = |w: &mut VisualTestContext, folder: &std::path::Path| {
+        click(w, "local-server-frontend-choose");
+        assert!(w.did_prompt_for_paths());
+        let folder = folder.to_owned();
+        w.simulate_path_prompt_response(|_| Some(vec![folder]));
+        w.run_until_parked();
+    };
+    let build = tempfile::tempdir().unwrap();
+    open(w);
+    assert_eq!(frontend(w), None);
+
+    std::fs::write(build.path().join("index.html"), "app").unwrap();
+    pick(w, build.path());
+    assert!(w.debug_bounds("local-server-frontend-trust").is_none());
+
+    std::fs::create_dir(build.path().join("assets")).unwrap();
+    pick(w, build.path());
+    assert_eq!(frontend(w), None, "picking a folder is not an agreement");
+    click(w, "local-server-frontend-cancel");
+    w.run_until_parked();
+    assert!(w.debug_bounds("local-server-frontend-trust").is_none());
+
+    // A web page can't edit issues, whichever the owner turns on first.
+    pick(w, build.path());
+    click(w, "local-server-edit-issues");
+    w.run_until_parked();
+    click(w, "local-server-frontend-trust");
+    w.run_until_parked();
+    assert!(shell.read_with(w, |s, _| s.share_draft().unwrap().frontend.is_none()));
+    click(w, "local-server-issues");
+    w.run_until_parked();
+    click(w, "local-server-frontend-trust");
+    w.run_until_parked();
+    let real = build.path().canonicalize().unwrap();
+    assert_eq!(frontend(w), Some(real.clone()));
+    click(w, "local-server-edit-issues");
+    w.run_until_parked();
+    assert_eq!(frontend(w), Some(real.clone()));
+
+    // The choice outlives Settings, and a folder that waits for review does not.
+    click(w, "local-server-frontend-choose");
+    w.run_until_parked();
+    click(w, "done");
+    let late = real.clone();
+    w.simulate_path_prompt_response(|_| Some(vec![late]));
+    w.run_until_parked();
+    open(w);
+    assert!(w.debug_bounds("local-server-frontend-trust").is_none());
+    assert_eq!(frontend(w), Some(real));
+
+    click(w, "local-server-frontend-restore");
+    w.run_until_parked();
+    assert_eq!(frontend(w), None);
+    assert!(w.debug_bounds("local-server-frontend-restore").is_none());
+
+    // Another project starts without it.
+    pick(w, build.path());
+    click(w, "local-server-frontend-trust");
+    w.run_until_parked();
+    let other = tempfile::tempdir().unwrap();
+    w.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_folders(vec![other.path().to_owned()], window, cx);
+            s.open_panel(Panel::LocalServer, window, cx);
+        });
+    });
+    w.run_until_parked();
+    assert_eq!(frontend(w), None);
 }

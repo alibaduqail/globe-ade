@@ -4,7 +4,7 @@ use crate::{
     chat::tests::worktrees::git,
     history::{History, Record, millis},
     shell::{
-        OpenBoard, OpenRepositories, OpenWorkflows, Shell,
+        OpenBoard, OpenRepositories, OpenWorkflows, Panel, Shell,
         board::tests::{hear, script, script::posted},
         host::tests::{Served, until},
         reading::{ToEnd, ToStart},
@@ -239,6 +239,39 @@ fn automation(
     click(view, "done");
 }
 
+fn integrations(
+    renderer: &mut HeadlessAppContext,
+    shell: &Entity<Shell>,
+    view: &mut VisualTestContext,
+) {
+    // No server is started, no device is leased and the project has no tracker.
+    for (panel, name, control) in [
+        (
+            Panel::LocalServer,
+            "sharing",
+            "local-server-frontend-choose",
+        ),
+        (Panel::Devices, "devices", "device-pool-find"),
+    ] {
+        view.update(|window, cx| shell.update(cx, |s, cx| s.open_panel(panel, window, cx)));
+        until(view, |view| view.debug_bounds(control).is_some());
+        pair(renderer, view, name, &[control]);
+        click(view, "done");
+    }
+    view.update(|window, cx| shell.update(cx, |s, cx| s.show_issues(window, cx)));
+    until(view, |view| view.debug_bounds("issues-error").is_some());
+    click(view, "issue-tracker");
+    until(view, |view| view.debug_bounds("tracker-token").is_some());
+    pair(
+        renderer,
+        view,
+        "trackers",
+        &["tracker-connect", "tracker-cancel"],
+    );
+    click(view, "tracker-cancel");
+    click(view, "done");
+}
+
 fn editor(renderer: &mut HeadlessAppContext, shell: &Entity<Shell>, view: &mut VisualTestContext) {
     let file = shell.read_with(view, |s, _| {
         s.spaces[s.active].project.root.join("checklist.md")
@@ -320,6 +353,7 @@ fn workspace_windows() {
     let (shell, view) = served.open(&mut input);
     view.update(|_, cx| cx.set_reduce_motion(true));
     inbox(&mut renderer, &shell, view);
+    integrations(&mut renderer, &shell, view);
     board(&mut renderer, &shell, view);
     automation(&mut renderer, &shell, view);
     editor(&mut renderer, &shell, view);

@@ -357,6 +357,71 @@ fn pairing_again_replaces_only_the_previous_browser_grant_and_keeps_guest_expiry
 }
 
 #[test]
+fn sign_out_cannot_target_another_tab_or_clear_a_replacement_cookie() {
+    let fixture = Fixture::new();
+    let listener = web_listener(&fixture, Endpoint::Local);
+    let origin = format!("Origin: {}\r\n", listener.origin());
+    let guest = listener.issue_guest_code().unwrap();
+    let (status, head, _) = pair(&listener, &guest, &origin);
+    assert_eq!(status, 200);
+    let cookie = format!("Cookie: {}\r\n", issued_cookie(&head));
+    let get = || request(&listener, SESSION, LOCAL, &format!("{FETCH}{cookie}"));
+    let (_, features, state) = get();
+    assert!(features.contains("guest-v1"));
+    assert!(!features.contains("saved-changes-v1"));
+    let session: Value = serde_json::from_slice(&state).unwrap();
+    let other = listener.issue_session(Access::default(), 60).unwrap();
+    let logout = |headers: &str, id: &Value| {
+        http(
+            &listener,
+            "POST /api/auth/browser-logout",
+            &format!("{LOCAL}:{}", listener.port()),
+            &format!("Content-Type: application/json\r\n{cookie}{headers}"),
+            &json!({"sessionId":id}).to_string(),
+        )
+    };
+    for (headers, id) in [
+        (String::new(), session["sessionId"].clone()),
+        (
+            "Origin: https://example.invalid\r\n".into(),
+            session["sessionId"].clone(),
+        ),
+        (origin.clone(), json!(other.credential.id)),
+        (
+            format!("{origin}Authorization: Bearer {}\r\n", other.token),
+            session["sessionId"].clone(),
+        ),
+    ] {
+        let (status, head, _) = logout(&headers, &id);
+        assert!(status >= 400);
+        assert!(!head.contains("Set-Cookie:"));
+        assert_eq!(get().2, state);
+    }
+    let (status, head, body) = logout(&origin, &session["sessionId"]);
+    assert_eq!(status, 200);
+    assert!(head.contains("Max-Age=0; HttpOnly; SameSite=Strict"));
+    assert_eq!(
+        issued_cookie(&head),
+        format!(
+            "{}=",
+            session["auth"]["sessionCookieName"].as_str().unwrap()
+        )
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"authenticated":false})
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get().2).unwrap()["authenticated"],
+        false
+    );
+    assert_eq!(logout(&origin, &session["sessionId"]).0, 401);
+    let remaining = listener.credentials(CredentialKind::Session).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, other.credential.id);
+}
+
+#[test]
 fn only_an_opted_in_listener_serves_the_app_and_its_history_routes() {
     let fixture = Fixture::new();
     let dist = fixture.shown.root.join("dist");
@@ -414,6 +479,32 @@ fn build_assets_keep_their_bytes_and_mime_types() {
     assert_eq!(status, 200);
     assert!(head.contains("Content-Length: 5\r\n"));
     assert!(body.is_empty());
+}
+
+#[test]
+fn rebuilds_can_replace_assets_without_switching_the_trusted_root() {
+    let f = Fixture::new();
+    let dist = f.shown.root.join("build");
+    let assets = dist.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(dist.join("index.html"), "page").unwrap();
+    fs::write(assets.join("app.js"), "before").unwrap();
+    let server = start(&f, &dist).unwrap();
+    let page = || request(&server, "GET /assets/app.js", LOCAL, "");
+    assert_eq!(page().2, b"before");
+    fs::rename(&assets, dist.join("old")).unwrap();
+    assert_eq!(page().0, 404);
+    fs::write(f.hidden.root.join("app.js"), "private").unwrap();
+    std::os::unix::fs::symlink(&f.hidden.root, &assets).unwrap();
+    assert_eq!(page().0, 404);
+    fs::remove_file(&assets).unwrap();
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("app.js"), "after").unwrap();
+    assert_eq!(page().2, b"after");
+    fs::rename(&dist, f.shown.root.join("moved")).unwrap();
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("app.js"), "untrusted").unwrap();
+    assert_eq!(page().2, b"after");
 }
 
 #[test]

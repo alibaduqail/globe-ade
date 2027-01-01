@@ -1,6 +1,7 @@
 //! The remote half of a desktop-managed SSH session. Its controller owns only
 //! this share. The remote host keeps any turns it already accepted.
 pub(crate) mod protocol;
+pub(crate) mod target;
 
 use super::{serve, threads::project};
 use crate::spaces::Settings;
@@ -104,6 +105,8 @@ impl Request {
         Access {
             operate: self.permissions.contains(&Permission::Operate),
             changes: self.permissions.contains(&Permission::Changes),
+            workflows: false,
+            mcp_apps: false,
             issues: edit_issues || self.permissions.contains(&Permission::Issues),
             edit_issues,
             files: edit_files || self.permissions.contains(&Permission::Files),

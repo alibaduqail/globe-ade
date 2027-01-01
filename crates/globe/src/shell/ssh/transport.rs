@@ -1,18 +1,20 @@
 //! Only this connection's private master can install the loopback forward.
 //! The project and permissions travel on stdin, never in a remote shell command.
 use crate::cli::ssh::protocol::{HEARTBEAT, Pair, Request, readable};
+pub(super) use crate::cli::ssh::target::Destination;
+use crate::cli::ssh::target::{session, ssh};
 use async_channel::{Receiver, Sender};
 use globe_core::process::{self, Leftovers, Limit};
 use std::{
     fs::Permissions,
     io::{self, Write},
-    net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener},
+    net::{Ipv4Addr, Shutdown, TcpListener},
     os::{
         fd::OwnedFd,
-        unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
+        unix::{fs::PermissionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,53 +28,6 @@ const START: &str = "Couldn’t start OpenSSH on this computer.";
 const PAIR: &str = "No pairing code received. Check the host key, key-based sign-in, remote Globe installation and project.";
 const FORWARD: &str = "Couldn’t open the loopback tunnel. Retry for a new port or check that the SSH host allows forwarding.";
 const CLOSED: &str = "The SSH connection ended. Connect again to start a fresh session.";
-
-#[derive(Clone, Hash, PartialEq, Eq)]
-pub(super) struct Destination {
-    host: String,
-    port: Option<u16>,
-}
-
-impl Destination {
-    pub(super) fn parse(host: &str, port: &str) -> Result<Self, &'static str> {
-        let name = |s: &str| {
-            s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        };
-        let (user, address) = match host.split_once('@') {
-            Some((user, address)) => (Some(user), address),
-            None => (None, host),
-        };
-        if host.len() > 320
-            || user.is_some_and(|s| !name(s))
-            || !(name(address) || address.parse::<Ipv6Addr>().is_ok())
-        {
-            return Err("Enter an SSH host or alias, optionally with a username like dev@work.");
-        }
-        let port = if port.is_empty() {
-            None
-        } else {
-            Some(
-                port.parse::<u16>()
-                    .ok()
-                    .filter(|n| *n != 0 && port.bytes().all(|b| b.is_ascii_digit()))
-                    .ok_or("Enter an SSH port between 1 and 65535 or leave it blank.")?,
-            )
-        };
-        Ok(Self {
-            host: host.into(),
-            port,
-        })
-    }
-
-    pub(super) fn label(&self) -> String {
-        match self.port {
-            Some(port) => format!("{} · port {port}", self.host),
-            None => format!("{} · configured SSH port", self.host),
-        }
-    }
-}
 
 struct Control {
     stream: UnixStream,
@@ -255,63 +210,6 @@ pub(super) fn projects(
     projects.sort_unstable();
     projects.dedup();
     Ok(projects)
-}
-
-fn session(program: &Path, destination: &Destination, socket: Option<&Path>) -> Command {
-    let mut command = ssh(program, socket.unwrap_or_else(|| Path::new("none")));
-    command.args(["-T", "-x", "-e", "none"]);
-    for option in [
-        if socket.is_some() {
-            "ControlMaster=yes"
-        } else {
-            "ControlMaster=no"
-        },
-        "ControlPersist=no",
-        "ForkAfterAuthentication=no",
-        "StdinNull=no",
-        "ClearAllForwardings=yes",
-        "GatewayPorts=no",
-        "Tunnel=no",
-        "PermitLocalCommand=no",
-        "ForwardAgent=no",
-        "UpdateHostKeys=no",
-        "VerifyHostKeyDNS=no",
-        "PreferredAuthentications=publickey",
-        "PasswordAuthentication=no",
-        "KbdInteractiveAuthentication=no",
-        "ConnectTimeout=15",
-        "ServerAliveInterval=15",
-        "ServerAliveCountMax=3",
-    ] {
-        command.args(["-o", option]);
-    }
-    if let Some(port) = destination.port {
-        command.arg("-p").arg(port.to_string());
-    }
-    command.args(["--", &destination.host]);
-    command
-}
-
-fn ssh(program: &Path, socket: &Path) -> Command {
-    let mut command = Command::new(program);
-    globe_core::credentials::strip(&mut command);
-    command
-        .current_dir("/")
-        .process_group(0)
-        .env_remove("SSH_ASKPASS")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-S",
-        ])
-        .arg(socket);
-    command
 }
 
 fn forward(

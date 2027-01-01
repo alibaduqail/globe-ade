@@ -53,6 +53,9 @@ Without --scope, the link grants the share's current access for up to 24 hours.
 Explicit scopes must include orchestration:read. You can add orchestration:operate,
 issues:read, issues:write with issues:read, filesystem:read, filesystem:write with
 filesystem:read, source-control:write, and terminal:read together with terminal:operate.
+For project workflows, add workflows:read. If you also grant orchestration:operate,
+include workflows:operate to explicitly grant control on supported hosts.
+Interactive MCP apps need mcp-apps:operate together with orchestration:operate.
 Explicit scopes omit saved patches. Only native clients can edit issues. They can
 post comments and change issues using the host’s tracker account.
 
@@ -61,10 +64,14 @@ Run globe status to check access. Stopping the share ends all sessions.";
 const STOP: &str = "Stop sharing in Settings > Local server or press Ctrl+C in the serving terminal to revoke access.";
 pub(super) const ISSUE_WARNING: &str = "The client can create, close and reopen issues and post public comments using the host’s tracker account.";
 const SHELL_WARNING: &str = "Terminal access allows commands outside this project as the host user without agent approvals.";
+pub(super) const APPS_WARNING: &str = "MCP apps allow calls to interactive tools on enabled project HTTP servers. These tools can change data outside Globe.";
+pub(super) const WORKFLOW_WARNING: &str = "The client can start eligible workflows, signal waits, cancel runs and use private calculation drafts when host policy allows.";
 
 pub(super) fn warnings(access: Access) -> impl Iterator<Item = &'static str> {
     [
         access.edit_issues.then_some(ISSUE_WARNING),
+        access.mcp_apps.then_some(APPS_WARNING),
+        (access.workflows && access.operate).then_some(WORKFLOW_WARNING),
         access.terminal.then_some(SHELL_WARNING),
     ]
     .into_iter()
@@ -193,6 +200,8 @@ pub(super) fn requested_access(scopes: &[&str]) -> Result<Option<Access>, String
     }
     let access = Access {
         operate: scopes.contains(&"orchestration:operate"),
+        workflows: scopes.contains(&"workflows:read"),
+        mcp_apps: scopes.contains(&"mcp-apps:operate"),
         files: scopes.contains(&"filesystem:read"),
         edit_files: scopes.contains(&"filesystem:write"),
         git_write: scopes.contains(&"source-control:write"),

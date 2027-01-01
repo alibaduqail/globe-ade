@@ -553,6 +553,14 @@ mod writes {
                 .contains("never staged")
         );
         assert!(preview["revision"].as_str().is_some());
+        assert!(preview.get("workingPatch").is_none());
+        repo.shared.access.files = true;
+        fs::write(repo.root.join("untracked.txt"), "untracked secret\n").unwrap();
+        let both = repo.preview();
+        let working = both["workingPatch"].as_str().unwrap();
+        assert!(working.contains("+never staged"));
+        assert!(!working.contains("untracked secret"));
+        assert_eq!(both["stagedPatch"], preview["stagedPatch"]);
     }
 
     #[test]

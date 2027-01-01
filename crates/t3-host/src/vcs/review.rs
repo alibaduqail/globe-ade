@@ -429,7 +429,12 @@ impl Review {
         json!({"revision":self.revision,"staged":staged,"unstaged":unstaged})
     }
 
-    pub fn preview(&self, checkout: &Checkout, stop: &Stop) -> Result<Value, Fault> {
+    pub fn preview(
+        &self,
+        checkout: &Checkout,
+        stop: &Stop,
+        include_working: bool,
+    ) -> Result<Value, Fault> {
         let git = Git::checked(&checkout.root, stop)?;
         let patch = git.run(
             &[
@@ -454,6 +459,33 @@ impl Review {
         result["branch"] = json!(self.branch);
         result["headSha"] = json!(self.head);
         result["stagedPatch"] = json!(patch);
+        // A Git grant alone covers only the index. An additional file grant
+        // lets the reviewer compare tracked working files to that index.
+        // Never include the contents of untracked or ignored files.
+        if include_working && self.entries.values().any(|entry| entry.working) {
+            let working = git.run(
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--ignore-submodules=all",
+                    "--",
+                    ".",
+                ],
+                false,
+            );
+            if checkout.review(stop)?.revision != self.revision {
+                return Err(Fault::Stale);
+            }
+            // An oversized or non-text working diff must not block a staged review.
+            result["workingPatch"] = json!(
+                working
+                    .ok()
+                    .filter(|s| s.len() <= globe_core::git::DIFF_PREVIEW_BYTES)
+            );
+        }
         Ok(result)
     }
 }

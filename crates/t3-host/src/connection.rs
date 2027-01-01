@@ -125,6 +125,17 @@ async fn execute(
         // watches this stream for the whole connection, including read-only sessions.
         Method::ProjectClones => Ok(Reply::Watch(Subscription::listening(), vec![json!([])])),
         Method::HomeWidgets => widgets::subscribe(shared).await,
+        Method::App(action, _) => crate::apps::execute(&shared, action, payload)
+            .await
+            .map(Reply::Value),
+        Method::WorkflowCapabilities | Method::Workflow => crate::workflows::direct(
+            &shared,
+            &space,
+            payload,
+            matches!(method, Method::WorkflowCapabilities),
+        )
+        .await
+        .map(Reply::Value),
         Method::ChangeWidget(change) => widgets::change(&shared, change, payload)
             .await
             .map(Reply::Value),

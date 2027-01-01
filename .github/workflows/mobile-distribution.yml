@@ -1,0 +1,149 @@
+# Builds the phone app for one store and, only when asked, submits that build.
+# Nothing runs on push. Each run needs a person to start it, choose one platform,
+# type the app ID and version they mean to ship, and pass the approval of the
+# protected environment that holds the Expo token. docs/mobile-release.md sets
+# up the environments and explains each step.
+name: Mobile distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Store to release to. Each store is its own run.
+        type: choice
+        options: [ios, android]
+        required: true
+      action:
+        description: build makes a store build. The other two also submit one.
+        type: choice
+        options: [build, build-and-submit, submit-existing]
+        default: build
+        required: true
+      identity:
+        description: iOS bundle ID or Android application ID you mean to ship
+        type: string
+        required: true
+      version:
+        description: Version in mobile/app.json you mean to ship, such as 0.1.0
+        type: string
+        required: true
+      build_id:
+        description: For submit-existing only. The EAS build made from this commit.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-distribution-${{ inputs.platform }}
+  cancel-in-progress: false
+
+jobs:
+  distribute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    environment: mobile-store-${{ inputs.platform }}
+    env:
+      EAS_CLI: eas-cli@28.5.0
+      EXPO_NO_TELEMETRY: "1"
+      EXPO_NO_DOTENV: "1"
+      PLATFORM: ${{ inputs.platform }}
+      ACTION: ${{ inputs.action }}
+      IDENTITY: ${{ inputs.identity }}
+      VERSION: ${{ inputs.version }}
+      BUILD_ID: ${{ inputs.build_id }}
+      # Values from the environment. The EAS "production" environment must hold
+      # the same ones, because EAS builds with those.
+      EAS_PROJECT_ID: ${{ vars.EAS_PROJECT_ID }}
+      GLOBE_EXPO_OWNER: ${{ vars.GLOBE_EXPO_OWNER }}
+      EXPO_PUBLIC_GLOBE_RELAY: ${{ vars.EXPO_PUBLIC_GLOBE_RELAY }}
+      GLOBE_ALLOW_NO_RELAY: ${{ vars.GLOBE_ALLOW_NO_RELAY }}
+      GLOBE_APPLE_TEAM: ${{ vars.GLOBE_APPLE_TEAM }}
+      GLOBE_IOS_BUNDLE_IDENTIFIER: ${{ vars.GLOBE_IOS_BUNDLE_IDENTIFIER }}
+      GLOBE_IOS_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.GLOBE_IOS_USES_NON_EXEMPT_ENCRYPTION }}
+      GLOBE_ANDROID_PACKAGE: ${{ vars.GLOBE_ANDROID_PACKAGE }}
+      GLOBE_ASC_APP_ID: ${{ vars.GLOBE_ASC_APP_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - name: Check the request
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: >
+          node mobile/scripts/release-distribution.ts request
+          --platform "$PLATFORM" --action "$ACTION" --identity "$IDENTITY"
+          --version "$VERSION" --build-id "$BUILD_ID"
+          --ref "$REF" --default-branch "$DEFAULT_BRANCH"
+
+      # corepack reads the pnpm version from mobile/package.json.
+      - name: Install the phone project
+        working-directory: mobile
+        run: corepack enable && pnpm install --frozen-lockfile
+
+      - name: Check the release configuration and the archive EAS will upload
+        working-directory: mobile
+        run: |
+          args=(--profile production --platform "$PLATFORM" --require-eas --archive
+            --expect-identity "$IDENTITY" --expect-version "$VERSION")
+          if [ "$GLOBE_ALLOW_NO_RELAY" = "true" ]; then args+=(--allow-no-relay); fi
+          node scripts/release-preflight.ts "${args[@]}"
+
+      - name: Check the submit profile before building
+        if: inputs.action != 'build'
+        working-directory: mobile
+        run: node scripts/release-distribution.ts prepare-submit --platform "$PLATFORM" --asc-app-id "$GLOBE_ASC_APP_ID" --check-only
+
+      - name: Build on EAS
+        if: inputs.action != 'submit-existing'
+        working-directory: mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: >
+          npx --yes "$EAS_CLI" build --platform "$PLATFORM" --profile production
+          --non-interactive --freeze-credentials --wait --json
+          --message "Globe $VERSION from $GITHUB_SHA"
+          > "$RUNNER_TEMP/build.json"
+
+      - name: Read the existing build
+        if: inputs.action == 'submit-existing'
+        working-directory: mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: npx --yes "$EAS_CLI" build:view "$BUILD_ID" --json > "$RUNNER_TEMP/build.json"
+
+      - name: Verify the build
+        id: verified
+        working-directory: mobile
+        run: |
+          args=(--platform "$PLATFORM" --build-json "$RUNNER_TEMP/build.json" --identity "$IDENTITY"
+            --version "$VERSION" --commit "$GITHUB_SHA" --project "$EAS_PROJECT_ID")
+          if [ -n "$GLOBE_EXPO_OWNER" ]; then args+=(--owner "$GLOBE_EXPO_OWNER"); fi
+          if [ "$ACTION" = "submit-existing" ]; then args+=(--build-id "$BUILD_ID"); fi
+          id=$(node scripts/release-distribution.ts verify-build "${args[@]}")
+          echo "build_id=$id" >> "$GITHUB_OUTPUT"
+          echo "Verified $PLATFORM build \`$id\` of $IDENTITY $VERSION from \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the submit profile
+        if: inputs.action != 'build'
+        working-directory: mobile
+        run: node scripts/release-distribution.ts prepare-submit --platform "$PLATFORM" --asc-app-id "$GLOBE_ASC_APP_ID"
+
+      - name: Submit the verified build
+        if: inputs.action != 'build'
+        working-directory: mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          VERIFIED_BUILD: ${{ steps.verified.outputs.build_id }}
+        run: |
+          args=(--platform "$PLATFORM" --profile production --id "$VERIFIED_BUILD" --non-interactive --wait)
+          if [ "$PLATFORM" = "ios" ]; then args+=(--no-auto-testflight-setup); fi
+          npx --yes "$EAS_CLI" submit "${args[@]}"
+          echo "Submitted build \`$VERIFIED_BUILD\`." >> "$GITHUB_STEP_SUMMARY"

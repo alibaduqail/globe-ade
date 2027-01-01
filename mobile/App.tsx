@@ -11,6 +11,9 @@ import { Alert, Linking } from 'react-native';
 import { android } from './src/android.ts';
 import { incomingTarget, type Incoming } from './src/android-watch.ts';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { DirectScreen } from './src/direct/Direct.tsx';
+import { DirectThreadScreen } from './src/direct/DirectThread.tsx';
+import { FrontDoor } from './src/direct/FrontDoor.tsx';
 import { AccountScreen } from './src/screens/Account.tsx';
 import { Requests } from './src/screens/Approve.tsx';
 import { ChangeScreen, ChangesScreen } from './src/screens/Changes.tsx';
@@ -102,9 +105,15 @@ export default function App() {
   }, [ready, incoming, state, navigation]);
   // A phone that is still signing in may be about to hear that it was removed.
   const settled = ready && !(paired && connection.phase === 'connecting');
+  // A project's own link has a token where a computer's has a code.
+  const directLink = link?.includes('/pair#token=') ? link : null;
+  const pairLink = directLink ? null : link;
   useEffect(() => {
-    if (link && settled && !pairFirst) navigation.navigate('Pair');
-  }, [link, settled, pairFirst, navigation]);
+    if (pairLink && settled && !pairFirst) navigation.navigate('Pair');
+  }, [pairLink, settled, pairFirst, navigation]);
+  useEffect(() => {
+    if (directLink && ready) navigation.navigate('Direct', undefined, { pop: true });
+  }, [directLink, ready, navigation]);
   // A tap on an alert opens its place, also while its computer isn't connected yet.
   const [tapped, setTapped] = useState<AlertPlace | null>(null);
   useEffect(() => notifications?.onAlertTap(setTapped), []);
@@ -161,18 +170,27 @@ export default function App() {
                 />
               </>
             ) : pairFirst ? null : (
-              <Stack.Screen name="Start" component={StartScreen} options={{ headerShown: false }} />
+              <Stack.Screen name="Start" options={{ headerShown: false }}>
+                {(props) => (
+                  <FrontDoor>
+                    <StartScreen {...props} />
+                  </FrontDoor>
+                )}
+              </Stack.Screen>
             )}
             {/* With the first computer, and without the last, these make way for the page below. */}
             <Stack.Group navigationKey={paired ? 'paired' : 'first'} screenOptions={{ title: '' }}>
               <Stack.Screen name="Pair" options={{ headerShown: !pairFirst }}>
-                {(props) => (
-                  <PairScreen
-                    link={link}
-                    onLinkUsed={used}
-                    done={() => paired && props.navigation.popTo('Home')}
-                  />
-                )}
+                {(props) => {
+                  const page = (
+                    <PairScreen
+                      link={pairLink}
+                      onLinkUsed={used}
+                      done={() => paired && props.navigation.popTo('Home')}
+                    />
+                  );
+                  return pairFirst ? <FrontDoor>{page}</FrontDoor> : page;
+                }}
               </Stack.Screen>
               <Stack.Screen name="Join" component={JoinScreen} />
               <Stack.Screen
@@ -181,6 +199,11 @@ export default function App() {
                 options={{ title: 'Globe Connect' }}
               />
             </Stack.Group>
+            {/* Apart from the group above, because pairing a computer changes nothing here. */}
+            <Stack.Screen name="Direct" options={{ title: 'Direct project' }}>
+              {(props) => <DirectScreen {...props} link={directLink} onLinkUsed={used} />}
+            </Stack.Screen>
+            <Stack.Screen name="DirectThread" component={DirectThreadScreen} options={{ title: '' }} />
           </Stack.Navigator>
         </NavigationContainer>
       </Requests>

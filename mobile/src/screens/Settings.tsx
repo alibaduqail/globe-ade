@@ -74,6 +74,13 @@ export function SettingsScreen({ navigation }: Props) {
             detail="With the code that it shows"
             press={() => navigation.navigate('Pair')}
           />
+          <Row
+            more
+            icon="link-outline"
+            label="Open a project by its link"
+            detail="Chats, terminal, files and automations over HTTPS"
+            press={() => navigation.navigate('Direct')}
+          />
         </Section>
       </View>
     </ScrollView>

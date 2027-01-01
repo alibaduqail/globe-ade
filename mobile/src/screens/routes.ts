@@ -23,6 +23,9 @@ export type Routes = {
   Join: undefined;
   /** Globe Connect: the devices, and leaving. */
   Account: undefined;
+  /** One project over its own HTTPS address, and one thread of it. */
+  Direct: undefined;
+  DirectThread: { thread: string };
   Home: NavigatorScreenParams<HomeTabs> | undefined;
   /** `#main-chat` of a space, or one task of it. `post` is the one to show first. */
   Channel: { space: string; task?: number; post?: number };

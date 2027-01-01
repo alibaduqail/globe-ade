@@ -1,0 +1,30 @@
+# Replaces .gitignore when EAS packs the mobile project standalone (or under EAS_NO_VCS=1).
+# Keep existing mobile/.gitignore and root mobile ignore rules intact.
+/modules/*/android/build/
+.expo/
+android/
+ios/
+dist/
+expo-env.d.ts
+node_modules/
+.DS_Store
+.verify/
+
+# Never upload local env files, keystores, certificates, or store credentials.
+.env
+.env.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.pem
+AuthKey_*.p8
+google-service-account*.json
+
+# Development tests and local practice scripts are not needed in cloud builds.
+test/
+scripts/practice-*.ts
+coverage/
+*.log
+*.tsbuildinfo

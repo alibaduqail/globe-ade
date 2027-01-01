@@ -16,6 +16,26 @@ If the build has a [Globe Connect relay](#globe-connect), you can also choose **
 
 The app checks each computer's supported operations again after reconnecting. A computer can support chats without boards, queue controls or Git review. The Unread filter uses the computer's unread status. The Connect v1 protocol has no command to mark a thread unread.
 
+## Open a project by its link
+
+The phone can also open one shared project at its own HTTPS address. This needs no paired computer and no Globe Connect. It uses T3 protocol 2, the same one that the web app uses, and it stays apart from the paired computers, their drafts and their alerts.
+
+1. Share the project in Globe on the computer over HTTPS and copy its pairing link, `https://HOST/pair#token=…`. The phone must trust the certificate.
+2. Choose **Open a project by its link**, on the first page or in **Settings**. Paste the link and choose what the phone may do. Reading chats is always part of it, and everything else starts off.
+3. Compare the computer's name and address, then choose **Pair**. The link works once.
+
+Pick a thread to read it, send a message, answer the agent or stop it. Sending needs **Send and approve** and a chat that asks before it acts. The tabs over the chat open the **Terminal**, **Repository**, **Automation** and **MCP** tools, and only those that the access covers.
+
+- The phone keeps the access in protected storage until you disconnect, the computer ends it, or it expires, which takes up to a day. A guest's lasts 15 minutes. **Disconnect** also asks the computer to end it, and says so if the computer didn't confirm.
+- The code goes out in a request body, and the token only in a header. Neither is ever in an address, and a redirect is refused.
+- The connection closes when the app goes to the background or you leave these pages. Drafts stay until the app closes or the access changes.
+- A message or change that got no answer is never sent again. The app says that it is unsure and looks for the message in the chat.
+- New threads start on the computer.
+
+Use **Terminal**, **Repository**, **Automation** or **MCP apps** in an open thread. The [project tools guide](../docs/web.md#project-tools) lists the corresponding host permissions. Interactive apps run in a sandbox. Check the server, tool and arguments before each call. A shell can run commands as the signed-in computer user even outside the project. Grant it only to a trusted device.
+
+`test/direct.test.ts` runs the client against a stand-in for the host. A development build also accepts plain HTTP to `127.0.0.1`. See [production and internal builds](../docs/mobile-release.md) for distribution settings and the release preflight.
+
 ## Run it against the practice computer
 
 The practice computer is the real listener and engine with invented projects and a fake agent. It keeps everything in a temporary folder.

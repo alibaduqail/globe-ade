@@ -1,6 +1,6 @@
 //! The client against a stand-in `curl` and `agent-device`. No gateway, device
 //! or credential is real.
-use super::{Client, GONE, Gateway, Offer, Platform, Renewal};
+use super::{Client, GONE, Gateway, Offer, Platform, Renewal, lease_unknown};
 use globe_testing::script;
 use std::{
     path::{Path, PathBuf},
@@ -204,4 +204,18 @@ fn a_failed_open_closes_its_session_and_a_failed_return_says_so() {
     fake.set("code-DELETE", "404");
     assert!(lease.release().is_ok());
     assert_eq!(fake.count("https://pool.test:4700/v1/leases/lease-1"), 2);
+}
+
+#[test]
+fn only_an_unknown_lease_code_says_the_gateway_lost_the_lease() {
+    assert!(lease_unknown(
+        br#"{"error":{"code":"UNKNOWN_LEASE","message":"Unknown lease: lease-1"}}"#
+    ));
+    // A daemon with streaming off answers any path as an unknown device.
+    assert!(!lease_unknown(
+        br#"{"error":{"code":"UNKNOWN_DEVICE","message":"This path names no stream"}}"#
+    ));
+    assert!(!lease_unknown(br#"{"code":"UNKNOWN_LEASE"}"#));
+    assert!(!lease_unknown(b"Not Found"));
+    assert!(!lease_unknown(b""));
 }

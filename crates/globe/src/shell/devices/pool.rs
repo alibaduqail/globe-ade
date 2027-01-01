@@ -64,7 +64,7 @@ impl Pool {
             .map(|held| held.lease.clone())
     }
 
-    pub(super) fn forget(&mut self, key: &LeaseKey) {
+    fn forget(&mut self, key: &LeaseKey) {
         self.held.retain(|held| held.lease.key != *key);
     }
 
@@ -194,8 +194,7 @@ impl Shell {
                     }
                     cx.notify();
                     if result == Ok(Renewal::Ended) {
-                        pool.forget(&renewing.key);
-                        shell.stop_watching(&renewing.key, cx);
+                        shell.drop_lease(&renewing.key, cx);
                         false
                     } else {
                         true
@@ -222,6 +221,20 @@ impl Shell {
         });
     }
 
+    /// Forgets a lease Globe no longer holds, with its watch and its screenshot.
+    pub(super) fn drop_lease(&mut self, key: &LeaseKey, cx: &mut Context<Self>) {
+        self.devices.pool.forget(key);
+        self.stop_watching(key, cx);
+        if let Some(state) = &mut self.devices.session
+            && state
+                .pool_shot
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == key)
+        {
+            state.clear_pool_shot(cx);
+        }
+    }
+
     fn return_pool_device(&mut self, key: &LeaseKey, cx: &mut Context<Self>) {
         let Some(lease) = self.devices.pool.lease(key) else {
             return;
@@ -237,13 +250,7 @@ impl Shell {
             move |_| lease.release(),
             move |shell, result, cx| match result {
                 Ok(()) => {
-                    shell.devices.pool.forget(&key);
-                    shell.stop_watching(&key, cx);
-                    if let Some(state) = &mut shell.devices.session
-                        && state.pool_shot.as_ref().is_some_and(|s| s.0 == key)
-                    {
-                        state.clear_pool_shot(cx);
-                    }
+                    shell.drop_lease(&key, cx);
                     shell.devices.pool.message = Some(Ok("Returned to the pool."));
                 }
                 Err(why) => shell.devices.pool.message = Some(Err(why)),
@@ -310,8 +317,8 @@ impl Shell {
         const WAIT: &str = "Wait for the pool to answer.";
         let note = |text: String| {
             div()
-                .text_size(px(13.))
-                .line_height(px(19.))
+                .text_size(ui::pt(13.))
+                .line_height(ui::pt(19.))
                 .text_color(ui::MUTED)
                 .child(text)
         };

@@ -113,8 +113,50 @@ fn the_answer_head_gives_the_status_and_codec() {
     assert_eq!(&bytes[at..], b"body");
     let refused = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
     assert_eq!(head(refused).expect("head").expect("whole").0.status, 503);
+    assert_eq!(head(refused).expect("head").expect("whole").0.codec, None);
     assert_eq!(head(b"HTTP/1.1 200 OK\r\n"), Ok(None));
     assert!(head(&[b'x'; 20 << 10]).is_err());
+}
+
+#[test]
+fn the_content_type_names_the_codec_when_simlock_s_own_header_is_missing() {
+    let codec = |bytes: &[u8]| head(bytes).expect("head").expect("complete").0.codec;
+    assert_eq!(
+        codec(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.simlock.stream+h264\r\n\r\n"),
+        Some(Codec::H264)
+    );
+    assert_eq!(
+        codec(b"HTTP/2 200\r\ncontent-type: Application/Vnd.Simlock.Stream+MJPEG; x=1\r\n\r\n"),
+        Some(Codec::Mjpeg)
+    );
+    assert_eq!(
+        codec(
+            b"HTTP/2 200\r\ncontent-type: application/vnd.simlock.stream+h264\r\nsimlock-stream-codec: mjpeg\r\n\r\n"
+        ),
+        Some(Codec::Mjpeg),
+        "Simlock's header comes first"
+    );
+    assert_eq!(
+        codec(b"HTTP/2 200\r\ncontent-type: application/json\r\nsimlock-stream-codec: vp9\r\n\r\n"),
+        None
+    );
+}
+
+#[test]
+fn an_mjpeg_stream_as_simlock_s_capture_frames_it_gives_each_jpeg_as_a_picture() {
+    let mut body = frame(5, br#"{"codec":"mjpeg","width":18,"height":32,"fps":30}"#);
+    body.extend(frame(6, b""));
+    body.extend(frame(3, b"first"));
+    body.extend(frame(6, b""));
+    body.extend(frame(3, b"second"));
+    let chunks = Demuxer::default().push(&body).expect("frames");
+    assert_eq!(
+        chunks,
+        [
+            Chunk::Picture(b"first".to_vec()),
+            Chunk::Picture(b"second".to_vec())
+        ]
+    );
 }
 
 #[test]

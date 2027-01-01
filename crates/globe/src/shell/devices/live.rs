@@ -2,19 +2,25 @@
 //!
 //! Only the owner starts a watch, and only one runs at a time. Closing Devices,
 //! returning or losing the lease, a failure, or watching another lease ends it.
-//! Ending it stops its processes and drops its input sender at once, so input
-//! is revoked before anything else happens. Every result carries the watch it
-//! belongs to, and one for an ended watch is dropped.
+//! Ending it stops its processes and drops its input sender at once, so nothing
+//! queued is sent: the socket only lifts keys still held down before it closes.
+//! Every result carries the watch it belongs to, and one for an ended watch is
+//! dropped.
 //!
 //! The screen comes from the lease's stream route through `curl`. An MJPEG
 //! stream is drawn as it arrives. An H.264 stream needs `ffmpeg`, which turns it
 //! into pictures. When neither works, the watch shows a screenshot every few
 //! seconds and says why.
+//!
+//! A press on the screen is a touch, and a drag goes on past its edge until the
+//! button comes up. After a press the screen has the keyboard, and keys go to
+//! the device as a US keyboard's until the focus or the window goes elsewhere,
+//! which lifts every key still down.
 mod frames;
 mod input;
 
 use super::service::{Frame, sdk_command};
-use super::simlock::{LeaseKey, Platform, Shared};
+use super::simlock::{self, Denied, LeaseKey, Platform, Shared};
 use super::{Session, Shell};
 use crate::{
     pictures,
@@ -25,7 +31,7 @@ use globe_core::process;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input as TextField, InputState as TextState};
 use image::DynamicImage;
-use input::{Phase, Press};
+use input::{Command, Orientation, Phase, Press, Screen, Stroke};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     cell::Cell,
@@ -35,7 +41,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     time::Duration,
@@ -54,6 +60,9 @@ const STOPPED_EARLY: &str = "The live screen stopped.";
 const NO_FFMPEG: &str = "Live H.264 video needs ffmpeg on this computer.";
 const NO_DECODER: &str = "ffmpeg could not decode the live screen.";
 const UNKNOWN_CODEC: &str = "The pool streams in a format Globe can't show.";
+const LEASE_ENDED: &str = "Simlock ended the lease.";
+/// Far more than any refusal Simlock writes.
+const MOST_REFUSAL: usize = 16 << 10;
 
 /// One attempt to watch one lease. The generation only grows, so a result from
 /// an earlier watch of the same lease never counts as current.
@@ -88,6 +97,8 @@ pub(super) enum Event {
     Picture,
     Stills(&'static str),
     Input(InputState),
+    /// The input socket described the screen.
+    Screen(Screen),
     /// The watch cannot go on. The lease may still be held.
     Failed(&'static str),
     /// Simlock ended the lease.
@@ -156,39 +167,117 @@ impl Drop for Process {
     }
 }
 
-pub(super) struct Picture {
-    image: Arc<RenderImage>,
-    size: (u32, u32),
+/// How a picture turns to stand as the device does. serve-sim sends an iOS
+/// framebuffer upright even while the device is sideways or upside down, and
+/// says so in `0x82`, as T3 Code's device view reads it. Simlock keeps saying
+/// `portrait` and keeps touches in the upright frame, so its pictures stay as
+/// they come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Turn {
+    Upright,
+    /// A quarter turn clockwise, for `landscape_left`.
+    Clockwise,
+    /// A quarter turn the other way, for `landscape_right`.
+    Anticlockwise,
+    /// For `portrait_upside_down`.
+    Half,
 }
 
-fn picture(image: DynamicImage) -> Picture {
-    let size = (image.width(), image.height());
-    let image = if size.0.max(size.1) > 1024 {
+impl Turn {
+    const ALL: [Self; 4] = [
+        Self::Upright,
+        Self::Clockwise,
+        Self::Anticlockwise,
+        Self::Half,
+    ];
+
+    /// Only an iOS screen whose framebuffer is no wider than it is tall turns.
+    fn of(platform: Platform, screen: &Screen) -> Self {
+        if platform != Platform::Ios || screen.width > screen.height {
+            return Self::Upright;
+        }
+        match screen.orientation {
+            Orientation::Portrait => Self::Upright,
+            Orientation::LandscapeLeft => Self::Clockwise,
+            Orientation::LandscapeRight => Self::Anticlockwise,
+            Orientation::UpsideDown => Self::Half,
+        }
+    }
+
+    fn apply(self, image: DynamicImage) -> DynamicImage {
+        match self {
+            Self::Upright => image,
+            Self::Clockwise => image.rotate90(),
+            Self::Anticlockwise => image.rotate270(),
+            Self::Half => image.rotate180(),
+        }
+    }
+
+    /// A point on the turned picture, as fractions of the device's own frame.
+    fn raw(self, (x, y): (f32, f32)) -> (f32, f32) {
+        match self {
+            Self::Upright => (x, y),
+            Self::Clockwise => (y, 1. - x),
+            Self::Anticlockwise => (1. - y, x),
+            Self::Half => (1. - x, 1. - y),
+        }
+    }
+}
+
+pub(super) struct Picture {
+    image: Arc<RenderImage>,
+    /// As shown, after the turn.
+    size: (u32, u32),
+    /// How it was turned, so a press maps back into the frame it came from.
+    turn: Turn,
+}
+
+fn picture(image: DynamicImage, turn: Turn) -> Picture {
+    let (width, height) = (image.width(), image.height());
+    let size = match turn {
+        Turn::Clockwise | Turn::Anticlockwise => (height, width),
+        Turn::Upright | Turn::Half => (width, height),
+    };
+    let image = if width.max(height) > 1024 {
         image.thumbnail(1024, 1024)
     } else {
         image
     };
     Picture {
-        image: pictures::drawn(image),
+        image: pictures::drawn(turn.apply(image)),
         size,
+        turn,
     }
 }
 
 /// The newest picture, replaced as workers make them. The panel is told only
-/// when the slot fills, so a fast stream can't queue redraws.
+/// when the slot fills, so a fast stream can't queue redraws. Pictures turn as
+/// the input socket last described the screen.
 #[derive(Default)]
-struct Latest(Mutex<Option<Picture>>);
+struct Latest {
+    slot: Mutex<Option<Picture>>,
+    turn: AtomicU8,
+}
 
 impl Latest {
-    fn publish(&self, picture: Picture, events: &async_channel::Sender<Event>) {
-        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    fn show(&self, image: DynamicImage, events: &async_channel::Sender<Event>) {
+        let turn = Turn::ALL[usize::from(self.turn.load(Ordering::Relaxed)) % Turn::ALL.len()];
+        let picture = picture(image, turn);
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.replace(picture).is_none() {
             let _ = events.try_send(Event::Picture);
         }
     }
 
     fn take(&self) -> Option<Picture> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn turn(&self, turn: Turn) {
+        self.turn.store(turn as u8, Ordering::Relaxed);
     }
 }
 
@@ -201,12 +290,17 @@ pub(super) struct Live {
     picture: Option<Picture>,
     text: Entity<TextState>,
     note: Option<&'static str>,
-    /// Where the finger is while a touch lasts.
+    /// Where the finger is in the device's own frame while a touch lasts.
     touch: Option<(f32, f32)>,
-    outgoing: mpsc::Sender<Vec<Vec<u8>>>,
+    /// The screen takes the keyboard while it has this focus.
+    focus: FocusHandle,
+    focused: bool,
+    outgoing: mpsc::Sender<Vec<Command>>,
     stopper: Arc<Stopper>,
     latest: Arc<Latest>,
     _task: Task<()>,
+    /// Focus coming and going, and the window's activation.
+    _heard: [Subscription; 3],
 }
 
 impl Drop for Live {
@@ -221,8 +315,13 @@ impl Live {
         matches!(self.stage, Stage::Stills(_))
     }
 
-    fn send(&mut self, messages: Vec<Vec<u8>>) -> bool {
-        self.input == InputState::Ready && self.outgoing.send(messages).is_ok()
+    fn send(&mut self, commands: Vec<Command>) -> bool {
+        self.input == InputState::Ready && self.outgoing.send(commands).is_ok()
+    }
+
+    /// Lifts every key still held down on the device, whatever the input's state.
+    fn lift(&self) {
+        let _ = self.outgoing.send(vec![Command::Lift]);
     }
 }
 
@@ -252,7 +351,7 @@ fn media(
     if stills {
         while !stopper.stopped() {
             match lease.screenshot(stopper.flag()) {
-                Ok(Frame { preview, .. }) => latest.publish(picture(preview), &events),
+                Ok(Frame { preview, .. }) => latest.show(preview, &events),
                 Err(why) => {
                     if !stopper.stopped() {
                         let _ = events.try_send(Event::Failed(why));
@@ -297,7 +396,16 @@ fn stream(
     match head.status {
         200 => {}
         401 | 403 => return Event::Failed(REFUSED),
-        404 => return Event::Stills(NOT_STREAMED),
+        // Simlock routes a lease's stream while the lease lives, and says
+        // UNKNOWN_LEASE once it ended. Without that code, streaming is off.
+        404 => {
+            let answer = refusal(&mut body, pending.split_off(start), &mut read);
+            return match simlock::lease_unknown(&answer) {
+                true => Event::Gone(LEASE_ENDED),
+                false => Event::Stills(NOT_STREAMED),
+            };
+        }
+        415 => return Event::Stills(NOT_STREAMED),
         503 => return Event::Stills(WORKER_OFF),
         _ => return Event::Stills(STOPPED_EARLY),
     }
@@ -315,7 +423,7 @@ fn stream(
     let _ = events.try_send(Event::Video);
     let show = |jpeg: &[u8]| {
         if let Ok(image) = frames::jpeg(jpeg) {
-            latest.publish(picture(image), events);
+            latest.show(image, events);
         }
     };
     let mut demuxer = Demuxer::default();
@@ -354,6 +462,20 @@ fn stream(
     }
 }
 
+/// The body of a refusal, which a gateway ends. A body that never ends is read
+/// only as far as it makes JSON.
+fn refusal(body: &mut impl Read, mut answer: Vec<u8>, read: &mut [u8]) -> Vec<u8> {
+    while answer.len() < MOST_REFUSAL
+        && serde_json::from_slice::<serde::de::IgnoredAny>(&answer).is_err()
+    {
+        match body.read(read) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => answer.extend_from_slice(&read[..n]),
+        }
+    }
+    answer
+}
+
 /// `ffmpeg` reading Annex B on standard input and writing PPM pictures. Its
 /// reader thread owns the process, so it is reaped only after the reader stops.
 struct Decoder {
@@ -371,13 +493,13 @@ impl Decoder {
         events: &async_channel::Sender<Event>,
     ) -> Result<Self, &'static str> {
         let mut command = sdk_command(ffmpeg);
+        // Preserve the opening keyframe that ffmpeg reads while probing.
+        // With "nobuffer", an idle screen can stay blank until the next one.
         command.args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostats",
-            "-fflags",
-            "nobuffer",
             "-flags",
             "low_delay",
             "-probesize",
@@ -417,7 +539,7 @@ impl Decoder {
                     match pictures.push(&read[..n]) {
                         Ok(Some(rgb)) => {
                             shown.store(true, Ordering::Relaxed);
-                            latest.publish(picture(DynamicImage::ImageRgb8(rgb)), &events);
+                            latest.show(DynamicImage::ImageRgb8(rgb), &events);
                         }
                         Ok(None) => {}
                         Err(_) => return,
@@ -516,8 +638,12 @@ impl Shell {
                 .name("globe-simlock-input".into())
                 .spawn(move || match lease.input(&stopper) {
                     Ok(socket) => input::pump(socket, queued, stopper, events),
-                    Err(why) => {
-                        let _ = events.try_send(Event::Input(InputState::Off(why)));
+                    Err(denied) => {
+                        let _ = events.try_send(match denied {
+                            Denied::Token => Event::Failed(REFUSED),
+                            Denied::Lease => Event::Gone(LEASE_ENDED),
+                            Denied::Off(why) => Event::Input(InputState::Off(why)),
+                        });
                     }
                 })
         });
@@ -528,6 +654,23 @@ impl Shell {
             return;
         }
         let text = cx.new(|cx| TextState::new(window, cx).placeholder("Text to type"));
+        let focus = cx.focus_handle().tab_stop(true);
+        let heard_focus = {
+            let (gained, lost, left) = (watch.clone(), watch.clone(), watch.clone());
+            [
+                cx.on_focus(&focus, window, move |shell, _, cx| {
+                    shell.focus_live(&gained, true, cx)
+                }),
+                cx.on_blur(&focus, window, move |shell, _, cx| {
+                    shell.focus_live(&lost, false, cx)
+                }),
+                cx.observe_window_activation(window, move |shell, window, cx| {
+                    if !window.is_window_active() {
+                        shell.leave_live(&left, cx);
+                    }
+                }),
+            ]
+        };
         let current = watch.clone();
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = heard.recv().await {
@@ -549,10 +692,13 @@ impl Shell {
             text,
             note: None,
             touch: None,
+            focus,
+            focused: false,
             outgoing,
             stopper,
             latest,
             _task: task,
+            _heard: heard_focus,
         });
         cx.notify();
     }
@@ -586,6 +732,10 @@ impl Shell {
                 }
                 None
             }
+            Event::Screen(screen) => {
+                live.latest.turn(Turn::of(live.platform, &screen));
+                None
+            }
             Event::Failed(why) => Some((why, false)),
             Event::Gone(why) => Some((why, true)),
         };
@@ -594,15 +744,7 @@ impl Shell {
                 session.end_live(cx);
             }
             if gone {
-                self.devices.pool.forget(&watch.lease);
-                if let Some(session) = &mut self.devices.session
-                    && session
-                        .pool_shot
-                        .as_ref()
-                        .is_some_and(|(owner, _)| *owner == watch.lease)
-                {
-                    session.clear_pool_shot(cx);
-                }
+                self.drop_lease(&watch.lease, cx);
             }
             self.devices.pool.message = Some(Err(why));
         }
@@ -622,18 +764,14 @@ impl Shell {
         }
     }
 
-    /// Sends a touch. A move or end counts only within a touch this watch began.
-    fn touch_live(
-        &mut self,
-        watch: &Watch,
-        phase: Phase,
-        at: Option<(f32, f32)>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Sends a touch at a point of the shown picture. A move or end counts only
+    /// within a touch this watch began.
+    fn touch_live(&mut self, watch: &Watch, phase: Phase, at: Option<(f32, f32)>) {
         let Some(live) = self.watched(watch) else {
             return;
         };
-        let Some(at) = at.or(live.touch) else {
+        let turn = live.picture.as_ref().map_or(Turn::Upright, |p| p.turn);
+        let Some(at) = at.map(|at| turn.raw(at)).or(live.touch) else {
             return;
         };
         let send = match (phase, live.touch) {
@@ -648,8 +786,37 @@ impl Shell {
             return;
         }
         live.touch = (phase != Phase::End).then_some(at);
-        if !live.send(vec![input::touch(phase, at.0, at.1)]) {
+        if !live.send(vec![Command::Touch(phase, at.0, at.1)]) {
             live.touch = None;
+        }
+    }
+
+    /// Sends what the keyboard did while the screen had the focus. False when
+    /// input isn't ready, so that the key goes on to Globe.
+    fn key_live(&mut self, watch: &Watch, command: Command) -> bool {
+        self.watched(watch)
+            .is_some_and(|live| live.send(vec![command]))
+    }
+
+    fn focus_live(&mut self, watch: &Watch, focused: bool, cx: &mut Context<Self>) {
+        if let Some(live) = self.watched(watch) {
+            live.focused = focused;
+            if !focused {
+                live.lift();
+            }
+            cx.notify();
+        }
+    }
+
+    /// The window went to the background, where this computer's keys and
+    /// button may come up unseen, so the device's do now.
+    fn leave_live(&mut self, watch: &Watch, cx: &mut Context<Self>) {
+        let Some(live) = self.watched(watch) else {
+            return;
+        };
+        live.lift();
+        if let Some((x, y)) = live.touch.take() {
+            live.send(vec![Command::Touch(Phase::End, x, y)]);
         }
         cx.notify();
     }
@@ -683,8 +850,8 @@ impl Shell {
     pub(super) fn live_view(&self, live: &Live, cx: &mut Context<Self>) -> Div {
         let note = |text: SharedString| {
             div()
-                .text_size(px(13.))
-                .line_height(px(19.))
+                .text_size(ui::pt(13.))
+                .line_height(ui::pt(19.))
                 .text_color(ui::MUTED)
                 .child(text)
         };
@@ -696,7 +863,14 @@ impl Shell {
         };
         let control: SharedString = match live.input {
             InputState::Connecting => "Connecting input…".into(),
-            InputState::Ready => "Click or drag on the screen to touch it.".into(),
+            InputState::Ready if live.focused => {
+                "Your keyboard types on the device. Click outside the screen to type in Globe again."
+                    .into()
+            }
+            InputState::Ready => {
+                "Click or drag on the screen to touch it. After a click, your keyboard types on the device."
+                    .into()
+            }
             InputState::Off(why) => why.into(),
         };
         let ready = live.input == InputState::Ready;
@@ -775,68 +949,97 @@ impl Live {
         let scale = (330. / width as f32).min(374. / height as f32);
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let shown = bounds.clone();
-        let watch = self.watch.clone();
+        let (press, release, hold) = (self.watch.clone(), self.watch.clone(), self.watch.clone());
         let surface = div()
             .id("device-pool-screen")
             .debug_selector(|| "device-pool-screen".into())
+            .role(Role::Application)
+            .aria_label("Leased device screen")
+            .track_focus(&self.focus)
             .w(px(width as f32 * scale))
             .h(px(height as f32 * scale))
             .flex_shrink_0()
             .relative()
             .child(img(ImageSource::Render(picture.image.clone())).size_full())
-            .child(
-                canvas(move |rect, _, _| shown.set(rect), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0(),
-            );
+            .when(self.focused, |s| s.child(ui::ring(2.)))
+            // Keys with Command, Super or Fn are shortcuts of Globe or the system.
+            .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, _, cx| {
+                let keys = &event.keystroke;
+                if keys.modifiers.platform || keys.modifiers.function {
+                    return;
+                }
+                if let Some(usage) = input::keyboard(&keys.key)
+                    && shell.key_live(&press, Command::Key(Stroke::Down, usage))
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_up(cx.listener(move |shell, event: &KeyUpEvent, _, cx| {
+                if let Some(usage) = input::keyboard(&event.keystroke.key)
+                    && shell.key_live(&release, Command::Key(Stroke::Up, usage))
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(
+                move |shell, event: &ModifiersChangedEvent, _, _| {
+                    shell.key_live(&hold, Command::Modifiers(event.modifiers));
+                },
+            ));
         if self.input != InputState::Ready {
-            return Some(surface.into_any_element());
+            let measure = canvas(move |rect, _, _| shown.set(rect), |_, _, _, _| {});
+            return Some(
+                surface
+                    .child(measure.absolute().inset_0())
+                    .into_any_element(),
+            );
         }
-        let (down, moved, up, out) = (bounds.clone(), bounds.clone(), bounds.clone(), bounds);
-        let (begin, drag, lift, leave, away) = (
-            watch.clone(),
-            watch.clone(),
-            watch.clone(),
-            watch.clone(),
-            watch,
+        let (begin, drag, lift) = (self.watch.clone(), self.watch.clone(), self.watch.clone());
+        let (down, moved, up) = (bounds.clone(), bounds.clone(), bounds);
+        let focus = self.focus.clone();
+        // Like a captured pointer: a drag that leaves the screen goes on, held
+        // at its edge, until the button comes up anywhere in the window.
+        let moving = cx.listener(move |shell, event: &MouseMoveEvent, _, _| {
+            if event.pressed_button == Some(MouseButton::Left) {
+                let at = fraction(moved.get(), event.position, true);
+                shell.touch_live(&drag, Phase::Move, at);
+            }
+        });
+        let lifting = cx.listener(move |shell, event: &MouseUpEvent, _, _| {
+            if event.button == MouseButton::Left {
+                let at = fraction(up.get(), event.position, true);
+                shell.touch_live(&lift, Phase::End, at);
+            }
+        });
+        let capture = canvas(
+            move |rect, _, _| shown.set(rect),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        moving(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        lifting(event, window, cx);
+                    }
+                });
+            },
         );
         Some(
             surface
                 .cursor_pointer()
+                .child(capture.absolute().inset_0())
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
                         if let Some(at) = fraction(down.get(), event.position, false) {
-                            shell.touch_live(&begin, Phase::Begin, Some(at), cx);
+                            window.focus(&focus, cx);
+                            shell.touch_live(&begin, Phase::Begin, Some(at));
                             cx.stop_propagation();
                         }
                     }),
                 )
-                .on_mouse_move(cx.listener(move |shell, event: &MouseMoveEvent, _, cx| {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        let at = fraction(moved.get(), event.position, true);
-                        shell.touch_live(&drag, Phase::Move, at, cx);
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |shell, event: &MouseUpEvent, _, cx| {
-                        let at = fraction(up.get(), event.position, true);
-                        shell.touch_live(&lift, Phase::End, at, cx);
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(move |shell, event: &MouseUpEvent, _, cx| {
-                        let at = fraction(out.get(), event.position, true);
-                        shell.touch_live(&leave, Phase::End, at, cx);
-                    }),
-                )
-                .on_hover(cx.listener(move |shell, over: &bool, _, cx| {
-                    if !over {
-                        shell.touch_live(&away, Phase::End, None, cx);
-                    }
-                }))
                 .into_any_element(),
         )
     }

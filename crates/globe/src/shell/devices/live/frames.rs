@@ -3,7 +3,9 @@
 //!
 //! The body is a run of frames: a four-byte big-endian length, then a tag byte
 //! and the payload the length covers with it. The tags follow expo serve-sim's
-//! stream, as Simlock's "Stream the screen and send input" page describes.
+//! stream with Simlock's additions: 1 holds H.264 settings, 2 and 3 a picture,
+//! 4 a JPEG still, 5 the size, 6 a sign of life and 7 the lease's end. An MJPEG
+//! stream sends each JPEG as a picture.
 use image::{DynamicImage, RgbImage};
 
 const BROKEN: &str = "The pool sent a live screen Globe could not read.";
@@ -19,6 +21,16 @@ pub(in crate::shell::devices) enum Codec {
     Mjpeg,
 }
 
+impl Codec {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            n if n.eq_ignore_ascii_case("h264") => Some(Self::H264),
+            n if n.eq_ignore_ascii_case("mjpeg") => Some(Self::Mjpeg),
+            _ => None,
+        }
+    }
+}
+
 /// What the stream's answer said before its body.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::shell::devices) struct Head {
@@ -27,7 +39,8 @@ pub(in crate::shell::devices) struct Head {
 }
 
 /// Reads the status line and headers that `curl --dump-header -` writes ahead
-/// of the body. `None` until the blank line arrives; the rest is body.
+/// of the body. `None` until the blank line arrives; the rest is body. Simlock
+/// names the codec in `simlock-stream-codec` and again in the content type.
 pub(in crate::shell::devices) fn head(bytes: &[u8]) -> Result<Option<(Head, usize)>, &'static str> {
     let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if bytes.len() > MOST_HEAD {
@@ -44,14 +57,23 @@ pub(in crate::shell::devices) fn head(bytes: &[u8]) -> Result<Option<(Head, usiz
         .and_then(|line| line.split(' ').nth(1))
         .and_then(|code| code.parse().ok())
         .ok_or(BROKEN)?;
-    let codec = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("simlock-stream-codec"))
-        .and_then(|(_, value)| match value.trim() {
-            "h264" => Some(Codec::H264),
-            "mjpeg" => Some(Codec::Mjpeg),
-            _ => None,
-        });
+    let header = |wanted: &str| {
+        lines
+            .clone()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value)
+    };
+    let typed = |value: &str| {
+        let media = value.split(';').next().unwrap_or_default();
+        let media = media.trim().to_ascii_lowercase();
+        media
+            .strip_prefix("application/vnd.simlock.stream+")
+            .and_then(Codec::parse)
+    };
+    let codec = header("simlock-stream-codec")
+        .and_then(Codec::parse)
+        .or_else(|| header("content-type").and_then(typed));
     Ok(Some((Head { status, codec }, end + 4)))
 }
 
@@ -74,7 +96,8 @@ pub(in crate::shell::devices) struct Demuxer {
 
 impl Demuxer {
     /// Adds bytes from the body and returns the whole frames they complete.
-    /// Frames with a tag Globe does not use, such as size changes, are skipped.
+    /// Frames with a tag Globe does not use, such as sizes and signs of life,
+    /// are skipped: every picture carries its own size.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Chunk>, &'static str> {
         self.buffer.extend_from_slice(bytes);
         let mut chunks = Vec::new();
@@ -117,7 +140,7 @@ pub(in crate::shell::devices) fn ending(payload: &[u8]) -> &'static str {
         Ok("killed") => "An operator ended the lease.",
         Ok("idle") => "Simlock ended the lease because the device went unused.",
         Ok("device-lost") => "The pool lost the device.",
-        _ => "Simlock ended the lease.",
+        _ => super::LEASE_ENDED,
     }
 }
 

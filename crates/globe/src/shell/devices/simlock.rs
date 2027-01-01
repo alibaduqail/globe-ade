@@ -44,9 +44,12 @@ const UNREADABLE: &str = "The Simlock gateway sent an answer Globe could not rea
 pub(super) const GONE: &str = "The pool no longer offers that device. Find pool devices again.";
 const INPUT_FAILED: &str = "Could not connect input to the leased device. Watching continues.";
 const INPUT_OFF: &str = "The pool takes no input for this device. Watching continues.";
+const NOT_HOLDER: &str =
+    "The gateway lets this token watch the device but not drive it. Watching continues.";
 const OPEN_INPUT: Duration = Duration::from_secs(10);
-/// How often the input socket stops reading to send what is queued.
-const INPUT_POLL: Duration = Duration::from_millis(50);
+/// How often the input socket stops reading to send what is queued, which is
+/// the most a touch or key waits.
+const INPUT_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Gateway {
@@ -618,22 +621,20 @@ impl Lease {
 
     /// Opens the lease's input socket. Reads on it time out quickly, so the
     /// caller can send between them and notice a stop.
-    pub fn input(
-        &self,
-        stopper: &Stopper,
-    ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, &'static str> {
+    pub fn input(&self, stopper: &Stopper) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, Denied> {
         use tungstenite::{
             HandshakeError,
             client::IntoClientRequest,
             http::{HeaderValue, header::AUTHORIZATION},
             protocol::WebSocketConfig,
         };
+        const FAILED: Denied = Denied::Off(INPUT_FAILED);
         let address = format!("{}{}/input", self.client.gateway.base, self.route());
-        let mut url = url::Url::parse(&address).map_err(|_| INPUT_FAILED)?;
+        let mut url = url::Url::parse(&address).map_err(|_| FAILED)?;
         let secure = url.scheme() == "https";
-        let addresses = url.socket_addrs(|| None).map_err(|_| INPUT_FAILED)?;
+        let addresses = url.socket_addrs(|| None).map_err(|_| FAILED)?;
         url.set_scheme(if secure { "wss" } else { "ws" })
-            .map_err(|()| INPUT_FAILED)?;
+            .map_err(|()| FAILED)?;
         let deadline = Instant::now() + OPEN_INPUT;
         let socket = addresses
             .iter()
@@ -641,28 +642,25 @@ impl Lease {
                 TcpStream::connect_timeout(at, deadline.saturating_duration_since(Instant::now()))
                     .ok()
             })
-            .ok_or(INPUT_FAILED)?;
-        let poll = socket.try_clone().map_err(|_| INPUT_FAILED)?;
+            .ok_or(FAILED)?;
+        let poll = socket.try_clone().map_err(|_| FAILED)?;
         for result in [
             socket.set_nodelay(true),
             socket.set_read_timeout(Some(OPEN_INPUT)),
             socket.set_write_timeout(Some(OPEN_INPUT)),
         ] {
-            result.map_err(|_| INPUT_FAILED)?;
+            result.map_err(|_| FAILED)?;
         }
         if stopper.stopped() {
-            return Err(INPUT_FAILED);
+            return Err(FAILED);
         }
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| INPUT_FAILED)?;
+        let mut request = url.as_str().into_client_request().map_err(|_| FAILED)?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.client.gateway.token))
-            .map_err(|_| BAD_TOKEN)?;
+            .map_err(|_| Denied::Off(BAD_TOKEN))?;
         bearer.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, bearer);
         let connector = if secure {
-            tungstenite::Connector::Rustls(Arc::new(tls()?))
+            tungstenite::Connector::Rustls(Arc::new(tls().map_err(|_| FAILED)?))
         } else {
             tungstenite::Connector::Plain
         };
@@ -674,16 +672,19 @@ impl Lease {
             tungstenite::client_tls_with_config(request, socket, Some(config), Some(connector))
                 .map_err(|error| match error {
                     HandshakeError::Failure(tungstenite::Error::Http(answer)) => {
-                        match answer.status().as_u16() {
-                            401 | 403 => REFUSED,
-                            404 | 503 => INPUT_OFF,
-                            _ => INPUT_FAILED,
+                        let code = refusal(answer.body().as_deref().unwrap_or_default());
+                        match (answer.status().as_u16(), code.as_deref()) {
+                            (401, _) => Denied::Token,
+                            (403, _) => Denied::Off(NOT_HOLDER),
+                            (404, Some("UNKNOWN_LEASE")) => Denied::Lease,
+                            (404, _) | (503, Some("INPUT_UNAVAILABLE")) => Denied::Off(INPUT_OFF),
+                            _ => FAILED,
                         }
                     }
-                    _ => INPUT_FAILED,
+                    _ => FAILED,
                 })?;
         poll.set_read_timeout(Some(INPUT_POLL))
-            .map_err(|_| INPUT_FAILED)?;
+            .map_err(|_| FAILED)?;
         Ok(input)
     }
 }
@@ -701,6 +702,37 @@ fn tls() -> Result<rustls::ClientConfig, &'static str> {
         .map_err(|_| INPUT_FAILED)?
         .with_root_certificates(roots)
         .with_no_client_auth())
+}
+
+/// Why the input socket did not open.
+pub(super) enum Denied {
+    /// The gateway does not accept the token.
+    Token,
+    /// The gateway no longer knows the lease.
+    Lease,
+    /// Input is off, and why. The screen may still show.
+    Off(&'static str),
+}
+
+/// The code of a refusal, which Simlock answers as `{"error":{"code","message"}}`.
+fn refusal(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Answer {
+        error: Error,
+    }
+    #[derive(Deserialize)]
+    struct Error {
+        code: String,
+    }
+    serde_json::from_slice::<Answer>(body)
+        .ok()
+        .map(|answer| answer.error.code)
+}
+
+/// Whether a refusal says the gateway does not know the lease. A 404 without
+/// this code means the route is off.
+pub(super) fn lease_unknown(body: &[u8]) -> bool {
+    refusal(body).as_deref() == Some("UNKNOWN_LEASE")
 }
 
 /// Shared with the jobs that use a lease off the UI thread.

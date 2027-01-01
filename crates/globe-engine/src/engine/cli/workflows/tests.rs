@@ -3,6 +3,7 @@ mod agents;
 mod author;
 mod language;
 mod source;
+mod typescript;
 
 use super::*;
 use crate::{
@@ -1033,6 +1034,9 @@ fn a_failed_checkpoint_blocks_a_new_send_and_replays_only_the_saved_receipt() {
 
 mod children;
 mod continuation;
+mod ending;
+mod issues;
+mod lanes;
 mod outcomes;
 mod pools;
 mod retry;

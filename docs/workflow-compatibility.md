@@ -39,13 +39,14 @@ workflow(
 | Steps | `step`, `step.try`, `agent`, `agent.try`, `ask`, `wait`, `sleep`, `invoke`, `within`, `title`, `tags`, `subject`, `stop`, `skip` |
 | Limits | `concurrency` on the workflow, `within(pool, { limit }, …)` around one step, an `Effect.all`, another `within` or an `Effect.gen` |
 | Recovery | `retry` on a step, with optional `Schedule.spaced` or `Schedule.exponential` delays. Explicit `resumeAfter` on the workflow for failed calculations and store operations. |
-| Triggers | `every`, `daily` or `webhook` with an optional delivery key |
-| Control flow | `if`, `else if` and `else` with steps inside, early `return`, `for…of` over a literal, constant or payload array, `Effect.all` with an array or an object |
+| Triggers | `every`, `daily`, `webhook` with an optional delivery key, [`issues.opened` and `pullRequests.opened`](workflow-issue-triggers.md) |
+| Cleanup | One [`onEnd` effect](workflow-cleanup.md) that computes a value or updates a store entry |
+| Control flow | `if`, `else if` and `else` with steps inside, early `return`, `return yield* step(...)`, `for…of` over a literal, constant or payload array, `Effect.all` with an array or an object |
 | Names | `const` for values, schemas and store entries, in the workflow body or above it. Object and array destructuring. |
 | Operators | `+ - * / %`, `< <= > >=`, `=== !==`, `== null`, `!= null`, `&& \|\| ??`, `!`, `? :`, `?.`, template text, spread |
 | Text methods | `toUpperCase`, `toLowerCase`, `trim`, `trimStart`, `trimEnd`, `startsWith`, `endsWith`, `includes`, `indexOf`, `lastIndexOf`, `slice`, `substring`, `at`, `charAt`, `split`, `replace`, `replaceAll`, `padStart`, `padEnd`, `repeat`, `toString`, `length` |
-| Array methods | `map`, `flatMap`, `filter`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf`, `lastIndexOf`, `slice`, `at`, `concat`, `join`, `length` |
-| Functions | `String`, `JSON.parse`, `JSON.stringify`, `Math.min`, `max`, `round`, `floor`, `ceil` and `abs` |
+| Array methods | `map`, `flatMap`, `filter`, `find`, `findIndex`, `some`, `every`, `includes`, `indexOf`, `lastIndexOf`, `slice`, `at`, `concat`, `join`, `reduce`, `toSorted`, `toReversed`, `length` |
+| Functions | `String`, `JSON.parse`, `JSON.stringify`, `Math.min`, `max`, `round`, `floor`, `ceil`, `abs`, `Object.keys`, `values`, `entries` and `fromEntries` |
 | `Option` | `isSome`, `isNone`, `getOrNull`, `getOrUndefined`, `getOrElse` |
 | Effects in a step | `Effect.succeed(value)`, `Effect.sync(() => value)`, `Effect.try(() => value)`, `Effect.void`, and one use of a store entry |
 | Schemas | `String`, `NonEmptyString`, `Number`, `Finite`, `Int`, `Boolean`, `Null`, `Void`, `Unknown`, `Any`, `Json`, `Struct`, `optional`, `optionalKey`, `Array`, `NonEmptyArray`, `Record`, `NullOr`, `Union`, `Literal`, `Literals`, `T3.Tick`, `T3.WebhookRequest` |
@@ -135,11 +136,30 @@ workflow(
 
 In the `Effect.gen` of a `within`, `return` gives the `within` its value and must be the last statement. `return yield* stop(...)` can be anywhere and ends the run.
 
+## Clean up when a run ends
+
+```ts
+const machines = T3.store.entry("machines", Schema.Array(Schema.String));
+
+workflow("fix", {
+  version: 1,
+  payload: Schema.Struct({ name: Schema.String }),
+  onEnd: (payload, end) =>
+    machines.update((list) => Option.getOrElse(list, () => []).filter((id) => id !== end.id)),
+}, Effect.fn(function* (payload, run) {
+  yield* step("machine", { returns: Schema.Void },
+    machines.update((list) => [...Option.getOrElse(list, () => []), run.id]));
+  // …
+}));
+```
+
+`onEnd` runs once when a run completes, stops, is skipped or is cancelled, and never when it pauses. It reads the payload and `end.id`, `end.outcome` and `end.reason`, but no name from the body. [Workflow cleanup](workflow-cleanup.md) says how Globe saves, retries and resumes it.
+
 ## Where Globe differs from T3 Code
 
-- **`Effect.all` runs one step at a time**, in the order you wrote them. Globe accepts `concurrency` for steps, agents and child workflows, and the results are the same. It rejects `concurrency` above 1 when the group has an `ask`, `wait` or `sleep`, because their time limits would start at different moments.
+- **[`Effect.all` can run agents in parallel](workflow-parallel.md).** Request a concurrency above one on a group of single agents and calculations with at least two agents. Each agent must use a different thread. Globe limits active workflow agents to four per host and returns results in source order. Older schedules and external triggers keep running each step in order. Concurrent groups with `ask`, `wait` or `sleep` are rejected.
 - **Pools have a fixed order.** Globe refuses a definition when two saved workflows could wait for each other forever, for example if one enters `a` inside `b` and another enters `b` inside `a`. The same goes for a child that needs a pool its parent holds. Older saved versions count too. The name and limit of a pool must be written out or come from a constant.
-- **Steps of one run never hold two places in the same pool**, because `Effect.all` runs them one at a time.
+- **Steps of one run never hold two places in the same pool.** Members of an `Effect.all` that take a place with `within` run in order.
 - **Only you, a schedule, a webhook or an agent's approved request can start a workflow that uses pools or automatic retries.** An outside tool with workflow access to the project can't.
 - **While a project is shared without the desktop app**, only the runs of its own triggers go on. Other waiting runs are passed over until Globe opens, and a place that another run holds stays taken.
 - **Step names are unique in the whole file**, including between an `if` and its `else`.
@@ -150,17 +170,18 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 - **Undefined values**: a missing value in text or arithmetic pauses the run. T3 Code would write `undefined` or compute `NaN`. Use `??` to give it a fallback.
 - **`JSON.stringify`** can order the keys of an object differently.
 - **Comparing two objects or arrays** pauses the run.
+- **`onEnd` is one store access or one computed value.** Globe has no commands or network calls to clean up after, so a try and its store write are saved together or not at all. T3 Code runs any effect there and can run it more than once.
 
 ## Not supported
 
-- The `onEnd` cleanup hook and custom retry schedules
-- `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and date operations beyond the step timestamp
+- Custom retry schedules, and an `onEnd` with more than one effect, a block body or step services other than the store
+- `let`, assignment, `while`, `switch`, `try`, callbacks with more than a single return statement, custom helpers, regular expressions, mutating `sort` and `reverse`, and date operations beyond the step timestamp
 - `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read or update, `Duration` and `Schedule` outside retries
 - Node modules, commands, `fetch`, and any other access to the computer
 - `quiet`, `environment` and `issue` on an agent, `thread` from anything but an earlier `agent` result of the same run, model options, and every `runtimeMode` except `approval-required`
-- `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `entries` and `transaction` on the store
+- Tracker actions other than the two opening triggers, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `entries` and `transaction` on the store
 - Mixing schedules and webhook triggers, exporting multiple workflows from a file, and passing a workflow value to `invoke`. Name a registered child with `{ name, version }`.
-- Type annotations other than `as const`
+- Type aliases, interfaces and type annotations on local `const` declarations. See [workflow expressions and types](workflow-expressions.md) for supported callbacks, arrays, objects and annotations.
 - Importing a schema or a store entry from another file
 
 ## Limits

@@ -237,10 +237,28 @@ pub(super) struct Entry {
     pub visible_steps: Option<usize>,
     pub steps: Vec<StepRecord>,
     pub phase: Phase,
+    // One journal per member of the concurrent group that is running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<Lane>,
+    // The start approved running its concurrent groups side by side. Older
+    // runs, and runs of triggers approved before, keep them in order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel: bool,
     pub revision: u64,
     pub pauses: u32,
     pub started_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_end: Option<super::ending::End>,
+}
+
+// An unstarted lane has no steps and waits as Ready.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Lane {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepRecord>,
+    pub phase: Phase,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +272,8 @@ pub(super) enum Phase {
         waiting: bool,
         stop: Option<Interrupt>,
     },
+    // Each lane of a concurrent group has its own phase.
+    Group,
     Ask {
         request: Prompt,
         kind: Option<String>,
@@ -284,6 +304,8 @@ pub(super) enum Phase {
     Stopped(String),
     Skipped(String),
     Cancelled(String),
+    // The body ended and its onEnd cleanup is due. Its record keeps how.
+    Ending,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -299,7 +321,9 @@ impl Phase {
             Self::Agent { stop: Some(_), .. }
             | Self::Child { cancel: Some(_) }
             | Self::Agent { waiting: false, .. }
-            | Self::Ready => Status::Running,
+            | Self::Group
+            | Self::Ready
+            | Self::Ending => Status::Running,
             Self::Agent { waiting: true, .. }
             | Self::Child { cancel: None }
             | Self::Ask { .. }
@@ -316,39 +340,72 @@ impl Phase {
     }
 }
 
+fn phase_detail(phase: &Phase, steps: &[StepRecord]) -> Option<String> {
+    match phase {
+        Phase::Stopped(reason) | Phase::Skipped(reason) | Phase::Cancelled(reason) => {
+            Some(reason.clone())
+        }
+        Phase::Agent {
+            stop: Some(Interrupt::Cancel(_)),
+            ..
+        } => Some("Cancelling the active turn…".into()),
+        Phase::Agent {
+            stop: Some(Interrupt::Timeout),
+            ..
+        } => Some("Stopping the timed-out turn…".into()),
+        Phase::Agent { waiting: true, .. } => Some("Answer the agent in its thread.".into()),
+        Phase::Child { cancel: Some(_) } => Some("Stopping the child workflow…".into()),
+        Phase::Child { cancel: None } => Some("Waiting for the child workflow.".into()),
+        Phase::Wait { channel, .. } => Some(match channel {
+            Some(channel) => format!("Waiting for a signal on {channel}."),
+            None => "Waiting for a JSON signal.".into(),
+        }),
+        Phase::Ask { request, .. } => Some(request.title.chars().take(256).collect()),
+        Phase::Queue { .. } | Phase::Retry { .. } => {
+            steps.last().and_then(|step| step.detail.clone())
+        }
+        Phase::Paused { .. } | Phase::Sleep { .. } => steps
+            .iter()
+            .rev()
+            .find(|s| s.visible())
+            .and_then(|step| step.detail.clone()),
+        _ => None,
+    }
+}
+
 impl Entry {
+    // A group waits when none of its lanes has anything to do but wait.
+    pub(super) fn status(&self) -> Status {
+        let halted = self.halted();
+        let busy = |lane: &Lane| match lane.phase {
+            Phase::Agent { waiting: false, .. } | Phase::Agent { stop: Some(_), .. } => true,
+            Phase::Ready => !halted && !lane.steps.is_empty(),
+            _ => false,
+        };
+        if matches!(self.phase, Phase::Group) && !self.lanes.iter().any(busy) {
+            return Status::Waiting;
+        }
+        self.phase.status()
+    }
+
     pub(super) fn summary(&self, full: bool) -> Run {
-        let status = self.phase.status();
+        let status = self.status();
+        // An unconfirmed member requires different recovery from a known failure.
         let detail = match &self.phase {
-            Phase::Stopped(reason) | Phase::Skipped(reason) | Phase::Cancelled(reason) => {
-                Some(reason.clone())
-            }
-            Phase::Agent {
-                stop: Some(Interrupt::Cancel(_)),
-                ..
-            } => Some("Cancelling the active turn…".into()),
-            Phase::Agent {
-                stop: Some(Interrupt::Timeout),
-                ..
-            } => Some("Stopping the timed-out turn…".into()),
-            Phase::Agent { waiting: true, .. } => Some("Answer the agent in its thread.".into()),
-            Phase::Child { cancel: Some(_) } => Some("Stopping the child workflow…".into()),
-            Phase::Child { cancel: None } => Some("Waiting for the child workflow.".into()),
-            Phase::Wait { channel, .. } => Some(match channel {
-                Some(channel) => format!("Waiting for a signal on {channel}."),
-                None => "Waiting for a JSON signal.".into(),
-            }),
-            Phase::Ask { request, .. } => Some(request.title.chars().take(256).collect()),
-            Phase::Queue { .. } | Phase::Retry { .. } => {
-                self.steps.last().and_then(|step| step.detail.clone())
-            }
-            Phase::Paused { .. } | Phase::Sleep { .. } => self
-                .steps
+            _ if self.on_end.is_some() && !status.ended() => self.end_detail(),
+            phase if self.lanes.is_empty() => phase_detail(phase, &self.steps),
+            Phase::Queue { .. } => Some("Queued to take back its places.".into()),
+            Phase::Cancelled(reason) => Some(reason.clone()),
+            Phase::Paused { uncertain: true } => self
+                .lanes
                 .iter()
-                .rev()
-                .find(|s| s.visible())
-                .and_then(|step| step.detail.clone()),
-            _ => None,
+                .filter(|lane| matches!(lane.phase, Phase::Paused { uncertain: true }))
+                .find_map(|lane| phase_detail(&lane.phase, &lane.steps)),
+            _ => self
+                .lanes
+                .iter()
+                .filter(|lane| !matches!(lane.phase, Phase::Cancelled(_)))
+                .find_map(|lane| phase_detail(&lane.phase, &lane.steps)),
         };
         let result = if status == Status::Completed {
             match &self.phase {
@@ -387,50 +444,55 @@ impl Entry {
             updated_at: self.updated_at.clone(),
             ended_at: status.ended().then(|| self.updated_at.clone()),
             uncertain: matches!(self.phase, Phase::Paused { uncertain: true }),
-            cancelling: matches!(
-                self.phase,
-                Phase::Agent { stop: Some(_), .. } | Phase::Child { cancel: Some(_) }
-            ),
+            cancelling: self.stopping() || matches!(self.phase, Phase::Child { cancel: Some(_) }),
             progress: self.progress(),
         }
     }
 
     pub(super) fn progress(&self) -> Progress {
+        // A lane that still runs or has failed keeps the two-second refresh going.
+        let current = self
+            .on_end
+            .as_ref()
+            .map(|end| (&end.step, &self.phase))
+            .or_else(|| {
+                self.lanes
+                    .iter()
+                    .filter_map(|lane| Some((lane.steps.last()?, &lane.phase)))
+                    .filter(|(step, _)| step.status != StepStatus::Completed)
+                    .min_by_key(|(step, _)| step.status != StepStatus::Running)
+            })
+            .or_else(|| {
+                let last = self.records().rev().find(|s| s.visible())?;
+                Some((last, &self.phase))
+            });
         Progress {
             done: self
-                .steps
-                .iter()
+                .records()
                 .filter(|step| step.visible() && step.status == StepStatus::Completed)
                 .count(),
             failed: self
-                .steps
-                .iter()
+                .journal()
                 .filter(|step| step.status == StepStatus::Failed)
                 .count(),
             total: self.visible_steps.unwrap_or(self.total).saturating_sub(
-                self.steps
-                    .iter()
+                self.records()
                     .filter(|step| step.skipped && step.kind != "body")
                     .count(),
             ),
-            step: self
-                .steps
-                .iter()
-                .rev()
-                .find(|s| s.visible())
-                .map(|step| Current {
-                    name: step.name.clone(),
-                    // A resumed run waits for its places, not for this step.
-                    kind: match self.phase {
-                        Phase::Queue { .. } => super::pools::KIND.into(),
-                        Phase::Retry { .. } => "retry".into(),
-                        _ => step.kind.clone(),
-                    },
-                    status: step.status,
-                    started_at: step.started_at.clone(),
-                    thread_id: step.thread_id.clone(),
-                    child_run_id: step.child_run_id.clone(),
-                }),
+            step: current.map(|(step, phase)| Current {
+                name: step.name.clone(),
+                // A resumed run waits for its places, not for this step.
+                kind: match (&self.phase, phase) {
+                    (Phase::Queue { .. }, _) => super::pools::KIND.into(),
+                    (_, Phase::Retry { .. }) => "retry".into(),
+                    _ => step.kind.clone(),
+                },
+                status: step.status,
+                started_at: step.started_at.clone(),
+                thread_id: step.thread_id.clone(),
+                child_run_id: step.child_run_id.clone(),
+            }),
         }
     }
 
@@ -462,7 +524,7 @@ impl Entry {
             run: self.summary(true),
             input: self.input.clone(),
             key: self.key.clone(),
-            steps: self.steps.iter().filter(|s| s.visible()).cloned().collect(),
+            steps: self.journal().filter(|s| s.visible()).cloned().collect(),
             questions: self.question().into_iter().collect(),
         }
     }

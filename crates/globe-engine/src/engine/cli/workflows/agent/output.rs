@@ -56,8 +56,7 @@ pub(super) fn run(book: &Book, entry: &Entry, full: bool) -> Value {
 
 pub(super) fn detail(book: &Book, entry: &Entry) -> Value {
     let steps: Vec<_> = entry
-        .steps
-        .iter()
+        .journal()
         .filter(|s| s.visible())
         .map(|step| {
             let mut value = json!({

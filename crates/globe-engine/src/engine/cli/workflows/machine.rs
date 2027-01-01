@@ -58,7 +58,7 @@ fn failed(reason: &str) -> Value {
 }
 
 impl StepRecord {
-    fn open(step: &Step, now: Timestamp) -> Self {
+    pub(super) fn open(step: &Step, now: Timestamp) -> Self {
         Self {
             name: step.name().to_owned(),
             kind: step.kind().to_owned(),
@@ -86,7 +86,7 @@ fn display(value: &Value) -> String {
     }
 }
 
-fn reason(value: Option<String>) -> Result<Option<String>, String> {
+pub(super) fn reason(value: Option<String>) -> Result<Option<String>, String> {
     let value = value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if value
         .as_ref()
@@ -117,7 +117,11 @@ impl Prompt {
 }
 
 pub(super) enum StartScope<'a> {
+    // Its concurrent groups run in order. Hooks, and timers saved before
+    // groups could run side by side, never approved more.
     Project(Option<String>),
+    // The owner, or a trigger saved with its groups in view, starts the run.
+    Approved(Option<String>),
     Conversation(&'a Actor, &'a Model),
 }
 
@@ -141,13 +145,15 @@ impl Entry {
         if !valid_run_input(key.as_deref(), &input) {
             return Err("Use up to 64 KiB of JSON input with at most 16 levels of nesting.".into());
         }
-        let (project, actor, loop_model) = match scope {
+        let (project, actor, loop_model, approved) = match scope {
             StartScope::Conversation(actor, model) => (
                 None,
                 Some(actor),
                 definition.requires_loop_review().then_some(model),
+                true,
             ),
-            StartScope::Project(project) => (project, None, None),
+            StartScope::Project(project) => (project, None, None, false),
+            StartScope::Approved(project) => (project, None, None, true),
         };
         let expanded = definition.expand_loops(book, &input, actor)?;
         let definition = expanded.as_deref().unwrap_or(definition);
@@ -173,10 +179,13 @@ impl Entry {
             visible_steps: definition.program.as_ref().map(|_| definition.step_count()),
             steps: Vec::new(),
             phase: Phase::Ready,
+            lanes: Vec::new(),
+            parallel: approved && book.has_lanes(definition),
             revision: 1,
             pauses: 0,
             started_at: now.to_string(),
             updated_at: now.to_string(),
+            on_end: None,
         };
         entry.title = definition.check_input_fields(&entry.input, entry.project.as_deref())?;
         for step in &definition.steps {
@@ -379,6 +388,11 @@ impl Entry {
     }
 
     pub(super) fn fail(&mut self, detail: &str, uncertain: bool, now: Timestamp) {
+        // A run in its cleanup has finished its body, so it stops there.
+        if self.on_end.is_some() {
+            self.halt_ending(detail, now);
+            return;
+        }
         self.pauses = self.pauses.saturating_add(1);
         self.end_step(detail, now);
         self.phase = Phase::Paused { uncertain };
@@ -415,7 +429,7 @@ impl Entry {
         self.phase = Phase::Cancelled(reason);
     }
 
-    fn recheck_delivery(&mut self, stop: Option<Interrupt>) -> Result<(), String> {
+    pub(super) fn recheck_delivery(&mut self, stop: Option<Interrupt>) -> Result<(), String> {
         let step = self.steps.last_mut().ok_or(STALE)?;
         step.status = StepStatus::Running;
         step.ended_at = None;
@@ -429,6 +443,12 @@ impl Entry {
 
     pub(super) fn advance(&mut self, definition: &Definition, now: Timestamp) {
         while let Some(step) = definition.steps.get(self.steps.len()) {
+            if self.parallel
+                && let Some(group) = definition.group_at(self.steps.len())
+            {
+                self.open_group(definition, group.lanes, now);
+                return;
+            }
             self.steps.push(StepRecord::open(step, now));
             if let Err(error) = self.evaluate(definition, step, now) {
                 self.pause_step(definition, &error, now);
@@ -466,6 +486,12 @@ impl Entry {
         definition: &Definition,
         now: Timestamp,
     ) -> Result<(), String> {
+        if self.on_end.is_some() {
+            return self.end_admitted(now);
+        }
+        if !self.lanes.is_empty() {
+            return self.resume_lanes(definition, now);
+        }
         let step = self.steps.last_mut().ok_or(STALE)?;
         if step.kind == pools::KIND {
             self.complete(None, now);
@@ -582,6 +608,21 @@ impl Entry {
         if self.phase.status().ended() {
             return Err("This run has ended.".into());
         }
+        // Only the cleanup is left, so only a cancel or a resume applies.
+        if self.on_end.is_some() {
+            self.touch(now)?;
+            return match change {
+                Change::Cancel { reason: why } => {
+                    let detail = reason(why)?.unwrap_or_else(|| "Cancelled by the user.".into());
+                    self.cancel_ending(detail, now)
+                }
+                Change::Resume | Change::Retry => self.resume_ending(definition, now),
+                Change::Forget => Err("Cancel the active run before removing it.".into()),
+                Change::Deliver { .. } | Change::Signal { .. } | Change::Withdraw { .. } => {
+                    Err(STALE.into())
+                }
+            };
+        }
         if self.wait_expired(now)
             && matches!(
                 change,
@@ -591,6 +632,9 @@ impl Entry {
             return Err("This wait has timed out.".into());
         }
         self.touch(now)?;
+        if !self.lanes.is_empty() {
+            return self.apply_group(definition, change, now);
+        }
         match change {
             Change::Deliver { name, value } => {
                 if !matches!(self.phase, Phase::Wait { .. })
@@ -675,22 +719,9 @@ impl Entry {
                     return self.recheck_delivery(None);
                 }
                 let queue = self.return_detail(definition);
-                let step = self.steps.last_mut().ok_or(STALE)?;
-                step.attempts = step.attempts.checked_add(1).ok_or(STALE)?;
-                step.failures.push(Failure {
-                    retrying: false,
-                    thread_id: step.thread_id.take(),
-                    detail: step.detail.take().unwrap_or_default(),
-                    ended_at: step.ended_at.take().unwrap_or_default(),
-                });
-                if step.failures.len() > 8 {
-                    step.failures.remove(0);
-                }
-                step.status = StepStatus::Running;
-                step.started_at = now.to_string();
-                step.result = None;
+                self.reopen(now)?;
                 if queue.is_some() {
-                    step.detail = queue;
+                    self.steps.last_mut().ok_or(STALE)?.detail = queue;
                     self.phase = Phase::Queue { returning: true };
                 } else {
                     self.repeat(definition, now)?;
@@ -698,6 +729,25 @@ impl Entry {
             }
             Change::Forget => return Err("Cancel the active run before removing it.".into()),
         }
+        Ok(())
+    }
+
+    // A manual resume starts a new series of attempts at the failed step.
+    pub(super) fn reopen(&mut self, now: Timestamp) -> Result<(), String> {
+        let step = self.steps.last_mut().ok_or(STALE)?;
+        step.attempts = step.attempts.checked_add(1).ok_or(STALE)?;
+        step.failures.push(Failure {
+            retrying: false,
+            thread_id: step.thread_id.take(),
+            detail: step.detail.take().unwrap_or_default(),
+            ended_at: step.ended_at.take().unwrap_or_default(),
+        });
+        if step.failures.len() > 8 {
+            step.failures.remove(0);
+        }
+        step.status = StepStatus::Running;
+        step.started_at = now.to_string();
+        step.result = None;
         Ok(())
     }
 }

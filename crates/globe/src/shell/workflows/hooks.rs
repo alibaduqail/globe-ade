@@ -10,37 +10,41 @@ impl Shell {
         cx: &Context<Self>,
     ) -> ui::Button {
         let root = self.spaces[self.active].project.root.clone();
-        button("workflow-hook", "Webhook…")
-            .small()
-            .when(self.placeholder, |b| b.off("Open a local project first."))
-            .when(!enabled || self.workflows.writing, |b| {
-                b.off("Enable workflows to create a webhook.")
-            })
-            .when(!policy::current().allows(Capability::WebhookTasks), |b| {
-                b.off("Webhooks are disabled on this computer.")
-            })
-            .acts_on(((def.name.clone(), Serial(def.version as usize)), root))
-            .on_click(cx.listener(
-                |s,
-                 ((name, version), root): &((String, Serial), std::path::PathBuf),
-                 window,
-                 cx| {
-                    s.edit_hook(name.clone(), version.0 as u32, space_id(root), window, cx);
-                },
-            ))
+        button(
+            "workflow-hook",
+            if def.tracker_triggers().is_empty() {
+                "Webhook…"
+            } else {
+                "Tracker trigger…"
+            },
+        )
+        .small()
+        .when(self.placeholder, |b| b.off("Open a local project first."))
+        .when(!enabled || self.workflows.writing, |b| {
+            b.off("Enable workflows to add a trigger.")
+        })
+        .when(!policy::current().allows(Capability::WebhookTasks), |b| {
+            b.off("Workflow triggers are disabled on this computer.")
+        })
+        .acts_on(((def.name.clone(), Serial(def.version as usize)), root))
+        .on_click(cx.listener(
+            |s, ((name, version), root): &((String, Serial), std::path::PathBuf), window, cx| {
+                s.edit_hook(name.clone(), version.0 as u32, space_id(root), window, cx);
+            },
+        ))
     }
 
     pub(super) fn workflow_hooks(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
         if snapshot.hooks.is_empty() {
             return view::card()
                 .debug_selector(|| "workflow-hooks-empty".into())
-                .child(heading("No webhooks"))
+                .child(heading("No triggers"))
                 .child(hint(
-                    "Open a definition and choose Webhook to receive events for this project.",
+                    "Open a definition and choose Tracker trigger or Webhook to receive events for this project.",
                 ));
         }
         column()
-            .child(hint("Add the secret path to the project’s sharing URL. Anyone with the full URL can start this version while the host allows agent turns. Use HTTPS outside this Mac."))
+            .when(snapshot.hooks.iter().any(|h| h.opened.is_none()), |d| d.child(hint("Add a webhook’s secret path to the project’s sharing URL. Anyone with the full URL can start that version while the host allows agent turns. Use HTTPS outside this Mac.")))
             .children(snapshot.hooks.iter().enumerate().map(|(i,h)|self.hook_card(i,h,snapshot.enabled,cx)))
     }
 
@@ -54,35 +58,40 @@ impl Shell {
             ("pause", "Pause", HookChange::Pause)
         };
         let change = h.change(toggle);
-        let copied = self.workflows.copied.as_ref() == Some(&h.id);
+        let webhook = h.opened.is_none();
+        let copied = webhook && self.workflows.copied.as_ref() == Some(&h.id);
         let mut actions = row()
-            .child(
-                button(
-                    format!("hook-copy-{i}"),
-                    if copied {
-                        "Path copied"
-                    } else {
-                        "Copy secret path"
-                    },
-                )
-                .small()
-                .when(!allowed || busy, |b| b.off("The path is unavailable."))
-                .acts_on(selected.clone())
-                .on_click(cx.listener(|s, (id, _): &(String, Serial), _, cx| {
-                    s.workflow_request(
-                        Request::Hooks {
-                            id: Some(id.clone()),
+            .when(webhook, |row| {
+                row.child(
+                    button(
+                        format!("hook-copy-{i}"),
+                        if copied {
+                            "Path copied"
+                        } else {
+                            "Copy secret path"
                         },
-                        cx,
-                    );
-                })),
-            )
+                    )
+                    .small()
+                    .when(!allowed || busy, |b| b.off("The path is unavailable."))
+                    .acts_on(selected.clone())
+                    .on_click(cx.listener(
+                        |s, (id, _): &(String, Serial), _, cx| {
+                            s.workflow_request(
+                                Request::Hooks {
+                                    id: Some(id.clone()),
+                                },
+                                cx,
+                            );
+                        },
+                    )),
+                )
+            })
             .child(
                 button(format!("hook-{verb}-{i}"), label)
                     .small()
                     .when(busy, |b| b.off("Waiting for the host…"))
                     .when(h.paused && !(enabled && allowed), |b| {
-                        b.off("Enable workflows and webhooks before resuming.")
+                        b.off("Enable workflows and triggers before resuming.")
                     })
                     .acts_on(selected.clone())
                     .on_click(
@@ -90,6 +99,9 @@ impl Shell {
                     ),
             );
         for (verb, label) in [("rotate", "Rotate path"), ("remove", "Remove")] {
+            if !webhook && verb == "rotate" {
+                continue;
+            }
             actions = actions.child(
                 button(format!("hook-{verb}-{i}"), label)
                     .small()
@@ -124,6 +136,21 @@ impl Shell {
                     .child(hint(status)),
             )
             .child(hint(self.workflow_project(&h.project)))
+            .when_some(h.opened.as_deref(), |card, kind| {
+                let event = if kind == "issues" {
+                    "Issue opened"
+                } else {
+                    "Pull request opened"
+                };
+                let tracker = h
+                    .tracker
+                    .as_deref()
+                    .unwrap_or("Waiting for the first check");
+                card.child(hint(format!("{event} · {tracker}")))
+            })
+            .when_some(h.error.as_ref(), |card, error| {
+                card.child(hint(error.clone()).text_color(ui::WARNING))
+            })
             .child(actions)
             .when(copied, |d| {
                 d.child(
@@ -140,11 +167,14 @@ impl Shell {
             ),
             (
                 "remove",
-                "Remove this webhook? Runs already started will continue.",
-                "Remove webhook",
+                "Remove this trigger? Runs already started will continue.",
+                "Remove trigger",
                 HookChange::Remove,
             ),
         ] {
+            if !webhook && verb == "rotate" {
+                continue;
+            }
             if self.workflows.remove == Some(format!("{verb}:{}:{}", h.id, h.revision)) {
                 let action = h.change(change);
                 card = card.child(hint(message)).child(

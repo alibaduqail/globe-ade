@@ -167,7 +167,7 @@ impl Shell {
             (Tab::Runs, "All runs", snapshot.runs.len()),
             (Tab::Definitions, "Definitions", snapshot.workflows.len()),
             (Tab::Schedules, "Schedules", snapshot.timers.len()),
-            (Tab::Hooks, "Webhooks", snapshot.hooks.len()),
+            (Tab::Hooks, "Triggers", snapshot.hooks.len()),
         ];
         let tab = state.tab.unwrap_or({
             if count > 0 {

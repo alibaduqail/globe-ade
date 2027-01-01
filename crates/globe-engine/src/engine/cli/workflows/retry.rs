@@ -86,23 +86,28 @@ impl Entry {
     }
 
     fn resumes_at(&self, def: &Definition) -> Option<Timestamp> {
-        if !matches!(self.phase, Phase::Paused { uncertain: false }) {
+        // A person decides when to retry a cleanup that failed, as in T3.
+        if !matches!(self.phase, Phase::Paused { uncertain: false }) || self.on_end.is_some() {
             return None;
         }
-        let step = self.steps.last()?;
+        let failed = self.failed_steps(def);
         // Only a failed calculation or transactional store step is repeatable.
         // An overfull history needs cleanup and must not spin on a timer.
-        if step.detail.as_deref() == Some(FULL)
-            || !matches!(
-                def.steps.get(self.steps.len() - 1)?,
-                Step::Value { .. } | Step::Store { .. }
-            )
+        if failed.is_empty()
+            || failed.iter().any(|(record, step)| {
+                record.detail.as_deref() == Some(FULL)
+                    || !matches!(step, Step::Value { .. } | Step::Store { .. })
+            })
         {
             return None;
         }
         let index = self.pauses.checked_sub(1)? as usize;
         let seconds = *def.program.as_ref()?.resume_after.get(index)?;
-        after(step.ended_at.as_ref()?.parse().ok()?, seconds)
+        let ended = failed
+            .iter()
+            .map(|(record, _)| record.ended_at.as_ref()?.parse::<Timestamp>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        after(ended.into_iter().max()?, seconds)
     }
 
     pub(super) fn pause_step(&mut self, def: &Definition, error: &str, now: Timestamp) {
@@ -150,8 +155,9 @@ impl Registry {
         match self.commit(next, now, false) {
             Err(error) if error == FULL => {
                 let mut recovery = self.book.clone();
+                let plan = recovery.run_plan(&recovery.runs[index]).ok();
                 let run = &mut recovery.runs[index];
-                run.fail(FULL, false, now);
+                run.halt(plan.as_ref(), None, FULL, now)?;
                 run.touch(now)?;
                 self.commit(recovery, now, true)
             }

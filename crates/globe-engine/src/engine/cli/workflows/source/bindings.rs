@@ -176,7 +176,11 @@ impl Parser<'_> {
         let start = self.at;
         let member = self.t3().unwrap_or_default();
         self.at = start;
-        let schema = self.eat("Schema") || matches!(member.as_str(), "Tick" | "WebhookRequest");
+        let schema = self.eat("Schema")
+            || matches!(
+                member.as_str(),
+                "Tick" | "WebhookRequest" | "Issue" | "PullRequest"
+            );
         self.at = start;
         let binding = if schema {
             Binding::Schema(Arc::new(self.schema(0)?))

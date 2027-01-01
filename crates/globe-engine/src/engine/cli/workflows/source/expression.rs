@@ -5,12 +5,16 @@ use super::{
     Parser, Result, SOURCE_LIMIT,
     evaluate::{read_field, template},
     machine::valid_input,
-    methods::{self, Function, Method},
+    methods::{self, Function, Method, Takes},
     schema::{Kind, Schema},
+    syntax::Key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
+
+const LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+const MISMATCH: &str = "The function returns a value that does not match its type.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -31,6 +35,8 @@ pub(super) enum Binding {
     Payload,
     Item(Vec<String>),
     Run,
+    // How the run ended, as onEnd reads it.
+    End,
     Constant(Arc<Value>),
     Output(String),
     Option(String),
@@ -58,8 +64,7 @@ pub(super) enum Node {
     StepTime,
     Read(Binding, Vec<String>),
     Template(Vec<Expr>),
-    // An entry without a key spreads another object.
-    Object(Vec<(Option<String>, Expr)>),
+    Object(Vec<(Member, Expr)>),
     // A true flag spreads another array.
     Array(Vec<(bool, Expr)>),
     Present(String, bool),
@@ -71,6 +76,16 @@ pub(super) enum Node {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Chain(Box<Expr>, Vec<Link>),
     Call(Function, Vec<Expr>),
+}
+
+// How an object entry names its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Member {
+    Name(String),
+    // The text of a value, as in { [name]: 1 }.
+    Computed(Expr),
+    // The entries of another object.
+    Spread,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,17 +381,23 @@ impl Parser<'_> {
                 self.expect(")")?;
                 Ok((Expr(Node::StepTime), Schema::Number))
             }
-            "JSON" | "Math" | "String" => {
+            "JSON" | "Math" | "Object" | "String" => {
                 let name = if variable == "String" {
                     variable
                 } else {
                     self.expect(".")?;
                     format!("{variable}.{}", self.ident()?)
                 };
-                let (function, shape) = methods::function(&name)
+                let function = methods::function(&name)
                     .ok_or_else(|| format!("Unsupported function {name}."))?;
-                let args = self.arguments(depth)?;
-                function.check(&name, args.len())?;
+                self.expect("(")?;
+                let mut shapes = Vec::new();
+                let args = self.comma_list(")", |p| {
+                    let (value, shape) = p.typed(depth + 1)?;
+                    shapes.push(shape);
+                    Ok(value)
+                })?;
+                let shape = function.check(&name, &shapes)?;
                 Ok((Expr(Node::Call(function, args)), shape))
             }
             _ => Err(format!(
@@ -416,14 +437,24 @@ impl Parser<'_> {
         let mut fields = BTreeMap::new();
         let mut open = false;
         self.entries(|p, key| {
-            let (value, shape) = p.typed(depth + 1)?;
-            match key {
-                Some(key) => {
-                    fields.insert(key.to_owned(), shape);
+            let member = match key {
+                Key::Name(name) => Member::Name(name.to_owned()),
+                Key::Spread => Member::Spread,
+                Key::Computed => {
+                    let (name, _) = p.typed(depth + 1)?;
+                    p.expect("]")?;
+                    p.expect(":")?;
+                    Member::Computed(name)
                 }
-                None => open = true,
+            };
+            let (value, shape) = p.typed(depth + 1)?;
+            match &member {
+                Member::Name(name) => {
+                    fields.insert(name.clone(), shape);
+                }
+                Member::Computed(_) | Member::Spread => open = true,
             }
-            entries.push((key.map(str::to_owned), value));
+            entries.push((member, value));
             Ok(())
         })?;
         let shape = if open {
@@ -580,6 +611,11 @@ impl Parser<'_> {
         let root = match binding {
             Binding::Run if path == ["id"] => return Ok(Schema::String),
             Binding::Run => return Err("Only run.id is available.".into()),
+            Binding::End => {
+                return Schema::run_end().at(path).ok_or_else(|| {
+                    format!("Read {variable}.id, {variable}.outcome or {variable}.reason.")
+                });
+            }
             Binding::Constant(value) if path.is_empty() => return Ok(Schema::of(value).bounded()),
             Binding::Constant(value) => {
                 return read_field(value, path).map(|value| Schema::of(&value).bounded());
@@ -606,7 +642,8 @@ impl Parser<'_> {
         if self.eat(".") {
             let key = self.ident()?;
             self.trivia();
-            if !self.rest().starts_with('(') {
+            let generic = matches!(key.as_str(), "map" | "reduce") && self.rest().starts_with('<');
+            if !generic && !self.rest().starts_with('(') {
                 return Ok(Some(key));
             }
         } else if self.eat("[") {
@@ -634,7 +671,18 @@ impl Parser<'_> {
         let mut links = Vec::new();
         let mut skips = false;
         loop {
+            let start = self.at;
             self.trivia();
+            // TypeScript's value! says that the value is present. It changes
+            // nothing at run time, where reading an absent value still fails.
+            if self.rest().starts_with('!')
+                && !self.rest().starts_with("!=")
+                && !self.text[start..self.at].contains(LINE_BREAKS)
+            {
+                self.at += 1;
+                shape = shape.present();
+                continue;
+            }
             let optional = self
                 .rest()
                 .strip_prefix("?.")
@@ -659,7 +707,11 @@ impl Parser<'_> {
                 self.count_term()?;
                 let name = self.ident()?;
                 self.trivia();
-                if self.rest().starts_with('(') {
+                // An array has no field of these names, so < starts types.
+                let typed = self.rest().starts_with('<')
+                    && matches!(name.as_str(), "map" | "reduce")
+                    && shape.kind() == Some(Kind::List);
+                if typed || self.rest().starts_with('(') {
                     let (part, result) = self.method(&name, &shape, depth)?;
                     shape = result;
                     part
@@ -677,67 +729,174 @@ impl Parser<'_> {
             }
             links.push(Link { optional, part });
         }
-        if self.eat("as") {
-            self.expect("const")?;
+        let (expr, mut shape) = if links.is_empty() {
+            (base, shape)
+        } else {
+            if skips {
+                shape = Schema::Optional(Box::new(shape));
+            }
+            (Expr(Node::Chain(Box::new(base), links)), shape)
+        };
+        // Both only tell the compiler a shape, as they do in TypeScript.
+        loop {
+            if self.eat("as") {
+                if self.eat("const") {
+                    continue;
+                }
+                let asserted = self.annotation(0)?;
+                if !asserted.overlaps(&shape) {
+                    return Err("Assert only a type that the value can have. Convert it with String() or JSON.parse.".into());
+                }
+                shape = asserted;
+            } else if self.eat("satisfies") {
+                if !self.annotation(0)?.admits(&shape) {
+                    return Err("The value does not satisfy its type.".into());
+                }
+            } else {
+                return Ok((expr, shape));
+            }
         }
-        if links.is_empty() {
-            return Ok((base, shape));
-        }
-        if skips {
-            shape = Schema::Optional(Box::new(shape));
-        }
-        Ok((Expr(Node::Chain(Box::new(base), links)), shape))
     }
 
     fn method(&mut self, name: &str, on: &Schema, depth: usize) -> Result<(Part, Schema)> {
-        let method = methods::method(name).ok_or_else(|| format!("Unsupported method {name}."))?;
+        let method = methods::method(name)?;
         if on.kind().is_some_and(|kind| !method.accepts(kind)) {
             return Err(format!("{name} is not available on this value."));
         }
-        if method.callback() {
-            self.expect("(")?;
-            let (body, result) = self.arrow(on.item(), depth + 1)?;
-            self.close()?;
-            return Ok((
-                Part::Method(method, vec![body]),
-                method.result(on, &[result]),
-            ));
-        }
-        let mut shapes = Vec::new();
+        // map<T> names what the callback returns, and reduce<T> the total.
+        let typed = if self.eat("<") {
+            let typed = self.annotation(0)?;
+            self.expect(">")?;
+            Some(typed)
+        } else {
+            None
+        };
         self.expect("(")?;
-        let args = self.comma_list(")", |p| {
-            let (value, shape) = p.typed(depth + 1)?;
-            shapes.push(shape);
-            Ok(value)
-        })?;
-        method.check(args.len())?;
-        Ok((Part::Method(method, args), method.result(on, &shapes)))
+        let item = on.item();
+        let (args, shapes) = match method.takes() {
+            Takes::Values(..) => {
+                let mut shapes = Vec::new();
+                let args = self.comma_list(")", |p| {
+                    let (value, shape) = p.typed(depth + 1)?;
+                    shapes.push(shape);
+                    Ok(value)
+                })?;
+                method.check(args.len())?;
+                (args, shapes)
+            }
+            Takes::Each => {
+                let (body, result) = if self.eat("Boolean") {
+                    let place = self.params.len();
+                    (Expr(Node::Read(Binding::Param(place), vec![])), item)
+                } else {
+                    self.arrow(vec![item, Schema::Number], depth + 1)?.0
+                };
+                self.close()?;
+                let result = match typed {
+                    Some(typed) if !typed.admits(&result) => return Err(MISMATCH.into()),
+                    Some(typed) => typed,
+                    None => result,
+                };
+                (vec![body], vec![result])
+            }
+            Takes::Fold => {
+                let total = typed.clone().unwrap_or(Schema::Any);
+                let places = vec![total, item.clone(), Schema::Number];
+                let ((body, result), places) = self.arrow(places, depth + 1)?;
+                let mut args = vec![body];
+                let start = if self.eat(",") && !self.rest_closes() {
+                    let (first, shape) = self.typed(depth + 1)?;
+                    args.push(first);
+                    shape
+                } else {
+                    item
+                };
+                self.close()?;
+                let declared =
+                    typed.or_else(|| places.into_iter().next().filter(|s| *s != Schema::Any));
+                let total = match declared {
+                    Some(total) if total.admits(&result) && total.admits(&start) => total,
+                    Some(_) => return Err(MISMATCH.into()),
+                    None => start.or(result),
+                };
+                (args, vec![total])
+            }
+            Takes::Order => {
+                let mut args = Vec::new();
+                if self.rest_closes() {
+                    if matches!(item.kind(), Some(Kind::List | Kind::Object)) {
+                        return Err("Pass a compare function to sort objects or arrays.".into());
+                    }
+                } else {
+                    let places = vec![item.clone(), item];
+                    let (body, result) = self.arrow(places, depth + 1)?.0;
+                    if result.kind().is_some_and(|kind| kind != Kind::Number) {
+                        return Err(
+                            "A compare function returns a number, such as a.line - b.line.".into(),
+                        );
+                    }
+                    args.push(body);
+                }
+                self.close()?;
+                (args, Vec::new())
+            }
+        };
+        let result = method.result(on, &shapes);
+        Ok((Part::Method(method, args), result))
     }
 
-    fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>> {
-        self.expect("(")?;
-        self.comma_list(")", |p| p.expr(depth + 1))
-    }
-
-    fn fat_arrow(&mut self) -> Result<()> {
+    pub(super) fn fat_arrow(&mut self) -> Result<()> {
         let end = self.at;
         self.trivia();
-        if self.text[end..self.at].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        if self.text[end..self.at].contains(LINE_BREAKS) {
             return Err("Keep the parameters and => on the same line.".into());
         }
-        self.expect("=>")?;
-        self.trivia();
-        if self.rest().starts_with('{') {
-            return Err("Write the function as one expression without a block.".into());
+        self.expect("=>")
+    }
+
+    // The type after a function's parameters, as in (item): string => ….
+    fn returns(&mut self) -> Result<Option<Schema>> {
+        let start = self.at;
+        if !self.eat(":") {
+            // The line break check before => needs the space back.
+            self.at = start;
+            return Ok(None);
         }
-        Ok(())
+        self.annotation(0).map(Some)
+    }
+
+    // A function's body is one expression, or a block that only returns one.
+    fn function_body(&mut self, returns: Option<Schema>, depth: usize) -> Result<Typed> {
+        const BLOCK: &str =
+            "Write a function block as { return value; }. It can hold nothing else.";
+        self.fat_arrow()?;
+        let block = self.eat("{");
+        if block {
+            self.expect("return").map_err(|_| BLOCK)?;
+            let end = self.at;
+            self.trivia();
+            // JavaScript would return undefined here.
+            if self.text[end..self.at].contains(LINE_BREAKS) {
+                return Err("Keep the returned value on the same line as return.".into());
+            }
+        }
+        let (value, shape) = self.typed(depth)?;
+        if block {
+            self.eat(";");
+            self.expect("}").map_err(|_| BLOCK)?;
+        }
+        match returns {
+            Some(declared) if !declared.admits(&shape) => Err(MISMATCH.into()),
+            Some(declared) => Ok((value, declared)),
+            None => Ok((value, shape)),
+        }
     }
 
     pub(super) fn thunk(&mut self, depth: usize) -> Result<Typed> {
         self.expect("(")?;
         self.expect(")")?;
-        self.fat_arrow()?;
-        self.typed(depth)
+        let returns = self.returns()?;
+        self.function_body(returns, depth)
     }
 
     // The function given to entry.update. Its one parameter is the stored
@@ -756,46 +915,61 @@ impl Parser<'_> {
     }
 
     fn update_body(&mut self) -> Result<Expr> {
+        let mut returns = None;
         if !self.eat("(") {
             let name = self.ident()?;
             self.bind(name, Binding::Current)?;
-        } else if !self.rest_closes() {
-            let name = self.ident()?;
-            self.bind(name, Binding::Current)?;
-            self.close()?;
         } else {
+            if !self.rest_closes() {
+                let name = self.ident()?;
+                self.bind(name, Binding::Current)?;
+                self.eat(",");
+            }
             self.expect(")")?;
+            returns = self.returns()?;
         }
-        self.fat_arrow()?;
-        self.expr(0)
+        Ok(self.function_body(returns, 0)?.0)
     }
 
-    fn arrow(&mut self, item: Schema, depth: usize) -> Result<Typed> {
-        // Every callback owns two places, whether or not it names both.
+    // A callback owns one place for each value it receives, whether or not
+    // it names them. This also gives back the shapes its body saw.
+    fn arrow(&mut self, places: Vec<Schema>, depth: usize) -> Result<(Typed, Vec<Schema>)> {
         let place = self.params.len();
-        self.params.extend([item.clone(), Schema::Number]);
+        let count = places.len();
+        self.params.extend(places);
         self.outer_scopes.push(std::mem::take(&mut self.bindings));
-        let typed = if self.eat("Boolean") {
-            (Expr(Node::Read(Binding::Param(place), vec![])), item)
-        } else {
-            if self.eat("(") {
-                let pattern = self.pattern()?;
-                self.bind_pattern(pattern, Binding::Param(place))?;
-                if self.eat(",") && !self.rest_closes() {
-                    let index = self.ident()?;
-                    self.bind(index, Binding::Param(place + 1))?;
-                }
-                self.close()?;
-            } else {
-                let name = self.ident()?;
-                self.bind(name, Binding::Param(place))?;
-            }
-            self.fat_arrow()?;
-            self.typed(depth)?
-        };
+        let typed = self.callback(place, count, depth);
         self.bindings = self.outer_scopes.pop().expect("saved callback scope");
-        self.params.truncate(place);
-        Ok(typed)
+        let shapes = self.params.split_off(place);
+        Ok((typed?, shapes))
+    }
+
+    fn callback(&mut self, place: usize, count: usize, depth: usize) -> Result<Typed> {
+        if !self.eat("(") {
+            let name = self.ident()?;
+            self.bind(name, Binding::Param(place))?;
+            return self.function_body(None, depth);
+        }
+        for at in place..place + count {
+            let pattern = self.pattern()?;
+            if self.eat(":") {
+                // The body sees the type, once the values can have it.
+                let declared = self.annotation(0)?;
+                if !declared.admits(&self.params[at]) {
+                    return Err(
+                        "The parameter's type does not match the values it receives.".into(),
+                    );
+                }
+                self.params[at] = declared;
+            }
+            self.bind_pattern(pattern, Binding::Param(at))?;
+            if !self.eat(",") || self.rest_closes() {
+                self.expect(")")?;
+                let returns = self.returns()?;
+                return self.function_body(returns, depth);
+            }
+        }
+        Err(format!("Name at most {count} parameters here."))
     }
 }
 
@@ -848,7 +1022,10 @@ impl Expr {
                 .collect(),
             Node::Object(fields) => fields
                 .into_iter()
-                .map(|(key, value)| Ok((key.ok_or(DYNAMIC)?, value.static_value(constant)?)))
+                .map(|(member, value)| match member {
+                    Member::Name(key) => Ok((key, value.static_value(constant)?)),
+                    Member::Computed(_) | Member::Spread => Err(DYNAMIC.into()),
+                })
                 .collect(),
             _ => Err(DYNAMIC.into()),
         }

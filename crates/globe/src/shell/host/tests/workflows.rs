@@ -291,6 +291,46 @@ fn a_parent_can_open_its_waiting_child_and_return_to_the_collected_result(cx: &m
 }
 
 #[gpui::test]
+fn tracker_triggers_use_the_declared_name_and_offer_no_secret_path(cx: &mut TestAppContext) {
+    let served = Served::new();
+    served.engine.enable_workflows();
+    let (shell, view) = served.open(cx);
+    let project = served.engine.spaces()[0].id();
+    let source = format!(
+        r#"const {{ workflow, issues, Issue }} = T3;
+        workflow("triage", {{
+            version: 1,
+            payload: Issue,
+            triggers: [issues.opened({{ project: "{project}" }})],
+        }}, Effect.fn(function* (issue) {{ return issue.title; }}));"#
+    );
+    let stream = globe_host::connect(served.dir.path()).unwrap();
+    Command::Workflows(Box::new(Action::Define { source }))
+        .request(stream, "test".into())
+        .unwrap();
+    view.simulate_resize(size(px(1220.), px(1250.)));
+    view.dispatch_action(OpenWorkflows);
+    until(view, |v| {
+        v.debug_bounds("workflow-review-triage-1").is_some()
+    });
+    click(view, "workflow-review-triage-1");
+    until(view, |v| v.debug_bounds("workflow-hook").is_some());
+    click(view, "workflow-hook");
+    view.run_until_parked();
+    click(view, "workflow-save");
+    until(view, |v| v.debug_bounds("hook-pause-0").is_some());
+    assert!(view.debug_bounds("hook-copy-0").is_none());
+    assert!(view.debug_bounds("hook-rotate-0").is_none());
+    click(view, "hook-pause-0");
+    until(view, |v| v.debug_bounds("hook-resume-0").is_some());
+    click(view, "hook-remove-0");
+    view.run_until_parked();
+    click(view, "hook-remove-confirm");
+    until(view, |v| v.debug_bounds("workflow-hooks-empty").is_some());
+    close(&shell, view);
+}
+
+#[gpui::test]
 fn webhook_paths_need_a_deliberate_copy_and_rotation_expires_the_previous_path(
     cx: &mut TestAppContext,
 ) {

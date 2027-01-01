@@ -2,7 +2,7 @@
 //! access here, and one budget bounds the work of nested callbacks.
 use super::{
     Entry, Result, SOURCE_LIMIT, StepStatus,
-    expression::{Binding, Expr, Link, Node, Op, Part},
+    expression::{Binding, Expr, Link, Member, Node, Op, Part},
     machine::{field, valid_input},
 };
 use serde_json::{Number, Value};
@@ -26,7 +26,7 @@ impl Scope<'_> {
         self.spend(16 + value.to_string().len())
     }
 
-    fn spend(&self, cost: usize) -> Result<()> {
+    pub(super) fn spend(&self, cost: usize) -> Result<()> {
         let left = self
             .work
             .get()
@@ -36,19 +36,22 @@ impl Scope<'_> {
         Ok(())
     }
 
-    // Call a callback body with one array item, and give the item back.
-    pub(super) fn with_item<T>(
+    // Call a callback body with the values of its places, and give them back.
+    pub(super) fn with_places<T, const N: usize>(
         &self,
-        item: Value,
-        index: usize,
+        values: [Value; N],
         call: impl FnOnce() -> Result<T>,
-    ) -> Result<(Value, T)> {
-        self.params.borrow_mut().extend([item, Value::from(index)]);
+    ) -> Result<([Value; N], T)> {
+        self.params.borrow_mut().extend(values);
         let result = call()?;
         let mut params = self.params.borrow_mut();
-        params.pop();
-        let item = params.pop().ok_or("Missing callback value.")?;
-        Ok((item, result))
+        let start = params
+            .len()
+            .checked_sub(N)
+            .ok_or("Missing callback value.")?;
+        let values = <[Value; N]>::try_from(params.split_off(start))
+            .map_err(|_| "Missing callback value.")?;
+        Ok((values, result))
     }
 }
 
@@ -148,6 +151,9 @@ impl Expr {
                 Some(Value::from(start.as_millisecond()))
             }
             Node::Read(Binding::Run, _) => Some(Value::String(entry.run_id.clone())),
+            Node::Read(Binding::End, fields) => {
+                read(&entry.end_value().ok_or("The run has not ended.")?, fields)?
+            }
             Node::Read(Binding::Param(index), fields) => {
                 let params = scope.params.borrow();
                 read(params.get(*index).ok_or("Missing callback value.")?, fields)?
@@ -240,15 +246,21 @@ impl Expr {
             }
             Node::Object(entries) => {
                 let mut object = serde_json::Map::new();
-                for (key, value) in entries {
+                for (member, value) in entries {
+                    // JavaScript reads a computed key before its value.
+                    let key = match member {
+                        Member::Name(key) => Some(key.clone()),
+                        Member::Computed(key) => Some(scalar(&key.required(scope)?)?),
+                        Member::Spread => None,
+                    };
                     let value = value.eval(scope)?;
                     match (key, value) {
                         (Some(key), Some(value)) => {
-                            object.insert(key.clone(), value);
+                            object.insert(key, value);
                         }
                         // JSON leaves out an undefined field.
                         (Some(key), None) => {
-                            object.remove(key);
+                            object.remove(&key);
                         }
                         (None, Some(Value::Object(fields))) => object.extend(fields),
                         (None, None | Some(Value::Null)) => {}

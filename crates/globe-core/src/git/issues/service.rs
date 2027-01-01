@@ -295,8 +295,9 @@ impl Client {
         }
     }
 
-    /// The tracker that was connected to this project on this computer. Only the app's own
-    /// window uses it. Shared projects and agents keep to the repository's host.
+    /// The tracker that was connected to this project on this computer. The app's own window
+    /// and the owner's issue triggers use it. Shared projects and agents keep to the
+    /// repository's host.
     pub fn connected(
         workspace: &Workspace,
         profile: &Path,

@@ -186,11 +186,12 @@ impl Book {
         let plan = self.run_plan(run)?;
         // Check the entire remaining plan. A sleep or second wait must not
         // defer an agent launch, a child invocation or shared store access.
-        if !plan
-            .steps
-            .iter()
-            .skip(run.steps.len())
-            .all(Step::allows_project_control)
+        if !plan.allows_project_cleanup()
+            || !plan
+                .steps
+                .iter()
+                .skip(run.steps.len())
+                .all(Step::allows_project_control)
         {
             return Err(STALE.into());
         }

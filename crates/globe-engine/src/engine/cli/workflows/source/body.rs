@@ -1,5 +1,6 @@
 use super::*;
 use expression::Node;
+use std::collections::HashSet;
 
 const SECTION_RETURN: &str = "Return from Effect.gen only as its last statement. Use if and else for the steps before it, or yield* stop(...) to end the run.";
 
@@ -46,7 +47,7 @@ impl Parser<'_> {
     }
 
     // The supported effects only compute a value, so none needs an executor.
-    fn effect(&mut self, recorded: bool) -> Result<Expr> {
+    pub(super) fn effect(&mut self, recorded: bool) -> Result<Expr> {
         self.expect("Effect")?;
         self.expect(".")?;
         let value = match self.ident()?.as_str() {
@@ -145,7 +146,7 @@ impl Parser<'_> {
         self.expect(")")?;
         let start = self.at;
         let block = self.eat("{");
-        if self.eat("return") {
+        if self.eat("return") && !self.returns_step()? {
             // One conditional statement. Saved runs count steps by position, so
             // this form must keep compiling to a single step.
             let action = self.terminal()?;
@@ -331,14 +332,16 @@ impl Parser<'_> {
     }
 
     // The steps run one after another in their written order. That is Effect's
-    // default, and a concurrency option only allows more.
+    // default, and a concurrency option lets some groups run side by side.
     fn all(&mut self) -> Result<Binding> {
         self.expect("(")?;
         self.trivia();
         let first = self.steps.len();
         let mut members = BTreeMap::new();
+        let mut single = true;
         let mut member = |p: &mut Self, key: String| {
             p.check_step_limit()?;
+            let start = p.steps.len();
             let kind = p.t3()?;
             let (result, ended) = if kind == "within" {
                 p.within()?
@@ -348,6 +351,7 @@ impl Parser<'_> {
             if ended {
                 return Err("Don't end the run unconditionally inside Effect.all.".into());
             }
+            single &= p.steps.len() == start + 1;
             // A sleep has no result, and reading it must not compile.
             if let Some(result) = result {
                 members.insert(key, result);
@@ -366,29 +370,29 @@ impl Parser<'_> {
         if self.steps.len() == first {
             return Err("Include a step in Effect.all.".into());
         }
-        let mut concurrent = false;
+        let mut limit = 1;
         if self.eat(",") && !self.rest_closes() {
             self.fields(|p, key| {
                 if key != "concurrency" {
                     return Err(format!("Unsupported Effect.all option {key}."));
                 }
                 p.trivia();
-                concurrent = if p.rest().starts_with(['"', '\'']) {
+                limit = if p.rest().starts_with(['"', '\'']) {
                     if p.string()? != "unbounded" {
                         return Err("Use a number or \"unbounded\" for concurrency.".into());
                     }
-                    true
+                    usize::MAX
                 } else {
                     p.version()
                         .map_err(|_| "Use a positive whole number for concurrency.")?
-                        > 1
+                        as usize
                 };
                 Ok(())
             })?;
         }
         self.expect(")")?;
         // Their clocks would start together in T3 and one by one here.
-        if concurrent
+        if limit > 1
             && self.steps[first..].iter().any(|step| {
                 matches!(
                     step,
@@ -396,9 +400,52 @@ impl Parser<'_> {
                 )
             })
         {
-            return Err("Globe runs the steps of Effect.all one at a time. Remove concurrency from questions, waits and sleeps.".into());
+            return Err("Globe can't run questions, waits or sleeps side by side. Remove concurrency from this Effect.all.".into());
+        }
+        if limit > 1 && single {
+            self.side_by_side(first, limit);
         }
         Ok(Binding::Group(Arc::new(members)))
+    }
+
+    // Saved definitions compile again when the file opens, so a group that
+    // can't run side by side still compiles and runs in order. Only agents and
+    // calculations qualify, and no two lanes may send into one thread.
+    fn side_by_side(&mut self, first: usize, limit: usize) {
+        let members = &self.steps[first..];
+        let agents = members
+            .iter()
+            .filter(|step| matches!(step, Step::Agent { .. }))
+            .count();
+        let mut threads = HashSet::new();
+        let eligible = agents > 1
+            && members.iter().all(|step| match step {
+                Step::Value { .. } => true,
+                Step::Agent { thread, .. } => thread
+                    .as_deref()
+                    .is_none_or(|earlier| threads.insert(self.thread_root(earlier))),
+                _ => false,
+            });
+        if eligible {
+            let lanes = members.len();
+            self.groups.push(Group {
+                first,
+                lanes,
+                limit: limit.min(lanes),
+            });
+        }
+    }
+
+    // The agent step that opened the thread an agent continues.
+    fn thread_root<'a>(&'a self, mut name: &'a str) -> &'a str {
+        while let Some(Step::Agent {
+            thread: Some(earlier),
+            ..
+        }) = self.steps.iter().find(|step| step.name() == name)
+        {
+            name = earlier.as_str();
+        }
+        name
     }
 
     fn for_of(&mut self) -> Result<bool> {
@@ -584,6 +631,20 @@ impl Parser<'_> {
         Ok(false)
     }
 
+    // A returned step writes a record. A conditional must guard that record
+    // as well as the return, so it uses the normal block path in branch().
+    fn returns_step(&mut self) -> Result<bool> {
+        let at = self.at;
+        let step = if self.eat("yield") {
+            self.yield_star()?;
+            self.t3()? == "step"
+        } else {
+            false
+        };
+        self.at = at;
+        Ok(step)
+    }
+
     fn terminal(&mut self) -> Result<Action> {
         if self.returns_nothing()? {
             return Ok(Action::Return(Expr::null()));
@@ -593,13 +654,20 @@ impl Parser<'_> {
         }
         self.yield_star()?;
         let kind = self.t3()?;
+        if kind == "step" {
+            let value = self
+                .step(&kind)?
+                .ok_or("This step does not return a value.")?;
+            self.check_step_limit()?;
+            return Ok(Action::Return(Expr(Node::Read(value, Vec::new()))));
+        }
         self.expect("(")?;
         let reason = self.expr(0)?;
         self.close()?;
         match kind.as_str() {
             "stop" => Ok(Action::Stop(reason)),
             "skip" => Ok(Action::Skip(reason)),
-            _ => Err("Return a JSON value or yield* stop(...) or skip(...).".into()),
+            _ => Err("Return a JSON value or yield* step(...), stop(...) or skip(...).".into()),
         }
     }
 

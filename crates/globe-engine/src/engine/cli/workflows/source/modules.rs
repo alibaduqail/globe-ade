@@ -112,8 +112,16 @@ impl Parser<'_> {
             }
             *declared += 1;
             let name = self.ident()?;
+            let declared = if self.eat(":") {
+                Some(self.annotation(0)?)
+            } else {
+                None
+            };
             self.expect("=")?;
             let value = self.expr(0)?.into_constant(&mut self.expanded_bytes)?;
+            if declared.is_some_and(|shape| !shape.admits(&Schema::of(&value))) {
+                return Err(format!("{name} does not match its type."));
+            }
             self.expect(";")?;
             self.bind(name.clone(), Binding::Constant(Arc::clone(&value)))?;
             exports.insert(name, value);

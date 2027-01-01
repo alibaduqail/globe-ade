@@ -120,6 +120,8 @@ and --id receipts last seven days. Read a field with {{steps.ci.status}}.
 Read shared JSON with {"kind":"store","name":"target","key":"release"}.
 Add "from":"ci" to write an earlier step's output to that key instead.
 Store entries are shared by local workflows. Keep secrets out of the store.
+Use hook create with a declared issues or pull-requests trigger to check the
+project's tracker for newly opened items. Tracker triggers have no secret URL.
 A webhook runs the selected version on an operating share of its project.
 Anyone with its secret path can start it. Use HTTPS outside the local Mac.
 Read input.method, input.query, input.headers and input.body in your definition.
@@ -437,7 +439,7 @@ impl Options<'_> {
                     return if json {
                         format_json(&serde_json::json!({"id":id, "removed":true}), true)
                     } else {
-                        Ok(format!("Removed webhook {id}."))
+                        Ok(format!("Removed trigger {id}."))
                     };
                 }
                 snapshot.hooks.into_iter().filter(|h| h.id == *id).collect()
@@ -451,11 +453,22 @@ impl Options<'_> {
             .iter()
             .map(|hook| {
                 let status = if hook.paused { "paused" } else { "active" };
-                let path = hook
+                let mut path = hook
                     .path
                     .as_ref()
                     .map(|path| format!("\n  {}", path.expose()))
                     .unwrap_or_default();
+                if let Some(event) = &hook.opened {
+                    let tracker = hook
+                        .tracker
+                        .as_deref()
+                        .map(safe)
+                        .unwrap_or_else(|| "Waiting for the first check".into());
+                    path = format!("\n  {}.opened · {tracker}", safe(event));
+                    if let Some(error) = &hook.error {
+                        path.push_str(&format!("\n  {}", safe(error)));
+                    }
+                }
                 format!(
                     "{}  {} v{} · {}  {}  {}{}",
                     hook.id, hook.workflow, hook.version, hook.name, status, hook.project, path

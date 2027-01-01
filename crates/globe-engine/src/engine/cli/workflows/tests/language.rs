@@ -252,7 +252,7 @@ fn anything_outside_the_language_still_fails_to_compile() {
         "return payload.name.constructor('return process')();",
         "return payload.items.map(payload.name);",
         "return payload.items.map(() => 1);",
-        "return payload.items.map((x) => { return x; });",
+        "return payload.items.map((x) => { const y = x; return y; });",
         "return payload.items.map((x) => x.missing);",
         "return payload.items.map((x) => x) + x;",
         "return payload.items.toUpperCase();",
@@ -281,7 +281,7 @@ fn anything_outside_the_language_still_fails_to_compile() {
         "if (payload.count) const x = 1; return 1;",
         "if (payload.count) { return 1; } else { return 2; } return 3;",
         "yield* T3.step('s', {returns: Schema.String}, Effect.promise(() => fetch('x')));",
-        "yield* T3.step('s', {returns: Schema.String}, Effect.sync(() => { return 'x'; }));",
+        "yield* T3.step('s', {returns: Schema.String}, Effect.sync(() => { const x = 'x'; return x; }));",
         "yield* T3.ask.try('s', {title: 'x', choices: ['y']});",
         "yield* T3.agent('s', {brief: 'x', runtimeMode: payload.name});",
         "yield* T3.agent('s', {brief: 'x', project: payload.name});",
@@ -412,6 +412,23 @@ fn an_edited_file_cannot_skip_a_question_that_the_branch_reached() {
     forged["input"]["level"] = json!(0);
     let forged: Entry = serde_json::from_value(forged).unwrap();
     assert!(!forged.valid_outputs(&def));
+}
+
+#[test]
+fn an_early_return_runs_a_returned_step_only_on_the_selected_branch() {
+    let source = workflow(
+        "const { step } = T3;",
+        ITEMS,
+        "if (payload.count === 1) return yield* step('one', {returns: Schema.String}, Effect.succeed('single'));
+         return yield* T3.step('many', {returns: Schema.String}, Effect.succeed('several'));",
+    );
+    for (count, expected, name) in [(1, "single", "one"), (3, "several", "many")] {
+        let mut input = items();
+        input["count"] = json!(count);
+        let (_, run) = begin(&source, input);
+        assert_eq!(run.summary(true).result, Some(json!(expected)));
+        assert_eq!(visible(&run), [name]);
+    }
 }
 
 #[test]

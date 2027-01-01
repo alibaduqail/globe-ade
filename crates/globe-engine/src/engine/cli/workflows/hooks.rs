@@ -1,3 +1,4 @@
+use super::issues::Watch;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use globe_core::policy::{self, Capability};
@@ -57,6 +58,16 @@ pub struct Hook {
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<HookPath>,
+    /// `issues` or `pullRequests` for a trigger that reads the project's
+    /// tracker. It has no path, and nothing outside can start it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened: Option<String>,
+    /// The tracker it reads, such as `github.com/acme/app`, fixed at its first look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker: Option<String>,
+    /// Why the last look started nothing, or paused the trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -83,6 +94,8 @@ pub(super) struct Registration {
     pub(super) hook: Hook,
     token: HookPath,
     recent: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) watch: Option<Watch>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -177,8 +190,26 @@ pub(super) fn valid_large_input(key: Option<&str>, input: &Value) -> bool {
         && WebhookRequest::deserialize(input).is_ok_and(|req| req.valid())
 }
 
-fn policy_check() -> Result<(), String> {
+pub(super) fn policy_check() -> Result<(), String> {
     policy::current().require(Capability::WebhookTasks)
+}
+
+/// What the owner turns on under `name`: a webhook, or the tracker trigger of that kind.
+fn declared(definition: &Definition, name: &str) -> Result<Option<&'static str>, String> {
+    let openings = definition.openings();
+    if openings.is_empty() {
+        return definition.webhook_key(name).map(|_| None);
+    }
+    match definition.opening(name) {
+        Some(opening) => Ok(Some(opening.kind.label())),
+        None => {
+            let names: Vec<_> = openings.iter().map(|o| o.name.as_str()).collect();
+            Err(format!(
+                "Name the trigger as the workflow declares it: {}.",
+                names.join(", ")
+            ))
+        }
+    }
 }
 
 impl Book {
@@ -198,7 +229,27 @@ impl Book {
                     && definition::identifier(&h.name)
                     && self
                         .definition(&h.workflow, Some(h.version))
-                        .is_ok_and(|d| !d.requires_loop_review() && d.webhook_key(&h.name).is_ok())
+                        .is_ok_and(|d| {
+                            !d.requires_loop_review()
+                                && match (&entry.watch, declared(d, &h.name)) {
+                                    (None, Ok(None)) => {
+                                        h.opened.is_none()
+                                            && h.tracker.is_none()
+                                            && h.error.is_none()
+                                    }
+                                    (Some(watch), Ok(Some(kind))) => {
+                                        h.opened.as_deref() == Some(kind)
+                                            && watch.valid()
+                                            && h.tracker
+                                                .as_deref()
+                                                .is_none_or(|t| definition::label(t, 1024))
+                                            && h.error
+                                                .as_deref()
+                                                .is_none_or(|e| definition::label(e, 2048))
+                                    }
+                                    _ => false,
+                                }
+                        })
                     && entry.token.0.len() == 64
                     && entry.token.0.bytes().all(|b| b.is_ascii_hexdigit())
                     && entry.recent.len() <= PER_MINUTE
@@ -222,10 +273,10 @@ impl Book {
             .filter(|entry| id.is_none_or(|k| k == entry.hook.id))
             .map(|entry| {
                 let mut item = entry.hook.clone();
-                item.path = Some(HookPath(format!(
-                    "/api/hooks/{}/{}",
-                    item.id, entry.token.0
-                )));
+                item.path = entry
+                    .watch
+                    .is_none()
+                    .then(|| HookPath(format!("/api/hooks/{}/{}", item.id, entry.token.0)));
                 item
             })
             .collect();
@@ -256,12 +307,21 @@ impl Book {
             );
         }
         let definition = self.definition(&workflow, version)?;
-        definition.webhook_key(&name)?;
+        let opened = declared(definition, &name)?;
         if definition.requires_loop_review() {
             return Err("A webhook cannot approve agent or child calls in a payload loop.".into());
         }
         let version = definition.version;
         let project = engine.ready_workflow_project(project)?;
+        // The owner approves the project the source names, and no other.
+        if let Some(opening) = definition.opening(&name)
+            && engine.ready_workflow_project(opening.project.clone())? != project
+        {
+            return Err(
+                "This trigger reads another project. Turn it on in the project the workflow names."
+                    .into(),
+            );
+        }
         if self.hooks.iter().any(|entry| {
             entry.hook.project == project
                 && entry.hook.workflow == workflow
@@ -280,6 +340,9 @@ impl Book {
             revision: 1,
             paused: false,
             path: None,
+            opened: opened.map(str::to_owned),
+            tracker: None,
+            error: None,
         };
         self.hooks.insert(
             0,
@@ -287,6 +350,8 @@ impl Book {
                 hook,
                 token: HookPath::new_token(),
                 recent: Vec::new(),
+                // Only what opens from now on starts a run.
+                watch: opened.map(|_| Watch::new(Timestamp::now())),
             },
         );
         Ok(())
@@ -313,6 +378,9 @@ impl Book {
             HookChange::Pause => entry.hook.paused = true,
             HookChange::Rotate => {
                 policy_check()?;
+                if entry.watch.is_some() {
+                    return Err("Only a webhook has a secret path to rotate.".into());
+                }
                 entry.token = HookPath::new_token();
             }
             HookChange::Resume => {
@@ -322,6 +390,14 @@ impl Book {
                 }
                 engine.ready_workflow_project(entry.hook.project.clone())?;
                 entry.hook.paused = false;
+                if let Some(watch) = &mut entry.watch {
+                    // A pause revokes the trigger. What opened meanwhile starts
+                    // nothing. The watch keeps the approved tracker, or takes the
+                    // one a move named, and the next look shows it again.
+                    watch.restart(Timestamp::now());
+                    entry.hook.tracker = None;
+                    entry.hook.error = None;
+                }
             }
         }
         entry.hook.revision = revision.checked_add(1).ok_or(STALE)?;
@@ -368,7 +444,10 @@ impl Engine {
             .position(|entry| entry.hook.id == id && entry.hook.project == project)
             .ok_or(Missing)?;
         let entry = &book.hooks[index];
-        if entry.hook.paused || !bool::from(entry.token.0.as_bytes().ct_eq(token.as_bytes())) {
+        if entry.hook.paused
+            || entry.watch.is_some()
+            || !bool::from(entry.token.0.as_bytes().ct_eq(token.as_bytes()))
+        {
             return Err(Missing);
         }
         if !book.enabled {

@@ -229,7 +229,7 @@ fn update_mistakes_are_rejected_when_the_workflow_is_defined() {
         COUNT.replace("(current) =>", "(current, index) =>"),
         COUNT.replace(
             &format!("(current) => {body}"),
-            "(current) => { return 1; }",
+            "(current) => { const next = 1; return next; }",
         ),
         // A step that returns a number must read the Option.
         COUNT.replace(pipe, ""),
@@ -243,6 +243,10 @@ fn update_mistakes_are_rejected_when_the_workflow_is_defined() {
         COUNT.to_owned(),
         COUNT.replace("(current) =>", "current =>"),
         COUNT.replace(&format!("(current) => {body}"), "() => 1"),
+        COUNT.replace(
+            &format!("(current) => {body}"),
+            "(current) => { return Option.getOrElse(current, () => 0) + 1; }",
+        ),
         COUNT
             .replace(pipe, "")
             .replace("returns: Schema.Number", "returns: Schema.Void"),

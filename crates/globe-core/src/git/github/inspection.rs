@@ -87,7 +87,7 @@ const LIST: &str = r#"query ListPulls($owner:String!,$name:String!,$first:Int!,$
     pullRequests(states:[OPEN,CLOSED,MERGED],first:$first,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title state isDraft updatedAt author { login } headRefName baseRefName reviewDecision
+        number title state isDraft createdAt updatedAt author { login } headRefName baseRefName reviewDecision
         commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
         reviewRequests(first:50) { nodes { requestedReviewer { ... on User { login } } } }
         reviews(last:50) { nodes { author { login } } }

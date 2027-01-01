@@ -53,6 +53,9 @@ pub struct Timer {
 pub(super) struct Trigger {
     timer: Timer,
     input: Value,
+    // Saved with the schedule when its groups could run side by side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parallel: bool,
 }
 
 impl Timer {
@@ -116,10 +119,15 @@ impl Trigger {
         {
             return Err(INPUT.into());
         }
+        let project = self.timer.project.clone();
         Entry::new(
             book,
             book.definition(&self.timer.workflow, Some(self.timer.version))?,
-            StartScope::Project(self.timer.project.clone()),
+            if self.parallel {
+                StartScope::Approved(project)
+            } else {
+                StartScope::Project(project)
+            },
             Some(format!("trigger:{}:{stamp}", self.timer.id)),
             self.timer.subject.clone(),
             input,
@@ -219,6 +227,7 @@ impl Book {
                 error: None,
             },
             input: spec.input,
+            parallel: self.has_lanes(definition),
         };
         trigger.entry(self, due, now)?;
         self.triggers.insert(0, trigger);

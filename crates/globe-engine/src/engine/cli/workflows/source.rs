@@ -3,6 +3,7 @@
 mod agent;
 mod bindings;
 mod body;
+mod ending;
 mod evaluate;
 mod expression;
 mod methods;
@@ -27,6 +28,7 @@ use schema::Schema;
 use serde_json::Value;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use triggers::Webhook;
+pub(super) use triggers::{Opened, Opening};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -50,9 +52,36 @@ pub(super) struct Program {
     project: Option<String>,
     input_loops: InputLoops,
     webhooks: Vec<Webhook>,
+    // A value or store step named onEnd. It runs after the body ends.
+    pub(super) on_end: Option<Step>,
+    opened: Vec<Opened>,
+    groups: Vec<Group>,
+}
+
+/// The members of an `Effect.all` that run side by side. Each member is one
+/// step, so lane `i` is the step at `first + i`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Group {
+    pub(super) first: usize,
+    pub(super) lanes: usize,
+    pub(super) limit: usize,
+}
+
+impl Group {
+    pub(super) fn range(&self, lane: usize) -> Range<usize> {
+        self.first + lane..self.first + lane + 1
+    }
 }
 
 impl Definition {
+    pub(super) fn groups(&self) -> &[Group] {
+        self.program.as_ref().map_or(&[], |p| p.groups.as_slice())
+    }
+
+    pub(super) fn group_at(&self, first: usize) -> Option<&Group> {
+        self.groups().iter().find(|group| group.first == first)
+    }
+
     pub fn declared_schedules(&self) -> &[Schedule] {
         self.program
             .as_ref()
@@ -306,6 +335,7 @@ struct Parser<'a> {
     // How deep the scopes are in the Effect.gen of the closest within.
     section: Option<usize>,
     returned: Option<Option<Binding>>,
+    groups: Vec<Group>,
 }
 
 pub(super) fn compile(source: &str, mut modules: BTreeMap<String, String>) -> Result<Definition> {
@@ -386,6 +416,10 @@ impl Parser<'_> {
                         | "webhook"
                         | "Tick"
                         | "WebhookRequest"
+                        | "issues"
+                        | "pullRequests"
+                        | "Issue"
+                        | "PullRequest"
                 ) {
                     return Err(format!("Unsupported T3.{member}."));
                 }
@@ -421,11 +455,13 @@ impl Parser<'_> {
         let name = self.string()?;
         self.expect(",")?;
         let mut webhooks = Vec::new();
+        let mut opened = Vec::new();
         let mut version = None;
         let mut returns = None;
         let mut schedules = Vec::new();
         let mut resume_after = Vec::new();
         let mut concurrency = None;
+        let mut on_end = None;
         self.fields(|p, key| {
             match key {
                 "version" => {
@@ -435,10 +471,11 @@ impl Parser<'_> {
                     version = Some((number, start..p.at));
                 }
                 "payload" => p.payload = Some(p.schema(0)?),
-                "triggers" => (schedules, webhooks) = p.triggers()?,
+                "triggers" => (schedules, webhooks, opened) = p.triggers()?,
                 "returns" => returns = Some(p.schema(0)?),
                 "resumeAfter" => resume_after = p.resume_delays()?,
                 "concurrency" => concurrency = Some(p.places()?),
+                "onEnd" => on_end = Some(p.on_end()?),
                 "asks" => p.fields(|p, kind| {
                     let title = p.string()?;
                     if !identifier(kind) || !label(&title, 200) {
@@ -460,6 +497,7 @@ impl Parser<'_> {
                 "Use T3.WebhookRequest as the payload for a workflow with a webhook.".into(),
             );
         }
+        triggers::check_opened_payload(&opened, self.payload.as_ref())?;
         self.expect(",")?;
         if let Some(limit) = concurrency {
             // Held until the run ends, so nothing gives it back.
@@ -523,6 +561,9 @@ impl Parser<'_> {
                 project: self.project.take(),
                 input_loops: std::mem::take(&mut self.input_loops),
                 webhooks,
+                opened,
+                groups: std::mem::take(&mut self.groups),
+                on_end,
             })),
         })
     }

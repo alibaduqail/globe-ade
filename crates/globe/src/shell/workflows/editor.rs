@@ -28,6 +28,7 @@ pub(super) enum Editor {
         version: u32,
         project: String,
         name: Entity<InputState>,
+        triggers: Vec<String>,
     },
     Start {
         name: String,
@@ -157,9 +158,23 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(definition) = self
+            .workflows
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.definition.as_ref())
+            .filter(|definition| definition.name == workflow && definition.version == version)
+        else {
+            return;
+        };
+        let triggers = definition.tracker_triggers();
         let name = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).placeholder("Webhook name");
-            field.set_value("events", window, cx);
+            let mut field = InputState::new(window, cx).placeholder("Trigger name");
+            field.set_value(
+                triggers.first().cloned().unwrap_or_else(|| "events".into()),
+                window,
+                cx,
+            );
             field
         });
         name.focus_handle(cx).focus(window, cx);
@@ -169,6 +184,7 @@ impl Shell {
                 version,
                 project,
                 name,
+                triggers,
             },
             cx,
         );
@@ -312,6 +328,7 @@ impl Editor {
                 version,
                 project,
                 name,
+                ..
             } => Request::CreateHook {
                 workflow: workflow.clone(),
                 version: Some(*version),
@@ -445,7 +462,18 @@ impl Editor {
                             .w_full(),
                     ),
             ),
-            Self::Hook { workflow, version, project, name } => (
+            Self::Hook { workflow, version, project, name, triggers } if !triggers.is_empty() => (
+                format!("Tracker trigger for {workflow} · v{version}"),
+                "Enable trigger",
+                name.entity_id(),
+                column()
+                    .child(hint(format!("Project · {}", shell.workflow_project(project))))
+                    .child(hint(format!("Choose a declared trigger · {}", triggers.join(", "))))
+                    .child(Input::new(name).aria_label("Tracker trigger name").disabled(busy).w_full())
+                    .child(hint("Globe will check this project’s tracker for new items while the host is running. This does not open a public URL."))
+                    .child(hint("Tracker text comes from other people. Review the workflow before enabling it. Agent steps can incur charges.")),
+            ),
+            Self::Hook { workflow, version, project, name, .. } => (
                 format!("Webhook for {workflow} · v{version}"),
                 "Create webhook",
                 name.entity_id(),

@@ -1,5 +1,5 @@
 use super::{
-    Book, Change, Definition, Engine, Entry, OFFLINE, Phase, Registry, StartScope, Status, Step,
+    Book, Change, Definition, Engine, Entry, OFFLINE, Registry, StartScope, Status, Step,
     StepRecord, agent, lock, run::mcp_kind,
 };
 use crate::engine::{Rejection, Space};
@@ -77,6 +77,10 @@ impl Step {
 }
 
 impl Definition {
+    pub(super) fn allows_project_cleanup(&self) -> bool {
+        self.on_end().is_none_or(Step::allows_project_control)
+    }
+
     pub(super) fn allows_project_start(&self) -> bool {
         !self.has_input_loops()
             && self
@@ -84,6 +88,8 @@ impl Definition {
                 .as_ref()
                 .is_none_or(|p| p.retries.is_empty() && p.resume_after.is_empty())
             && self.declared_schedules().is_empty()
+            && self.openings().is_empty()
+            && self.allows_project_cleanup()
             && self.steps.iter().all(Step::allows_project_control)
     }
 }
@@ -261,13 +267,16 @@ impl Engine {
                 let index = find(run_id)?;
                 let run = &book.runs[index];
                 if !run.phase.status().ended() {
-                    if matches!(
-                        run.phase,
-                        Phase::Agent { .. }
-                            | Phase::Child { .. }
-                            | Phase::Paused { uncertain: true }
-                    ) {
+                    if run.stops_on_host() {
                         return Err(Rejection::Invalid("Stop the active step on the host."));
+                    }
+                    if !book
+                        .definition(&run.workflow, Some(run.version))
+                        .is_ok_and(Definition::allows_project_cleanup)
+                    {
+                        return Err(Rejection::Invalid(
+                            "Cancel this run on the host to run its cleanup.",
+                        ));
                     }
                     let mut next = book.clone();
                     next.apply_change(index, Change::Cancel { reason }, now)
@@ -320,7 +329,7 @@ impl ProjectQuery {
                     visible.find(|entry| entry.run_id == cursor)?;
                 }
                 let mut rows = visible.filter(|entry| match status {
-                    Some(status) => entry.phase.status() == status,
+                    Some(status) => entry.status() == status,
                     None => {
                         !paged
                             || entry.parent_run_id.is_some()
@@ -360,8 +369,7 @@ impl ProjectQuery {
 
 fn detail(book: &Book, entry: &Entry) -> Value {
     let steps: Vec<_> = entry
-        .steps
-        .iter()
+        .journal()
         .filter(|step| step.visible())
         .map(step_metadata)
         .collect();
@@ -387,7 +395,7 @@ fn step_metadata(step: &StepRecord) -> Value {
 // Even summary titles and details can interpolate inputs, agent replies or
 // webhook data. Project only static identifiers and execution metadata.
 fn metadata(book: &Book, entry: &Entry) -> Value {
-    let status = entry.phase.status();
+    let status = entry.status();
     let workflow = name(&entry.workflow);
     json!({
         "runId":entry.run_id,"workflow":workflow,"version":entry.version,"title":workflow,

@@ -96,7 +96,12 @@ impl Entry {
         places
     }
 
+    // The lanes of a group never wait at a pool, so a run inside one has no
+    // place of its own to ask for.
     fn current_place<'a>(&'a self, plan: &'a Definition) -> Option<Place<'a>> {
+        if !self.lanes.is_empty() {
+            return None;
+        }
         let record = self.steps.last()?;
         match plan.steps.get(self.steps.len() - 1)? {
             Step::Enter { pool, limit, .. } => Some(Place {
@@ -323,7 +328,7 @@ impl Registry {
                 Err(error) if error == FULL => {
                     let mut recovery = self.book.clone();
                     let run = &mut recovery.runs[index];
-                    run.fail(FULL, false, now);
+                    run.halt(Some(&plan), None, FULL, now)?;
                     run.touch(now)?;
                     self.save(recovery, now, true)?;
                 }

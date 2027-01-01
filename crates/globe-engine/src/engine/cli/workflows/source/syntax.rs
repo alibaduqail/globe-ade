@@ -5,6 +5,14 @@ fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
 }
 
+// What comes before the value of an object entry.
+pub(super) enum Key<'a> {
+    Name(&'a str),
+    // [key]: value. The parser has read [ and reads the rest.
+    Computed,
+    Spread,
+}
+
 impl Parser<'_> {
     pub(super) fn duration(&mut self) -> Result<u32> {
         Self::duration_seconds(&self.fixed_string()?)
@@ -176,18 +184,18 @@ impl Parser<'_> {
         &mut self,
         mut parse: impl FnMut(&mut Self, &str) -> Result<()>,
     ) -> Result<()> {
-        self.entries(|p, key| {
-            parse(
-                p,
-                key.ok_or("Write each option out. Spread only inside values.")?,
-            )
+        self.entries(|p, key| match key {
+            Key::Name(key) => parse(p, key),
+            Key::Computed | Key::Spread => {
+                Err("Write each option out. Spread only inside values.".into())
+            }
         })
     }
 
-    // A key of None is a spread. The shorthand {name} parses name as a value.
+    // The shorthand {name} parses name as a value.
     pub(super) fn entries(
         &mut self,
-        mut parse: impl FnMut(&mut Self, Option<&str>) -> Result<()>,
+        mut parse: impl FnMut(&mut Self, Key<'_>) -> Result<()>,
     ) -> Result<()> {
         self.expect("{")?;
         let mut seen = HashSet::new();
@@ -198,7 +206,9 @@ impl Parser<'_> {
                 return Err("Use at most 64 fields in an object.".into());
             }
             if self.eat("...") {
-                parse(self, None)?;
+                parse(self, Key::Spread)?;
+            } else if self.eat("[") {
+                parse(self, Key::Computed)?;
             } else {
                 let start = self.at;
                 let quoted = self.rest().starts_with(['\'', '"']);
@@ -216,7 +226,7 @@ impl Parser<'_> {
                 } else {
                     self.expect(":")?;
                 }
-                parse(self, Some(&key))?;
+                parse(self, Key::Name(&key))?;
             }
             if !self.eat(",") {
                 return self.expect("}");

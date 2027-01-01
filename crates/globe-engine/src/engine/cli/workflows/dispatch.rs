@@ -1,7 +1,9 @@
 use super::super::{Accepted, Pending, RunStatus, UNKNOWN, accepted, wait};
+use super::machine::STALE;
 use super::{
     Book, Definition, Engine, Entry, Interrupt, PROJECT, Phase, Registry, Step, StepStatus,
-    definition::TEXT_LIMIT, lock, machine::done, returns::parse_json, store::FULL,
+    definition::TEXT_LIMIT, lanes::UNCONFIRMED, lock, machine::done, returns::parse_json,
+    store::FULL,
 };
 use crate::{
     engine::{Rejection, Space, SupervisedAction, SupervisedId, SupervisedLaunch, ThreadHandle},
@@ -17,6 +19,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -26,7 +29,7 @@ const UNCERTAIN: &str =
     "Globe cannot confirm delivery. Check the agent thread. Resume only rechecks its receipt.";
 const TIMEOUT: &str = "The agent exceeded its time limit. Resume to retry this step.";
 const CONTINUED: &str = "The thread to continue is closed, archived, in another project or no longer supervised on the provider that answered it. Resume to check it again.";
-const CONCURRENT: usize = 4;
+pub(super) const CONCURRENT: usize = 4;
 
 struct Delivery {
     id: SupervisedId,
@@ -50,6 +53,64 @@ struct Target {
     handle: ThreadHandle,
     model: Model,
     command: String,
+}
+
+// A linear run, or the view of one lane of a group.
+struct Job {
+    run: Entry,
+    plan: Definition,
+    lane: Option<Lanes>,
+}
+
+// The run that owns the lane and the plan of the whole run.
+struct Lanes {
+    index: usize,
+    root: Entry,
+    plan: Definition,
+}
+
+enum Work {
+    Run(Box<Job>),
+    Lanes {
+        run_id: String,
+        lanes: Vec<usize>,
+        plan: Definition,
+    },
+}
+
+// A lane is saved as its whole run, compared by the revision the job read.
+// A commit settles the book, so read back what was saved before going on.
+fn save(
+    store: &Mutex<Registry>,
+    run: &mut Entry,
+    lane: &mut Option<Lanes>,
+    now: Timestamp,
+) -> Result<bool, String> {
+    let Some(lane) = lane else {
+        return lock(store).replace(run, None, now);
+    };
+    if lane.root.lanes.is_empty() {
+        return Ok(false);
+    }
+    let mut root = lane.root.clone();
+    root.fold(lane.index, run.clone());
+    root.settle_group(&lane.plan, now);
+    let mut registry = lock(store);
+    if !registry.replace(&mut root, Some(lane.index), now)? {
+        return Ok(false);
+    }
+    lane.root = registry
+        .book
+        .runs
+        .iter()
+        .find(|saved| saved.run_id == root.run_id)
+        .ok_or(STALE)?
+        .clone();
+    drop(registry);
+    if !lane.root.lanes.is_empty() {
+        *run = lane.root.lane_view(&lane.plan, lane.index)?.0;
+    }
+    Ok(true)
 }
 
 impl Entry {
@@ -139,6 +200,9 @@ impl Entry {
 
     fn due(&self, enabled: bool) -> Option<i64> {
         match self.phase {
+            Phase::Group => (0..self.lanes.len())
+                .filter_map(|lane| self.lane_due(lane, enabled))
+                .min(),
             Phase::Agent { stop: Some(_), .. } => Some(0),
             Phase::Agent { .. } | Phase::Ready if enabled => Some(0),
             Phase::Sleep { until } | Phase::Retry { until } if enabled => Some(until),
@@ -154,9 +218,7 @@ impl Entry {
                 ..
             } => {
                 let reason = if uncertain {
-                    format!(
-                        "{reason} Globe could not confirm that the agent stopped. Check its thread."
-                    )
+                    format!("{reason} {UNCONFIRMED}")
                 } else {
                     reason.clone()
                 };
@@ -208,7 +270,12 @@ impl Definition {
 impl Registry {
     // A decision can arrive during a transcript read. Only the revision the
     // observer read may accept its result or authorize a new delivery.
-    fn replace(&mut self, entry: &mut Entry, now: Timestamp) -> Result<bool, String> {
+    fn replace(
+        &mut self,
+        entry: &mut Entry,
+        lane: Option<usize>,
+        now: Timestamp,
+    ) -> Result<bool, String> {
         let Some(index) = self
             .book
             .runs
@@ -228,19 +295,16 @@ impl Registry {
         entry.touch(now)?;
         let mut next = self.book.clone();
         next.runs[index] = entry.clone();
-        let stopping = matches!(entry.phase, Phase::Agent { stop: Some(_), .. })
-            || matches!(
-                self.book.runs[index].phase,
-                Phase::Agent { stop: Some(_), .. }
-            );
+        let stopping = entry.stopping() || self.book.runs[index].stopping();
         if let Err(error) = self.commit(next, now, stopping) {
             if stopping || error != FULL {
                 return Err(error);
             }
             let mut recovery = self.book.clone();
+            let plan = recovery.run_plan(&recovery.runs[index]).ok();
             let prior = &mut recovery.runs[index];
             // Once sent, the only safe recovery is to read the same receipt.
-            prior.fail(FULL, matches!(prior.phase, Phase::Agent { .. }), now);
+            prior.halt(plan.as_ref(), lane, FULL, now)?;
             prior.touch(now)?;
             self.commit(recovery, now, true)?;
             return Ok(false);
@@ -271,6 +335,7 @@ impl Book {
             .chain(self.timer_due().filter(|_| project.is_none()))
             .chain(self.next_admission(project).map(|_| 0))
             .chain(self.next_resume(project).map(|(due, _)| due))
+            .chain(self.next_end(project))
             .min()
     }
 }
@@ -286,13 +351,34 @@ impl Engine {
         if state.closed {
             return false;
         }
+        let now = Timestamp::now();
+        let tracker = state.book.look_due(state.hook_project.as_deref(), now);
+        if !state.reading_tracker
+            && tracker.is_some_and(|due| due <= now.as_millisecond())
+            && !self.needs_spaces()
+            && !self.loading_threads()
+        {
+            // A tracker can wait on a network or a login. Keep advancing
+            // workflows without waiting for that response. settle_look
+            // rechecks the grant and revision before committing the result.
+            state.reading_tracker = true;
+            let engine = self.clone();
+            thread::spawn(move || {
+                let result = engine.look_for_openings(now);
+                if let Ok(store) = engine.workflow_store() {
+                    lock(store).reading_tracker = false;
+                }
+                if let Err(error) = result {
+                    eprintln!("Globe workflow: {error}");
+                }
+            });
+        }
         if state.busy {
             return true;
         }
         let Some(due) = state.book.due(state.hook_project.as_deref()) else {
-            return false;
+            return state.reading_tracker || tracker.is_some();
         };
-        let now = Timestamp::now();
         let zone_changed = state.hook_project.is_none()
             && state.book.timer_due().is_some()
             && state.timer_zone.as_ref() != Some(&TimeZone::system());
@@ -323,7 +409,8 @@ impl Engine {
 
     pub(super) fn advance_workflows(&self, now: Timestamp) -> Result<(), String> {
         let store = self.workflow_store()?;
-        let jobs = {
+        let due = |ms: Option<i64>| ms.is_some_and(|ms| ms <= now.as_millisecond());
+        let work = {
             let mut registry = lock(store);
             if registry.closed {
                 return Ok(());
@@ -333,133 +420,226 @@ impl Engine {
             }
             registry.admit(now)?;
             registry.resume_due(now)?;
+            registry.end_due(now)?;
             let project = registry.hook_project.as_deref();
             let book = &registry.book;
-            let active = book
+            let active: usize = book
                 .runs
                 .iter()
-                .filter(|r| book.in_scope(r, project) && matches!(r.phase, Phase::Agent { .. }))
-                .count();
+                .filter(|r| book.in_scope(r, project))
+                .map(Entry::agents_in_flight)
+                .sum();
+            // One prompt goes out per pass, oldest run first, lane or not.
             let mut launch = active < CONCURRENT;
-            let mut jobs = Vec::new();
-            for run in book.runs.iter().rev().filter(|r| {
-                book.in_scope(r, project)
-                    && r.due(book.enabled)
-                        .is_some_and(|ms| ms <= now.as_millisecond())
-            }) {
-                if matches!(run.phase, Phase::Ready) {
-                    if !launch {
+            let mut work = Vec::new();
+            for run in book
+                .runs
+                .iter()
+                .rev()
+                .filter(|r| book.in_scope(r, project) && due(r.due(book.enabled)))
+            {
+                let plan = book.run_plan(run)?;
+                if run.lanes.is_empty() {
+                    if matches!(run.phase, Phase::Ready) {
+                        if !launch {
+                            continue;
+                        }
+                        launch = false;
+                    }
+                    work.push(Work::Run(Box::new(Job {
+                        run: run.clone(),
+                        plan,
+                        lane: None,
+                    })));
+                    continue;
+                }
+                let mut lanes = Vec::new();
+                for (index, lane) in run.lanes.iter().enumerate() {
+                    if !due(run.lane_due(index, book.enabled)) {
                         continue;
                     }
-                    launch = false;
+                    if lane.sends() {
+                        if !launch {
+                            continue;
+                        }
+                        launch = false;
+                    }
+                    lanes.push(index);
                 }
-                jobs.push((run.clone(), book.run_plan(run)?));
+                work.push(Work::Lanes {
+                    run_id: run.run_id.clone(),
+                    lanes,
+                    plan,
+                });
             }
-            jobs
+            work
         };
-        for (mut run, definition) in jobs {
-            match &run.phase {
-                Phase::Retry { .. } => run.retry_step(&definition, now)?,
-                Phase::Sleep { .. } => {
-                    run.complete(None, now);
-                    run.advance(&definition, now);
+        for item in work {
+            match item {
+                Work::Run(mut job) => {
+                    self.run_job(store, &mut job, now)?;
                 }
-                Phase::Ask { .. } | Phase::Wait { .. } => {
-                    run.unanswered(&definition, "Timed out.".into(), now);
-                }
-                Phase::Ready => {
-                    let delivery = run.delivery(&definition)?;
-                    let spaces = self.spaces();
-                    if self.service_ready(&delivery.id.project)
-                        && let Some(space) = spaces
-                            .iter()
-                            .find(|space| space.id() == delivery.id.project)
-                        && space.root.is_dir()
-                        && space.root.canonicalize().as_ref().ok() == Some(&space.root)
-                    {
-                        // A continued thread is checked here and again under its
-                        // lock as the prompt goes out. A refusal sent nothing.
-                        let target = match delivery
-                            .continues
-                            .clone()
-                            .map(|found| found.and_then(|found| self.continuation(space, found)))
-                            .transpose()
-                        {
-                            Ok(target) => target,
-                            Err(error) => {
-                                run.agent_failed(&definition, &error, now);
-                                lock(store).replace(&mut run, now)?;
-                                continue;
-                            }
+                Work::Lanes {
+                    run_id,
+                    lanes,
+                    plan,
+                } => {
+                    for index in lanes {
+                        // Each lane starts from what the one before it saved.
+                        let root = {
+                            let registry = lock(store);
+                            let enabled = registry.book.enabled;
+                            registry
+                                .book
+                                .runs
+                                .iter()
+                                .find(|r| r.run_id == run_id)
+                                .filter(|r| due(r.lane_due(index, enabled)))
+                                .cloned()
                         };
-                        let model = match &target {
-                            Some(target) => target.model.clone(),
-                            None => delivery.model.unwrap_or_else(|| space.model.clone()),
-                        };
-                        // Both the project model and interpolated prompt can change
-                        // between an approved start and a later agent step.
-                        if run.actor.is_some()
-                            && let Err(error) = super::Request::check_launch(&model, &delivery.text)
-                        {
-                            run.agent_failed(&definition, &error, now);
-                            lock(store).replace(&mut run, now)?;
+                        let Some(root) = root else {
                             continue;
-                        }
-                        run.phase = Phase::Agent {
-                            waiting: false,
-                            stop: None,
                         };
-                        run.steps.last_mut().expect("agent step").started_at = now.to_string();
-                        // From this commit onward a crash permits reconciliation
-                        // only. A missing receipt never authorizes another send.
-                        if !lock(store).replace(&mut run, now)? {
-                            continue;
-                        }
-                        let pending = match &target {
-                            Some(target) => target.handle.act_supervised(
-                                space,
-                                &delivery.id,
-                                Vec::new(),
-                                |thread, catalog| {
-                                    if continuable(thread, catalog, &target.command, space)?
-                                        != target.model
-                                    {
-                                        return Err(Rejection::SettingsChanged);
-                                    }
-                                    Ok(SupervisedAction::Send {
-                                        text: &delivery.text,
-                                        model: target.model.clone(),
-                                    })
-                                },
-                            ),
-                            None => self.launch_supervised(
-                                &delivery.id,
-                                SupervisedLaunch {
-                                    text: &delivery.text,
-                                    title: &delivery.title,
-                                    group: None,
-                                    model,
-                                    interaction: delivery.interaction,
-                                    workspace: delivery.workspace,
-                                },
-                                Vec::new(),
-                            ),
+                        let (run, view_plan) = root.lane_view(&plan, index)?;
+                        let mut job = Job {
+                            run,
+                            plan: view_plan,
+                            lane: Some(Lanes {
+                                index,
+                                root,
+                                plan: plan.clone(),
+                            }),
                         };
-                        lock(store).pending.insert(delivery.id.command, pending);
-                        continue;
-                    }
-                    run.agent_failed(&definition, PROJECT, now);
-                }
-                Phase::Agent { .. } => {
-                    if !self.observe_workflow(&mut run, &definition, now)? {
-                        continue;
+                        // A refused save means the run changed. Leave its other lanes.
+                        if !self.run_job(store, &mut job, now)? {
+                            break;
+                        }
                     }
                 }
-                _ => continue,
             }
-            lock(store).replace(&mut run, now)?;
         }
         Ok(())
+    }
+
+    // False when the run changed since the job read it.
+    fn run_job(
+        &self,
+        store: &Mutex<Registry>,
+        job: &mut Job,
+        now: Timestamp,
+    ) -> Result<bool, String> {
+        let Job {
+            run,
+            plan: definition,
+            lane,
+        } = job;
+        match &run.phase {
+            Phase::Retry { .. } => run.retry_step(definition, now)?,
+            Phase::Sleep { .. } => {
+                run.complete(None, now);
+                run.advance(definition, now);
+            }
+            Phase::Ask { .. } | Phase::Wait { .. } => {
+                run.unanswered(definition, "Timed out.".into(), now);
+            }
+            Phase::Ready => return self.launch_step(store, run, definition, lane, now),
+            Phase::Agent { .. } => {
+                if !self.observe_workflow(store, run, definition, lane, now)? {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(true),
+        }
+        save(store, run, lane, now)
+    }
+
+    fn launch_step(
+        &self,
+        store: &Mutex<Registry>,
+        run: &mut Entry,
+        definition: &Definition,
+        lane: &mut Option<Lanes>,
+        now: Timestamp,
+    ) -> Result<bool, String> {
+        let delivery = run.delivery(definition)?;
+        let spaces = self.spaces();
+        let Some(space) = spaces
+            .iter()
+            .find(|space| space.id() == delivery.id.project)
+            .filter(|space| {
+                self.service_ready(&delivery.id.project)
+                    && space.root.is_dir()
+                    && space.root.canonicalize().as_ref().ok() == Some(&space.root)
+            })
+        else {
+            run.agent_failed(definition, PROJECT, now);
+            return save(store, run, lane, now);
+        };
+        // A continued thread is checked here and again under its
+        // lock as the prompt goes out. A refusal sent nothing.
+        let target = match delivery
+            .continues
+            .clone()
+            .map(|found| found.and_then(|found| self.continuation(space, found)))
+            .transpose()
+        {
+            Ok(target) => target,
+            Err(error) => {
+                run.agent_failed(definition, &error, now);
+                return save(store, run, lane, now);
+            }
+        };
+        let model = match &target {
+            Some(target) => target.model.clone(),
+            None => delivery.model.unwrap_or_else(|| space.model.clone()),
+        };
+        // Both the project model and interpolated prompt can change
+        // between an approved start and a later agent step.
+        if run.actor.is_some()
+            && let Err(error) = super::Request::check_launch(&model, &delivery.text)
+        {
+            run.agent_failed(definition, &error, now);
+            return save(store, run, lane, now);
+        }
+        run.phase = Phase::Agent {
+            waiting: false,
+            stop: None,
+        };
+        run.steps.last_mut().expect("agent step").started_at = now.to_string();
+        // From this commit onward a crash permits reconciliation
+        // only. A missing receipt never authorizes another send.
+        if !save(store, run, lane, now)? {
+            return Ok(false);
+        }
+        let pending = match &target {
+            Some(target) => {
+                target
+                    .handle
+                    .act_supervised(space, &delivery.id, Vec::new(), |thread, catalog| {
+                        if continuable(thread, catalog, &target.command, space)? != target.model {
+                            return Err(Rejection::SettingsChanged);
+                        }
+                        Ok(SupervisedAction::Send {
+                            text: &delivery.text,
+                            model: target.model.clone(),
+                        })
+                    })
+            }
+            None => self.launch_supervised(
+                &delivery.id,
+                SupervisedLaunch {
+                    text: &delivery.text,
+                    title: &delivery.title,
+                    group: None,
+                    model,
+                    interaction: delivery.interaction,
+                    workspace: delivery.workspace,
+                },
+                Vec::new(),
+            ),
+        };
+        lock(store).pending.insert(delivery.id.command, pending);
+        Ok(true)
     }
 
     fn continuation(&self, space: &Space, found: Continued) -> Result<Target, String> {
@@ -499,8 +679,10 @@ impl Engine {
 
     fn observe_workflow(
         &self,
+        store: &Mutex<Registry>,
         run: &mut Entry,
         definition: &Definition,
+        lane: &mut Option<Lanes>,
         now: Timestamp,
     ) -> Result<bool, String> {
         let delivery = run.delivery(definition)?;
@@ -579,7 +761,7 @@ impl Engine {
                 .is_some_and(|ms| now.as_millisecond() >= ms)
         {
             *stop = Some(Interrupt::Timeout);
-            if !lock(self.workflow_store()?).replace(run, now)? {
+            if !save(store, run, lane, now)? {
                 return Ok(false);
             }
         }

@@ -49,6 +49,7 @@ impl Book {
             }
             if def.program.is_some()
                 && (!child.declared_schedules().is_empty()
+                    || matches!(child.on_end(), Some(Step::Store { .. }))
                     || child
                         .steps
                         .iter()
@@ -116,10 +117,16 @@ impl Book {
                 "A child already exists for this step. Inspect its run before continuing.".into(),
             );
         }
+        // A child runs its groups side by side only if its parent's start approved that.
+        let scope = if parent.parallel {
+            StartScope::Approved(project)
+        } else {
+            StartScope::Project(project)
+        };
         let mut run = Entry::new(
             self,
             child,
-            StartScope::Project(project),
+            scope,
             Some(key),
             parent.subject.clone(),
             input.clone(),
@@ -174,9 +181,21 @@ impl Book {
 
     // Each pass either starts a named child, collects one outcome, or exits.
     // A child can pause for intervention without blocking other runs.
-    pub(super) fn settle(&mut self, now: Timestamp, project: Option<&str>) -> Result<(), String> {
+    pub(super) fn settle(
+        &mut self,
+        now: Timestamp,
+        project: Option<&str>,
+        try_cleanup: bool,
+    ) -> Result<(), String> {
         for _ in 0..=MAX_ACTIVE * MAX_CALLS * 2 {
             self.settle_local(now, project)?;
+            // A child that just ended starts its cleanup before its parent
+            // looks, so the parent collects it only once that is done.
+            if try_cleanup {
+                self.settle_ends(now, project)?;
+            } else {
+                self.begin_ends();
+            }
             let Some(index) = self.runs.iter().rposition(|run| {
                 self.in_scope(run, project)
                     && match &run.phase {
@@ -279,13 +298,17 @@ impl Book {
             && child.key.as_deref() == Some(format!("invoke:{}:{name}", run.run_id).as_str())
             && (child.project.is_none() || child.project == run.project)
             && (cancel.is_none()
-                || matches!(
-                    child.phase,
-                    Phase::Agent {
-                        stop: Some(Interrupt::Cancel(_)),
-                        ..
-                    }
-                ))
+                || std::iter::once(&child.phase)
+                    .chain(child.lanes.iter().map(|lane| &lane.phase))
+                    .any(|phase| {
+                        matches!(
+                            phase,
+                            Phase::Agent {
+                                stop: Some(Interrupt::Cancel(_)),
+                                ..
+                            }
+                        )
+                    }))
             && (!self.enabled || !child.phase.status().ended())
     }
 }

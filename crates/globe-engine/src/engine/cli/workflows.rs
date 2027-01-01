@@ -5,7 +5,10 @@ mod author;
 mod children;
 mod definition;
 mod dispatch;
+mod ending;
 mod hooks;
+mod issues;
+mod lanes;
 mod machine;
 mod pools;
 mod project;
@@ -389,6 +392,7 @@ impl Engine {
             Action::Enable(enabled) => {
                 if enabled && !next.enabled {
                     next.skip_disabled_slots(now)?;
+                    next.skip_disabled_openings(now);
                 }
                 next.enabled = enabled;
             }
@@ -456,6 +460,13 @@ impl Engine {
                 }) {
                     return Err("A run still uses this version. Finish or cancel it first.".into());
                 }
+                if next
+                    .runs
+                    .iter()
+                    .any(|run| run.workflow == name && run.version == version && run.cleanup_owed())
+                {
+                    return Err("A cancelled run still needs this version for its onEnd cleanup. Delete it after the cleanup works or makes its last try.".into());
+                }
                 next.definitions
                     .retain(|d| d.name != name || d.version != version);
             }
@@ -492,7 +503,7 @@ impl Engine {
                 let entry = Entry::new(
                     &next,
                     definition,
-                    StartScope::Project(project),
+                    StartScope::Approved(project),
                     key,
                     subject,
                     input,
@@ -513,6 +524,12 @@ impl Engine {
                     .ok_or(machine::STALE)?;
                 let run = &next.runs[index];
                 if matches!(change, Change::Forget) && run.phase.status().ended() {
+                    if run.cleanup_owed() {
+                        return Err(
+                            "Remove this run after its onEnd cleanup works or makes its last try."
+                                .into(),
+                        );
+                    }
                     if next.runs.iter().any(|parent| {
                         matches!(parent.phase, Phase::Child { .. })
                             && parent.steps.last().and_then(|s| s.child_run_id.as_ref())

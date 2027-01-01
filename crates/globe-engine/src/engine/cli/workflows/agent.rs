@@ -374,9 +374,15 @@ impl Request {
                     return Err("Only a paused run can resume.".into());
                 };
                 let def = book.definition(&run.workflow, Some(run.version))?;
-                let message = if def.requires_loop_review() {
+                let mut message = if run.on_end.is_some() {
+                    format!(
+                        "{} v{} tries its onEnd cleanup again. It starts no agent step.",
+                        def.name, def.version
+                    )
+                } else if def.requires_loop_review() {
                     let plan = run.expanded.as_ref().ok_or(STALE)?;
-                    let start = if uncertain {
+                    // A group counts from its first member, including lanes that finished.
+                    let start = if uncertain || !run.lanes.is_empty() {
                         run.steps.len()
                     } else {
                         run.steps.len().checked_sub(1).ok_or(STALE)?
@@ -397,6 +403,9 @@ impl Request {
                         def.name, def.version
                     )
                 };
+                if run.parallel && run.on_end.is_none() {
+                    message.push_str(&book.side_by_side(&book.run_plan(run)?));
+                }
                 self.review(
                     project,
                     "Resume workflow",
@@ -468,7 +477,7 @@ impl Request {
                 };
                 let mut rows = book.runs[start..].iter().filter(|run| {
                     actor.owns(run)
-                        && status.is_none_or(|s| run.phase.status() == s)
+                        && status.is_none_or(|s| run.status() == s)
                         && !(paged
                             && status.is_none()
                             && run.parent_run_id.is_none()
@@ -542,7 +551,8 @@ impl Request {
                     now,
                 )?;
                 let plan = run.expanded.as_deref().unwrap_or(def);
-                let summary = call_summary(def, &plan.steps, book.agent_count(plan));
+                let mut summary = call_summary(def, &plan.steps, book.agent_count(plan));
+                summary.push_str(&book.side_by_side(plan));
                 self.review(project, "Start workflow", summary, Target::Start(versions))
             }
         }

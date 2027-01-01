@@ -7,7 +7,8 @@ use super::{
     schema::{Kind, Schema},
 };
 use serde::Serialize;
-use serde_json::{Value, ser::PrettyFormatter};
+use serde_json::{Map, Value, ser::PrettyFormatter};
+use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum On {
@@ -15,6 +16,19 @@ enum On {
     List,
     Both,
     Scalar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Takes {
+    // Between this many values.
+    Values(usize, usize),
+    // A callback of each item and its index.
+    Each,
+    // A callback of the total so far, the item and its index, then the
+    // first total, if any.
+    Fold,
+    // A callback that compares two items, if any.
+    Order,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,14 +43,15 @@ enum Gives {
     // The result of a callback, once for each item.
     Mapped,
     Flattened,
+    // The last total of a callback.
+    Folded,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Method {
     name: &'static str,
     on: On,
-    // None takes one callback.
-    args: Option<(usize, usize)>,
+    takes: Takes,
     gives: Gives,
 }
 
@@ -44,21 +59,21 @@ const fn plain(name: &'static str, on: On, min: usize, max: usize, gives: Gives)
     Method {
         name,
         on,
-        args: Some((min, max)),
+        takes: Takes::Values(min, max),
         gives,
     }
 }
 
-const fn each(name: &'static str, gives: Gives) -> Method {
+const fn calls(name: &'static str, takes: Takes, gives: Gives) -> Method {
     Method {
         name,
         on: On::List,
-        args: None,
+        takes,
         gives,
     }
 }
 
-static METHODS: [Method; 30] = [
+static METHODS: [Method; 33] = [
     plain("toUpperCase", On::Text, 0, 0, Gives::Text),
     plain("toLowerCase", On::Text, 0, 0, Gives::Text),
     plain("trim", On::Text, 0, 0, Gives::Text),
@@ -81,23 +96,37 @@ static METHODS: [Method; 30] = [
     plain("at", On::Both, 1, 1, Gives::Item),
     plain("concat", On::List, 1, 16, Gives::Joined),
     plain("join", On::List, 0, 1, Gives::Text),
+    plain("toReversed", On::List, 0, 0, Gives::Same),
     plain("toString", On::Scalar, 0, 0, Gives::Text),
-    each("map", Gives::Mapped),
-    each("flatMap", Gives::Flattened),
-    each("filter", Gives::Same),
-    each("find", Gives::Item),
-    each("findIndex", Gives::Number),
-    each("some", Gives::Boolean),
-    each("every", Gives::Boolean),
+    calls("map", Takes::Each, Gives::Mapped),
+    calls("flatMap", Takes::Each, Gives::Flattened),
+    calls("filter", Takes::Each, Gives::Same),
+    calls("find", Takes::Each, Gives::Item),
+    calls("findIndex", Takes::Each, Gives::Number),
+    calls("some", Takes::Each, Gives::Boolean),
+    calls("every", Takes::Each, Gives::Boolean),
+    calls("reduce", Takes::Fold, Gives::Folded),
+    calls("toSorted", Takes::Order, Gives::Same),
 ];
 
-pub(super) fn method(name: &str) -> Option<&'static Method> {
-    METHODS.iter().find(|method| method.name == name)
+pub(super) fn method(name: &str) -> Result<&'static Method> {
+    METHODS
+        .iter()
+        .find(|method| method.name == name)
+        .ok_or_else(|| match name {
+            "sort" => "Use toSorted, which sorts a copy and keeps equal items in order.".into(),
+            "reverse" => "Use toReversed, which reverses a copy.".into(),
+            _ => format!("Unsupported method {name}."),
+        })
+}
+
+fn list(item: Schema) -> Schema {
+    Schema::Array(Box::new(item)).bounded()
 }
 
 impl Method {
-    pub(super) fn callback(&self) -> bool {
-        self.args.is_none()
+    pub(super) fn takes(&self) -> Takes {
+        self.takes
     }
 
     pub(super) fn accepts(&self, kind: Kind) -> bool {
@@ -110,11 +139,13 @@ impl Method {
     }
 
     pub(super) fn check(&self, count: usize) -> Result<()> {
-        arity(self.name, self.args.unwrap_or((1, 1)), count)
+        match self.takes {
+            Takes::Values(min, max) => arity(self.name, (min, max), count),
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn result(&self, on: &Schema, args: &[Schema]) -> Schema {
-        let list = |item: Schema| Schema::Array(Box::new(item)).bounded();
         match self.gives {
             Gives::Text => Schema::String,
             Gives::Number => Schema::Number,
@@ -145,6 +176,7 @@ impl Method {
                 Some(arg) if arg.kind() == Some(Kind::List) => arg.item(),
                 _ => Schema::Any,
             }),
+            Gives::Folded => args.first().cloned().unwrap_or(Schema::Any),
         }
     }
 
@@ -154,12 +186,22 @@ impl Method {
         args: &[Expr],
         scope: &Scope<'_>,
     ) -> Result<Option<Value>> {
-        if self.callback() {
-            let (Value::Array(items), [body]) = (receiver, args) else {
-                return Err(self.unavailable());
-            };
-            return self.visit(items, body, scope);
+        let items = match (self.takes, receiver) {
+            (Takes::Values(..), receiver) => return self.apply(receiver, args, scope),
+            (_, Value::Array(items)) => items,
+            _ => return Err(self.unavailable()),
+        };
+        match (self.takes, args) {
+            (Takes::Each, [body]) => self.visit(items, body, scope),
+            (Takes::Fold, [body, rest @ ..]) => fold(items, body, rest.first(), scope).map(Some),
+            (Takes::Order, [] | [_]) => {
+                sort(items, args.first(), scope).map(|items| Some(Value::Array(items)))
+            }
+            _ => Err(self.unavailable()),
         }
+    }
+
+    fn apply(&self, receiver: Value, args: &[Expr], scope: &Scope<'_>) -> Result<Option<Value>> {
         let args = args
             .iter()
             .map(|arg| arg.required(scope))
@@ -181,7 +223,8 @@ impl Method {
     fn visit(&self, items: Vec<Value>, body: &Expr, scope: &Scope<'_>) -> Result<Option<Value>> {
         let mut kept = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
-            let (item, result) = scope.with_item(item, index, || body.eval(scope))?;
+            let ([item, _], result) =
+                scope.with_places([item, Value::from(index)], || body.eval(scope))?;
             let yes = truthy(result.as_ref());
             match self.name {
                 "map" => {
@@ -308,6 +351,10 @@ impl Method {
                 let at = position(items.len(), whole(0)?.unwrap_or(0));
                 return Ok(at.map(|at| items.swap_remove(at)));
             }
+            "toReversed" => {
+                items.reverse();
+                Value::Array(items)
+            }
             "concat" => {
                 for arg in args {
                     match arg {
@@ -354,6 +401,85 @@ impl Method {
             }
             _ => return Err(self.unavailable()),
         }))
+    }
+}
+
+// JavaScript starts from the first item when reduce has no first total.
+fn fold(items: Vec<Value>, body: &Expr, first: Option<&Expr>, scope: &Scope<'_>) -> Result<Value> {
+    let mut items = items.into_iter().enumerate();
+    let mut total = match first {
+        Some(first) => first.required(scope)?,
+        None => items
+            .next()
+            .map(|(_, item)| item)
+            .ok_or("Give reduce a first total, because the array is empty.")?,
+    };
+    for (index, item) in items {
+        let (_, result) =
+            scope.with_places([total, item, Value::from(index)], || body.eval(scope))?;
+        total =
+            result.ok_or("A reduce callback returned undefined. Use ?? to give it a fallback.")?;
+    }
+    Ok(total)
+}
+
+fn sort(items: Vec<Value>, compare: Option<&Expr>, scope: &Scope<'_>) -> Result<Vec<Value>> {
+    let Some(compare) = compare else {
+        // JavaScript compares the text of each item in UTF-16 code units.
+        let keyed = items
+            .into_iter()
+            .map(|item| -> Result<(Vec<u16>, Value)> {
+                let text = scalar(&item)
+                    .map_err(|_| "Pass a compare function to sort objects or arrays.")?;
+                Ok((text.encode_utf16().collect(), item))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let sorted = merge_sort(keyed, &mut |a, b| {
+            scope.spend(16)?;
+            let after = a.0 > b.0;
+            Ok((a, b, after))
+        })?;
+        return Ok(sorted.into_iter().map(|(_, item)| item).collect());
+    };
+    merge_sort(items, &mut |a, b| {
+        let ([a, b], order) = scope.with_places([a, b], || compare.required(scope))?;
+        let order = float(&order).map_err(|_| "A compare function must return a number.")?;
+        Ok((a, b, order > 0.0))
+    })
+}
+
+// A stable merge sort. `after` says whether its first item belongs after
+// the second. A compare function that contradicts itself still ends with
+// one fixed order, where Rust's own sort may panic.
+fn merge_sort<T, F>(mut items: Vec<T>, after: &mut F) -> Result<Vec<T>>
+where
+    F: FnMut(T, T) -> Result<(T, T, bool)>,
+{
+    if items.len() < 2 {
+        return Ok(items);
+    }
+    let right = items.split_off(items.len() / 2);
+    let (left, right) = (merge_sort(items, after)?, merge_sort(right, after)?);
+    let mut merged = Vec::with_capacity(left.len() + right.len());
+    let (mut left, mut right) = (left.into_iter(), right.into_iter());
+    let (mut a, mut b) = (left.next(), right.next());
+    loop {
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                let (x, y, swap) = after(x, y)?;
+                if swap {
+                    merged.push(y);
+                    (a, b) = (Some(x), right.next());
+                } else {
+                    merged.push(x);
+                    (a, b) = (left.next(), Some(y));
+                }
+            }
+            (a, b) => {
+                merged.extend(a.into_iter().chain(left).chain(b).chain(right));
+                return Ok(merged);
+            }
+        }
     }
 }
 
@@ -452,31 +578,63 @@ pub(super) enum Function {
     Floor,
     Ceil,
     Abs,
+    Keys,
+    Values,
+    Entries,
+    FromEntries,
 }
 
-pub(super) fn function(name: &str) -> Option<(Function, Schema)> {
+pub(super) fn function(name: &str) -> Option<Function> {
     Some(match name {
-        "JSON.parse" => (Function::Parse, Schema::Any),
-        "JSON.stringify" => (Function::Stringify, Schema::String),
-        "String" => (Function::Text, Schema::String),
-        "Math.min" => (Function::Min, Schema::Number),
-        "Math.max" => (Function::Max, Schema::Number),
-        "Math.round" => (Function::Round, Schema::Number),
-        "Math.floor" => (Function::Floor, Schema::Number),
-        "Math.ceil" => (Function::Ceil, Schema::Number),
-        "Math.abs" => (Function::Abs, Schema::Number),
+        "JSON.parse" => Function::Parse,
+        "JSON.stringify" => Function::Stringify,
+        "String" => Function::Text,
+        "Math.min" => Function::Min,
+        "Math.max" => Function::Max,
+        "Math.round" => Function::Round,
+        "Math.floor" => Function::Floor,
+        "Math.ceil" => Function::Ceil,
+        "Math.abs" => Function::Abs,
+        "Object.keys" => Function::Keys,
+        "Object.values" => Function::Values,
+        "Object.entries" => Function::Entries,
+        "Object.fromEntries" => Function::FromEntries,
         _ => return None,
     })
 }
 
 impl Function {
-    pub(super) fn check(self, name: &str, count: usize) -> Result<()> {
+    // Checks the arguments that the compiler knows about, and gives the
+    // shape of the result.
+    pub(super) fn check(self, name: &str, args: &[Schema]) -> Result<Schema> {
         let range = match self {
             Self::Min | Self::Max => (1, 64),
             Self::Stringify => (1, 3),
             _ => (1, 1),
         };
-        arity(name, range, count)
+        arity(name, range, args.len())?;
+        let first = &args[0];
+        let (wanted, needs) = match self {
+            Self::Keys | Self::Values | Self::Entries => (Kind::Object, OBJECT),
+            Self::FromEntries => (Kind::List, PAIRS),
+            _ => return Ok(self.shape(first)),
+        };
+        if first.kind().is_some_and(|kind| kind != wanted) {
+            return Err(needs.into());
+        }
+        Ok(self.shape(first))
+    }
+
+    fn shape(self, first: &Schema) -> Schema {
+        match self {
+            Self::Parse => Schema::Any,
+            Self::Stringify | Self::Text => Schema::String,
+            Self::Keys => list(Schema::String),
+            Self::Values => list(first.field_values()),
+            Self::Entries => list(list(Schema::String.or(first.field_values()))),
+            Self::FromEntries => Schema::Record(Box::new(first.item().item())),
+            _ => Schema::Number,
+        }
     }
 
     pub(super) fn call(self, args: &[Expr], scope: &Scope<'_>) -> Result<Value> {
@@ -492,6 +650,25 @@ impl Function {
             }
             Self::Stringify => stringify(&args).map(Value::String),
             Self::Text => scalar(first).map(Value::String),
+            Self::Keys | Self::Values | Self::Entries => {
+                let fields = first.as_object().ok_or(OBJECT)?;
+                let fields = ordered(fields).into_iter().map(|(key, value)| match self {
+                    Self::Keys => Value::String(key.clone()),
+                    Self::Values => value.clone(),
+                    _ => Value::Array(vec![Value::String(key.clone()), value.clone()]),
+                });
+                Ok(Value::Array(fields.collect()))
+            }
+            Self::FromEntries => {
+                let mut object = Map::new();
+                for pair in first.as_array().ok_or(PAIRS)? {
+                    let Some([key, value, ..]) = pair.as_array().map(Vec::as_slice) else {
+                        return Err(PAIRS.into());
+                    };
+                    object.insert(scalar(key).map_err(|_| PAIRS)?, value.clone());
+                }
+                Ok(Value::Object(object))
+            }
             _ => {
                 let mut result = float(first)?;
                 for value in &args[1..] {
@@ -514,6 +691,30 @@ impl Function {
             }
         }
     }
+}
+
+const OBJECT: &str = "Object.keys, Object.values and Object.entries need an object.";
+const PAIRS: &str = "Object.fromEntries needs an array of [key, value] pairs.";
+
+// JavaScript lists whole-number keys first, in numeric order. The other keys
+// follow in the order that toSorted() gives text, so the result never depends
+// on how the object was saved.
+fn ordered(fields: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut fields: Vec<_> = fields.iter().collect();
+    fields.sort_by(|(a, _), (b, _)| match (index_key(a), index_key(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.encode_utf16().cmp(b.encode_utf16()),
+    });
+    fields
+}
+
+// An array index, such as "0" or "12" but never "012" or "-1".
+fn index_key(key: &str) -> Option<u32> {
+    key.parse::<u32>()
+        .ok()
+        .filter(|n| *n < u32::MAX && n.to_string() == key)
 }
 
 fn stringify(args: &[Value]) -> Result<String> {

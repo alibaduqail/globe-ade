@@ -9,7 +9,7 @@ use std::{
 };
 
 pub(super) const FILE: &str = "workflows.json";
-const LIMIT: usize = 16 << 20;
+pub(super) const LIMIT: usize = 16 << 20;
 // Keep room for every active run's cancellation and status even if the
 // next checkpoint would fill the file with a large rendered result.
 const RESERVED: usize = MAX_ACTIVE * (64 << 10);
@@ -48,6 +48,7 @@ pub(super) struct Registry {
     pub(super) hook_project: Option<String>,
     pub(super) closed: bool,
     pub(super) busy: bool,
+    pub(super) reading_tracker: bool,
     pub(super) refresh: Instant,
     pub(super) timer_zone: Option<jiff::tz::TimeZone>,
     pub(super) pending: HashMap<String, crate::engine::Pending>,
@@ -67,6 +68,7 @@ impl Store {
                     book,
                     closed: false,
                     busy: false,
+                    reading_tracker: false,
                     refresh: Instant::now(),
                     timer_zone: None,
                     pending: HashMap::new(),
@@ -99,9 +101,21 @@ impl Registry {
         now: Timestamp,
         cleanup: bool,
     ) -> Result<(), String> {
-        next.settle(now, self.hook_project.as_deref())?;
+        // Cancelling or freeing space must still work when an onEnd store
+        // write would overflow the journal. Only those owner operations may
+        // consume the reserve. Keep their pre-settlement state for recovery.
+        let fallback = (cleanup && next.definitions.iter().any(|def| def.on_end().is_some()))
+            .then(|| next.clone());
+        next.settle(now, self.hook_project.as_deref(), true)?;
         next.number_places();
-        self.checkpoint(next, cleanup, || true)
+        match (self.checkpoint(next, cleanup, || true), fallback) {
+            (Err(error), Some(mut deferred)) if error == FULL => {
+                deferred.settle(now, self.hook_project.as_deref(), false)?;
+                deferred.number_places();
+                self.checkpoint(deferred, true, || true)
+            }
+            (result, _) => result,
+        }
     }
 
     // An outside control changes only a root that needs no child or store
@@ -115,6 +129,8 @@ impl Registry {
         if self.closed {
             return Err(OFFLINE.into());
         }
+        // Outside controls save without settling, and can end a run too.
+        next.begin_ends();
         for run in &mut next.runs {
             if run.phase.status().ended() {
                 run.expanded = None;
@@ -390,9 +406,6 @@ impl Entry {
     // Only a saved Ready step can issue a prompt. Do not guess a cursor from
     // an inconsistent transcript, even when the rest of the file parses.
     fn valid_checkpoint(&self, book: &Book, definition: Option<&Definition>) -> bool {
-        let Some((current, preceding)) = self.steps.split_last() else {
-            return false;
-        };
         if Uuid::try_parse(&self.run_id).is_err()
             || self.is_project_start()
                 && (self.actor.is_some()
@@ -417,51 +430,62 @@ impl Entry {
             || self.total > MAX_STEPS
             || self.steps.len() > self.total
             || definition.is_some_and(|def| !self.valid_outputs(def))
+            || !self.valid_end(definition)
             || self.started_at.parse::<Timestamp>().is_err()
             || self.updated_at.parse::<Timestamp>().is_err()
-            || preceding
-                .iter()
-                .any(|step| step.status != StepStatus::Completed)
-            || self.steps.iter().any(|step| {
-                !step.valid_name()
-                    || step
-                        .child_run_id
-                        .as_ref()
-                        .is_some_and(|id| step.kind != "invoke" || Uuid::try_parse(id).is_err())
-                    || step.attempts == 0
-                    || step.failures.len() > 8
-                    || step.started_at.parse::<Timestamp>().is_err()
-                    || step.ended_at.is_some() == (step.status == StepStatus::Running)
-                    || step
-                        .thread_id
-                        .as_deref()
-                        .is_some_and(|id| step.kind != "agent" || Uuid::try_parse(id).is_err())
-            })
+            || self.steps.iter().any(StepRecord::malformed)
         {
             return false;
         }
-        match &self.phase {
+        if !self.lanes.is_empty() {
+            return self.valid_group(book, definition);
+        }
+        self.valid_cursor(definition)
+            && (self.phase.status().ended()
+                || definition.is_some_and(|def| self.valid_scope(book, def)))
+    }
+
+    // Even a trigger with no agent steps belongs to its serving project.
+    pub(super) fn valid_scope(&self, book: &Book, definition: &Definition) -> bool {
+        let scoped = book.agent_count(definition) > 0 || self.has_project_trigger();
+        scoped == self.project.is_some()
+    }
+
+    // The last record is the current step, and the phase is one it allows.
+    pub(super) fn valid_cursor(&self, definition: Option<&Definition>) -> bool {
+        let Some((current, preceding)) = self.steps.split_last() else {
+            return false;
+        };
+        if preceding
+            .iter()
+            .any(|step| step.status != StepStatus::Completed)
+        {
+            return false;
+        }
+        // While its cleanup runs, a run's body is checked as it ended.
+        match self.body_phase() {
             Phase::Completed => {
                 return self.steps.len() == self.total && current.status == StepStatus::Completed;
             }
             Phase::Stopped(_) | Phase::Skipped(_) | Phase::Returned(_) => {
                 return current.status == StepStatus::Completed;
             }
-            Phase::Cancelled(_) => return current.status == StepStatus::Failed,
+            // A run cancelled during its cleanup had finished its body.
+            Phase::Cancelled(_) => {
+                return current.status == StepStatus::Failed
+                    || (self.on_end.is_some() && current.status == StepStatus::Completed);
+            }
             _ => {}
         }
         let Some(definition) = definition else {
             return false;
         };
-        // Even a trigger with no agent steps belongs to its serving project.
-        let scoped = book.agent_count(definition) > 0 || self.has_project_trigger();
         if definition.steps.len() != self.total
             || self
                 .steps
                 .iter()
                 .zip(&definition.steps)
                 .any(|(record, step)| record.name != step.name() || record.kind != step.kind())
-            || scoped != self.project.is_some()
         {
             return false;
         }
@@ -522,5 +546,23 @@ impl Entry {
                 .is_ok_and(|start| start.as_millisecond() + i64::from(*seconds) * 1000 == *until),
             _ => false,
         }
+    }
+}
+
+impl StepRecord {
+    pub(super) fn malformed(&self) -> bool {
+        !self.valid_name()
+            || self
+                .child_run_id
+                .as_ref()
+                .is_some_and(|id| self.kind != "invoke" || Uuid::try_parse(id).is_err())
+            || self.attempts == 0
+            || self.failures.len() > 8
+            || self.started_at.parse::<Timestamp>().is_err()
+            || self.ended_at.is_some() == (self.status == StepStatus::Running)
+            || self
+                .thread_id
+                .as_deref()
+                .is_some_and(|id| self.kind != "agent" || Uuid::try_parse(id).is_err())
     }
 }

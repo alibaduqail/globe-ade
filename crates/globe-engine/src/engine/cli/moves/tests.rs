@@ -37,6 +37,15 @@ struct Computer {
     data: PathBuf,
 }
 
+#[test]
+fn a_window_cannot_act_as_the_host_for_a_move() {
+    let directory = tempfile::tempdir().unwrap();
+    let replica = Engine::linked(Some(Worker::read_only(directory.path().to_owned())));
+    let error = profile(&replica, directory.path()).unwrap_err();
+    assert!(error.contains("own"), "{error}");
+    replica.shutdown();
+}
+
 impl Computer {
     fn open(data: &Path, project: &Path) -> Self {
         let space = Space {

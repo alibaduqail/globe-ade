@@ -317,6 +317,7 @@ pub struct Shell {
     tools: tools::Tools,
     updates: updates::Updates,
     renders: renders::Renders,
+    moves: moves::Moves,
     devices: devices::Devices,
     ssh: ssh::Ssh,
     secrets: secrets::Secrets,
@@ -490,6 +491,7 @@ impl Shell {
             tools: Default::default(),
             updates: Default::default(),
             renders: Default::default(),
+            moves: Default::default(),
             devices: Default::default(),
             ssh: ssh::Ssh::new(window, cx),
             secrets: Default::default(),
@@ -2159,6 +2161,7 @@ mod keyboard;
 mod leave;
 mod limits;
 mod mcp_servers;
+mod moves;
 mod navigation;
 mod new_project;
 mod notify;

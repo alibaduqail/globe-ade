@@ -44,6 +44,7 @@ pub(super) enum Panel {
     Policy,
     Notifications,
     Archive,
+    Move,
 }
 
 impl Panel {
@@ -65,6 +66,7 @@ impl Panel {
         Self::Issues,
         Self::Import,
         Self::Archive,
+        Self::Move,
         Self::Tools,
         Self::Secrets,
         Self::Schedules,
@@ -113,6 +115,7 @@ impl Panel {
             #[cfg(target_os = "macos")]
             Self::Snapshots => "SnapShots",
             Self::Archive => "Archive",
+            Self::Move => "Move conversation",
             Self::GitHub => "GitHub",
             Self::LocalServer => "Local server",
             Self::Phone => "Phone access",
@@ -148,6 +151,7 @@ impl Panel {
             #[cfg(target_os = "macos")]
             Self::Snapshots => ("snapshot-settings", glyph::PICTURE),
             Self::Archive => ("archive-settings", glyph::BOX),
+            Self::Move => ("move-conversation", glyph::AWAY),
             Self::GitHub => ("github-settings", glyph::BRANCH),
             Self::LocalServer => ("local-server", glyph::SERVER),
             Self::Phone => ("phone", glyph::PHONE),
@@ -257,6 +261,7 @@ impl Shell {
         self.appearance.close();
         self.tools.cancel_sign_in();
         self.close_devices(cx);
+        self.close_moves();
         if self.panel == Some(Panel::Phone) {
             self.connect.update(cx, |connect, cx| connect.close(cx));
         }
@@ -341,6 +346,8 @@ impl Shell {
             self.open_schedules(cx);
         } else if panel == Panel::Archive {
             self.open_archive(window, cx);
+        } else if panel == Panel::Move {
+            self.load_moves(window, cx);
         }
         cx.notify();
     }
@@ -574,6 +581,7 @@ impl Shell {
             #[cfg(target_os = "macos")]
             Panel::Snapshots => self.snapshots_panel(cx),
             Panel::Archive => self.archive_view(cx),
+            Panel::Move => self.moves_view(cx),
             Panel::GitHub => {
                 let page = div().w_full().child(self.github_account.clone());
                 #[cfg(any(target_os = "macos", target_os = "linux"))]

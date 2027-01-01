@@ -379,6 +379,14 @@ impl Engine {
         Self::start(worker, archive, None)
     }
 
+    /// A fixture that supplies its own window socket must serve the owning
+    /// engine, even when the other desktop tests request a linked window.
+    #[cfg(feature = "test-support")]
+    pub fn test_host(worker: Worker) -> Self {
+        let archive = worker.archive.clone();
+        Self::start(Some(worker), Some(archive), None)
+    }
+
     /// An engine over a worker that the test keeps.
     #[cfg(feature = "test-support")]
     pub fn with_archive(archive: Option<Archive>) -> Self {

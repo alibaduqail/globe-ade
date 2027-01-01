@@ -151,6 +151,11 @@ fn title(text: &str) -> bool {
 
 /// The folder for managed checkouts. Neither it nor the project may contain the other.
 fn profile(engine: &Engine, project: &Path) -> Result<PathBuf, String> {
+    // A window's replica cannot load the source or authorize a checkout.
+    // Only its owning host can service a move command.
+    if engine.0.linked.is_some() {
+        return Err("Move conversations through the local host that owns the project.".into());
+    }
     let archive = engine.archive().ok_or(STORE)?;
     let root = archive.writable_root().ok_or(STORE)?;
     let root = root.canonicalize().map_err(|_| STORE)?;

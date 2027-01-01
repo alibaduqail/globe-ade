@@ -34,7 +34,7 @@ def run(home, *args, stdin=b""):
                           capture_output=True, timeout=60, check=True).stdout.decode().strip()
 
 
-def confirm(home, args, word, required, cancel=False):
+def confirm(home, args, word, required, cancel=False, *, during_review=None, refused=None):
     master, slave = pty.openpty()
     with contextlib.ExitStack() as stack:
         stack.callback(os.close, master)
@@ -60,10 +60,17 @@ def confirm(home, args, word, required, cancel=False):
                 if not answered and ("Type " + word + " to continue").encode() in output:
                     for token in required:
                         assert token.encode() in output, (token, output)
+                    if during_review:
+                        during_review()
                     os.write(master, b"\n" if cancel else (word + "\n").encode())
                     answered = True
             result = output.decode(errors="replace").replace("\r", "")
-            assert proc.wait(timeout=3) == 0 and answered, result
+            code = proc.wait(timeout=3)
+            assert answered, result
+            if refused:
+                assert code > 0 and refused in result, result
+            else:
+                assert code == 0, result
             return result
         finally:
             if proc.poll() is None:
@@ -141,6 +148,19 @@ def verify(root):
         args = ["export", thread, str(output)]
         assert "Cancelled" in confirm(a, args, "export", required, True)
         assert not output.exists()
+        folder = root / "destination"
+        folder.mkdir()
+
+        def switch_folder():
+            folder.rename(root / "earlier")
+            folder.mkdir()
+
+        chosen = folder / output.name
+        confirm(a, ["export", thread, str(chosen)], "export", required,
+                during_review=switch_folder, refused="destination folder changed")
+        assert not chosen.exists() and not (root / "earlier" / output.name).exists()
+        print("Refused a replaced destination folder", flush=True)
+
         message = confirm(a, args, "export", required)
         assert output.stat().st_mode & 0o777 == 0o600
         assert git(first, "status", "--porcelain") == status
@@ -156,6 +176,19 @@ def verify(root):
         args = ["accept", fingerprint, "--project", str(second)]
         assert "Cancelled" in confirm(b, args, "import", required, True)
         assert git(second, "status", "--porcelain") == b""
+        received = root / "changed.globe-move"
+        received.write_bytes(output.read_bytes())
+
+        def replace_file():
+            updated = json.loads(received.read_bytes())
+            updated["title"] = "A different conversation"
+            received.write_text(json.dumps(updated))
+
+        confirm(b, ["import", str(received), "--project", str(second)], "import", required,
+                during_review=replace_file, refused="move file changed")
+        assert git(second, "status", "--porcelain") == b""
+        print("Refused a changed move file", flush=True)
+
         imported = confirm(b, args, "import", required)
         checkout = Path(re.search(r"(?m)^Checkout\s+(.+)$", imported)[1])
         assert (checkout / "picture.bin").read_bytes() == bytes(range(256))

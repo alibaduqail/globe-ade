@@ -4,6 +4,8 @@
 use super::ssh::target::Destination;
 use super::threads::{execute, project, safe, thread};
 mod delivery;
+pub(crate) mod desktop;
+mod file;
 use globe_core::{git::move_checkout::Manifest, portable::ThreadCopy, readable::visible};
 use globe_engine::{
     engine::cli::{
@@ -50,8 +52,8 @@ checkout and branch in the project, which needs the commit the work is based
 on. No setup runs and no agent starts. Importing FILE again changes nothing.
 
 The original conversation and its checkout stay on the first computer. Both
-commands need the local Globe ADE host and a terminal to ask you in. Turn on
-history transfer in the conversation before you export it.";
+commands need the local Globe ADE host and a terminal to ask you in. Export
+requires “Share history with providers and tools” above the composer.";
 const EXISTS: &str = "That file already exists. Choose a new name. Nothing was written.";
 const UNREADABLE: &str =
     "Expected a move file of up to 6 MiB from a compatible build of Globe ADE.";
@@ -199,10 +201,11 @@ fn contents(out: &mut String, title: &str, copy: &ThreadCopy, manifest: &Manifes
             size(entry.bytes)
         );
     }
+    let count = copy.turns.len();
+    let noun = if count == 1 { "exchange" } else { "exchanges" };
     let _ = writeln!(
         out,
-        "Messages       {} exchanges included, {} left out",
-        copy.turns.len(),
+        "Messages       {count} {noun} included, {} left out",
         copy.omitted
     );
     for turn in &copy.turns {
@@ -271,7 +274,7 @@ fn incoming(package: &Package, arrival: &Arrival) -> String {
     out
 }
 
-/// A review needs a person. Without a terminal there is no way to agree.
+/// The CLI can only take approval from a terminal. The desktop asks in its own window.
 fn ask(review: &str, word: &str) -> Result<bool, String> {
     let (input, mut out) = (io::stdin(), io::stdout());
     if !input.is_terminal() || !out.is_terminal() {
@@ -368,8 +371,8 @@ fn perform(
     host: &dyn Fn(Command) -> Result<Reply, String>,
     ask: &dyn Fn(&str, &str) -> Result<bool, String>,
 ) -> Result<String, String> {
-    match request {
-        Request::Inbox => delivery::list(),
+    let prepared = match request {
+        Request::Inbox => return delivery::list(),
         Request::Send {
             thread,
             destination,
@@ -381,72 +384,30 @@ fn perform(
                 return Ok("Cancelled. Nothing was sent.".into());
             }
             let package: Package = send(host, Action::Export(Box::new(review)))?;
-            delivery::deliver(Path::new("/usr/bin/ssh"), &destination, &package)
+            return delivery::deliver(Path::new("/usr/bin/ssh"), &destination, &package);
         }
         Request::Export {
             thread,
             file,
             files,
-        } => {
-            let review: Review = send(host, Action::Review { thread, files })?;
-            let file = destination(&file, &review)?;
-            if !ask(&outgoing(&review, None), "export")? {
-                return Ok("Cancelled. Nothing was written.".into());
-            }
-            let package: Package = send(host, Action::Export(Box::new(review)))?;
-            let fingerprint = package.fingerprint()?;
-            write(&file, &package)?;
-            Ok(format!(
-                "Wrote {}\nFingerprint  {fingerprint}\n\nCarry the file to the other computer and run\n  globe move import FILE --project ID|PATH\nCompare the fingerprint there. Delete the file from both computers afterwards.",
-                line(&file.to_string_lossy())
-            ))
-        }
+        } => file::Prepared::export(host, thread, files, file)?,
         Request::Import {
             file,
             project: target,
-        } => accept(read(&file)?, &target, host, ask),
+        } => file::Prepared::import(host, project(&target)?, file::Source::File(file))?,
         Request::Accept {
             fingerprint,
             project: target,
-        } => accept(delivery::load(&fingerprint)?, &target, host, ask),
-    }
-}
-
-fn accept(
-    package: Package,
-    target: &str,
-    host: &dyn Fn(Command) -> Result<Reply, String>,
-    ask: &dyn Fn(&str, &str) -> Result<bool, String>,
-) -> Result<String, String> {
-    let project = project(target)?;
-    let package = Box::new(package);
-    let arrival: Arrival = send(
-        host,
-        Action::Inspect {
-            project,
-            package: package.clone(),
-        },
-    )?;
-    if !ask(&incoming(&package, &arrival), "import")? {
-        return Ok("Cancelled. Nothing was imported.".into());
-    }
-    let done: Imported = send(
-        host,
-        Action::Import {
-            approved: Box::new(arrival),
-            package,
-        },
-    )?;
-    let what = if done.created {
-        "Imported"
-    } else {
-        "This file was already imported. Nothing changed."
+        } => file::Prepared::import(host, project(&target)?, file::Source::Inbox(fingerprint))?,
     };
-    Ok(format!(
-        "{what}\nThread    {}\nCheckout  {}\n\nThe conversation is idle and asks before each change. Delete the file from both computers.",
-        done.thread_id,
-        line(&done.checkout.to_string_lossy())
-    ))
+    let (word, cancelled) = match &prepared.operation {
+        file::Operation::Export { .. } => ("export", "Cancelled. Nothing was written."),
+        file::Operation::Import { .. } => ("import", "Cancelled. Nothing was imported."),
+    };
+    if !ask(&prepared.text, word)? {
+        return Ok(cancelled.into());
+    }
+    Ok(prepared.operation.finish(host)?.text)
 }
 
 pub(super) fn receive() -> ExitCode {

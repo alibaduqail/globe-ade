@@ -4,7 +4,7 @@
 
 ### Work across computers
 
-- Send a reviewed conversation and Git package over SSH or export it to a private file. The recipient reviews it before creating an idle thread in a separate checkout.
+- Export or import a conversation and its Git work in **Settings → Move conversation**. You can also send a package over SSH with the CLI. The recipient reviews the move before creating an idle thread in a separate checkout.
 - Open a shared project on the phone or in a browser. Use the tools the host grants for files, Git, terminals, workflows and interactive MCP apps. Sign out to end the session on the host.
 - Choose a trusted frontend folder, connect a project tracker or lease a Simlock simulator from the desktop.
 - Validate more T3 workflow source, including typed store values, conditional steps, text and array expressions and explicit failure handling.

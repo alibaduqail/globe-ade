@@ -519,7 +519,7 @@ pub(super) mod tests {
             let agent = dir.path().join("agent");
             // Its output stays open. One that closes it counts as ended a second later.
             globe_testing::script(&agent, "#!/bin/sh\nwhile read -r line; do :; done\n");
-            let engine = Engine::new(Some(configure(Worker::start(dir.path().to_owned()))));
+            let engine = Engine::test_host(configure(Worker::start(dir.path().to_owned())));
             engine.use_program(agent);
             let listener =
                 UnixListener::bind(globe_host::socket_path(dir.path()).unwrap()).unwrap();

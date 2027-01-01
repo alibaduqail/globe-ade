@@ -63,6 +63,16 @@ fn review(root: &Path) -> Review {
     }
 }
 
+fn package(review: &Review) -> Package {
+    let workspace = Workspace::Project(review.project.clone());
+    let payload = move_checkout::export(&workspace, &review.manifest).unwrap();
+    serde_json::from_value(serde_json::json!({
+        "format":1, "source":review.source, "thread":review.thread,
+        "title":review.title, "copy":review.copy, "payload":payload
+    }))
+    .unwrap()
+}
+
 #[test]
 fn commands_name_the_file_the_thread_and_the_choice_of_files() {
     let export = |flags: &str| parse(&args(&format!("export {THREAD} move.json{flags}")));
@@ -141,7 +151,7 @@ fn declining_an_export_writes_nothing_and_asks_the_host_for_nothing_more() {
     for shown in [
         "Commits        1 not pushed",
         "c.txt  (new",
-        "1 exchanges included, 2 left out",
+        "1 exchange included, 2 left out",
         // A message can't add a line to the review.
         "  | Messages       0 exchanges included",
         "git log --patch ",
@@ -165,13 +175,7 @@ fn a_written_file_is_private_complete_and_never_replaces_another() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let review = review(&root);
-    let workspace = Workspace::Project(review.project.clone());
-    let payload = move_checkout::export(&workspace, &review.manifest).unwrap();
-    let package: Package = serde_json::from_value(serde_json::json!({
-        "format":1, "source":review.source, "thread":review.thread,
-        "title":review.title, "copy":review.copy, "payload":payload
-    }))
-    .unwrap();
+    let package = package(&review);
     let file = root.join("move.json");
     write(&file, &package).unwrap();
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -187,13 +191,7 @@ fn a_send_needs_an_exact_receipt_and_receiving_twice_stores_one_private_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let review = review(&root);
-    let workspace = Workspace::Project(review.project.clone());
-    let payload = move_checkout::export(&workspace, &review.manifest).unwrap();
-    let package: Package = serde_json::from_value(serde_json::json!({
-        "format":1, "source":review.source, "thread":review.thread,
-        "title":review.title, "copy":review.copy, "payload":payload
-    }))
-    .unwrap();
+    let package = package(&review);
     let id = package.fingerprint().unwrap();
     let remote = Destination::parse("dev@lab", "2222").unwrap();
     let program = root.join("mock-send");
@@ -251,4 +249,125 @@ fn only_a_bounded_regular_file_is_read() {
     let made = Process::new("mkfifo").arg(&pipe).status().unwrap();
     assert!(made.success());
     refused(&pipe);
+}
+
+#[test]
+fn a_move_review_only_writes_the_named_file_in_the_original_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let review = review(&root);
+    let package = package(&review);
+    let output = root.join("saved");
+    fs::create_dir(&output).unwrap();
+    let path = output.join("chat.globe-move");
+
+    let review_only = |command: Command| match command {
+        Command::Move(action) if matches!(*action, Action::Review { .. }) => {
+            Ok(Reply::Tool(serde_json::to_value(&review).unwrap()))
+        }
+        _ => panic!("only a review was requested"),
+    };
+    let prepare =
+        || file::Prepared::export(&review_only, THREAD.into(), None, path.clone()).unwrap();
+    let prepared = prepare();
+    assert!(prepared.text.contains(&*path.to_string_lossy()));
+    assert!(prepared.text.contains("1 exchange included"));
+    drop(prepared);
+    assert!(!path.exists());
+
+    let stale = prepare();
+    fs::rename(&output, root.join("original")).unwrap();
+    fs::create_dir(&output).unwrap();
+    assert!(stale.operation.finish(&review_only).is_err());
+    assert!(!path.exists());
+
+    let replaced = prepare();
+    fs::write(&path, "someone else's file").unwrap();
+    assert!(replaced.operation.finish(&review_only).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "someone else's file");
+    fs::remove_file(&path).unwrap();
+
+    // A redirect after the review, while the host is preparing the bytes,
+    // must not put the file inside the project.
+    let mid_export = prepare();
+    let redirect = |command: Command| {
+        assert!(matches!(command, Command::Move(action) if matches!(*action, Action::Export(_))));
+        fs::rename(&output, root.join("another")).unwrap();
+        symlink(&review.project, &output).unwrap();
+        Ok(Reply::Tool(serde_json::to_value(&package).unwrap()))
+    };
+    assert!(mid_export.operation.finish(&redirect).is_err());
+    assert!(!path.exists());
+    assert!(!review.project.join("chat.globe-move").exists());
+}
+
+#[test]
+fn a_move_review_is_bound_to_the_package_and_project_that_were_shown() {
+    use globe_engine::engine::cli::ProjectRef;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let review = review(&root);
+    let package = package(&review);
+    let fingerprint = package.fingerprint().unwrap();
+    let path = root.join("chat.globe-move");
+    let target = root.join("origin");
+    let id = globe_engine::engine::space_id(&target);
+    let destination = move_checkout::destination(&target, &review.manifest).unwrap();
+    let sent = std::cell::Cell::new(0);
+    let host = |command: Command| {
+        let Command::Move(action) = command else {
+            panic!("expected a move")
+        };
+        match *action {
+            Action::Inspect {
+                project: ProjectRef::Id(project),
+                package,
+            } => {
+                assert_eq!(project, id);
+                assert_eq!(package.fingerprint().unwrap(), fingerprint);
+                Ok(Reply::Tool(json!({
+                    "project":project, "name":"Receiver", "root":target,
+                    "fingerprint":fingerprint, "destination":destination
+                })))
+            }
+            Action::Import { approved, package } => {
+                assert_eq!(approved.project, id);
+                assert_eq!(approved.fingerprint, fingerprint);
+                assert_eq!(package.fingerprint().unwrap(), fingerprint);
+                sent.set(sent.get() + 1);
+                Ok(Reply::Tool(json!({
+                    "threadId":THREAD, "checkout":target, "created":true
+                })))
+            }
+            _ => panic!("unexpected command"),
+        }
+    };
+    write(&path, &package).unwrap();
+    let prepare = || {
+        file::Prepared::import(
+            &host,
+            ProjectRef::Id(id.clone()),
+            file::Source::File(path.clone()),
+        )
+        .unwrap()
+    };
+    let reviewed = prepare();
+    assert!(reviewed.text.contains(&fingerprint));
+    assert!(reviewed.text.contains("Receiver"));
+    assert!(reviewed.text.contains("c.txt"));
+    assert_eq!(sent.get(), 0);
+    let mut changed = package.clone();
+    changed.title = "Another thread".into();
+    fs::remove_file(&path).unwrap();
+    write(&path, &changed).unwrap();
+    assert!(reviewed.operation.finish(&host).is_err());
+    assert_eq!(sent.get(), 0);
+    fs::remove_file(&path).unwrap();
+    write(&path, &package).unwrap();
+    let done = prepare().operation.finish(&host).unwrap();
+    assert_eq!(done.thread_id.as_deref(), Some(THREAD));
+    assert!(done.text.contains("Imported"));
+    assert_eq!(sent.get(), 1);
 }

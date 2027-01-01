@@ -1,13 +1,23 @@
 # Take a conversation to another computer
 
-`globe move` carries an idle conversation to another computer with its unpushed commits and working files. You review it on both computers. Send a package over an existing SSH connection or carry a private file yourself.
+Globe can take an idle conversation to another computer with its unpushed commits and working files. You review it on both computers. Send a package over an existing SSH connection or carry a private file yourself.
 
 ## Before you start
 
 - Both computers have the project open in Globe as a Git repository, and run compatible builds.
 - The second computer has the commit that the work is based on. Push or fetch it first. Import names a commit that is missing.
-- **History transfer** is on in the conversation. Managed policy allows linked environments on both computers.
-- The conversation is idle: no reply, question, queue, goal or background task. No other conversation works in the same checkout.
+- **Share history with providers and tools** is on above the composer. This setting also lets new provider sessions, side chats and tools read earlier messages. Managed policy allows linked environments on both computers.
+- Wait until the conversation has no active reply, question, queued message, goal or background task. No other conversation can be working in the same checkout.
+
+## Use the desktop
+
+1. On the first computer, open the conversation and choose **Move conversation** in Settings or the command palette. Select **Export to file…** and choose a new file outside the project and its checkout.
+2. Check the file path, messages, commits and working files. Scroll through the review and select **Write move file**. Keep the receipt so you can compare the fingerprint.
+3. Carry the private `.globe-move` file to the other computer. Open the destination project there, choose **Move conversation** and select **Import file…**.
+4. Check the destination and compare the fingerprint with the export receipt. Review the contents before selecting **Import conversation**. Select **Open conversation** to see the result.
+5. Delete the move file from both computers when you're done. Anyone with the file can read its contents.
+
+**Cancel** or **Escape** discards a pending review. An approved write continues if you close Settings. Reopen **Move conversation** for its receipt. If the file or destination folder changes before you approve, start again with a fresh review. Use the CLI to select individual files or send a package directly.
 
 ## Send over SSH
 
@@ -19,7 +29,7 @@ On the other computer run `globe move inbox`. Compare the fingerprint with the r
 
 The inbox holds at most 16 files. They are private and unencrypted on disk. Remove the corresponding `.globe-move` file from the folder shown by `globe move inbox` after importing.
 
-## Carry a file instead
+## Carry a file with the CLI
 
 1. On the first computer, run `globe thread list` to find the thread, then `globe move export THREAD ~/work.globe-move`.
 2. Read the messages, commits and file names it shows. Type `export` to write the file.

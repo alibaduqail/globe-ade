@@ -2,11 +2,13 @@
 use super::{capture, platform};
 use crate::{
     chat::tests::worktrees::git,
+    cli::moves::desktop,
     history::{History, Record, millis},
     shell::{
         OpenBoard, OpenRepositories, OpenWorkflows, Panel, Shell,
         board::tests::{hear, script, script::posted},
         host::tests::{Served, until},
+        moves::Way,
         reading::{ToEnd, ToStart},
         tests::{click, safety::selected},
     },
@@ -28,18 +30,21 @@ const NARROW: (f32, f32) = (760., 680.);
 const NOTES: &str =
     "# Release checklist\n\n- Check the empty state\n- Test reconnecting\n- Review the changelog\n";
 
-fn seed(data: &Path) {
+fn seed(data: &Path) -> tempfile::TempDir {
     let data = data.canonicalize().unwrap();
     let path = data.join("spaces.json");
     let mut settings = Settings::load(&path).unwrap();
     let mut harbor = settings.projects[0].clone();
     harbor.profile.name = "Harbor".into();
-    harbor.root = data.join("Harbor");
+    // A transferable checkout lives outside the host's profile.
+    let checkout = tempfile::tempdir().unwrap();
+    harbor.root = checkout.path().canonicalize().unwrap().join("Harbor");
     fs::create_dir(&harbor.root).unwrap();
     git(&harbor.root, &["init", "--template=", "-b", "main"]);
-    fs::write(harbor.root.join("checklist.md"), NOTES).unwrap();
+    fs::write(harbor.root.join("checklist.md"), "# Release checklist\n").unwrap();
     git(&harbor.root, &["add", "checklist.md"]);
     git(&harbor.root, &["commit", "-m", "Prepare the checklist"]);
+    fs::write(harbor.root.join("checklist.md"), NOTES).unwrap();
 
     let mut atlas = harbor.clone();
     atlas.profile.name = "Atlas".into();
@@ -82,10 +87,18 @@ fn seed(data: &Path) {
         record.title = title.into();
         record.session.import_exchange(prompt.into(), answer.into());
         record.updated_ms = now - index as u64 * 60_000;
+        if index == 0 {
+            let mut meta = serde_json::to_value(&record).unwrap();
+            meta["history_off"] = false.into();
+            let mut opted_in: Record = serde_json::from_value(meta).unwrap();
+            opted_in.session = record.session;
+            record = opted_in;
+        }
         history.save(&record).unwrap();
     }
     settings.projects = vec![harbor, atlas];
     settings.save(&path).unwrap();
+    checkout
 }
 
 /// Leave the window at its normal size for the next interaction. A screenshot
@@ -272,6 +285,42 @@ fn integrations(
     click(view, "done");
 }
 
+fn moving(renderer: &mut HeadlessAppContext, shell: &Entity<Shell>, view: &mut VisualTestContext) {
+    view.update(|window, cx| shell.update(cx, |s, cx| s.open_moves(window, cx)));
+    until(view, |view| view.debug_bounds("move-export").is_some());
+    pair(renderer, view, "move", &["move-export", "move-import"]);
+    let (host, thread, file) = shell.read_with(view, |s, cx| {
+        let space = &s.spaces[s.active];
+        (
+            s.host.share_address().unwrap(),
+            space.threads[space.selected].read(cx).id().to_owned(),
+            space
+                .project
+                .root
+                .with_file_name("review-the-release-checklist.globe-move"),
+        )
+    });
+    let preview = desktop::prepare_export(host, thread, file.clone()).unwrap();
+    view.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let job = s.move_job(Way::Export, cx).unwrap();
+            s.prepared(job, Ok(preview), cx);
+        })
+    });
+    view.run_until_parked();
+    pair(
+        renderer,
+        view,
+        "move-review",
+        &["move-cancel", "move-confirm"],
+    );
+    click(view, "move-cancel");
+    assert!(!file.exists());
+    assert!(view.debug_bounds("move-confirm").is_none());
+    assert!(view.debug_bounds("move-export").is_some());
+    click(view, "done");
+}
+
 fn editor(renderer: &mut HeadlessAppContext, shell: &Entity<Shell>, view: &mut VisualTestContext) {
     let file = shell.read_with(view, |s, _| {
         s.spaces[s.active].project.root.join("checklist.md")
@@ -339,7 +388,7 @@ fn comparison(
 fn workspace_windows() {
     let served = Served::new();
     let archive = served.engine.archive().unwrap();
-    seed(archive.root());
+    let _checkout = seed(archive.root());
     served.engine.enable_schedules();
     served.engine.enable_workflows();
 
@@ -354,6 +403,7 @@ fn workspace_windows() {
     view.update(|_, cx| cx.set_reduce_motion(true));
     inbox(&mut renderer, &shell, view);
     integrations(&mut renderer, &shell, view);
+    moving(&mut renderer, &shell, view);
     board(&mut renderer, &shell, view);
     automation(&mut renderer, &shell, view);
     editor(&mut renderer, &shell, view);

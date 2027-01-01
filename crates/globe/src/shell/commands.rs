@@ -238,6 +238,10 @@ impl Shell {
             (Panel::GitHub, "Settings".to_owned()),
             (Panel::Spaces, "Settings".to_owned()),
             (Panel::Archive, "Settings · Unarchive a thread".to_owned()),
+            (
+                Panel::Move,
+                "Export or import a conversation with its Git work".to_owned(),
+            ),
             (Panel::Import, keys(&ImportProjects)),
             (Panel::Subscriptions, "Settings".to_owned()),
             (
@@ -785,6 +789,7 @@ impl Shell {
             Some(Destination::Popout) => self.toggle_popout(commands.chat.clone(), w, cx),
             Some(Destination::Panel(Panel::Issues)) => self.show_issues(w, cx),
             Some(Destination::Panel(Panel::Renders)) => self.open_renders(w, cx),
+            Some(Destination::Panel(Panel::Move)) => self.open_moves(w, cx),
             Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),
             Some(Destination::Welcome) => {
                 self.slide = None;

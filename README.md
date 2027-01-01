@@ -342,7 +342,7 @@ Its short log is `host.log` in Globe's data folder. It holds starts and stops, a
 - To share a project with a T3 client, open **Settings → Local server**. Review [which conversations and tools the client can access](docs/serving.md).
 - To open an existing T3 environment, choose **Connect to a T3 Code server** in the command bar or run `globe --connect`. The server keeps its own files and runs the agents.
 - To use the built-in [web client](docs/web.md), serve the bundled web directory and issue a browser or guest link.
-- To continue an idle conversation with its unpushed commits, staged files and other edits, use [`globe move`](docs/move.md). Send the reviewed package over SSH or take the private file with you.
+- To continue an idle conversation with its unpushed commits, staged files and other edits, choose [**Settings → Move conversation**](docs/move.md). Carry the reviewed file to another computer or use `globe move send` over SSH.
 - To use a different browser build, choose a [trusted frontend folder](docs/custom-frontends.md) under **Settings → Local server**.
 - To use another Globe computer, configure [Globe Connect](docs/globe-connect.md). The [relay guide](relay/README.md) covers self-hosting. [Globe Server](docs/server.md) runs without a desktop on Linux.
 

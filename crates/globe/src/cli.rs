@@ -5,7 +5,7 @@ mod diagnostics;
 mod doctor;
 mod environment;
 mod mcp;
-mod moves;
+pub(crate) mod moves;
 mod policy;
 mod serve;
 pub(crate) mod service;

@@ -91,7 +91,16 @@ impl Request<'_> {
         {
             return Err(Error::Forbidden);
         }
+        // Some browser engines expose peer connections outside connect-src.
+        // Install the same restrictions as the phone before any app script.
+        let prelude = concat!(
+            "<!doctype html><meta charset=utf-8><script>",
+            "for(const name of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','WebTransport']){",
+            "try{Object.defineProperty(window,name,{value:undefined,writable:false,configurable:false})}catch{}}",
+            "</script>"
+        );
         let headers = concat!(
+            "X-DNS-Prefetch-Control: off\r\n",
             "Content-Security-Policy: sandbox allow-scripts; frame-ancestors 'self'; default-src 'none'; ",
             "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; ",
             "connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'\r\n",
@@ -102,7 +111,7 @@ impl Request<'_> {
             status: "200 OK",
             content_type: "text/html; charset=utf-8",
             headers: headers.into(),
-            body,
+            body: format!("{prelude}{body}"),
         }))
     }
 

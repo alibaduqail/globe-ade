@@ -35,8 +35,9 @@ case "$*" in
         while [ -f enabled ]; do
             relay=$(sed -n 's/^Environment="GLOBE_RELAY=\(.*\)"$/\1/p' $unit)
             GLOBE_RELAY=$relay $command &
-            echo $! > pid
-            wait $!
+            child=$!
+            echo "$child" > pid.new && mv pid.new pid
+            wait "$child"
             sleep 0.05
         done > host.out 2>&1 &
         ;;

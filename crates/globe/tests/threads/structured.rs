@@ -126,7 +126,11 @@ if mkdir '{dir}' 2>/dev/null; then
     {caller}
 else
     cat "$2" > '{dir}/agent'
-    tee '{dir}/received' | (
+    # Record each complete request before the worker can reply to it.
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >&3
+        printf '%s\n' "$line"
+    done 3> '{dir}/received' | (
         {worker}
     )
 fi"#,

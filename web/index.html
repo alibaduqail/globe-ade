@@ -87,6 +87,7 @@
               <label id="models" hidden>Model
                 <select id="model"></select>
               </label>
+              <p id="unavailable-models" hidden></p>
               <button id="refresh-models" hidden>Check models again</button>
               <button id="reload" hidden>Reload thread</button>
             </div>
@@ -104,6 +105,7 @@
       <footer class="column">
         <div id="problem" hidden><span role="alert"></span><button>Dismiss</button></div>
         <p id="readonly" hidden></p>
+        <section id="suggest" aria-labelledby="suggest-title" hidden></section>
         <form id="compose" hidden>
           <textarea id="draft" aria-label="Message" rows="2" placeholder="Ask the agent…" autocomplete="off" dir="auto"></textarea>
           <div class="send-row">
@@ -111,6 +113,7 @@
               <option value="worktree">Separate copy</option>
               <option value="root">Project folder</option>
             </select>
+            <select id="base-choice" aria-label="Start the copy from" hidden></select>
             <span id="hint"></span>
             <button id="send" type="submit" class="primary">
               <span>Send</span>

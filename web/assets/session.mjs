@@ -79,6 +79,8 @@ export async function browserSession(fetch, code) {
     id: session.sessionId,
     expires: Date.parse(session.expiresAt),
     operate: permissions.includes("orchestration:operate"),
+    // Only a suggestion link's guest may queue text for the owner to review.
+    proposals: guest && features.includes("guest-proposals-v1"),
     guest, permissions, features,
   }
 }

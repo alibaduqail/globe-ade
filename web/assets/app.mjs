@@ -6,6 +6,7 @@ import { promptProblem } from "./projection.mjs"
 import { requests } from "./request.mjs"
 import { messageSearch } from "./search.mjs"
 import { pairingCode, takePairingLink } from "./session.mjs"
+import { Suggestions, suggestionView } from "./suggestions.mjs"
 import { loadPanels, Workbench } from "./workbench.mjs"
 
 const $ = id => document.getElementById(id)
@@ -15,6 +16,7 @@ const workspace = $("workspace")
 const draft = $("draft")
 const search = $("search")
 const choice = $("workspace-choice")
+const base = $("base-choice")
 const narrow = matchMedia("(max-width: 48rem)")
 const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"
 $("find-key").textContent = modifier + " K"
@@ -25,6 +27,8 @@ const renderConversation = conversation($("items"), announce)
 const renderRequest = requests($("request"), client, announce)
 const found = messageSearch(client, () => { if (client.phase === "online") renderRail() })
 const manage = manager($("manager"), client, announce)
+const suggestions = new Suggestions(client, changed)
+const renderSuggestions = suggestionView($("suggest"), suggestions, client, announce)
 const overlay = matchMedia("(max-width: 75rem)")
 const tabs = $("tool-tabs")
 const workbench = new Workbench({
@@ -42,8 +46,9 @@ const workbench = new Workbench({
   failed: node => node.replaceChildren(el("p", "", "This tool could not start.")),
 })
 let toolPanels, shownTools
-let frame, shownShell, shownThread, drawnDetail, shownTarget, previousSession, displayedModels
+let frame, shownShell, shownThread, drawnDetail, shownTarget, previousSession, displayedModels, displayedBranches
 let focusTitle = false
+let grantShown
 let follow = true
 let toast
 
@@ -212,6 +217,8 @@ function gate() {
   const { phase, message } = client
   const pairing = phase === "pair"
   renderRequest()
+  suggestions.sync()
+  $("suggest").hidden = true
   closeTools()
   manage.sync()
   found.clear()
@@ -220,9 +227,11 @@ function gate() {
     rail.replaceChildren()
     clearTimeout(toast)
     $("announcement").textContent = ""
-    shownShell = drawnDetail = shownTarget = displayedModels = undefined
+    shownShell = drawnDetail = shownTarget = displayedModels = displayedBranches = undefined
     $("model").replaceChildren()
     $("model").onchange = null
+    base.replaceChildren()
+    $("unavailable-models").textContent = ""
     draft.value = ""
     for (const id of ["title", "context", "project"]) $(id).textContent = $(id).title = ""
     $("problem").firstElementChild.textContent = ""
@@ -274,6 +283,10 @@ function heading() {
 
 function renderModels(creating) {
   const list = client.models
+  const missing = creating ? (client.unavailableModels ?? []).map(({ name, reason }) => name + ": " + reason) : []
+  const note = missing.length ? "Not offered. " + missing.join(" ") : ""
+  $("unavailable-models").hidden = !note
+  if ($("unavailable-models").textContent !== note) $("unavailable-models").textContent = note
   $("models").hidden = !creating || !list?.length
   $("refresh-models").hidden = !creating || client.loadingModels || Boolean(client.model)
   if (!creating || !list?.length) return
@@ -282,25 +295,61 @@ function renderModels(creating) {
     displayedModels = list
     const placeholder = el("option", "", "Choose a model")
     placeholder.disabled = true
-    picker.replaceChildren(placeholder, ...list.map(item => el("option", "", item.label)))
-    picker.onchange = () => client.chooseModel(list[picker.selectedIndex - 1]?.selection)
+    placeholder.value = ""
+    // Group by provider. The value is the position in this exact list.
+    const groups = new Map()
+    list.forEach((item, index) => {
+      if (!groups.has(item.provider)) {
+        const group = el("optgroup")
+        group.label = item.provider
+        groups.set(item.provider, group)
+      }
+      const option = el("option", "", item.label)
+      option.value = String(index)
+      groups.get(item.provider).append(option)
+    })
+    picker.replaceChildren(placeholder, ...groups.values())
+    picker.onchange = () => client.chooseModel(list[Number(picker.value)]?.selection)
   }
-  picker.selectedIndex = 1 + list.findIndex(item => item.selection === client.model)
+  const index = list.findIndex(item => item.selection === client.model)
+  picker.value = index === -1 ? "" : String(index)
   picker.disabled = Boolean(client.change)
+}
+
+// Offered only for a separate copy. The project folder keeps its checkout.
+function renderBranches(creating) {
+  const names = client.branches?.names ?? []
+  base.hidden = !creating || choice.value !== "worktree" || !names.length
+  if (base.hidden) return
+  if (displayedBranches !== client.branches) {
+    displayedBranches = client.branches
+    const current = el("option", "", "From the current commit")
+    current.value = ""
+    base.replaceChildren(current, ...names.map(name => {
+      const option = el("option", "", "From " + name)
+      option.value = name
+      option.dir = "auto"
+      return option
+    }))
+  }
+  base.value = client.base ?? ""
+  base.disabled = Boolean(client.change)
 }
 
 function renderDetail() {
   const { detail, row, selected, session } = client
   const creating = selected === NEW
   renderModels(creating)
+  renderBranches(creating)
   if (creating && !client.model) {
     if (client.loadingModels) empty("Checking available models…")
     else if (client.models?.length) empty("Choose a model", "The project’s model is unavailable on this host.")
     else empty("No available models", "Check the agent installation on the host computer.")
   } else if (creating) {
     const separate = choice.value === "worktree"
-    empty("Start a conversation", separate
-      ? "Globe will make a separate copy at the current Git commit. For a folder without Git, choose Project folder."
+    const from = client.base === null ? "the current Git commit" : "the branch " + client.base
+    empty("Start a conversation in " + client.shell.project.title, separate
+      ? `Globe will make a separate copy from ${from}. For a folder without Git, choose Project folder.`
       : "The agent will work directly in the project folder. Other threads can change the same files.")
   } else if (!row) {
     empty("No shared conversations", !$("new-thread").hidden
@@ -327,7 +376,14 @@ function renderDetail() {
     row?.status === "failed" ? "This run failed. Open Globe on the host computer for details." : ""
   if ($("progress").textContent !== progress) $("progress").textContent = progress
 
-  const notice = !session.operate ? "Read only. You can follow the conversation as it happens." :
+  const suggesting = suggestions.available && Boolean(suggestions.threadId)
+  const shared = suggesting && selected === suggestions.threadId
+  $("suggest").hidden = !shared
+  if (shared) renderSuggestions()
+  const granted = suggesting && client.shell.threads.get(suggestions.threadId)?.title
+  const notice = shared ? "" :
+    granted ? `Read only. You can suggest messages in “${granted}”.` :
+    !session.operate ? "Read only. You can follow the conversation as it happens." :
     detail && !client.supervised ? "This thread can only be controlled on the host computer." : ""
   $("readonly").hidden = !notice
   $("readonly").textContent = notice
@@ -392,9 +448,15 @@ function draw() {
     $("access").title = location.host
   }
   if (!selected && narrow.matches) workspace.dataset.view = "list"
+  // Open the thread a suggestion link names once, when its grant first arrives.
+  if (suggestions.threadId && grantShown !== session.id && shell.threads.has(suggestions.threadId)) {
+    grantShown = session.id
+    if (selected !== suggestions.threadId) return openThread(suggestions.threadId)
+  }
   $("gate").hidden = true
   workspace.hidden = false
   manage.sync()
+  suggestions.sync()
   if (switched) closeTools()
   renderTools()
   if (switched || shell !== shownShell) renderRail()
@@ -458,6 +520,7 @@ draft.onkeydown = event => {
   }
 }
 choice.onchange = changed
+base.onchange = () => client.chooseBase(base.value || null)
 $("new-thread").onclick = () => openThread(NEW)
 $("refresh-models").onclick = () => client.loadModels()
 $("reload").onclick = () => client.select(shownThread)
@@ -467,7 +530,8 @@ $("earlier").onclick = () => {
 }
 function focusRequest() {
   const request = $("request")
-  const target = request.querySelector("input, textarea, button:enabled") ?? request
+  // Never land on a button, where Enter could stop the run or allow it.
+  const target = request.querySelector("fieldset input, fieldset textarea") ?? request
   target.focus()
 }
 $("skip").onclick = () => {

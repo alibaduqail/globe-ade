@@ -1,6 +1,6 @@
 // Opt in with an existing binary. No build, desktop profile, or agent is needed.
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync,
@@ -117,10 +117,11 @@ export async function runHost(t, guest, { extra = [], prepare } = {}) {
   await prepare?.({ project, id, data, home })
   const path = guest ? "/usr/bin:/bin" : standIn(home) + ":/usr/bin:/bin"
   const flags = guest ? ["--guest"] : ["--web-pair", "--operate", "--changes", ...extra]
+  const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), PATH: path,
+    GLOBE_FROM_TERMINAL: "1", ORBIT_FROM_TERMINAL: "1" }
   const child = service.child = spawn(binary, ["serve", "--project", ".", "--web-dist", web, ...flags], {
     cwd: project, detached: true, stdio: ["ignore", "pipe", "pipe"],
-    env: { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), PATH: path,
-      GLOBE_FROM_TERMINAL: "1", ORBIT_FROM_TERMINAL: "1" },
+    env,
   })
   child.stderr.resume()
   const lines = createInterface({ input: child.stdout })
@@ -140,5 +141,9 @@ export async function runHost(t, guest, { extra = [], prepare } = {}) {
     !base.username && !base.password, "Expected an ephemeral loopback listener.")
   const origin = base.origin
   const code = pairingCode(orbit ? origin + "/pair" + link.hash : address, origin)
-  return Object.assign(service, { id, origin, code, project, data })
+  // Owner actions must use the same throwaway profile as the serving process.
+  const owner = (...args) => JSON.parse(execFileSync(binary, [...args, "--json"], {
+    cwd: project, env, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"],
+  }))
+  return Object.assign(service, { id, origin, code, project, data, owner })
 }

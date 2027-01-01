@@ -46,6 +46,7 @@ export class Companion {
   #drafts = new Map()
   #launch
   #chosenModel
+  #base = null
   #notify
   #fetch
   #autoSelect
@@ -77,12 +78,14 @@ export class Companion {
   #clear() {
     this.selected = null
     this.session = this.#launch = this.#chosenModel = undefined
+    this.#base = null
     this.#drafts.clear()
     this.#changes.clear()
   }
 
   #status(phase, message) {
     this.shell = this.detail = this.#subscription = this.#page = this.models = undefined
+    this.unavailableModels = this.branches = undefined
     this.loadingModels = false
     this.epoch++
     const pending = [...this.#pending]
@@ -200,13 +203,53 @@ export class Companion {
   loadModels() {
     if (this.phase !== "online" || !this.session.operate || this.loadingModels) return
     this.loadingModels = true
-    this.models = undefined
+    this.models = this.unavailableModels = undefined
     this.#notify()
     this.#connection.request("server.getConfig", {}, exit => {
       this.loadingModels = false
-      this.models = launchModels(exit?.value?.providers ?? [])
+      const { choices, unavailable } = launchModels(exit?.value?.providers ?? [])
+      this.models = choices
+      this.unavailableModels = unavailable
       this.#notify()
     })
+  }
+
+  // A separate copy can start from a local branch when the session may read
+  // files. The host checks the name again, and a vanished branch is refused.
+  get base() { return this.#base }
+
+  async loadBranches() {
+    const root = this.shell?.project.workspaceRoot
+    if (this.phase !== "online" || !this.session.operate || this.branches?.loading ||
+        !this.session.permissions.includes("filesystem:read") || typeof root !== "string" || !root) return
+    const epoch = this.epoch
+    const loading = this.branches = { loading: true, names: this.branches?.names ?? [] }
+    this.#notify()
+    let names = []
+    try {
+      const value = await this.call("vcs.listRefs", { cwd: root, refKind: "local", limit: 200 })
+      names = (Array.isArray(value?.refs) ? value.refs : [])
+        .filter(ref => ref && ref.isRemote === false && typeof ref.name === "string" && ref.name &&
+          !ref.name.startsWith("-") && !/\p{Cc}/u.test(ref.name))
+        .map(ref => ref.name)
+    } catch {
+      if (this.epoch !== epoch || this.branches !== loading) return
+      // Without a list the copy starts from the current commit, as it always could.
+      this.branches = { names: [] }
+      this.#notify()
+      return
+    }
+    if (this.epoch !== epoch || this.branches !== loading) return
+    this.branches = { names: [...new Set(names)] }
+    if (this.#base !== null && !this.branches.names.includes(this.#base)) this.#base = null
+    this.#notify()
+  }
+
+  chooseBase(name) {
+    if (this.selected !== NEW || this.change) return
+    if (name !== null && !this.branches?.names.includes(name)) return
+    this.#base = name
+    this.#notify()
   }
 
   chooseModel(selection) {
@@ -224,7 +267,10 @@ export class Companion {
     this.detail = this.#page = this.#subscription = undefined
     this.threadError = this.historyError = ""
     this.selected = id
-    if (id === NEW) this.loadModels()
+    if (id === NEW) {
+      this.loadModels()
+      this.loadBranches()
+    }
     if (id && id !== NEW) {
       this.#subscription = this.#connection.request("orchestration.subscribeThread", {
         threadId: id, requestCompletionMarker: true, acceptBoundedSnapshot: true,
@@ -315,7 +361,7 @@ export class Companion {
   // model, permissions, workspace or active run can change before click.
   get target() {
     if (!this.supervised) return null
-    return this.selected === NEW ? JSON.stringify([this.shell.project.id, this.model]) :
+    return this.selected === NEW ? JSON.stringify([this.shell.project.id, this.model, this.#base]) :
       JSON.stringify([modelKey(this.row), this.row.latestRunId, this.row.activeRunId])
   }
 
@@ -327,10 +373,13 @@ export class Companion {
     if (this.selected === NEW) {
       if (!["root", "worktree"].includes(workspace)) return false
       const title = Array.from(text.trim().replace(/[\s\p{Cc}]+/gu, " ")).slice(0, 80).join("")
+      // The project folder stays on whatever is checked out there.
+      const workspaceStrategy = workspace === "worktree" && this.#base !== null ?
+        { type: workspace, baseRef: this.#base } : { type: workspace }
       return this.#dispatch("launch", {
         threadId: crypto.randomUUID(), projectId: this.shell.project.id, title,
         modelSelection, creationSource: "web", runtimeMode: "approval-required",
-        interactionMode: "default", workspaceStrategy: { type: workspace },
+        interactionMode: "default", workspaceStrategy,
         initialMessage: { text, messageId, attachments: [] },
       })
     }
@@ -344,9 +393,15 @@ export class Companion {
     })
   }
 
-  stop(target) {
+  // From a request card, key names the displayed request. Stop then applies
+  // only while that request is still open on that same run.
+  stop(target, key) {
     const run = this.activeRun
     if (!run || target !== this.target || this.change) return false
+    if (key !== undefined) {
+      const question = this.question
+      if (!question || requestKey(question) !== key || question.runId !== run.id) return false
+    }
     return this.#dispatch("stop", {
       type: "run.interrupt", threadId: this.selected, runId: run.id, holdQueue: true,
     })

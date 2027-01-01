@@ -7,13 +7,13 @@ import test from "node:test"
 import { createDirectClient } from "../../mobile/src/direct/client.ts"
 import { requested } from "../../mobile/src/direct/access.ts"
 import { memoryStore } from "../../mobile/src/storage.ts"
-import { binary, orbit, until } from "./loopback.mjs"
+import { binary, orbit, runHost, until } from "./loopback.mjs"
+import { pairingCode } from "../assets/session.mjs"
 import { workspace } from "./workspace.mjs"
 
-test("the direct phone keeps a narrower server grant across reconnect and revokes it on disconnect", {
-  skip: (!binary || orbit) && "Set GLOBE_WEB_BINARY to a built Globe executable.",
-}, async t => {
-  const host = await workspace(t)
+const realHost = { skip: (!binary || orbit) && "Set GLOBE_WEB_BINARY to a built Globe executable." }
+
+function phoneClient(t, host) {
   const sockets = []
   const phone = createDirectClient({
     os: "iOS", dev: true, newId: () => crypto.randomUUID(), secrets: memoryStore(),
@@ -43,6 +43,36 @@ test("the direct phone keeps a narrower server grant across reconnect and revoke
   })
   phone.hold()
   t.after(() => phone.disconnect())
+  return { phone, sockets }
+}
+
+test("the direct phone can propose and withdraw without gaining agent control", realHost, async t => {
+  const host = await runHost(t, true)
+  const { phone } = phoneClient(t, host)
+  const invite = host.owner("auth", "pairing", "create", "--suggestions", host.id)
+  const server = await phone.look(host.origin)
+  assert.ok(!("problem" in server), server.problem)
+  const code = pairingCode(invite.pairingUrl, host.origin)
+  assert.equal(await phone.pair(server, code, requested(new Set())), null)
+  const state = () => phone.getState()
+  await until(() => state().phase === "online" && state().suggest?.box?.active, "the guest's phone grant")
+  assert.equal(state().grant.permissions.includes("orchestration:operate"), false)
+  assert.equal(state().suggest.box.thread, host.id)
+  phone.select(host.id)
+  await until(() => state().detail, "the invited thread")
+  phone.suggest.write("Could you add a test?")
+  assert.ok(phone.suggest.send())
+  const receipt = () => state().suggest?.box?.receipts[0]
+  await until(() => receipt()?.state === "pending", "the phone suggestion")
+  assert.equal(receipt().text, "Could you add a test?")
+  assert.ok(phone.suggest.withdraw(receipt().id))
+  await until(() => receipt()?.state === "withdrawn", "the phone withdrawal")
+  assert.equal(state().detail.items.at(-1).text, "Synthetic answer 13")
+})
+
+test("the direct phone keeps a narrower server grant across reconnect and revokes it on disconnect", realHost, async t => {
+  const host = await workspace(t)
+  const { phone, sockets } = phoneClient(t, host)
   const server = await phone.look(host.origin)
   assert.ok(!("problem" in server), server.problem)
   const scopes = requested(new Set(["files", "workflows", "apps"]))

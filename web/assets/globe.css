@@ -374,6 +374,7 @@ main {
 #empty h2 { font-size: 1.32rem }
 #empty p { color: var(--muted); max-width: 40ch }
 #models { margin-top: .8rem; max-width: 100%; font-size: .88rem; font-weight: 600 }
+#unavailable-models { font-size: .84rem }
 #model { display: block; margin-top: .32rem; max-width: 100%; background: var(--panel); border: 1px solid var(--rule) }
 #items { display: flex; flex-direction: column; gap: 1.4rem }
 .message { max-width: 100%; overflow-wrap: anywhere }
@@ -446,10 +447,61 @@ legend { padding: 0; font-weight: 600; margin-bottom: .6rem; max-width: 100% }
 .choice { display: flex; align-items: flex-start; padding: .45rem 0; gap: .56rem; cursor: pointer }
 .choice input { width: 1.07rem; height: 1.07rem; flex: none; margin-top: .2rem; accent-color: var(--accent) }
 #request .choice small { margin-top: .1rem }
+#request .actions .stop { margin-right: auto; color: var(--danger) }
+.request-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .9rem; margin: 0 }
+.request-facts dt { color: var(--muted); font-size: .86rem }
+.request-facts dd { margin: 0; min-width: 0 }
+.request-facts code {
+  font: .93em/1.5 ui-monospace, "Cascadia Mono", "Liberation Mono", monospace;
+  padding: .09rem .28rem;
+  background: var(--paper);
+  border-radius: .3rem;
+}
+#request .request-detail {
+  margin-top: .7rem;
+  padding: .6rem .75rem;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: .6rem;
+  max-height: 14rem;
+  overflow: auto;
+}
+#request .request-notice { color: var(--attention); font-size: .9rem; margin-bottom: .7rem }
+.question-place { display: block; color: var(--muted); font-size: .8rem; font-weight: 600; margin-bottom: .15rem }
+#request .question-hint { margin: -.35rem 0 .3rem }
+.request-missing { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-top: 1rem; font-size: .88rem }
+.request-missing:empty { display: none }
+.request-missing button { padding: .2rem .65rem }
+#request .request-status { color: var(--muted); font-size: .86rem; margin-top: .9rem }
+#request .request-status:empty { display: none }
+.request-note { display: block; margin-top: .9rem; font-size: .88rem; font-weight: 600 }
+.request-note textarea { display: block; width: 100%; font-weight: 400 }
 #request textarea { margin-top: .5rem; background: var(--paper); border: 1px solid var(--rule); border-radius: .6rem; padding: .6rem }
 
 footer { overflow: auto; max-height: 48dvh; padding: .28rem .25rem 1rem }
-footer:has(> [hidden] + [hidden] + [hidden]) { display: none }
+footer:not(:has(> :not([hidden]))) { display: none }
+#suggest h2 { font-size: 1rem }
+#suggest > p { color: var(--muted); font-size: .88rem; margin-top: .2rem }
+#suggest textarea {
+  width: 100%;
+  margin-top: .7rem;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: .6rem;
+  padding: .6rem;
+}
+.suggestion-list { list-style: none; padding: 0; margin: .7rem 0 0; display: grid; gap: .5rem }
+.suggestion-list:empty { display: none }
+.suggestion { background: var(--panel); border: 1px solid var(--rule); border-radius: .7rem; padding: .55rem .75rem }
+.suggestion p { white-space: pre-wrap; unicode-bidi: plaintext; overflow-wrap: anywhere }
+.suggestion small { display: block; color: var(--muted); font-size: .82rem }
+.suggestion-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .3rem; font-size: .82rem; color: var(--muted) }
+.suggestion-meta button { margin-left: auto }
+.suggestion[data-state="failed"] strong, .suggestion[data-state="declined"] strong { color: var(--danger) }
+.suggestion[data-state="sent"] strong, .suggestion[data-state="queued"] strong { color: var(--accent) }
+.suggestion[data-state="pending"] strong { color: var(--attention) }
+.suggestion-hint { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; flex: 1 1 10rem }
+.suggestion-hint.invalid { color: var(--danger) }
 #readonly { text-align: center; font-size: .9rem; color: var(--muted); padding: .6rem }
 #problem {
   display: flex;
@@ -472,7 +524,7 @@ textarea { display: block; width: 100%; resize: vertical; min-height: 3rem; max-
 #draft { outline: none; resize: none; field-sizing: content }
 textarea::placeholder { opacity: 1; color: var(--muted) }
 .send-row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-top: .7rem }
-#workspace-choice { max-width: 100%; background: var(--paper); border: 1px solid var(--rule) }
+#workspace-choice, #base-choice { max-width: 100%; background: var(--paper); border: 1px solid var(--rule) }
 #send { margin-left: auto; padding-inline: 1rem .75rem }
 #hint { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; flex: 1 1 10rem }
 #hint.invalid { color: var(--danger) }
@@ -510,7 +562,7 @@ textarea::placeholder { opacity: 1; color: var(--muted) }
   footer { padding-bottom: .7rem }
   #compose { padding: .74rem }
   .send-row { gap: .42rem }
-  #workspace-choice:not([hidden]) + #hint { order: 1; flex-basis: 100% }
+  #workspace-choice:not([hidden]) ~ #hint { order: 1; flex-basis: 100% }
   #problem { flex-wrap: wrap }
   .message.user { max-width: 96% }
 }

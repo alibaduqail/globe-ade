@@ -7,6 +7,8 @@ import test from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Companion, NEW } from "../assets/client.mjs"
 import { requestKey } from "../assets/projection.mjs"
+import { pairingCode } from "../assets/session.mjs"
+import { Suggestions } from "../assets/suggestions.mjs"
 import { binary, orbit, runHost, until, web } from "./loopback.mjs"
 
 async function assets(origin) {
@@ -36,26 +38,59 @@ async function scriptedTurns(client, project) {
   assert.ok(client.detail.items.some(item => item.toolName === "Shell" && item.status === "completed"))
   assert.ok(!JSON.stringify(client.detail.items).includes("private command argument"))
   for (const [prompt, answer] of [
-    ["approval", "decline"],
+    ["approval", orbit ? "decline" : { decision: "decline", feedback: "Use a local fixture." }],
     ["question", [{ selected: ["B"] }, { selected: ["C", "D"] }]],
   ]) {
     submit(prompt)
     await until(() => Boolean(client.question) && !client.change, "the " + prompt)
     assert.ok(client.answer(requestKey(client.question), answer))
     await until(() => client.canSend && client.row?.status === "completed", "the answer to " + prompt)
+    if (prompt === "approval" && !orbit) {
+      const replies = readFileSync(join(project, "received"), "utf8").trim().split("\n")
+        .map(line => JSON.parse(line)).filter(line => line.type === "control_response")
+      assert.deepEqual(replies.map(line => line.response.response), [
+        { behavior: "deny", message: "The user declined this request and said:\nUse a local fixture." },
+      ])
+    }
   }
   submit("blocked")
   await until(() => client.activeRun?.status === "running" && !client.change, "an active run")
   assert.ok(client.stop(client.target))
   await until(() => client.row?.status === "interrupted", "the interrupted turn")
+  // Stop from a request card names that request and interrupts its run.
+  submit("approval")
+  await until(() => Boolean(client.question) && !client.change, "an approval to stop")
+  const run = client.question.runId
+  assert.equal(client.stop(client.target, "an earlier request"), false)
+  assert.ok(client.stop(client.target, requestKey(client.question)))
+  await until(() => client.detail?.runs.get(run)?.status === "interrupted" && !client.change,
+    "the run stopped from its request")
+  assert.equal(client.question, undefined)
+  await until(() => client.canSend && client.row?.status === "interrupted", "the approval to stop blocking the thread")
+  submit("continue")
+  await until(() => client.canSend && client.row?.status === "completed" &&
+    client.detail?.items.at(-1)?.text === "reply 2", "a new prompt after stopping an approval")
 }
 
-for (const guest of [false, true]) {
-  test("loopback pairing with " + (guest ? "--guest" : "--web-pair --operate"), {
-    skip: !binary && "Set GLOBE_WEB_BINARY to a built Globe executable.",
+for (const mode of ["--web-pair --operate", "--guest", "--suggestions"]) {
+  const propose = mode === "--suggestions"
+  const guest = propose || mode === "--guest"
+  test("loopback pairing with " + mode, {
+    skip: (!binary || (propose && orbit)) && "Set GLOBE_WEB_BINARY to a built Globe executable.",
   }, async t => {
     const service = await runHost(t, guest)
-    const { id, origin, code } = service
+    const { id, origin } = service
+    let code = service.code
+    if (propose) {
+      assert.throws(() => service.owner("pair", "--suggestions", id, "--scope", "orchestration:operate"))
+      assert.throws(() => service.owner("pair", "--suggestions", randomUUID()))
+      const invite = service.owner("pair", "--suggestions", id)
+      assert.equal(invite.suggestionsFor, id)
+      assert.equal(invite.sessionSeconds, 900)
+      assert.equal(invite.guest, true)
+      assert.deepEqual(invite.scopes, ["orchestration:read"])
+      code = pairingCode(invite.pairingUrl, origin)
+    }
     const page = await fetch(origin + "/pair", { redirect: "error" })
     assert.equal(page.status, 200)
     assert.match(await page.text(), /<title>Globe ADE<\/title>/)
@@ -76,14 +111,15 @@ for (const guest of [false, true]) {
     }
     const before = await browserFetch("/api/auth/session", {})
     assert.equal((await before.json()).authenticated, false)
-    let socket
+    let socket, suggestions
     const client = service.client = new Companion({
-      origin, fetch: browserFetch, changed() {},
+      origin, fetch: browserFetch, changed() { suggestions?.sync() },
       openSocket(url) {
         assert.equal(url, origin.replace("http:", "ws:") + "/ws?orchestrationProtocol=2")
         return (socket = new WebSocket(url, { headers: headers() }))
       },
     })
+    suggestions = new Suggestions(client, () => {})
     await client.connect(code)
     await until(() => client.detail || client.phase !== "connecting" && client.phase !== "online" ||
       client.threadError, "the signed-in thread")
@@ -99,6 +135,19 @@ for (const guest of [false, true]) {
     assert.equal(client.detail.cursor, null)
     assert.ok(!JSON.stringify(client.detail).includes("Private draft"))
     assert.equal(client.canSend, !guest)
+    assert.equal(suggestions.available, propose)
+    if (propose) {
+      await until(() => suggestions.open, "the suggestion invitation")
+      assert.equal(suggestions.threadId, id)
+      suggestions.edit("Please check the example.")
+      assert.ok(suggestions.propose())
+      await until(() => suggestions.waiting === 1 && !suggestions.pending, "a guest receipt")
+      const receipt = suggestions.state.proposals[0]
+      assert.equal(receipt.text, "Please check the example.")
+      assert.ok(suggestions.withdraw(receipt.id))
+      await until(() => suggestions.state.proposals[0].state === "withdrawn", "the withdrawal")
+      assert.equal(client.detail.items.length, 28, "a suggestion must not start a turn")
+    }
     const replay = await browserFetch("/api/auth/browser-session", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ credential: code }), redirect: "error",
@@ -131,6 +180,8 @@ for (const guest of [false, true]) {
     original.close()
     await closed
     await until(() => socket !== original && client.detail, "automatic reconnect with the same cookie")
+    if (propose) await until(() => suggestions.open &&
+      suggestions.state.proposals[0]?.state === "withdrawn", "a restored suggestion receipt")
     assert.equal(client.draft, guest ? "" : "Unsent")
     assert.equal(client.row.title, guest ? "Practice thread" : "Updated")
     if (!guest) await scriptedTurns(client, service.project)

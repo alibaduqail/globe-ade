@@ -106,7 +106,9 @@ export function readDetail(previous, row, event) {
     if (item.type === "approval_request" && request.kind === item.requestKind &&
         ["command", "file-read", "file-change", "permission"].includes(request.kind)) {
       const options = item.options.filter(option => ["accept", "decline"].includes(option.decision))
-      if (options.length && item.prompt) requests.push({ ...item, options })
+      // A decline note goes only to a host that said this request takes one.
+      const feedback = request.responseCapability.supportsFeedback === true && options.some(o => o.decision === "decline")
+      if (options.length && item.prompt) requests.push({ ...item, options, feedback })
     }
     if (item.type === "user_input_request" && request.kind === "user_input" &&
         item.questions.length && item.questions.every((q, i) => q.id === String(i) &&
@@ -141,15 +143,18 @@ export function prepend(detail, page) {
 
 export function requestKey(item) {
   return JSON.stringify([item.threadId, item.runId, item.requestId, item.nodeId,
-    item.type, item.requestKind, item.prompt, item.reason, item.options, item.questions])
+    item.type, item.requestKind, item.prompt, item.reason, item.options, item.questions, item.feedback])
 }
 
 // Only choices actually offered in a live request may cross this boundary.
 // A provider option's label can be trimmed for display while its value is exact.
 export function responseFor(request, answer) {
   if (request.type === "approval_request") {
-    if (!request.options.some(option => option.decision === answer)) return null
-    return { decision: answer }
+    const { decision, feedback } = typeof answer === "string" ? { decision: answer } : answer ?? {}
+    if (!request.options.some(option => option.decision === decision)) return null
+    if (feedback === undefined || (typeof feedback === "string" && !feedback.trim())) return { decision }
+    if (decision !== "decline" || request.feedback !== true || feedbackProblem(feedback)) return null
+    return { decision, feedback: feedback.trim() }
   }
   const answers = {}
   for (const question of request.questions) {
@@ -167,25 +172,80 @@ export function responseFor(request, answer) {
   return { answers }
 }
 
+const approvalKinds = {
+  command: ["Command", "Run a command?"],
+  "file-change": ["File change", "Change files?"],
+  "file-read": ["File read", "Read a file?"],
+  permission: ["Tool", "Use a tool?"],
+}
+
+// Only what the host published about an approval. Its arguments stay on the host.
+export function approvalDetails(request) {
+  const [label, title] = approvalKinds[request.requestKind] ?? approvalKinds.permission
+  const [tool, ...rest] = request.prompt.split("\n")
+  const offered = decision => request.options.some(option => option.decision === decision)
+  return {
+    label, title, tool: tool.trim(), detail: rest.join("\n").trim(),
+    note: typeof request.reason === "string" ? request.reason.trim() : "",
+    allow: offered("accept"), decline: offered("decline"),
+  }
+}
+
+export function feedbackProblem(text) {
+  if (typeof text !== "string") return "Write the note as text."
+  if (text.includes("\0")) return "Remove the null character from the note."
+  if (new TextEncoder().encode(text.trim()).length > 4096) return "Shorten the note to send it."
+  return ""
+}
+
+// The questions a draft doesn't answer yet, in the order the agent asked them.
+export function unanswered(request, draft) {
+  return request.questions.filter(question => !responseFor({ ...request, questions: [question] }, draft))
+}
+
+export function questionTitle(question, total) {
+  const header = typeof question.header === "string" ? question.header.trim() : ""
+  const place = total > 1 ? `Question ${Number(question.id) + 1} of ${total}` : ""
+  return [place, header && header !== "Question" ? header : ""].filter(Boolean).join(" · ")
+}
+
 export function canSupervise(model) {
   return id(model?.instanceId) && id(model.model) &&
     (["claudeAgent", "codex"].includes(model.instanceId) || model.instanceId.startsWith("orbitAcp-"))
 }
 
+function unavailableReason(provider) {
+  if (typeof provider.unavailableReason === "string" && provider.unavailableReason.trim()) {
+    return provider.unavailableReason.trim()
+  }
+  if (!provider.installed) return "Not installed on the host computer."
+  if (provider.auth?.status === "unauthenticated") return "Signed out on the host computer."
+  if (!provider.enabled || ["error", "disabled"].includes(provider.status) ||
+      provider.availability === "unavailable") return "Unavailable on the host computer."
+  return ""
+}
+
+// Each choice keeps its provider's name so the picker can group it. A provider
+// the host can't run is listed with the host's reason and offers no model.
 export function launchModels(providers) {
   const choices = []
+  const unavailable = []
   for (const provider of providers) {
-    if (!provider.enabled || !provider.installed || ["error", "disabled"].includes(provider.status) ||
-        provider.availability === "unavailable" || provider.auth?.status === "unauthenticated") continue
+    const name = typeof provider.displayName === "string" && provider.displayName.trim() ?
+      provider.displayName.trim() : "Agent"
+    const reason = unavailableReason(provider)
+    if (reason) {
+      if (canSupervise({ instanceId: provider.instanceId, model: "default" })) unavailable.push({ name, reason })
+      continue
+    }
     for (const entry of provider.models) {
       const selection = { instanceId: provider.instanceId, model: entry.slug }
       if (!canSupervise(selection)) continue
-      const label = entry.slug === "default" ? provider.displayName :
-        provider.displayName + " · " + (entry.name || entry.slug)
-      choices.push({ selection, label })
+      const label = entry.slug === "default" ? name : name + " · " + (entry.name || entry.slug)
+      choices.push({ selection, label, provider: name })
     }
   }
-  return choices
+  return { choices, unavailable }
 }
 
 export function promptProblem(text) {

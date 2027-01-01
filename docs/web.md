@@ -30,6 +30,18 @@ Use one of these combinations with `--web-dist "$PWD/web"`.
 
 For tool activity, add `--changes` to a paired session. It also grants access to saved patches on the host. Never combine extra grants with `--guest`. Only give `--operate` to someone you trust to direct an agent on this project.
 
+## Take suggestions from a guest
+
+Copy a suggestion link in **Settings → Local server** or run `globe pair --suggestions THREAD_ID` on the sharing computer. Serve the web companion with `--web-dist` for browser guests. The link also works in the Globe phone app.
+
+The guest can read conversations across the shared project for 15 minutes. Only the invited thread has a **Suggest a message** box. It must use a built-in provider and manual approvals. The owner reviews each suggestion in Globe and chooses whether to send or decline it.
+
+- The guest sees a receipt for each suggestion: waiting, sent, queued after the current reply, declined, withdrawn, not sent, expired or access ended. A suggestion that was not sent says why.
+- **Withdraw** takes back a suggestion that is still waiting. Up to three can wait per guest, eight across the share. Each 15-minute guest session allows 256 suggestions. The host retains the last 16 finished receipts per guest and refuses to queue an older ID again.
+- Suggestions are plain text. They can’t start with `/`.
+- If Globe can’t confirm that a suggestion arrived, the receipts settle it. **Send again** repeats the same suggestion, which the host accepts only once. **I checked** clears the warning so you can write a new one.
+- A plain guest link shows no suggestion box.
+
 ## Project tools
 
 Open a thread and select **Tools**. Choose only the [permissions](serving.md) you need when starting the share. A direct phone connection can request a smaller set during pairing. For a trusted alternative to the bundled page, [choose a frontend folder](custom-frontends.md).
@@ -56,9 +68,12 @@ Copy any unsaved file changes before switching threads or reconnecting. Tool pan
 - After opening a supervised thread, press **Tab** to reach **Skip to message** or **Skip to request**.
 - Select **Load earlier messages** to read older turns. Scroll up to stop following the stream. **Jump to latest** resumes following it.
 - Select text to copy a passage. Use **Copy message as Markdown** to copy the original message. The companion formats code and emphasis. Agent-supplied HTML, images, and links stay inert.
-- With supervised access, choose **New thread** and check **Model**. Globe selects the project’s model when available. New threads start in Manual mode. **Separate copy** starts from the current Git commit. **Project folder** works directly on the shared files. Choose the latter for a folder without Git.
+- With supervised access, choose **New thread** and check **Model**. Models are grouped by provider. Globe selects the project’s model when available, and names each provider it can’t offer with the host’s reason. New threads start in Manual mode. **Separate copy** starts from the current Git commit. With `--files` or `--edit-files`, you can start it from a local branch instead. **Project folder** works directly on the shared files and keeps its checkout. Choose it for a folder without Git. Changing the model or branch after you press **Send** cancels that send.
 - In a supervised thread, type a message and choose **Send**. **Enter** inserts a line break. **Command+Enter** or **Ctrl+Enter** sends. You can draft the next message while a run is active. The host checks permissions and the selected model again before sending.
-- Choose **Stop** to interrupt the displayed run and hold its queue. Answer a question with the offered choices or a custom reply when allowed. Review hidden command arguments in Globe on the host before choosing **Allow once**. Session-wide approvals and unsupported requests stay on the desktop.
+- Choose **Stop** to interrupt the displayed run and hold its queue.
+- A request shows what kind it is, the tool and the description the host shares. Arguments stay hidden. Review them in Globe on the host before choosing **Allow once**. **Decline** refuses the request. When the host accepts one, you can add a note for the agent. **Stop run** on the request interrupts its run. Its buttons wait until the whole request has been on screen for half a second.
+- A question form numbers each question and lists the ones still unanswered. Pick the offered choices or write your own answer when allowed. **Command+Enter** or **Ctrl+Enter** sends a complete answer.
+- If a request closes or changes before you answer, the companion says so and shows only the current one. An answer or Stop meant for an earlier request is never sent. Session-wide approvals and unsupported requests stay on the desktop.
 
 ## Recover a connection
 
@@ -71,7 +86,7 @@ Globe does not resend a command after a disconnect. If delivery is uncertain, ch
 Use Node 24 or newer from the repository root. Run the protocol tests without any installed packages.
 
 ```sh
-node --test web/test/client.test.mjs web/test/session.test.mjs
+node --test web/test/client.test.mjs web/test/session.test.mjs web/test/suggestions.test.mjs
 ```
 
 With an existing Globe binary on an unmanaged macOS or Linux runner, include the loopback tests.

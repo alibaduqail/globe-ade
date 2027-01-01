@@ -2,10 +2,14 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { Companion, NEW } from "../assets/client.mjs"
 import { messageParts } from "../assets/conversation.mjs"
-import { requestKey } from "../assets/projection.mjs"
+import {
+  approvalDetails, launchModels, questionTitle, requestKey, responseFor, unanswered,
+} from "../assets/projection.mjs"
 
 const modelSelection = { instanceId: "codex", model: "default" }
-const project = { id: "project", title: "A project", defaultModelSelection: modelSelection }
+const project = {
+  id: "project", title: "A project", defaultModelSelection: modelSelection, workspaceRoot: "/work/project",
+}
 const provider = {
   instanceId: "codex", displayName: "Codex", enabled: true, installed: true, status: "ready",
   models: [{ slug: "default", name: "Codex" }],
@@ -63,10 +67,10 @@ class Socket {
   }
 }
 
-async function setup(t, { reader = false, threads = [first, second], history, autoSelect } = {}) {
+async function setup(t, { reader = false, threads = [first, second], history, autoSelect, extra = [] } = {}) {
   const grant = {
     sessionMethod: "browser-session-cookie", sessionId: "same", authenticated: true,
-    permissions: reader ? ["orchestration:read"] : ["orchestration:read", "orchestration:operate"],
+    permissions: reader ? ["orchestration:read"] : ["orchestration:read", "orchestration:operate", ...extra],
     expiresAt: new Date(Date.now() + 900000).toISOString(),
   }
   let socket
@@ -400,4 +404,156 @@ test("a shared agent follow-up carries the exact published model and rejects obs
   assert.equal(client.send(before), false)
   assert.equal(client.send(client.target), true)
   assert.deepEqual(socket.request("dispatchCommand").payload.modelSelection, acp.modelSelection)
+})
+
+test("describe an approval only from the fields the host published", () => {
+  const details = approvalDetails({
+    ...request, requestKind: "command", prompt: "Bash\nList the files\nin the project",
+    options: [{ decision: "accept" }, { decision: "decline" }],
+  })
+  assert.deepEqual(details, {
+    label: "Command", title: "Run a command?", tool: "Bash", detail: "List the files\nin the project",
+    note: request.reason, allow: true, decline: true,
+  })
+  const unknown = approvalDetails({ ...request, requestKind: "something-new", reason: undefined })
+  assert.equal(unknown.label, "Tool")
+  assert.equal(unknown.allow, false)
+  assert.equal(unknown.note, "")
+})
+
+test("a multi-question form names each question and what is still unanswered", () => {
+  const options = [{ value: "a", label: "A" }, { value: "b", label: "B" }]
+  const input = {
+    ...request, type: "user_input_request", questions: [
+      { id: "0", header: "Scope", question: "Which part?", options },
+      { id: "1", header: "Question", question: "Which others?", options, multiSelect: true },
+      { id: "2", question: "Anything else?", options: [], allowCustomAnswer: true },
+    ],
+  }
+  assert.equal(questionTitle(input.questions[0], 3), "Question 1 of 3 · Scope")
+  assert.equal(questionTitle(input.questions[1], 3), "Question 2 of 3")
+  assert.equal(questionTitle(input.questions[0], 1), "Scope")
+  const draft = [{ selected: ["a"], text: "" }, { selected: [], text: "" }, { selected: [], text: "  " }]
+  assert.deepEqual(unanswered(input, draft).map(question => question.id), ["1", "2"])
+  draft[1].selected = ["a", "b"]
+  draft[2].text = "No"
+  assert.deepEqual(unanswered(input, draft), [])
+  assert.deepEqual(responseFor(input, draft), { answers: { 0: "a", 1: ["a", "b"], 2: "No" } })
+})
+
+test("Stop on a request card acts only while that request is open on its own run", async t => {
+  const { client, socket } = await setup(t, { threads: [waiting] })
+  const choice = { ...request, options: [{ decision: "accept" }, { decision: "decline" }] }
+  socket.thread(snapshot(waiting, [choice], [live]), marker)
+  const shown = requestKey(client.question)
+  const target = client.target
+  assert.equal(client.stop(target, "not the displayed request"), false)
+  socket.thread(snapshot(waiting, [{ ...choice, prompt: "Bash\nSomething else" }], [live], 3))
+  assert.equal(client.stop(target, shown), false)
+  assert.equal(client.answer(shown, "decline"), false)
+  const replaced = requestKey(client.question)
+  assert.equal(client.stop(target, replaced), true)
+  const sent = socket.request("dispatchCommand")
+  assert.deepEqual([sent.payload.type, sent.payload.runId, sent.payload.holdQueue], ["run.interrupt", "run-1", true])
+  assert.equal(client.answer(replaced, "decline"), false, "a pending Stop blocks answers")
+})
+
+test("an expired, closed or moved request can't be answered or stopped from its card", async t => {
+  const { client, socket } = await setup(t, { threads: [waiting, second] })
+  socket.thread(snapshot(waiting, [request], [live]), marker)
+  const key = requestKey(client.question)
+  const target = client.target
+  socket.thread(snapshot(waiting, [request], [{ ...live, status: "resolved" }], 3))
+  assert.equal(client.question, undefined)
+  assert.equal(client.answer(key, "decline"), false)
+  assert.equal(client.stop(target, key), false)
+  socket.thread(snapshot(waiting, [request], [{ ...live, responseCapability: { type: "recorded" } }], 4))
+  assert.equal(client.question, undefined, "a request without a live responder stays on the desktop")
+  socket.thread(snapshot(waiting, [{ ...request, runId: "run-0" }], [live], 5))
+  assert.equal(client.question, undefined, "a request from another run is not the displayed one")
+  socket.thread(snapshot(waiting, [request], [live], 6))
+  assert.equal(requestKey(client.question), key)
+  client.select(second.id)
+  socket.thread(snapshot(second), marker)
+  assert.equal(client.answer(key, "decline"), false, "the key of another thread's request")
+  assert.equal(client.stop(target, key), false)
+  assert.equal(socket.sent.filter(frame => frame.tag === "orchestration.dispatchCommand").length, 0)
+})
+
+test("a decline note goes only to a request whose host accepts one", async t => {
+  const { client, socket } = await setup(t, { threads: [waiting] })
+  const choice = { ...request, options: [{ decision: "accept" }, { decision: "decline" }] }
+  socket.thread(snapshot(waiting, [choice], [live]), marker)
+  const plain = requestKey(client.question)
+  assert.equal(client.question.feedback, false)
+  assert.equal(client.answer(plain, { decision: "decline", feedback: "Too broad" }), false)
+  const heard = { ...live, responseCapability: { type: "live", supportsFeedback: true } }
+  socket.thread(snapshot(waiting, [choice], [heard], 3))
+  const key = requestKey(client.question)
+  assert.notEqual(key, plain, "the capability is part of what was displayed")
+  assert.equal(client.answer(key, { decision: "accept", feedback: "Sure" }), false)
+  assert.equal(client.answer(key, { decision: "decline", feedback: "x".repeat(4097) }), false)
+  assert.equal(client.answer(key, { decision: "decline", feedback: "no\0" }), false)
+  assert.equal(client.answer(key, { decision: "decline", feedback: 7 }), false)
+  assert.equal(client.answer(key, { decision: "decline", feedback: " Too broad " }), true)
+  const sent = socket.request("dispatchCommand").payload
+  assert.deepEqual([sent.decision, sent.feedback], ["decline", "Too broad"])
+})
+
+test("a blank decline note sends a plain decline", async t => {
+  const { client, socket } = await setup(t, { threads: [waiting] })
+  const heard = { ...live, responseCapability: { type: "live", supportsFeedback: true } }
+  socket.thread(snapshot(waiting, [request], [heard]), marker)
+  assert.equal(client.answer(requestKey(client.question), { decision: "decline", feedback: "  " }), true)
+  assert.equal("feedback" in socket.request("dispatchCommand").payload, false)
+})
+
+test("list providers the host can't run with its reason and offer none of their models", () => {
+  const { choices, unavailable } = launchModels([
+    { ...provider, models: [{ slug: "default" }, { slug: "fast", name: "Fast" }] },
+    { ...provider, instanceId: "claudeAgent", displayName: "Claude Code", installed: false, enabled: false },
+    { ...provider, instanceId: "orbitAcp-x", displayName: "Helper", status: "error",
+      unavailableReason: "The host cannot run this agent." },
+    { ...provider, instanceId: "elsewhere", displayName: "Unsupported", installed: false },
+  ])
+  assert.deepEqual(choices.map(item => [item.provider, item.label]), [["Codex", "Codex"], ["Codex", "Codex · Fast"]])
+  assert.deepEqual(unavailable, [
+    { name: "Claude Code", reason: "Not installed on the host computer." },
+    { name: "Helper", reason: "The host cannot run this agent." },
+  ])
+})
+
+test("a separate copy starts from a listed local branch and a changed choice voids the old target", async t => {
+  const { client, socket } = await setup(t, { extra: ["filesystem:read"] })
+  client.select(NEW)
+  socket.catalog()
+  const list = socket.sent.findLast(frame => frame.tag === "vcs.listRefs")
+  assert.deepEqual(list.payload, { cwd: project.workspaceRoot, refKind: "local", limit: 200 })
+  socket.success(list, { refs: [
+    { name: "main", isRemote: false }, { name: "feature", isRemote: false },
+    { name: "origin/main", isRemote: true }, { name: "-x", isRemote: false }, { name: "a\nb", isRemote: false },
+  ] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(client.branches.names, ["main", "feature"])
+  client.chooseBase("origin/main")
+  assert.equal(client.base, null)
+  const before = client.target
+  client.chooseBase("feature")
+  assert.equal(client.base, "feature")
+  client.edit("Start from the feature")
+  assert.equal(client.send(before, "worktree"), false)
+  assert.equal(client.send(client.target, "worktree"), true)
+  assert.deepEqual(socket.request("launchThread").payload.workspaceStrategy, { type: "worktree", baseRef: "feature" })
+})
+
+test("the project folder never names a branch, and no list is asked for without file access", async t => {
+  const { client, socket } = await setup(t)
+  client.select(NEW)
+  socket.catalog()
+  assert.equal(socket.sent.some(frame => frame.tag === "vcs.listRefs"), false)
+  client.chooseBase("main")
+  assert.equal(client.base, null)
+  client.edit("Work here")
+  assert.equal(client.send(client.target, "root"), true)
+  assert.deepEqual(socket.request("launchThread").payload.workspaceStrategy, { type: "root" })
 })

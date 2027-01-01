@@ -2535,7 +2535,7 @@ IFS= read -r msg
         assert!(agent.private_config());
         assert_eq!(
             seen(),
-            [folder.clone()],
+            std::slice::from_ref(&folder),
             "the check used the private folders"
         );
 

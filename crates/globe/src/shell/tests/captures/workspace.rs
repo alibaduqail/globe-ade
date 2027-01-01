@@ -281,6 +281,21 @@ fn integrations(
         "trackers",
         &["tracker-connect", "tracker-cancel"],
     );
+    click(view, "tracker-servers");
+    until(view, |view| {
+        view.debug_bounds("bitbucket-data-center").is_some()
+    });
+    pair(
+        renderer,
+        view,
+        "tracker-servers",
+        &[
+            "jira-data-center",
+            "bitbucket-data-center",
+            "tracker-connect",
+            "tracker-cancel",
+        ],
+    );
     click(view, "tracker-cancel");
     click(view, "done");
 }
@@ -288,7 +303,12 @@ fn integrations(
 fn moving(renderer: &mut HeadlessAppContext, shell: &Entity<Shell>, view: &mut VisualTestContext) {
     view.update(|window, cx| shell.update(cx, |s, cx| s.open_moves(window, cx)));
     until(view, |view| view.debug_bounds("move-export").is_some());
-    pair(renderer, view, "move", &["move-export", "move-import"]);
+    pair(
+        renderer,
+        view,
+        "move",
+        &["move-export", "move-send", "move-import"],
+    );
     let (host, thread, file) = shell.read_with(view, |s, cx| {
         let space = &s.spaces[s.active];
         (

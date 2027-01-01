@@ -119,6 +119,9 @@ impl Changes {
     }
 }
 
+/// The chosen server and, when balancing was used, the explanation for the owner.
+type Destination = (Arc<Peer>, Option<String>);
+
 /// Threads that keep a computer busy, in the words of `t3_thread_list`.
 const BUSY: [&str; 4] = ["starting", "preparing", "running", "queued"];
 
@@ -176,7 +179,7 @@ impl Request<'_> {
         source: &str,
         project: Option<&str>,
         draft_support: Option<(bool, bool)>,
-    ) -> Result<Option<(Arc<Peer>, Option<String>)>, String> {
+    ) -> Result<Option<Destination>, String> {
         let now = Timestamp::now();
         let linked = self.links()?;
         // A specified destination must never fall through to a different server.
@@ -232,7 +235,7 @@ impl Request<'_> {
         source: &str,
         project: Option<&str>,
         draft_support: Option<(bool, bool)>,
-    ) -> Result<Option<(Arc<Peer>, Option<String>)>, String> {
+    ) -> Result<Option<Destination>, String> {
         let now = Timestamp::now();
         let mut candidates = Vec::new();
         for peer in &linked {

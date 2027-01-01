@@ -46,7 +46,7 @@ fn acp_provider(environment: &str, space: &Space, agent: &LocalAgent) -> Value {
             json!({"slug":"default", "name":"Agent default", "isCustom":false, "isDefault":true, "capabilities":{}}),
         ]
     } else {
-        agent.models().iter().enumerate().map(|(i, id)| {
+        agent.models().iter().filter(|id| !agent.hidden().contains(id)).enumerate().map(|(i, id)| {
             json!({"slug":id, "name":id, "isCustom":false, "isDefault":i == 0, "capabilities":{}})
         }).collect()
     };

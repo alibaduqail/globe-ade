@@ -7,7 +7,8 @@ fn configure(f: &Fixture, shared: bool) {
     let agent = |name: &str, executable: &str, shared: bool| -> LocalAgent {
         serde_json::from_value(json!({
             "name":name, "executable":f._dir.path().join(executable),
-            "arguments":["host-only-argument"], "models":["small","large"], "shared":shared
+            "arguments":["host-only-argument"], "models":["small","hidden","large"],
+            "hidden":["hidden"], "shared":shared
         }))
         .unwrap()
     };
@@ -109,6 +110,7 @@ receive
     let discovery = async_io::block_on(globe_core::runtime::acp::check(
         &executable,
         &[],
+        None,
         globe_core::runtime::acp::Check::Models,
     ))
     .unwrap()

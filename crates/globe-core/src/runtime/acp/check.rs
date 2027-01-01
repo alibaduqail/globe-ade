@@ -1,5 +1,6 @@
 //! Explicit setup actions. No project, permission grants, prompt, saved
 //! session, parent credentials, or MCP bridge go to the discovery process.
+//! A private agent signs in and lists models in the folders it launches with.
 use super::{AcpModels, Connection, Launch, SessionPolicy};
 use crate::git::Workspace;
 use crate::runtime::{Protocol, Reader, Settings, launch, pi};
@@ -47,15 +48,25 @@ pub struct Report {
 
 /// Runs an installed command once. Never invoke on a passive refresh.
 /// Dropping this future stops the CLI, including a pending sign-in.
-pub async fn check(executable: &Path, args: &[String], action: Check) -> io::Result<Report> {
+/// `config_home` must be the folder that the agent's launches use.
+pub async fn check(
+    executable: &Path,
+    args: &[String],
+    config_home: Option<&Path>,
+    action: Check,
+) -> io::Result<Report> {
     let executable = executable.to_owned();
     let args = args.to_vec();
+    let settings = Settings {
+        config_home: config_home.map(Path::to_owned),
+        ..Settings::default()
+    };
     let (reply, result) = async_channel::bounded(1);
     std::thread::Builder::new()
         .name("ACP setup".into())
         .spawn(move || {
             async_io::block_on(reply.closed().or(async {
-                let found = probe(&executable, args, action).await;
+                let found = probe(&executable, args, settings, action).await;
                 let _ = reply.send(found).await;
             }));
         })?;
@@ -65,7 +76,12 @@ pub async fn check(executable: &Path, args: &[String], action: Check) -> io::Res
         .map_err(|_| Error::other("The ACP setup worker stopped."))?
 }
 
-async fn probe(executable: &Path, args: Vec<String>, action: Check) -> io::Result<Report> {
+async fn probe(
+    executable: &Path,
+    args: Vec<String>,
+    settings: Settings,
+    action: Check,
+) -> io::Result<Report> {
     let scratch = tempfile::tempdir()?;
     let cwd = Workspace::Project(scratch.path().canonicalize()?)
         .check()
@@ -77,7 +93,7 @@ async fn probe(executable: &Path, args: Vec<String>, action: Check) -> io::Resul
         args,
         cwd: cwd.clone(),
         resume: None,
-        settings: Settings::default(),
+        settings,
         next_block: 0,
         next_request: 0,
     };

@@ -103,6 +103,10 @@ pub(super) struct Form {
     status: Option<String>,
     report: Option<acp::Report>,
     discovered_plan: Option<(String, bool)>,
+    /// The Globe profile, where private agents keep their folders.
+    profile: Option<PathBuf>,
+    private: bool,
+    hidden: Vec<String>,
     pending: Option<Task<()>>,
     scroll: ScrollHandle,
 }
@@ -110,6 +114,48 @@ pub(super) struct Form {
 impl Form {
     pub(super) fn editing_models(&self) -> bool {
         self.saved.is_some()
+    }
+
+    /// A saved agent that is off never runs, not even for a check.
+    fn saved_off(&self) -> bool {
+        self.saved.as_ref().is_some_and(|agent| !agent.enabled())
+    }
+
+    /// Pi and OpenCode 2 don't speak ACP, so only ACP commands get private folders.
+    fn speaks_acp(&self, cx: &App) -> bool {
+        let command = self.command.read(cx).value();
+        let args: Vec<String> = self
+            .args
+            .read(cx)
+            .value()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        args != globe_core::runtime::PI_RPC_ARGS
+            && !globe_core::runtime::opencode::selected(Path::new(command.trim()), &args)
+    }
+
+    fn toggle_hidden(&mut self, id: &str, cx: &App) {
+        if self.state != State::Editing || self.registry.is_some() {
+            return;
+        }
+        let models = self.model_ids(cx);
+        if models.first().is_none_or(|first| first == id) || !models.iter().any(|m| m == id) {
+            return;
+        }
+        let hidden = if let Some(at) = self.hidden.iter().position(|m| m == id) {
+            self.hidden.remove(at);
+            false
+        } else {
+            self.hidden.push(id.to_owned());
+            true
+        };
+        self.stop(State::Editing);
+        self.status = Some(if hidden {
+            format!("{id} is hidden from the picker. Threads that use it keep it. Save to apply.")
+        } else {
+            format!("{id} is shown in the picker. Save to apply.")
+        });
     }
 
     fn preset(&self, cx: &App) -> Option<&'static Preset> {
@@ -362,6 +408,10 @@ impl Shell {
         } else {
             name.focus_handle(cx).focus(window, cx);
         }
+        let private = saved.as_ref().is_some_and(LocalAgent::private_config);
+        let hidden = saved
+            .as_ref()
+            .map_or_else(Vec::new, |agent| agent.hidden().to_vec());
         self.agent_form = Some(Form {
             maintenance: None,
             registry: None,
@@ -376,6 +426,12 @@ impl Shell {
             status: None,
             report: None,
             discovered_plan: None,
+            profile: self
+                .engine
+                .archive()
+                .map(|archive| archive.root().to_owned()),
+            private,
+            hidden,
             pending: None,
             scroll: ScrollHandle::new(),
         });
@@ -476,7 +532,7 @@ impl Shell {
         form.name.focus_handle(cx).focus(window, cx);
         form.scroll.scroll_to_top_of_item(0);
         form.status = Some(
-            "The copy gets its own threads. Change its name or arguments, such as a profile, then add it."
+            "The copy gets its own threads. Change its name or arguments, such as a profile, or give it private folders, then add it."
                 .into(),
         );
         cx.notify();
@@ -521,6 +577,8 @@ impl Shell {
             field.update(cx, |v, cx| v.set_value("", window, cx));
         }
         form.discovered_plan = None;
+        form.private = false;
+        form.hidden.clear();
         form.stop(State::Editing);
         form.name.focus_handle(cx).focus(window, cx);
         form.scroll.scroll_to_top_of_item(0);
@@ -533,6 +591,11 @@ impl Shell {
             return;
         };
         if form.state != State::Editing || form.registry.is_some() {
+            return;
+        }
+        if check.is_some() && form.saved_off() {
+            form.error = Some("Turn the agent on to run it.".into());
+            cx.notify();
             return;
         }
         let command = form.command.read(cx).value().to_string();
@@ -559,6 +622,8 @@ impl Shell {
                 .collect(),
         };
         let saved = form.saved.as_ref().map(LocalAgent::id);
+        let private = form.private;
+        let profile = form.profile.clone();
         let models = form.model_ids(cx);
         let projects = self
             .spaces
@@ -589,15 +654,18 @@ impl Shell {
             let result = cx
                 .background_spawn(async move {
                     let program = resolve(&command, &projects)?;
-                    let agent = LocalAgent::new(name, program, arguments, models)?;
+                    let agent = LocalAgent::new(name, program, arguments, models)?
+                        .with_private_config(private)?;
                     agent.check_policy()?;
                     if saved.is_some_and(|id| id != agent.id()) {
                         return Err("The command changed. Add it as a new agent.".to_owned());
                     }
+                    let home = agent.config_home(profile.as_deref())?;
                     let found = match check {
                         None => None,
-                        Some(check) => Some(acp::check(agent.executable(), agent.arguments(), check).await.map_err(|error| {
+                        Some(check) => Some(acp::check(agent.executable(), agent.arguments(), home.as_deref(), check).await.map_err(|error| {
                             match error.kind() {
+                                std::io::ErrorKind::NotADirectory if home.is_some() => "Globe couldn’t prepare this agent’s private folders. They must be folders that only you can open.",
                                 std::io::ErrorKind::InvalidInput => "Sign-in methods changed. Check the agent again.",
                                 std::io::ErrorKind::PermissionDenied => "Check that the CLI can run and that you’re signed in.",
                                 _ if signing_in => "The agent could not sign in. Try signing in through its CLI.",
@@ -646,6 +714,7 @@ impl Shell {
                             .filter(|(id, _)| *id == agent.id())
                             .map_or_else(|| current.saved.as_ref().is_some_and(LocalAgent::supports_plan), |(_, plan)| *plan);
                         agent.set_plan_support(plan);
+                        agent.set_hidden(current.hidden.clone());
                         if let Some(saved) = &current.saved {
                             let Some(entry) = shell.local_agents.iter_mut().find(|a| *a == saved)
                             else {
@@ -653,6 +722,7 @@ impl Shell {
                                     Some("The saved agent changed. Reopen its settings.".into());
                                 return;
                             };
+                            agent.set_enabled(saved.enabled());
                             if saved.models() == agent.models() {
                                 agent.set_shared(saved.shared());
                             }
@@ -691,6 +761,8 @@ impl Shell {
         };
         let disabled = if self.agent_form.is_some() {
             Some("Finish the current setup first.".to_owned())
+        } else if !shared && !agent.enabled() {
+            Some("Turn the agent on first.".to_owned())
         } else if !shared {
             globe_core::policy::current()
                 .require(globe_core::policy::Capability::Remote)
@@ -719,6 +791,36 @@ impl Shell {
                             .find(|a| a.id() == *id && a.shared() == shared)
                     {
                         agent.set_shared(!shared);
+                        s.share_agents(cx);
+                    }
+                }),
+            )
+    }
+
+    fn agent_switch(&self, index: usize, agent: &LocalAgent, cx: &Context<Self>) -> ui::Button {
+        let on = agent.enabled();
+        let label = if on { "Turn off" } else { "Turn on" };
+        button(format!("acp-enable-{index}"), label)
+            .name(format!("{label} · {}", agent.name()))
+            .small()
+            .tip(if on {
+                "Keep its settings and threads. It won’t start or be shared until you turn it on."
+            } else {
+                "Let its threads start it again. Sharing stays off."
+            })
+            .when(self.agent_form.is_some(), |b| {
+                b.off("Finish the current setup first.")
+            })
+            .acts_on((agent.id(), label))
+            .on_click(
+                cx.listener(move |s, (id, _): &(String, &'static str), _, cx| {
+                    if s.agent_form.is_none()
+                        && let Some(agent) = s
+                            .local_agents
+                            .iter_mut()
+                            .find(|a| a.id() == *id && a.enabled() == on)
+                    {
+                        agent.set_enabled(!on);
                         s.share_agents(cx);
                     }
                 }),
@@ -777,7 +879,18 @@ impl Shell {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .child(div().truncate().child(agent.name().to_owned()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.))
+                                    .child(div().truncate().child(agent.name().to_owned()))
+                                    .when(agent.private_config(), |d| {
+                                        d.child(div().text_color(ui::MUTED).child("Private folders"))
+                                    })
+                                    .when(!agent.enabled(), |d| {
+                                        d.child(div().text_color(ui::MUTED).child("Off"))
+                                    }),
+                            )
                             .child(
                                 div()
                                     .truncate()
@@ -787,13 +900,15 @@ impl Shell {
                             ),
                     )
                     .when(self.welcome.is_none(), |row| {
-                        row.child(self.agent_sharing(i, agent, cx))
+                        row.child(self.agent_switch(i, agent, cx))
+                            .child(self.agent_sharing(i, agent, cx))
                     })
                     .child(
                         button(format!("acp-test-{i}"), "Test")
                             .small()
                             .name(format!("Test {}", agent.name()))
                             .tip("Start the saved command once in a temporary folder and report sign-in and features. No prompt is sent.")
+                            .when(!agent.enabled(), |b| b.off("Turn the agent on to test it."))
                             .when(self.agent_form.is_some(), |b| {
                                 b.off("Finish the current setup first.")
                             })
@@ -830,7 +945,11 @@ impl Shell {
                         button(("remove-acp", i), "Remove")
                             .small()
                             .quiet()
-                            .tip("Remove this configuration. Running turns continue.")
+                            .tip(if agent.private_config() {
+                                "Remove this configuration. Running turns continue. Its private folders stay, so adding it again keeps its sign-in."
+                            } else {
+                                "Remove this configuration. Running turns continue."
+                            })
                             .when(
                                 self.agent_form.as_ref().and_then(|f| f.saved.as_ref())
                                     == Some(agent),
@@ -933,6 +1052,7 @@ impl Shell {
         let check = button("check-acp", "Check agent")
             .small()
             .tip("Check the agent in a temporary folder. No prompt is sent.")
+            .when(form.saved_off(), |b| b.off("Turn the agent on to run it."))
             .when(form.state != State::Editing, |b| {
                 b.off("A check is running.")
             })
@@ -1064,6 +1184,7 @@ impl Shell {
                 self.welcome.is_none().then(|| model_order(form, cx)).flatten(),
                 |d, order| d.child(field("Order", order.into_any_element())),
             )
+            .child(field("Folders", private_folders(form, cx).into_any_element()))
             .child(instructions)
     }
 
@@ -1139,6 +1260,7 @@ impl Shell {
                     .tip("Run this command in a temporary folder. The agent may run hooks or keep a session. No prompt is sent.")
                     .when(checking, |b| b.off("Checking executable…"))
                     .when(form.command.read(cx).value().is_empty(), |b| b.off("Choose an executable first."))
+                    .when(form.saved_off(), |b| b.off("Turn the agent on to run it."))
                     .acts_on((form.name.entity_id(), Serial(form.revision)))
                     .on_click(cx.listener(|s, _, w, cx| s.check_agent(Some(Check::Models), w, cx)))
             })
@@ -1176,6 +1298,7 @@ fn model_order(form: &Form, cx: &Context<Shell>) -> Option<Div> {
             .flex_col()
             .gap(px(4.))
             .children(models.iter().enumerate().map(|(i, model)| {
+                let hidden = i > 0 && form.hidden.contains(model);
                 div()
                     .flex()
                     .items_center()
@@ -1188,12 +1311,116 @@ fn model_order(form: &Form, cx: &Context<Shell>) -> Option<Div> {
                                 .child("Starts threads that name no model"),
                         )
                     })
+                    .when(hidden, |d| {
+                        d.child(div().text_color(ui::MUTED).child("Hidden from the picker"))
+                    })
                     .children(
                         [Step::First, Step::Up, Step::Down, Step::Remove]
                             .map(|step| model_button(form, i, last, model, step, cx)),
                     )
+                    .child(hide_button(form, i, model, hidden, cx))
             })),
     )
+}
+
+/// What a private agent's folders are, and what they don't keep apart.
+fn private_folders(form: &Form, cx: &Context<Shell>) -> Div {
+    let toggle = button("acp-private", "Private folders")
+        .small()
+        .selected(form.private)
+        .name(if form.private {
+            "Stop using private folders"
+        } else {
+            "Use private folders"
+        })
+        .tip("Give this agent its own XDG config, data, state and cache folders. HOME stays the same. This is not a sandbox.")
+        .when(!form.private && !form.speaks_acp(cx), |b| {
+            b.off("Pi and OpenCode 2 keep their own folders.")
+        })
+        .when(form.state != State::Editing, |b| {
+            b.off("Finish the current check first.")
+        })
+        .when(form.editing_models(), |b| {
+            b.off("Part of this agent’s identity. Duplicate the agent to change it.")
+        })
+        .acts_on((form.name.entity_id(), Serial(form.revision)))
+        .on_click(cx.listener(
+            |s, (id, revision): &(EntityId, Serial), _, cx| {
+                if let Some(form) = &mut s.agent_form
+                    && form.name.entity_id() == *id
+                    && form.revision == revision.0
+                    && form.saved.is_none()
+                    && form.state == State::Editing
+                    && form.registry.is_none()
+                {
+                    form.private = !form.private;
+                    form.stop(State::Editing);
+                    cx.notify();
+                }
+            },
+        ));
+    let saved = form
+        .saved
+        .as_ref()
+        .and_then(|agent| agent.config_home(form.profile.as_deref()).ok().flatten());
+    let note = match (&saved, form.private, &form.profile) {
+        (Some(home), _, _) => format!(
+            "Uses config, data, state and cache in {}. Only a CLI that follows the XDG folders keeps its sign-in and sessions there.",
+            ui::path(home)
+        ),
+        (None, true, Some(profile)) => format!(
+            "Globe makes this agent’s folders in {} when it first runs. Only a CLI that follows the XDG folders keeps its sign-in and sessions there. Many keep them in your home folder anyway, especially on macOS.",
+            ui::path(&profile.join("agents"))
+        ),
+        (None, true, None) => {
+            "Globe can’t find its profile folder, so this agent can’t run with private folders."
+                .into()
+        }
+        (None, false, _) => "Uses your usual XDG folders and sign-in.".into(),
+    };
+    div()
+        .debug_selector(|| "acp-private-folders".into())
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(toggle)
+        .child(div().flex_1().min_w_0().text_color(ui::MUTED).child(note))
+}
+
+fn hide_button(
+    form: &Form,
+    i: usize,
+    model: &str,
+    hidden: bool,
+    cx: &Context<Shell>,
+) -> ui::Button {
+    let title = if hidden { "Show" } else { "Hide" };
+    button(("acp-model-hide", i), title)
+        .small()
+        .quiet()
+        .name(format!("{title} {model}"))
+        .tip("Leave this model out of the picker. Threads that use it keep it.")
+        .when(i == 0, |b| {
+            b.off("The first model starts threads that name no model.")
+        })
+        .when(form.state != State::Editing, |b| {
+            b.off("Finish the current check first.")
+        })
+        .acts_on((
+            model.to_owned(),
+            (form.name.entity_id(), Serial(form.revision)),
+        ))
+        .on_click(cx.listener(
+            |s, (model, (id, revision)): &(String, (EntityId, Serial)), _, cx| {
+                if let Some(form) = &mut s.agent_form
+                    && form.name.entity_id() == *id
+                    && form.revision == revision.0
+                {
+                    form.toggle_hidden(model, cx);
+                    cx.notify();
+                }
+            },
+        ))
 }
 
 fn model_button(
@@ -1649,7 +1876,8 @@ mod integration {
             models.top() >= editor.top() && models.bottom() <= editor.bottom(),
             "focused model field {models:?} must stay inside {editor:?}"
         );
-        w.simulate_keystrokes("tab tab tab enter");
+        // Private folders, Check agent, Find models, Save.
+        w.simulate_keystrokes("tab tab tab tab enter");
         w.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
@@ -2034,14 +2262,17 @@ esac
     ) -> (Entity<Shell>, &'a mut VisualTestContext, ThreadHandle) {
         let node = std::env::var("T3_NODE").expect("absolute path to Node");
         let program = script.as_ref().canonicalize().unwrap();
-        select_program(cx, project, node, program.display().to_string())
+        select_program(cx, project, node, program.display().to_string(), None)
     }
 
+    /// With `private`, Globe saves threads there, and the agent gets private
+    /// folders and is checked before it is added.
     fn select_program<'a>(
         cx: &'a mut TestAppContext,
         project: &Path,
         executable: String,
         arguments: String,
+        private: Option<&Path>,
     ) -> (Entity<Shell>, &'a mut VisualTestContext, ThreadHandle) {
         cx.executor().allow_parking();
         let root = project.canonicalize().unwrap();
@@ -2049,6 +2280,9 @@ esac
         w.simulate_resize(size(px(1260.), px(840.)));
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
+                if let Some(storage) = private {
+                    s.use_storage(storage.to_owned(), window, cx);
+                }
                 s.open_folders(vec![root.clone()], window, cx);
                 s.open_panel(Panel::Subscriptions, window, cx);
             })
@@ -2070,6 +2304,18 @@ esac
             })
         });
         w.run_until_parked();
+        if private.is_some() {
+            click(w, "acp-private");
+            w.run_until_parked();
+            click(w, "check-acp");
+            wait(&shell, w, |s, _| {
+                let form = s.editing_agent().unwrap();
+                if let Some(error) = form.error.as_deref() {
+                    panic!("{error}");
+                }
+                form.report.is_some()
+            });
+        }
         click(w, "save-acp");
         wait(&shell, w, |s, _| {
             if let Some(error) = s.agent_form.as_ref().and_then(|f| f.error.as_deref()) {
@@ -2106,6 +2352,250 @@ esac
         });
         assert!(w.debug_bounds("toggle-plan").is_none());
         (shell, w, handle)
+    }
+
+    fn switch_agent(shell: &Entity<Shell>, w: &mut VisualTestContext) {
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| s.open_panel(Panel::Subscriptions, window, cx))
+        });
+        w.run_until_parked();
+        click(w, "acp-enable-0");
+        w.run_until_parked();
+        click(w, "done");
+        w.run_until_parked();
+    }
+
+    fn type_prompt(chat: &Entity<crate::chat::Chat>, w: &mut VisualTestContext, text: &str) {
+        w.update(|window, cx| chat.update(cx, |c, cx| c.focus_draft(window, cx)));
+        w.simulate_keystrokes("secondary-a backspace");
+        w.simulate_input(text);
+        w.run_until_parked();
+    }
+
+    fn selected_chat(
+        shell: &Entity<Shell>,
+        w: &mut VisualTestContext,
+    ) -> Entity<crate::chat::Chat> {
+        shell.read_with(w, |s, _| {
+            let space = &s.spaces[s.active];
+            space.threads[space.selected].clone()
+        })
+    }
+
+    /// Answers every prompt, and holds one that says `hold` until `release` exists.
+    const HELD: &str = r#"#!/bin/sh
+set -eu
+log="$(dirname "$0")"
+echo run >> "$log/runs"
+IFS= read -r msg
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
+IFS= read -r msg
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s","models":{"currentModelId":"multi-turn"}}}'
+while IFS= read -r msg; do
+    case "$msg" in
+        *'"method":"session/prompt"'*)
+            id=$(printf '%s\n' "$msg" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+            echo "$id" >> "$log/prompts"
+            case "$msg" in
+                *hold*) while ! test -e release; do kill -0 $PPID 2>/dev/null || exit 1; sleep 0.01; done;;
+            esac
+            echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}';;
+    esac
+done
+"#;
+
+    #[gpui::test]
+    fn an_agent_that_is_off_keeps_its_thread_and_starts_nothing_until_turned_on(
+        cx: &mut TestAppContext,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let program = installed.path().join("assistant");
+        globe_testing::script(&program, HELD);
+        let (shell, w, handle) = select_program(
+            cx,
+            project.path(),
+            program.display().to_string(),
+            String::new(),
+            None,
+        );
+        let id = handle.read(|t| t.choice().backend.clone()).unwrap();
+        let chat = selected_chat(&shell, w);
+        let lines = |name: &str| {
+            std::fs::read_to_string(installed.path().join(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        switch_agent(&shell, w);
+        shell.read_with(w, |s, cx| {
+            let [agent] = s.local_agents.as_slice() else {
+                panic!("expected one local agent")
+            };
+            assert!(!agent.enabled());
+            assert_eq!(agent.id(), id);
+            assert_eq!(agent.models(), ["multi-turn"]);
+            let catalog = cx.global::<Catalog>();
+            assert_eq!(catalog.local_agents(), s.local_agents);
+            assert!(
+                catalog
+                    .groups()
+                    .iter()
+                    .all(|g| g.backend.as_ref() != Some(&id))
+            );
+        });
+        type_prompt(&chat, w, "hello");
+        click(w, "send");
+        wait(&shell, w, |_, _| handle.read(|t| t.error().is_some()));
+        handle.read(|t| {
+            let error = t.error().unwrap();
+            assert!(error.contains("Local Replay is turned off"), "{error}");
+            assert_eq!(t.choice().backend.as_ref(), Some(&id));
+        });
+        assert_eq!(lines("runs"), 0, "an agent that is off never starts");
+
+        switch_agent(&shell, w);
+        shell.read_with(w, |s, _| {
+            assert!(s.local_agents[0].enabled());
+            assert!(!s.local_agents[0].shared());
+        });
+        type_prompt(&chat, w, "hold first");
+        click(w, "send");
+        wait(&shell, w, |_, _| {
+            lines("prompts") == 1 && handle.read(|t| t.busy())
+        });
+        type_prompt(&chat, w, "second");
+        click(w, "queue");
+        w.run_until_parked();
+        handle.read(|t| assert_eq!(t.queue().len(), 1));
+
+        // The queued prompt would start its turn on the same agent. Turning the
+        // agent off first keeps it back.
+        switch_agent(&shell, w);
+        std::fs::write(project.path().join("release"), "").unwrap();
+        wait(&shell, w, |_, _| handle.read(|t| !t.busy()));
+        w.executor().advance_clock(Duration::from_millis(500));
+        w.run_until_parked();
+        handle.read(|t| {
+            assert_eq!(t.queue().len(), 1);
+            assert!(t.queue().paused());
+        });
+        assert_eq!(lines("prompts"), 1, "the queued prompt never went out");
+        assert_eq!(lines("runs"), 1);
+    }
+
+    /// Writes where each run keeps its configuration, then answers one prompt.
+    const PRIVATE: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "${XDG_CONFIG_HOME-}" >> "$(dirname "$0")/seen"
+IFS= read -r msg
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
+IFS= read -r msg
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s","models":{"currentModelId":"multi-turn"}}}'
+IFS= read -r msg
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+IFS= read -r msg
+"#;
+
+    #[gpui::test]
+    fn private_folders_are_the_same_for_checks_and_threads_and_each_copy_gets_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let program = installed.path().join("assistant");
+        globe_testing::script(&program, PRIVATE);
+        let (shell, w, handle) = select_program(
+            cx,
+            project.path(),
+            program.display().to_string(),
+            String::new(),
+            Some(storage.path()),
+        );
+        let seen = || -> Vec<String> {
+            std::fs::read_to_string(installed.path().join("seen"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let config = |s: &Shell, agent: &LocalAgent| {
+            let root = s.engine.archive().unwrap().root().to_owned();
+            let home = agent.config_home(Some(root.as_path())).unwrap().unwrap();
+            assert_eq!(home, root.join("agents").join(agent.id()));
+            home.join("config").display().to_string()
+        };
+        let (agent, folder) = shell.read_with(w, |s, _| {
+            let agent = s.local_agents[0].clone();
+            let folder = config(s, &agent);
+            (agent, folder)
+        });
+        assert!(agent.private_config());
+        assert_eq!(
+            seen(),
+            [folder.clone()],
+            "the check used the private folders"
+        );
+
+        let chat = selected_chat(&shell, w);
+        type_prompt(&chat, w, "Start");
+        click(w, "send");
+        wait(&shell, w, |_, _| {
+            handle.read(|t| {
+                if let Some(error) = t.error() {
+                    panic!("{error}");
+                }
+                !t.busy() && !t.record().session.turns().is_empty()
+            })
+        });
+        assert_eq!(
+            seen(),
+            [folder.clone(), folder.clone()],
+            "the thread used them too"
+        );
+
+        w.update(|window, cx| {
+            shell.update(cx, |s, cx| s.open_panel(Panel::Subscriptions, window, cx))
+        });
+        w.run_until_parked();
+        click(w, "acp-models-0");
+        w.run_until_parked();
+        assert!(w.debug_bounds("acp-private-folders").is_some());
+        click(w, "acp-private");
+        w.run_until_parked();
+        shell.read_with(w, |s, _| {
+            assert!(
+                s.editing_agent().unwrap().private,
+                "a saved agent keeps its folders"
+            );
+        });
+        click(w, "duplicate-acp");
+        w.run_until_parked();
+        shell.read_with(w, |s, cx| {
+            let form = s.editing_agent().unwrap();
+            assert!(form.saved.is_none() && form.private);
+            assert_eq!(form.name.read(cx).value(), "Local Replay 2");
+        });
+        click(w, "check-acp");
+        wait(&shell, w, |s, _| {
+            s.editing_agent()
+                .is_some_and(|f| f.state == super::State::Editing && f.report.is_some())
+        });
+        click(w, "save-acp");
+        wait(&shell, w, |s, _| s.agent_form.is_none());
+        let copy = shell.read_with(w, |s, _| {
+            let [first, copy] = s.local_agents.as_slice() else {
+                panic!("expected the agent and its copy")
+            };
+            assert_eq!(first.id(), agent.id());
+            assert!(copy.private_config());
+            assert_ne!(copy.id(), agent.id());
+            config(s, copy)
+        });
+        assert_ne!(copy, folder);
+        assert_eq!(seen(), [folder.clone(), folder, copy]);
     }
 
     #[gpui::test]
@@ -2175,6 +2665,7 @@ IFS= read -r msg
             project.path(),
             program.display().to_string(),
             String::new(),
+            None,
         );
         w.simulate_input("Start");
         click(w, "send");

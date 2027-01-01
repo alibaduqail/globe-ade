@@ -62,7 +62,8 @@ impl Shell {
             Step::New => ("New project", px(536.)),
         };
         let readiness = self.subscriptions.read(cx).readiness();
-        let ready = !self.local_agents.is_empty() || matches!(readiness, Readiness::Ready(_));
+        let ready = self.local_agents.iter().any(|agent| agent.enabled())
+            || matches!(readiness, Readiness::Ready(_));
         let unavailable = !ready && readiness == Readiness::Unavailable;
         let heading = div()
             .flex()

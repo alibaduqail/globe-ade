@@ -3,6 +3,7 @@
 
 mod check;
 mod commands;
+mod home;
 mod setup;
 mod turn;
 mod v2;
@@ -104,6 +105,18 @@ impl Launch {
         ] {
             if let Some(value) = std::env::var_os(key) {
                 process.env(key, value);
+            }
+        }
+        if let Some(config) = &self.settings.config_home {
+            let program = Path::new(process.get_program());
+            if super::pi::selected(&self.args) || super::opencode::selected(program, &self.args) {
+                return Err(Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Private configuration works only with ACP agents.",
+                ));
+            }
+            for (key, folder) in home::prepare(config)? {
+                process.env(key, folder);
             }
         }
         Ok(())

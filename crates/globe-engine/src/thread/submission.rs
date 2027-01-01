@@ -318,6 +318,7 @@ impl Submission {
                 tools: None,
                 credentials: None,
                 repositories: Default::default(),
+                config_home: None,
                 prompt_suggestions: false,
             },
             model: self.model,

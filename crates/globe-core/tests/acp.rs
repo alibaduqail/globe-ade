@@ -456,6 +456,7 @@ recv
         let models = block_on(acp::check(
             &program,
             &["--acp".into(), "--stdio".into()],
+            None,
             acp::Check::Models,
         ))
         .unwrap()
@@ -505,7 +506,7 @@ recv
             ),
         );
     };
-    let check = |request| block_on(acp::check(&program, &[], request));
+    let check = |request| block_on(acp::check(&program, &[], None, request));
     setup(
         "web",
         r#"
@@ -1738,4 +1739,105 @@ fn t3_replay_default_shows_the_proposed_edit_before_approval() {
     assert_eq!(completed.count(), 3);
     let last = &current.items.last().expect("final reply").content;
     assert!(matches!(last, ItemContent::Text(text) if text.contains("## Done")));
+}
+
+#[test]
+fn private_folders_reach_checks_sign_in_and_launches_of_acp_agents_only() {
+    let dir = tempdir().expect("project");
+    let profile = tempdir().expect("profile");
+    let home = profile.path().join("agents").join("work");
+    let log = r#"printf '%s|%s|%s|%s|%s\n' "${XDG_CONFIG_HOME-}" "${XDG_DATA_HOME-}" "${XDG_STATE_HOME-}" "${XDG_CACHE_HOME-}" "${HOME-}" >> "$(dirname "$0")/seen""#;
+    let check_script = format!(
+        r#"#!/bin/sh
+set -eu
+{log}
+IFS= read -r msg
+echo '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":1,"authMethods":[{{"id":"login","name":"Account"}}]}}}}'
+IFS= read -r msg
+echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+IFS= read -r msg
+"#
+    );
+    let program = dir.path().join("assistant");
+    globe_testing::script(&program, &check_script);
+    let seen = || -> Vec<String> {
+        fs::read_to_string(dir.path().join("seen"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let private = format!(
+        "{0}/config|{0}/data|{0}/state|{0}/cache|{1}",
+        home.display(),
+        std::env::var("HOME").unwrap_or_default()
+    );
+
+    let report = block_on(acp::check(
+        &program,
+        &[],
+        Some(home.as_path()),
+        acp::Check::Status,
+    ))
+    .unwrap();
+    let method = report.methods[0].clone();
+    block_on(acp::check(
+        &program,
+        &[],
+        Some(home.as_path()),
+        acp::Check::SignIn(method),
+    ))
+    .unwrap();
+    block_on(acp::check(&program, &[], None, acp::Check::Status)).unwrap();
+    let lines = seen();
+    assert_eq!(lines[..2], [private.clone(), private.clone()]);
+    assert!(!lines[2].contains(home.to_str().unwrap()), "{}", lines[2]);
+    for folder in ["config", "data", "state", "cache"] {
+        assert!(home.join(folder).is_dir(), "{folder}");
+    }
+
+    let mut session = Session::new();
+    let (_runtime, updates) = scripted_command(
+        dir.path(),
+        &session,
+        None,
+        Settings {
+            config_home: Some(home.clone()),
+            ..Settings::default()
+        },
+        &[],
+        &format!(
+            r#"
+{log}
+echo '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":1}}}}'
+recv
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"s"}}}}'
+recv
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
+"#
+        ),
+    );
+    turn(&updates, &mut session, |_| {});
+    assert_eq!(seen()[3], private);
+
+    let opencode = dir.path().join("opencode");
+    globe_testing::script(&opencode, &check_script);
+    let elsewhere = profile.path().join("agents").join("other");
+    for (executable, args) in [
+        (&program, globe_core::runtime::PI_RPC_ARGS),
+        (&opencode, globe_core::runtime::opencode::ARGUMENTS),
+    ] {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let error = block_on(acp::check(
+            executable,
+            &args,
+            Some(elsewhere.as_path()),
+            acp::Check::Status,
+        ))
+        .err()
+        .expect("refused before starting");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+    assert_eq!(seen().len(), 4, "Pi and OpenCode 2 never started");
+    assert!(!elsewhere.exists());
 }

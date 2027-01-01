@@ -3,7 +3,11 @@
 use super::{Catalog, Entry, Group, Model, Provider, State};
 use globe_core::runtime::{InteractionMode, acp::AcpModels};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    collections::HashSet,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +21,14 @@ pub struct LocalAgent {
     plan: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     shared: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    disabled: bool,
+    /// Part of the identity, so existing sessions never move to other folders.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    private_config: bool,
+    /// Saved IDs that the picker leaves out. Threads that name one still run it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,15 +43,24 @@ struct Stored {
     plan: bool,
     #[serde(default)]
     shared: bool,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    private_config: bool,
+    #[serde(default)]
+    hidden: Vec<String>,
 }
 
 impl TryFrom<Stored> for LocalAgent {
     type Error = String;
 
     fn try_from(value: Stored) -> Result<Self, Self::Error> {
-        let mut agent = Self::new(value.name, value.executable, value.arguments, value.models)?;
+        let mut agent = Self::new(value.name, value.executable, value.arguments, value.models)?
+            .with_private_config(value.private_config)?;
         agent.set_plan_support(value.plan);
+        agent.set_enabled(!value.disabled);
         agent.set_shared(value.shared);
+        agent.set_hidden(value.hidden);
         Ok(agent)
     }
 }
@@ -86,7 +107,58 @@ impl LocalAgent {
             models,
             plan: false,
             shared: false,
+            disabled: false,
+            private_config: false,
+            hidden: Vec::new(),
         })
+    }
+
+    /// Gives a new agent its own XDG folders, and so a different identity.
+    /// Pi and OpenCode 2 don't speak ACP and keep their own folders.
+    pub fn with_private_config(mut self, private: bool) -> Result<Self, String> {
+        if private && !self.uses_acp() {
+            return Err("Private configuration works only with ACP agents.".into());
+        }
+        self.private_config = private;
+        Ok(self)
+    }
+
+    pub fn private_config(&self) -> bool {
+        self.private_config
+    }
+
+    /// The folder whose `config`, `data`, `state` and `cache` become this
+    /// agent's XDG folders, under the Globe profile. Checks, sign-in and
+    /// launches all use it, so each private agent keeps one sign-in.
+    pub fn config_home(&self, profile: Option<&Path>) -> Result<Option<PathBuf>, String> {
+        if !self.private_config {
+            return Ok(None);
+        }
+        let profile = profile
+            .ok_or("Globe needs its profile folder to run an agent with private configuration.")?;
+        Ok(Some(profile.join("agents").join(self.id())))
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.disabled
+    }
+
+    /// An agent that is off keeps its settings and threads, starts no process
+    /// and stops being shared. Turning it on again never shares it again.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.disabled = !enabled;
+        self.shared &= enabled;
+    }
+
+    pub fn hidden(&self) -> &[String] {
+        &self.hidden
+    }
+
+    /// The first saved ID starts threads that name no model, so it stays shown.
+    pub fn set_hidden(&mut self, mut hidden: Vec<String>) {
+        let mut seen = HashSet::new();
+        hidden.retain(|id| self.models.iter().skip(1).any(|m| m == id) && seen.insert(id.clone()));
+        self.hidden = hidden;
     }
 
     pub fn name(&self) -> &str {
@@ -145,7 +217,7 @@ impl LocalAgent {
     }
 
     pub fn set_shared(&mut self, shared: bool) {
-        self.shared = shared;
+        self.shared = shared && self.enabled();
     }
 
     fn published(&self) -> bool {
@@ -187,6 +259,10 @@ impl LocalAgent {
             key.push(0);
             key.extend_from_slice(field.as_bytes());
         }
+        if self.private_config {
+            // No name or argument holds a control character, so none ends like this.
+            key.extend_from_slice(b"\0\x01private");
+        }
         Uuid::new_v5(&Uuid::NAMESPACE_URL, &key).to_string()
     }
 
@@ -202,6 +278,7 @@ impl LocalAgent {
         };
         group.entries = choices
             .iter()
+            .filter(|id| !self.hidden.contains(id))
             .map(|id| Entry {
                 id: id.clone(),
                 name: if id.is_empty() {
@@ -243,25 +320,195 @@ impl Catalog {
     pub fn set_local_agents(&mut self, agents: Vec<LocalAgent>) {
         let groups = agents
             .iter()
-            .filter(|agent| agent.check_policy().is_ok())
+            .filter(|agent| agent.enabled() && agent.check_policy().is_ok())
             .map(LocalAgent::group)
             .collect();
         self.local_agents = agents;
         self.accept(Provider::Acp, Ok(groups));
     }
 
+    /// The agent a launch may start. One that is off has none.
     pub(crate) fn command_for(&self, model: &Model) -> Option<&LocalAgent> {
+        self.saved_agent(model).filter(|agent| agent.enabled())
+    }
+
+    fn saved_agent(&self, model: &Model) -> Option<&LocalAgent> {
         if model.provider != Provider::Acp {
             return None;
         }
         let id = model.backend.as_deref()?;
         self.local_agents.iter().find(|agent| agent.id() == id)
     }
+
+    /// Names an agent that is saved but turned off, for a thread that uses it.
+    pub(crate) fn turned_off(&self, model: &Model) -> Option<&str> {
+        self.saved_agent(model)
+            .filter(|agent| !agent.enabled())
+            .map(LocalAgent::name)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, LocalAgent, Provider};
+    use super::{Catalog, LocalAgent, Model, Provider};
+    use std::path::Path;
+
+    fn work() -> LocalAgent {
+        LocalAgent::new(
+            "Shell assistant".into(),
+            "/opt/bin/example".into(),
+            vec!["acp".into(), "--profile=A".into()],
+            vec!["first".into(), "second".into(), "third".into()],
+        )
+        .unwrap()
+    }
+
+    fn picker(catalog: &Catalog, agent: &LocalAgent) -> Option<Vec<String>> {
+        let group = catalog
+            .groups()
+            .iter()
+            .find(|g| g.backend.as_deref() == Some(&agent.id()))?;
+        Some(group.entries.iter().map(|e| e.id.clone()).collect())
+    }
+
+    #[test]
+    fn an_old_agent_loads_unchanged_and_keeps_its_identity() {
+        let old = serde_json::json!({
+            "name": "Shell assistant",
+            "executable": "/opt/bin/example",
+            "arguments": ["acp", "--profile=A"],
+            "models": ["first", "second", "third"],
+            "shared": true
+        });
+        let agent: LocalAgent = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&agent).unwrap(), old);
+        assert_eq!(agent.id(), "bba4f61e-cd8b-5d2b-97dd-d0f4a848310d");
+        assert!(agent.enabled() && !agent.private_config() && agent.hidden().is_empty());
+        assert_eq!(agent.config_home(None), Ok(None));
+    }
+
+    #[test]
+    fn an_agent_that_is_off_keeps_its_settings_and_never_launches_or_shares() {
+        let mut agent = work();
+        agent.set_plan_support(true);
+        agent.set_shared(true);
+        let identity = agent.id();
+        let model = Model {
+            provider: Provider::Acp,
+            id: Some("second".into()),
+            backend: Some(identity.clone()),
+        };
+        agent.set_enabled(false);
+        assert_eq!(agent.id(), identity);
+        assert!(!agent.shared());
+        agent.set_shared(true);
+        assert!(!agent.shared(), "an agent that is off can't be shared");
+        let saved = serde_json::to_value(&agent).unwrap();
+        assert_eq!(saved["disabled"], true);
+        assert!(saved.get("shared").is_none());
+        let loaded: LocalAgent = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, agent);
+        assert_eq!(loaded.models(), ["first", "second", "third"]);
+        assert!(loaded.supports_plan());
+
+        let mut catalog = Catalog::loading();
+        catalog.set_local_agents(vec![agent.clone()]);
+        assert_eq!(catalog.local_agents(), std::slice::from_ref(&agent));
+        assert!(picker(&catalog, &agent).is_none());
+        assert!(catalog.command_for(&model).is_none());
+        assert!(catalog.shared_agents().next().is_none());
+        assert!(agent.shared_model("second").is_none());
+        assert_eq!(catalog.turned_off(&model), Some("Shell assistant"));
+        assert_eq!(catalog.name(&model), "Shell assistant · turned off");
+        let mut copy = catalog.clone();
+        copy.set_local_agents(vec![]);
+        assert_eq!(copy.name(&model), "Unavailable ACP agent");
+
+        agent.set_enabled(true);
+        assert!(!agent.shared(), "turning it on never shares it again");
+        catalog.set_local_agents(vec![agent.clone()]);
+        assert_eq!(catalog.command_for(&model), Some(&agent));
+        assert_eq!(catalog.turned_off(&model), None);
+        assert_eq!(serde_json::to_value(&agent).unwrap().get("disabled"), None);
+    }
+
+    #[test]
+    fn private_folders_are_a_new_identity_for_acp_agents_only() {
+        let plain = work();
+        let private = work().with_private_config(true).unwrap();
+        assert_eq!(private.id(), "65bf59e3-8724-52b6-8e23-5b3d4355ba17");
+        assert_ne!(private.id(), plain.id());
+        let profile = Path::new("/profile");
+        assert_eq!(plain.config_home(Some(profile)), Ok(None));
+        assert_eq!(
+            private.config_home(Some(profile)),
+            Ok(Some(profile.join("agents").join(private.id())))
+        );
+        assert!(private.config_home(None).is_err());
+        let saved = serde_json::to_value(&private).unwrap();
+        assert_eq!(saved["private_config"], true);
+        let loaded: LocalAgent = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded.id(), private.id());
+
+        let pi = || {
+            LocalAgent::new(
+                "Pi".into(),
+                "/opt/bin/pi".into(),
+                globe_core::runtime::PI_RPC_ARGS
+                    .iter()
+                    .map(|a| (*a).to_owned())
+                    .collect(),
+                vec![],
+            )
+            .unwrap()
+        };
+        let opencode = LocalAgent::new(
+            "OpenCode".into(),
+            "/opt/bin/opencode".into(),
+            globe_core::runtime::opencode::ARGUMENTS
+                .iter()
+                .map(|a| (*a).to_owned())
+                .collect(),
+            vec![],
+        )
+        .unwrap();
+        assert!(pi().with_private_config(true).is_err());
+        assert!(opencode.with_private_config(true).is_err());
+        let mut stored = serde_json::to_value(pi()).unwrap();
+        stored["private_config"] = true.into();
+        assert!(serde_json::from_value::<LocalAgent>(stored).is_err());
+    }
+
+    #[test]
+    fn a_hidden_model_leaves_the_picker_but_still_runs_its_threads() {
+        let mut agent = work();
+        agent.set_hidden(vec![
+            "first".into(),
+            "third".into(),
+            "third".into(),
+            "unknown".into(),
+        ]);
+        assert_eq!(
+            agent.hidden(),
+            ["third"],
+            "the first model and unknown IDs stay shown"
+        );
+        agent.set_shared(true);
+        let mut catalog = Catalog::loading();
+        catalog.set_local_agents(vec![agent.clone()]);
+        assert_eq!(picker(&catalog, &agent).unwrap(), ["first", "second"]);
+        let hidden = Model {
+            provider: Provider::Acp,
+            id: Some("third".into()),
+            backend: Some(agent.id()),
+        };
+        assert_eq!(catalog.command_for(&hidden), Some(&agent));
+        assert_eq!(agent.shared_model("third"), Some(hidden.clone()));
+        assert_eq!(catalog.name(&hidden), "Shell assistant · third");
+        let loaded: LocalAgent =
+            serde_json::from_value(serde_json::to_value(&agent).unwrap()).unwrap();
+        assert_eq!(loaded, agent);
+    }
 
     #[test]
     fn model_ids_cannot_select_programs_and_a_changed_command_cannot_resume() {

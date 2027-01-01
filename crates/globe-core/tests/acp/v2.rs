@@ -246,13 +246,14 @@ echo '{"jsonrpc":"2.0","id":1,"result":{}}'
 recv
 "#,
     );
-    let report = block_on(acp::check(&program, &[], acp::Check::Status)).unwrap();
+    let report = block_on(acp::check(&program, &[], None, acp::Check::Status)).unwrap();
     assert!(report.resume && report.images);
     assert_eq!(report.methods.len(), 1);
     assert_eq!(report.methods[0].name(), "Browser");
     block_on(acp::check(
         &program,
         &[],
+        None,
         acp::Check::SignIn(report.methods[0].clone()),
     ))
     .unwrap();

@@ -262,7 +262,10 @@ impl Catalog {
         };
         if model.provider == Provider::Acp {
             let Some(group) = self.group(model) else {
-                return "Unavailable ACP agent".into();
+                return match self.turned_off(model) {
+                    Some(agent) => format!("{agent} · turned off"),
+                    None => "Unavailable ACP agent".into(),
+                };
             };
             return name.map_or_else(
                 || group.name.clone(),

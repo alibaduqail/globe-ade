@@ -41,6 +41,12 @@ fn not_installed(provider: Provider) -> String {
     format!("{name} isn’t installed. You can set it up under {ACCOUNTS}.")
 }
 
+fn disabled_agent(name: &str) -> String {
+    format!(
+        "{name} is turned off. Turn it on in Settings → Accounts → Local agents, or choose another model."
+    )
+}
+
 impl Thread {
     pub(super) fn check_policy(&self, catalog: &Catalog) -> Result<(), String> {
         if let Some(fork) = self.record.repository_fork()
@@ -303,7 +309,7 @@ impl Thread {
             if self.comparison_pin().is_some() {
                 self.save();
             }
-            return Err(self.missing_provider());
+            return Err(self.missing_provider(catalog));
         }
         // The model on the button must not move under a prompt that is already on its way.
         if self.record.unsent() || self.choice().id.is_none() {
@@ -499,10 +505,11 @@ impl Thread {
         }) = submission.confirm(self, catalog)
         else {
             self.pause_queue();
-            self.error = Some(
-                "The workspace, model, effort, plan mode, permissions, history sharing or setup changed during checkout. Review the message before sending."
+            self.error = Some(match catalog.turned_off(self.choice()) {
+                Some(agent) => disabled_agent(agent),
+                None => "The workspace, model, effort, plan mode, permissions, history sharing or setup changed during checkout. Review the message before sending."
                     .into(),
-            );
+            });
             if let Some(flight) = self.flight.take() {
                 self.forget(&flight);
                 self.delivered = Some((flight.id, Err(Refusal::SettingsChanged)));
@@ -666,7 +673,7 @@ impl Thread {
             };
             let Some(program) = program else {
                 self.pause_queue();
-                return Err(self.missing_provider());
+                return Err(self.missing_provider(catalog));
             };
             let resume = self.record.resume(&model).filter(|_| !transfer.restart);
             history = transfer.history;
@@ -688,8 +695,12 @@ impl Thread {
             let (runtime, updates) = match model.provider {
                 Provider::Acp => {
                     let Some(agent) = acp else {
-                        return Err(self.missing_provider());
+                        return Err(self.missing_provider(catalog));
                     };
+                    let profile = self.archive.as_ref().map(|archive| archive.root());
+                    launch.config_home = agent
+                        .config_home(profile)
+                        .map_err(|why| self.fail_folder(why))?;
                     runtime::start_acp(
                         program,
                         agent.arguments().to_owned(),
@@ -840,8 +851,11 @@ impl Thread {
         arrived
     }
 
-    fn missing_provider(&mut self) -> Refusal {
-        let error = not_installed(self.choice().provider);
+    fn missing_provider(&mut self, catalog: &Catalog) -> Refusal {
+        let error = catalog
+            .turned_off(self.choice())
+            .map(disabled_agent)
+            .unwrap_or_else(|| not_installed(self.choice().provider));
         self.error = Some(error.clone());
         self.changed();
         Refusal::Failed(error)

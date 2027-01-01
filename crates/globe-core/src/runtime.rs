@@ -187,6 +187,9 @@ pub struct Settings {
     pub credentials: Option<Arc<crate::credentials::Access>>,
     #[serde(skip)]
     pub repositories: repositories::Roots,
+    /// A local ACP agent's own XDG folders, supplied only by the host.
+    #[serde(skip)]
+    pub config_home: Option<PathBuf>,
     /// Negotiated once per CLI process, never accepted from a remote client.
     #[serde(skip)]
     pub prompt_suggestions: bool,

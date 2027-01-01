@@ -62,6 +62,15 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
+      # A misspelt mode would skip signing and then block publication without a word.
+      - name: The signing mode is known
+        env:
+          MODE: ${{ vars.MACOS_SIGNING }}
+        run: |
+          case "$MODE" in
+          '' | adhoc | developer-id) ;;
+          *) echo "::error::MACOS_SIGNING must be developer-id, adhoc or unset, not '$MODE'."; exit 1 ;;
+          esac
       - uses: actions/checkout@v4
       - run: rustup show
       # A name of its own, so that release files stay out of what ci.yml saves.
@@ -104,6 +113,8 @@ jobs:
           P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
           GLOBE_SIGNING: developer-id
           GLOBE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          # Optional. When set, the certificate and every signature must belong to this team.
+          GLOBE_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
           GLOBE_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           GLOBE_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
         run: |
@@ -124,12 +135,22 @@ jobs:
           security unlock-keychain -p "$password" "$GLOBE_SIGN_KEYCHAIN"
           security import "$secrets/certificate.p12" -k "$GLOBE_SIGN_KEYCHAIN" -f pkcs12 \
             -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$secrets/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$GLOBE_SIGN_KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$GLOBE_SIGN_KEYCHAIN" login.keychain-db
           unset P12 P8 P12_PASSWORD password
           unsigned=(unsigned/globe-*-macos-arm64.zip)
           test "${#unsigned[@]}" = 1
-          scripts/sign-macos.sh release "${unsigned[0]}" "target/dist/$(basename "${unsigned[0]}")"
+          signed="target/dist/$(basename "${unsigned[0]}")"
+          scripts/sign-macos.sh release "${unsigned[0]}" "$signed"
+          # `publish` checks that the archive it releases is this one.
+          (cd target/dist && shasum -a 256 "$(basename "$signed")" > "$(basename "$signed").sha256")
+      # The step above removes these itself. This covers a step that was stopped.
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing/release.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/signing"
       - name: The signed app starts
         run: |
           ditto -x -k target/dist/globe-*.zip "$RUNNER_TEMP/started"
@@ -137,7 +158,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: globe-macos
-          path: target/dist/globe-*.zip
+          path: |
+            target/dist/globe-*.zip
+            target/dist/globe-*.zip.sha256
           overwrite: true
           if-no-files-found: error
 
@@ -320,6 +343,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      MACOS_SIGNING: ${{ vars.MACOS_SIGNING }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -327,9 +351,11 @@ jobs:
           path: dist
           merge-multiple: true
       # The archives carry the version in Cargo.toml, and CHANGELOG.md has a section for it.
+      # A signed release needs the checksum that macos-sign wrote, which the next line checks.
       - run: |
           version=${GITHUB_REF_NAME#v}
           ls dist/globe-"$version"-macos-arm64.zip dist/globe-"$version"-linux-x86_64.tar.xz
+          [ "$MACOS_SIGNING" != developer-id ] || ls dist/globe-"$version"-macos-arm64.zip.sha256
           ls dist/globe-"$version"-windows-x86_64.zip dist/globe-"$version"-windows-native-x86_64.zip
           (cd dist && sha256sum --check ./*.sha256 && sha256sum -- *.zip *.tar.xz *.tar.gz > SHA256SUMS)
           awk -v v="## $version" '$0 ~ /^## /{on = index($0, v) == 1; next} on' CHANGELOG.md > notes.md

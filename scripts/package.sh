@@ -12,6 +12,10 @@ out="$target/dist"
 mkdir -p "$out"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
+# dash and bash don't run the EXIT trap when a signal ends them.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 licenses="$stage/THIRD_PARTY_LICENSES.txt"
 cargo about generate --locked --fail -m crates/globe/Cargo.toml -o "$licenses" about.hbs >&2
 case $(uname -s) in
@@ -27,7 +31,16 @@ Darwin)
     if [ "$signing" = developer-id ]; then
         scripts/sign-macos.sh release "$app" "$archive" >&2
     else
-        ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+        rm -f "$archive"
+        ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/archive.zip"
+        # What people download is the archive, so check what comes out of it.
+        mkdir "$stage/delivered"
+        ditto -x -k "$stage/archive.zip" "$stage/delivered"
+        codesign --verify --deep --strict "$stage/delivered/Globe ADE.app" || {
+            echo "package: the signature in the ad hoc archive is broken." >&2
+            exit 1
+        }
+        mv "$stage/archive.zip" "$archive"
     fi
     ;;
 Linux)

@@ -740,3 +740,239 @@ test('reading access starts nothing, and a new session inherits no draft', async
   assert.equal(read.client.launch.target(), null);
   assert.ok(!read.socket().sent.some((frame) => frame.tag === 'server.getConfig'));
 });
+
+const approvalItem = (id: string, prompt: string, ordinal = 3) => ({
+  ...ask, id: `${id}:item`, requestId: id, nodeId: `${id}:node`, ordinal, type: 'approval_request',
+  requestKind: 'file-change', prompt, reason: 'Arguments are hidden.',
+  options: [{ decision: 'accept' }, { decision: 'decline' }],
+});
+const liveFor = (id: string, kind = 'file-change') => ({ ...live(kind), id, nodeId: `${id}:node` });
+
+test('every waiting request is counted, and the first is answered by its own kind', async () => {
+  const r = rig();
+  const items = [approvalItem('first', 'Edit files\nsrc/a.ts'), approvalItem('second', 'Edit files\nsrc/b.ts', 4)];
+  await r.open(WAITING, items, { requests: [liveFor('first'), liveFor('second')] });
+  const asked = r.client.asked()!;
+  assert.equal(asked.count, 2);
+  assert.equal(asked.problem, null);
+  assert.equal(asked.request.id, 'first');
+  assert.equal(asked.request.kind === 'approval' && asked.request.requestKind, 'file-change');
+});
+
+test('a phone that only reads sees the request and why it can’t answer', async () => {
+  const r = rig({ permissions: ['orchestration:read'] });
+  await r.pair();
+  const line = r.online([WAITING, TWO]);
+  r.client.select('one');
+  line.thread(detail(WAITING, [approvalItem('ask', 'Edit files\nsrc/a.ts')], { requests: [liveFor('ask')] }), MARK);
+  const asked = r.client.asked()!;
+  assert.equal(asked.request.id, 'ask');
+  assert.equal(asked.problem, 'This phone can only read here.');
+  assert.equal(r.client.request(), null);
+  assert.equal(r.client.answer(asked.request.key, 'accept'), false);
+  assert.ok(!line.sent.some((frame) => frame.tag === DISPATCH));
+});
+
+test('a request that closes unanswered leaves what was typed in the message box', async () => {
+  const r = rig();
+  const question = { id: '0', question: 'Which name?', options: [{ label: 'A', value: 'a' }], allowCustomAnswer: true };
+  const item = { ...ask, type: 'user_input_request', questions: [question] };
+  const { line } = await r.open(WAITING, [item], { requests: [live('user_input')] });
+  r.client.write('earlier text');
+  const { key } = r.client.request()!;
+  r.client.holdAnswers(key, { 0: { text: ' call it Orbit ' } });
+  assert.deepEqual(r.client.heldAnswers(key), { 0: { text: ' call it Orbit ' } });
+  // The agent went on without an answer.
+  line.thread(detail({ ...ONE, status: 'running', activeRunId: 'run-1' }, [], { sequence: 3 }));
+  assert.equal(r.state().draft, 'earlier text\n\ncall it Orbit');
+  assert.match(r.state().notice, /message box/);
+  assert.deepEqual(r.client.heldAnswers(key), {});
+});
+
+test('an answer that went out keeps nothing back for the message box', async () => {
+  const r = rig();
+  const question = { id: '0', question: 'Which name?', options: [], allowCustomAnswer: true };
+  const item = { ...ask, type: 'user_input_request', questions: [question] };
+  const { line } = await r.open(WAITING, [item], { requests: [live('user_input')] });
+  const { key } = r.client.request()!;
+  r.client.holdAnswers(key, { 0: { text: 'Orbit' } });
+  assert.equal(r.client.answer(key, { 0: { text: 'Orbit' } }), true);
+  line.exit(line.last(DISPATCH).id, success());
+  line.thread(detail({ ...ONE, status: 'running', activeRunId: 'run-1' }, [], { sequence: 3 }));
+  assert.equal(r.state().draft, '');
+  assert.equal(r.state().notice, '');
+});
+
+test('a thread is pinned, renamed and snoozed once, from what its row showed', async () => {
+  const r = rig();
+  const { line } = await r.open();
+  const sent = () => line.sent.filter((frame) => frame.tag === DISPATCH);
+  assert.equal(r.client.manage('one', { kind: 'unpin' }), false);
+  assert.equal(r.client.manage('one', { kind: 'wake' }), false);
+  assert.equal(r.client.manage('one', { kind: 'pin' }), true);
+  assert.equal(r.client.manage('one', { kind: 'rename', title: 'Later' }), false, 'one change at a time');
+  const { commandId, ...payload } = line.last(DISPATCH).payload;
+  assert.ok(commandId);
+  assert.deepEqual(payload, { type: 'thread.pin', threadId: 'one' });
+  assert.equal(r.state().managing.get('one')!.state, 'pending');
+  line.exit(line.last(DISPATCH).id, success());
+  assert.equal(r.state().managing.get('one'), undefined);
+
+  for (const bad of ['', '   ', 'First', 'bell\u0007', 'x'.repeat(121)]) {
+    assert.equal(r.client.manage('one', { kind: 'rename', title: bad }), false, JSON.stringify(bad));
+  }
+  assert.equal(r.client.manage('one', { kind: 'rename', title: '  Tidy the theme  ' }), true);
+  assert.deepEqual(line.last(DISPATCH).payload.title, 'Tidy the theme');
+  line.exit(line.last(DISPATCH).id, refused({ _tag: 'E', message: 'The engine or requested thread is busy.' }));
+  assert.deepEqual(r.state().managing.get('one'), { kind: 'rename', state: 'failed', problem: 'The engine or requested thread is busy.' });
+  r.client.dismissManage('one');
+
+  assert.equal(r.client.manage('one', { kind: 'snooze', until: r.clock.now() }), false);
+  const until = r.clock.now() + 3_600_000;
+  assert.equal(r.client.manage('one', { kind: 'snooze', until }), true);
+  assert.equal(line.last(DISPATCH).payload.snoozedUntil, new Date(until).toISOString());
+  line.exit(line.last(DISPATCH).id, refused({ _tag: 'E', message: 'Delivery is uncertain. Check the thread before retrying.' }));
+  assert.equal(r.state().managing.get('one')!.state, 'uncertain');
+  assert.equal(sent().length, 3, 'nothing is sent again by itself');
+
+  line.shell(updated({ ...ONE, snoozedUntil: new Date(until).toISOString(), pinnedAt: ONE.updatedAt }, 3));
+  r.client.dismissManage('one');
+  assert.equal(r.client.manage('one', { kind: 'pin' }), false);
+  assert.equal(r.client.manage('one', { kind: 'wake' }), true);
+  assert.deepEqual(line.last(DISPATCH).payload.reason, 'user');
+  assert.match(r.client.sendProblem()!, /snoozed/);
+});
+
+test('a phone that only reads, or is offline, changes no thread', async () => {
+  const r = rig({ permissions: ['orchestration:read'] });
+  await r.pair();
+  const line = r.online();
+  assert.equal(r.client.manage('one', { kind: 'pin' }), false);
+  const w = rig();
+  const { line: other } = await w.open();
+  other.fail();
+  assert.equal(w.client.manage('one', { kind: 'pin' }), false);
+  assert.ok(![...line.sent, ...other.sent].some((frame) => frame.tag === DISPATCH));
+});
+
+test('a decline carries words only where the computer takes them', async () => {
+  const r = rig();
+  const item = approvalItem('ask', 'Edit files\nsrc/a.ts');
+  const takes = { ...liveFor('ask'), responseCapability: { type: 'live', supportsFeedback: true } };
+  const { line } = await r.open(WAITING, [item], { requests: [takes] });
+  const { key } = r.client.request()!;
+  assert.equal(r.client.answer(key, 'accept', 'not this'), false);
+  assert.equal(r.client.answer(key, 'decline', 'x'.repeat(4_097)), false);
+  assert.equal(r.client.answer(key, 'decline', 'nul\0'), false);
+  assert.equal(r.client.answer(key, 'decline', '  Run only the theme tests.  '), true);
+  const { commandId, ...payload } = line.last(DISPATCH).payload;
+  assert.ok(commandId);
+  assert.deepEqual(payload, {
+    type: 'runtime-request.respond', threadId: 'one', requestId: 'ask', decision: 'decline',
+    feedback: 'Run only the theme tests.',
+  });
+
+  const old = rig();
+  const opened = await old.open(WAITING, [item], { requests: [liveFor('ask')] });
+  const shown = old.client.request()!;
+  assert.equal(old.client.answer(shown.key, 'decline', 'words'), false, 'an older computer gets no words');
+  assert.equal(old.client.answer(shown.key, 'decline', '   '), true);
+  assert.equal(opened.line.last(DISPATCH).payload.feedback, undefined);
+});
+
+const GUEST_FEATURES = 'guest-v1, guest-proposals-v1';
+const receipt = (id: string, text: string, state = 'pending') => ({
+  proposalId: id, text, state, createdAt: '2027-01-01T10:31:02.115Z', decidedAt: null, reason: null,
+});
+const box = (proposals: Json[], more: Json = {}) => ({
+  threadId: 'one', expiresAt: '2027-01-01T10:45:00.000Z', active: true,
+  limits: { pending: 2, textBytes: 64 }, proposals, ...more,
+});
+
+async function guest(features = GUEST_FEATURES) {
+  const r = rig({ permissions: ['orchestration:read'], features });
+  await r.pair(['orchestration:read']);
+  const line = r.online();
+  r.client.select('one');
+  line.thread(detail(ONE), MARK);
+  return { ...r, line };
+}
+
+test('suggesting is off unless a guest’s link was for suggestions', async () => {
+  const plain = await guest('guest-v1');
+  assert.equal(plain.state().suggest, null);
+  assert.ok(!plain.line.sent.some((frame) => String(frame.tag).startsWith('orbit.guest.')));
+  assert.equal(plain.client.suggest.send(), false);
+  assert.deepEqual(plain.state().grant!.permissions, ['orchestration:read', 'guest']);
+
+  const member = rig({ features: 'guest-proposals-v1' });
+  await member.pair();
+  member.online();
+  assert.equal(member.state().suggest, null, 'a session that isn’t a guest’s never suggests');
+});
+
+test('a suggestion goes out once, and a lost one is repeated only as itself', async () => {
+  const g = await guest();
+  assert.deepEqual(g.line.last('orbit.guest.proposals').payload, {});
+  assert.match(g.state().grant!.permissions.join(), /guest-proposals/);
+  g.line.chunk('orbit.guest.proposals', box([]));
+  g.client.suggest.write('/deploy');
+  assert.equal(g.client.suggest.canPropose(), false);
+  g.client.suggest.write('tab\tis fine, bell\u0007 is not');
+  assert.equal(g.client.suggest.canPropose(), false);
+  g.client.suggest.write('x'.repeat(65));
+  assert.equal(g.client.suggest.canPropose(), false);
+  g.client.suggest.write('Please also run the Linux tests.');
+  assert.equal(g.client.suggest.send(), true);
+  assert.equal(g.client.suggest.send(), false, 'one at a time');
+  const first = g.line.last('orbit.guest.propose');
+  assert.equal(first.payload.threadId, 'one');
+  assert.match(first.payload.proposalId, /^[A-Za-z0-9_-]{1,64}$/);
+  assert.equal(first.payload.text, 'Please also run the Linux tests.');
+  g.line.exit(first.id, refused({ _tag: 'OrbitGuestProposalError', reason: 'unknown', message: 'Unknown.' }));
+  assert.equal(g.state().suggest!.proposal!.state, 'uncertain');
+  assert.equal(g.client.suggest.send(), false, 'no new id after an unsure reply');
+  assert.equal(g.client.suggest.again('other'), false);
+  assert.equal(g.client.suggest.again(first.payload.proposalId), true);
+  const again = g.line.last('orbit.guest.propose');
+  assert.deepEqual(again.payload, first.payload);
+  g.line.exit(again.id, refused({ _tag: 'OrbitGuestProposalError', reason: 'unknown', message: 'Unknown.' }));
+  // The list settles it.
+  g.line.chunk('orbit.guest.proposals', box([receipt(first.payload.proposalId, first.payload.text)]));
+  assert.equal(g.state().suggest!.proposal, null);
+  assert.equal(g.state().suggest!.draft, '');
+  assert.equal(g.line.sent.filter((frame) => frame.tag === 'orbit.guest.propose').length, 2);
+});
+
+test('a refused suggestion keeps its text, and the owner’s limit holds new ones back', async () => {
+  const g = await guest();
+  g.line.chunk('orbit.guest.proposals', box([receipt('a', 'one')]));
+  g.client.suggest.write('two');
+  assert.equal(g.client.suggest.send(), true);
+  g.line.exit(g.line.last('orbit.guest.propose').id, refused({ _tag: 'OrbitGuestProposalError', reason: 'busy', message: 'Too many.' }));
+  assert.deepEqual([g.state().suggest!.proposal!.state, g.state().suggest!.draft], ['failed', 'two']);
+  g.client.suggest.dismiss();
+  g.line.chunk('orbit.guest.proposals', box([receipt('b', 'two'), receipt('a', 'one')]));
+  assert.equal(g.client.suggest.canPropose(), false);
+  assert.equal(g.client.suggest.withdraw('missing'), false);
+  assert.equal(g.client.suggest.withdraw('a'), true);
+  assert.equal(g.client.suggest.withdraw('a'), false, 'a second press sends nothing');
+  assert.deepEqual(g.line.last('orbit.guest.withdraw').payload, { proposalId: 'a' });
+  g.line.exit(g.line.last('orbit.guest.withdraw').id, success({ proposal: receipt('a', 'one', 'withdrawn') }));
+  g.line.chunk('orbit.guest.proposals', box([receipt('b', 'two', 'sent'), receipt('a', 'one', 'withdrawn')]));
+  assert.equal(g.client.suggest.canPropose(), true);
+  g.line.chunk('orbit.guest.proposals', box([receipt('b', 'two', 'sent')], { active: false }));
+  assert.equal(g.client.suggest.canPropose(), false, 'nothing after the session ends');
+  assert.equal(g.client.suggest.withdraw('b'), false);
+});
+
+test('a new session inherits no suggestion', async () => {
+  const g = await guest();
+  g.line.chunk('orbit.guest.proposals', box([]));
+  g.client.suggest.write('private');
+  g.host.session = 'session-2';
+  g.line.fail();
+  g.clock.advance(1_000);
+  await settle();
+  assert.deepEqual(g.state().suggest, { box: null, draft: '', proposal: null, problem: '', withdrawing: [] });
+});

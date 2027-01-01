@@ -8,6 +8,11 @@ export const WORKFLOWS = 'workflows:read';
 export const APPS = 'mcp-apps:operate';
 /** Not a permission. It marks a guest's session, which only reads chats. */
 export const GUEST = 'guest';
+/**
+ * Not a permission either. A guest who came by a suggestion link, on a computer
+ * that offers it, may queue messages for the owner to review. Off otherwise.
+ */
+export const SUGGEST = 'guest-proposals';
 
 export type Choice = { id: string; label: string; detail: string; permissions: readonly string[] };
 
@@ -63,7 +68,9 @@ export function requested(chosen: ReadonlySet<string>): string[] {
 /** What the session can do, for the page of the connected computer. */
 export function granted(permissions: readonly string[]): string {
   const held = CHOICES.filter((choice) => choice.permissions.every((one) => permissions.includes(one)));
-  if (permissions.includes(GUEST)) return 'Read chats, as a guest';
+  if (permissions.includes(GUEST)) {
+    return permissions.includes(SUGGEST) ? 'Read chats and suggest messages, as a guest' : 'Read chats, as a guest';
+  }
   return ['Read chats', ...held.map(({ label }) => label)].join(', ');
 }
 

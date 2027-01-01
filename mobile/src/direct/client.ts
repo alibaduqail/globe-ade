@@ -5,13 +5,15 @@
 
 import type { Clock } from '../connection.ts';
 import { readJson, type Store } from '../storage.ts';
-import { OPERATE, READ } from './access.ts';
+import { OPERATE, READ, SUGGEST } from './access.ts';
 import { DirectError, STREAM_ENDED, type DirectContext } from './context.ts';
 import { createLauncher, type LaunchState } from './launch.ts';
 import {
   isActive, prepend, readAnswers, readDetail, supervisable, updateShell,
-  type Answers, type Detail, type Request, type Row, type Shell,
+  type Answers, type Detail, type Question, type Request, type Row, type Shell,
 } from './projection.ts';
+import { writtenAnswers } from './review.ts';
+import { createSuggester, type SuggestState } from './suggest.ts';
 import { createRpc, type OpenWire, type Rpc } from './rpc.ts';
 import {
   AccessError, HostError, bearer, describe, earlier, exchange, isOrigin, revoke, socketUrl, whoami,
@@ -38,6 +40,44 @@ export type Change = {
 };
 type Sent = Change & { text?: string; messageId?: string; requestKey?: string; runId?: string };
 
+/** Something done to a whole thread: its title, its pin or its snooze. */
+export type Manage =
+  | { kind: 'rename'; title: string }
+  | { kind: 'pin' }
+  | { kind: 'unpin' }
+  | { kind: 'snooze'; until: number }
+  | { kind: 'wake' };
+export type Managing = { kind: Manage['kind']; state: 'pending' | 'failed' | 'uncertain'; problem?: string };
+
+/** The request that waits first in the open thread, as the screen shows it. */
+export type Asked = {
+  request: Request;
+  /** Requests of the running turn, this one included. */
+  count: number;
+  /** Null when this phone may answer it here, or else why not. */
+  problem: string | null;
+};
+
+/** Answers typed into a request card and not sent yet. */
+type Held = { thread: string; questions: readonly Question[]; given: Answers; sent?: Sent };
+
+export const FEEDBACK_BYTES = 4_096;
+/** Why Globe would refuse these words with a decline, or ''. */
+export function feedbackProblem(text: string): string {
+  if (!text.trim()) return 'Write what the agent should do instead.';
+  if (text.includes('\0')) return 'Remove the null character first.';
+  return new TextEncoder().encode(text.trim()).length > FEEDBACK_BYTES ? 'This is too long to send with a decline.' : '';
+}
+
+export const TITLE_CHARS = 120;
+/** A title that Globe takes, or null. */
+export function cleanTitle(text: string): string | null {
+  const title = text.trim();
+  // Globe counts characters and refuses control characters.
+  if (!title || Array.from(title).length > TITLE_CHARS || /\p{Cc}/u.test(title)) return null;
+  return title;
+}
+
 export type DirectState = {
   /**
    * `none` has no computer. `paused` has one and no connection, because nothing
@@ -56,8 +96,12 @@ export type DirectState = {
   loadingEarlier: boolean;
   draft: string;
   change: Change | null;
+  /** Changes to whole threads that the computer hasn't settled, by thread. */
+  managing: ReadonlyMap<string, Managing>;
   /** The thread that is being written and not yet started. */
   launch: LaunchState;
+  /** A guest's suggestions to the owner. Null unless the link was for suggestions. */
+  suggest: SuggestState | null;
   notice: string;
   context: DirectContext | null;
 };
@@ -82,6 +126,8 @@ export function createDirectClient(deps: DirectDeps) {
   const listeners = new Set<() => void>();
   const drafts = new Map<string, string>();
   const changes = new Map<string, Sent>();
+  const managing = new Map<string, Managing>();
+  const held = new Map<string, Held>();
 
   let saved: Saved | null = null;
   let restored = false;
@@ -119,6 +165,14 @@ export function createDirectClient(deps: DirectDeps) {
         ? { key: JSON.stringify([attempt, permissionKey(grant)]), shell, line: rpc }
         : null,
   });
+  const suggester = createSuggester({
+    newId: deps.newId,
+    changed,
+    place: () =>
+      phase === 'online' && rpc && grant?.permissions.includes(SUGGEST)
+        ? { key: JSON.stringify([attempt, permissionKey(grant)]), line: rpc }
+        : null,
+  });
   let state = read();
 
   function read(): DirectState {
@@ -129,13 +183,16 @@ export function createDirectClient(deps: DirectDeps) {
       loadingEarlier: page !== null,
       draft: (selected !== null && drafts.get(selected)) || '',
       change: change ? { kind: change.kind, state: change.state, problem: change.problem } : null,
+      managing: new Map(managing),
       context: panel?.context ?? null,
       launch: launcher.read(shell),
+      suggest: grant?.permissions.includes(SUGGEST) ? suggester.read() : null,
     };
   }
 
   function changed() {
     syncPanel();
+    suggester.sync();
     state = read();
     for (const listener of [...listeners]) listener();
   }
@@ -259,6 +316,7 @@ export function createDirectClient(deps: DirectDeps) {
     threadStream = page = null;
     threadProblem = '';
     launcher.disconnected();
+    suggester.disconnected();
     phase = next;
     message = text;
     // Before the calls end, so that nothing they start finds the old place.
@@ -273,7 +331,10 @@ export function createDirectClient(deps: DirectDeps) {
     selected = null;
     drafts.clear();
     changes.clear();
+    managing.clear();
+    held.clear();
     launcher.clear();
+    suggester.clear();
   }
 
   function forget(text = '') {
@@ -410,6 +471,7 @@ export function createDirectClient(deps: DirectDeps) {
         } catch {
           return fail();
         }
+        letGo(thread);
         reconcile(thread);
         changed();
       },
@@ -434,10 +496,48 @@ export function createDirectClient(deps: DirectDeps) {
     return run && !open.now.stopping && isActive(open.at.runs.get(run)) ? run : null;
   }
 
+  /** The requests of the turn that waits, whether or not this phone may answer them. */
+  function waiting(): Request[] {
+    const now = row();
+    const run = now?.activeRunId;
+    if (phase !== 'online' || !now || !detail || placeKey(now) !== placeKey(detail.row)) return [];
+    if (!run || now.stopping || now.status !== 'waiting' || detail.runs.get(run) !== 'waiting') return [];
+    return detail.requests.filter((one) => one.runId === run);
+  }
+
   function request(): Request | null {
-    const run = activeRun();
-    if (!run || row()?.status !== 'waiting' || detail?.runs.get(run) !== 'waiting') return null;
-    return detail.requests.find((one) => one.runId === run) ?? null;
+    return activeRun() ? (waiting()[0] ?? null) : null;
+  }
+
+  function asked(): Asked | null {
+    const all = waiting();
+    const first = all[0];
+    if (!first) return null;
+    const mine = request()?.key === first.key;
+    return {
+      request: first,
+      count: all.length,
+      problem: mine ? null : (sendProblem() ?? 'Answer this in Globe on the computer.'),
+    };
+  }
+
+  /**
+   * A request that closed with typed answers nobody sent leaves them in the
+   * thread's message box, so the person's words aren't lost.
+   */
+  function letGo(thread: string) {
+    if (!detail || detail.row.id !== thread) return;
+    const open = new Set(detail.requests.map((one) => one.key));
+    const kept: string[] = [];
+    for (const [key, one] of held) {
+      if (one.thread !== thread || open.has(key)) continue;
+      held.delete(key);
+      if (one.sent && one.sent.state !== 'failed') continue;
+      kept.push(...writtenAnswers(one.questions, one.given));
+    }
+    if (!kept.length || !mayOperate()) return;
+    drafts.set(thread, [drafts.get(thread) ?? '', ...kept].filter(Boolean).join('\n\n'));
+    notice = 'The agent’s question changed or closed before you answered. What you wrote is in the message box.';
   }
 
   /** What a button was drawn for. A press on an older one does nothing. */
@@ -464,7 +564,55 @@ export function createDirectClient(deps: DirectDeps) {
       return 'This chat runs steps without asking. Go on with it in Globe on the computer.';
     }
     if (!supervisable(now.model)) return 'This agent takes messages only on the computer.';
-    return now.snoozed ? 'This chat is snoozed. Wake it on the computer first.' : null;
+    return now.snoozed ? 'This chat is snoozed. Choose Wake in Thread options to go on with it.' : null;
+  }
+
+  function manage(thread: string, change: Manage): boolean {
+    const now = shell?.threads.get(thread);
+    if (phase !== 'online' || !rpc || !mayOperate() || !now || managing.get(thread)?.state === 'pending') return false;
+    let body: Record<string, unknown>;
+    switch (change.kind) {
+      case 'rename': {
+        const title = cleanTitle(change.title);
+        if (!title || title === now.title) return false;
+        body = { type: 'thread.metadata.update', title };
+        break;
+      }
+      // Each follows what the row showed, so a menu drawn before a change does nothing.
+      case 'pin':
+        if (now.pinned) return false;
+        body = { type: 'thread.pin' };
+        break;
+      case 'unpin':
+        if (!now.pinned) return false;
+        body = { type: 'thread.unpin' };
+        break;
+      case 'snooze':
+        if (now.snoozed || !Number.isSafeInteger(change.until) || change.until <= clock.now()) return false;
+        body = { type: 'thread.snooze', snoozedUntil: new Date(change.until).toISOString() };
+        break;
+      case 'wake':
+        if (!now.snoozed) return false;
+        body = { type: 'thread.unsnooze', reason: 'user' };
+        break;
+    }
+    const mine: Managing = { kind: change.kind, state: 'pending' };
+    managing.set(thread, mine);
+    rpc.send('orchestration.dispatchCommand', { commandId: deps.newId(), threadId: thread, ...body }, (result) => {
+      if (managing.get(thread) !== mine) return;
+      const value = 'value' in result ? (result.value as { sequence?: unknown } | null) : null;
+      if (Number.isSafeInteger(value?.sequence)) managing.delete(thread);
+      else if ('error' in result && !result.error.uncertain) {
+        mine.state = 'failed';
+        mine.problem = result.error.message;
+      } else {
+        mine.state = 'uncertain';
+        mine.problem = UNCERTAIN;
+      }
+      changed();
+    });
+    changed();
+    return true;
   }
 
   function dispatch(body: Record<string, unknown>, sent: Sent): boolean {
@@ -644,8 +792,39 @@ export function createDirectClient(deps: DirectDeps) {
     sendProblem,
     activeRun,
     request,
+    asked,
+    /** Renames, pins or snoozes a thread. Nothing is sent again by itself. */
+    manage,
+
+    /** Puts away what a change to a whole thread left to read. */
+    dismissManage(thread: string) {
+      if (managing.get(thread)?.state === 'pending') return;
+      managing.delete(thread);
+      changed();
+    },
+
+    /** Keeps what was typed into the request that is on screen. */
+    holdAnswers(key: string, given: Answers) {
+      const shown = request();
+      if (!shown || shown.key !== key || shown.kind !== 'question') return;
+      held.set(key, { thread: selected!, questions: shown.questions, given });
+    },
+
+    /** What was typed into a request card before, if it is still open. */
+    heldAnswers(key: string): Answers {
+      return held.get(key)?.given ?? {};
+    },
     /** Writing and starting a new thread. */
     launch: launcher.actions,
+    /** A guest's suggestions. Each does nothing without the grant. */
+    suggest: {
+      write: suggester.write,
+      send: suggester.send,
+      again: suggester.again,
+      dismiss: suggester.dismiss,
+      withdraw: suggester.withdraw,
+      canPropose: suggester.canPropose,
+    },
 
     send(from: string | null): boolean {
       const text = (selected !== null && drafts.get(selected)) || '';
@@ -670,23 +849,30 @@ export function createDirectClient(deps: DirectDeps) {
       return dispatch({ type: 'run.interrupt', runId, holdQueue: true }, { kind: 'stop', state: 'pending', runId });
     },
 
-    /** `key` is the request that was on screen. */
-    answer(key: string, given: 'accept' | 'decline' | Answers): boolean {
-      const asked = request();
-      if (!asked || asked.key !== key || changes.has(selected!)) return false;
+    /**
+     * `key` is the request that was on screen. `feedback` goes only with a
+     * decline, and only to a request that says it takes some.
+     */
+    answer(key: string, given: 'accept' | 'decline' | Answers, feedback = ''): boolean {
+      const shown = request();
+      if (!shown || shown.key !== key || changes.has(selected!)) return false;
       let fields: Record<string, unknown>;
-      if (asked.kind === 'approval') {
-        if (typeof given !== 'string' || !asked.decisions.includes(given)) return false;
+      if (shown.kind === 'approval') {
+        if (typeof given !== 'string' || !shown.decisions.includes(given)) return false;
         fields = { decision: given };
+        if (feedback.trim()) {
+          if (given !== 'decline' || !shown.feedback || feedbackProblem(feedback)) return false;
+          fields.feedback = feedback.trim();
+        }
       } else {
-        const answers = typeof given === 'string' ? null : readAnswers(asked.questions, given);
+        const answers = typeof given === 'string' || feedback.trim() ? null : readAnswers(shown.questions, given);
         if (!answers) return false;
         fields = { answers };
       }
-      return dispatch(
-        { type: 'runtime-request.respond', requestId: asked.id, ...fields },
-        { kind: 'answer', state: 'pending', requestKey: key },
-      );
+      const sent: Sent = { kind: 'answer', state: 'pending', requestKey: key };
+      const typed = held.get(key);
+      if (typed) typed.sent = sent;
+      return dispatch({ type: 'runtime-request.respond', requestId: shown.id, ...fields }, sent);
     },
 
     /** Puts away a problem that was read. */

@@ -6,25 +6,30 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import * as Clipboard from 'expo-clipboard';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from 'react';
 import {
-  AccessibilityInfo, ActivityIndicator, FlatList, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text, View,
+  AccessibilityInfo, ActivityIndicator, FlatList, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text,
+  TextInput, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { visible } from '../present.ts';
 import type { Routes } from '../screens/routes.ts';
 import { Button, Notice } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
+import { headerActions } from '../ui/header.tsx';
 import { MarkdownBlock } from '../ui/Markdown.tsx';
-import { useKeyboardHeight } from '../ui/phone.ts';
+import { useKeyboardHeight, useMinute } from '../ui/phone.ts';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
-import { panelsFor, type PanelId } from './access.ts';
+import { OPERATE, panelsFor, type PanelId } from './access.ts';
 import { AskCard } from './Ask.tsx';
 import Automation from './Automation.tsx';
-import { promptProblem } from './client.ts';
+import { TITLE_CHARS, cleanTitle, promptProblem } from './client.ts';
 import type { DirectContext } from './context.ts';
 import { DirectStrip } from './Direct.tsx';
+import { managingText, threadActs } from './manage.ts';
 import Mcp from './Mcp.tsx';
 import { direct, useDirect } from './platform.ts';
+import { statusLabel } from './projection.ts';
 import Repository from './Repository.tsx';
+import { Suggestions } from './Suggest.tsx';
 import { createRows, type TranscriptRow } from './rows.ts';
 import Terminal from './Terminal.tsx';
 
@@ -37,18 +42,48 @@ const PANELS: Record<PanelId, ComponentType<{ context: DirectContext }>> = {
 
 export function DirectThreadScreen({ navigation, route }: NativeStackScreenProps<Routes, 'DirectThread'>) {
   const { thread } = route.params;
-  const { host, grant, shell, context, notice } = useDirect();
+  const { host, grant, shell, context, notice, phase, managing } = useDirect();
   const [tab, setTab] = useState<PanelId | 'chat'>('chat');
+  const [renaming, setRenaming] = useState(false);
   const header = useHeaderHeight();
+  const now = useMinute();
   const row = shell?.threads.get(thread);
   const title = row ? visible(row.title) : '';
+  const mayManage = phase === 'online' && !!grant?.permissions.includes(OPERATE) && !!row;
+  const busy = managing.get(thread)?.state === 'pending';
 
   useEffect(() => {
     direct.select(thread);
     return () => direct.select(null);
     // Access that changed has cleared the choice of thread.
   }, [thread, grant?.sessionId]);
-  useLayoutEffect(() => navigation.setOptions({ title }), [navigation, title]);
+  useLayoutEffect(() => {
+    const branch = row?.branch ?? null;
+    const acts = row && mayManage ? threadActs(row, now) : [];
+    navigation.setOptions({
+      title,
+      ...headerActions([
+        {
+          label: 'Thread options',
+          icon: ['ellipsis', 'ellipsis-horizontal'],
+          menu: [
+            ...acts.map(({ label, detail, change }) => ({
+              label,
+              detail,
+              onPress: busy
+                ? undefined
+                : () => (change ? void direct.manage(thread, change) : setRenaming(true)),
+            })),
+            ...(branch
+              ? [{ label: 'Copy the branch name', detail: visible(branch), onPress: () => void copyText(branch, 'Branch name copied') }]
+              : []),
+            ...(row ? [{ label: 'State', detail: statusLabel(row) }] : []),
+            ...(mayManage ? [] : [{ label: 'Only Globe on the computer can change this thread now' }]),
+          ],
+        },
+      ]),
+    });
+  }, [navigation, title, row, mayManage, busy, now, thread]);
   // Disconnected, expired or removed. The page below says which.
   useEffect(() => {
     if (!host) navigation.goBack();
@@ -88,6 +123,10 @@ export function DirectThreadScreen({ navigation, route }: NativeStackScreenProps
             <Button label="OK" tone="quiet" onPress={direct.dismissNotice} />
           </Notice>
         ) : null}
+        <ManageNotice thread={thread} />
+        {renaming && row ? (
+          <Rename key={thread} old={row.title} thread={thread} close={() => setRenaming(false)} />
+        ) : null}
       </View>
       <KeyboardAvoidingView
         behavior="padding"
@@ -104,6 +143,52 @@ export function DirectThreadScreen({ navigation, route }: NativeStackScreenProps
           <Text style={type.small}>Waiting for this thread…</Text>
         </View>
       )}
+    </View>
+  );
+}
+
+/** What a change to the whole thread says until it settles. */
+function ManageNotice({ thread }: { thread: string }) {
+  const { managing } = useDirect();
+  const one = managing.get(thread);
+  if (!one) return null;
+  return (
+    <Notice text={visible(managingText(one))} tone={one.state === 'pending' ? 'plain' : 'warning'}>
+      {one.state === 'pending' ? null : (
+        <Button label="OK" tone="quiet" onPress={() => direct.dismissManage(thread)} />
+      )}
+    </Notice>
+  );
+}
+
+/** A new title in place, so that the chat stays where it was. */
+function Rename({ old, thread, close }: { old: string; thread: string; close: () => void }) {
+  const [text, write] = useState(old);
+  const title = cleanTitle(text);
+  function save() {
+    if (title === old) return close();
+    if (title && direct.manage(thread, { kind: 'rename', title })) close();
+  }
+  return (
+    <View style={styles.rename}>
+      <TextInput
+        accessibilityLabel="The title of this thread"
+        value={text}
+        onChangeText={write}
+        onSubmitEditing={save}
+        autoFocus
+        selectTextOnFocus
+        maxLength={TITLE_CHARS}
+        keyboardAppearance="dark"
+        returnKeyType="done"
+        selectionColor={colors.link}
+        style={[type.body, styles.field]}
+      />
+      {title ? null : <Text style={[type.small, { color: colors.warning }]}>Write a title without control characters.</Text>}
+      <View style={styles.row}>
+        <Button label="Cancel" tone="quiet" style={styles.grow} onPress={close} />
+        <Button label="Save" tone="primary" disabled={!title} style={styles.grow} onPress={save} />
+      </View>
     </View>
   );
 }
@@ -136,14 +221,15 @@ function Panels({ context, shown }: { context: DirectContext; shown: PanelId | '
 }
 
 function Chat() {
-  const { phase, selected, shell, detail, threadProblem, loadingEarlier, draft, change } = useDirect();
+  const { phase, selected, shell, detail, threadProblem, loadingEarlier, draft, change, suggest } = useDirect();
   const row = shell?.threads.get(selected ?? '');
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardHeight() > 0;
   const [toRows] = useState(createRows);
   const items = detail?.items;
   const rows = useMemo(() => toRows(items ?? []), [items, toRows]);
-  const request = direct.request();
+  const asked = direct.asked();
+  const request = asked?.request ?? null;
   const target = direct.target();
   const running = direct.activeRun() !== null;
   const closed = direct.sendProblem();
@@ -189,15 +275,22 @@ function Chat() {
         {row?.status === 'failed' && !change ? (
           <Notice text="The last reply failed. Globe on the computer has the details." tone="warning" />
         ) : null}
-        {request ? (
+        {asked && request ? (
           <AskCard
             key={request.key}
-            request={request}
+            asked={asked}
             sending={change !== null}
-            answer={(given) => void direct.answer(request.key, given)}
+            kept={direct.heldAnswers(request.key)}
+            keep={(given) => direct.holdAnswers(request.key, given)}
+            answer={(given, feedback) => void direct.answer(request.key, given, feedback)}
           />
         ) : null}
-        {closed ? <Notice text={closed} /> : null}
+        {/* A request that this phone can't answer says why itself. A guest who may suggest does that instead. */}
+        {suggest && selected !== null ? (
+          <Suggestions thread={selected} />
+        ) : closed && !request ? (
+          <Notice text={closed} />
+        ) : null}
         {running || stopping ? (
           <Button
             // A press that began on one run must not stop the next.
@@ -258,10 +351,11 @@ function Writer({ target, label, disabled, placeholder }: {
   );
 }
 
-async function copy(text: string) {
+async function copyText(text: string, said: string) {
   await Clipboard.setStringAsync(text);
-  AccessibilityInfo.announceForAccessibility('Message copied');
+  AccessibilityInfo.announceForAccessibility(said);
 }
+const copy = (text: string) => copyText(text, 'Message copied');
 
 const TranscriptLine = memo(function TranscriptLine({ kind, text, whole }: Omit<TranscriptRow, 'key'>) {
   if (kind === 'tool') return <Text style={type.small}>Used {visible(text)}</Text>;
@@ -290,6 +384,9 @@ const styles = StyleSheet.create({
   lines: { padding: 16, gap: 12 },
   empty: { textAlign: 'center', padding: 24 },
   bottom: { flexShrink: 1, gap: 8, paddingHorizontal: 12, paddingTop: 8 },
+  rename: { gap: 8, padding: 12, borderRadius: 20, backgroundColor: colors.raised },
+  field: { minHeight: 44, paddingHorizontal: 14, borderRadius: 14, backgroundColor: colors.background },
+  row: { flexDirection: 'row', gap: 8 },
   prompt: {
     alignSelf: 'flex-end', maxWidth: '88%', paddingHorizontal: 14, paddingVertical: 10,
     borderRadius: 20, backgroundColor: colors.raised,

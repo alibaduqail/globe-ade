@@ -67,6 +67,7 @@ export function RequestCard({
     return text && !text.includes('\0') ? [text] : [];
   });
   const ready = choices.every((labels) => labels.length > 0);
+  const answered = choices.filter((labels) => labels.length > 0).length;
 
   const send = (value: Answer) => {
     if (Date.now() - shownAt.current >= ARM_MS) answer(value);
@@ -145,7 +146,9 @@ export function RequestCard({
         ) : (
           questions.map((question, i) => (
             <View key={i} style={styles.question}>
-              {question.header ? <Text style={type.small}>{visible(question.header)}</Text> : null}
+              {question.header && question.header.trim() !== question.text.trim() ? (
+                <Text style={type.small}>{visible(question.header)}</Text>
+              ) : null}
               <Text style={type.body}>{visible(question.text)}</Text>
               {question.options.length > 0 ? (
                 <Text style={type.small}>
@@ -198,7 +201,7 @@ export function RequestCard({
                     />
                     <View style={styles.optionText}>
                       <Text style={type.body}>{visible(option.label)}</Text>
-                      {option.description ? (
+                      {option.description && option.description.trim() !== option.label.trim() ? (
                         <Text style={type.small}>{visible(option.description)}</Text>
                       ) : null}
                     </View>
@@ -212,6 +215,11 @@ export function RequestCard({
       {more ? (
         <Text maxFontSizeMultiplier={CHROME_SCALE} style={[type.small, styles.more]}>
           Scroll to read all of it ↓
+        </Text>
+      ) : null}
+      {questions.length > 1 ? (
+        <Text accessibilityLiveRegion="polite" maxFontSizeMultiplier={CHROME_SCALE} style={type.small}>
+          {answered} of {questions.length} answered
         </Text>
       ) : null}
       {live ? null : (

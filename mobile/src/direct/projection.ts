@@ -16,6 +16,9 @@ export type Row = {
   latestRunId: string | null;
   stopping: boolean;
   snoozed: boolean;
+  /** When a snooze ends, if the computer set one. */
+  snoozedUntil: number | null;
+  pinned: boolean;
   updated: number;
   model: { instanceId: string; model: string } | null;
 };
@@ -45,6 +48,9 @@ export type Question = {
   options: { label: string; value: string; detail: string }[];
 };
 
+export type ApprovalKind = 'command' | 'file-read' | 'file-change' | 'permission';
+const APPROVAL_KINDS: readonly string[] = ['command', 'file-read', 'file-change', 'permission'];
+
 export type Request = {
   /** Everything that was shown. A changed request has another key. */
   key: string;
@@ -53,7 +59,13 @@ export type Request = {
   prompt: string;
   reason: string;
 } & (
-  | { kind: 'approval'; decisions: ('accept' | 'decline')[] }
+  | {
+      kind: 'approval';
+      requestKind: ApprovalKind;
+      decisions: ('accept' | 'decline')[];
+      /** The computer passes a few words with a decline on to the agent. */
+      feedback: boolean;
+    }
   | { kind: 'question'; questions: Question[] }
 );
 
@@ -114,6 +126,8 @@ function readRow(value: unknown, project: string): Row {
     latestRunId: maybe(row.latestRunId),
     stopping: row.latestRunStopRequested === true,
     snoozed: !!row.snoozedUntil,
+    snoozedUntil: Date.parse(maybe(row.snoozedUntil) ?? '') || null,
+    pinned: !!row.pinnedAt,
     updated: Date.parse(maybe(row.updatedAt) ?? '') || 0,
     model: readModel(row.modelSelection),
   };
@@ -203,22 +217,25 @@ function readQuestion(value: Json, at: number): Question {
     text: text(value.question),
     multiple: value.multiSelect === true,
     custom: value.allowCustomAnswer === true,
-    options: list(value.options).map((option) => ({
-      label: text(option.label),
-      value: text(option.value),
-      detail: maybe(option.description) ?? '',
-    })),
+    options: list(value.options).map((option) => {
+      const label = text(option.label);
+      const detail = maybe(option.description) ?? '';
+      // Globe repeats the label where a choice has no description.
+      return { label, value: text(option.value), detail: detail.trim() === label.trim() ? '' : detail };
+    }),
   };
 }
 
 /** A request that this app can't show in full is left for the computer. */
 function readRequest(live: Json, items: Json[], thread: string): Request | null {
-  if (live.status !== 'pending' || (live.responseCapability as Json | null)?.type !== 'live') return null;
+  const capability = live.responseCapability as Json | null;
+  if (live.status !== 'pending' || capability?.type !== 'live') return null;
+  const feedback = capability.supportsFeedback === true;
   const item = items.find((one) => one.requestId === live.id && one.status === 'waiting');
   if (!item || item.threadId !== thread || item.nodeId !== live.nodeId) return null;
   const base = {
     key: JSON.stringify([item.runId, item.requestId, item.nodeId, item.type, item.requestKind, item.prompt,
-      item.reason, item.options, item.questions]),
+      item.reason, item.options, item.questions, feedback]),
     id: id(live.id),
     runId: id(item.runId),
     prompt: maybe(item.prompt) ?? '',
@@ -226,10 +243,11 @@ function readRequest(live: Json, items: Json[], thread: string): Request | null 
   };
   try {
     if (item.type === 'approval_request' && live.kind === item.requestKind && base.prompt &&
-        ['command', 'file-read', 'file-change', 'permission'].includes(live.kind as string)) {
+        APPROVAL_KINDS.includes(live.kind as string)) {
       const offered = list(item.options).map(({ decision }) => decision);
       const decisions = (['decline', 'accept'] as const).filter((one) => offered.includes(one));
-      return decisions.length ? { ...base, kind: 'approval', decisions } : null;
+      const requestKind = live.kind as ApprovalKind;
+      return decisions.length ? { ...base, kind: 'approval', requestKind, decisions, feedback } : null;
     }
     if (item.type === 'user_input_request' && live.kind === 'user_input') {
       const questions = list(item.questions).map(readQuestion);
@@ -309,10 +327,10 @@ export function statusLabel(row: Row): string {
   return names[row.status] ?? 'Unknown state';
 }
 
-/** What needs the person first, then what runs, then the newest. */
+/** What needs the person first, then what they pinned, then what runs, then the newest. */
 export function ordered(shell: Shell, query: string): Row[] {
   const wanted = query.trim().toLowerCase();
-  const rank = (row: Row) => (row.status === 'waiting' ? 0 : isActive(row.status) ? 1 : 2);
+  const rank = (row: Row) => (row.status === 'waiting' ? 0 : row.pinned ? 1 : isActive(row.status) ? 2 : 3);
   return [...shell.threads.values()]
     .filter((row) => !wanted || `${row.title}\n${row.branch ?? ''}`.toLowerCase().includes(wanted))
     .sort((a, b) => rank(a) - rank(b) || b.updated - a.updated || a.id.localeCompare(b.id));

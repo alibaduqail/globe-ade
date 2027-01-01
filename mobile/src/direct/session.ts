@@ -2,7 +2,7 @@
 // the Authorization header. They are never in an address, and no error here
 // repeats what was typed or what the computer sent.
 
-import { APPS, GUEST, READ, WORKFLOWS } from './access.ts';
+import { APPS, GUEST, READ, SUGGEST, WORKFLOWS } from './access.ts';
 
 export type Ask = (
   url: string,
@@ -142,7 +142,9 @@ export async function whoami(
   const offered = new Set(permissions.filter((name) => name !== WORKFLOWS && name !== APPS));
   if (features.includes('project-workflows-v1')) offered.add(WORKFLOWS);
   if (features.includes('mcp-apps-v1')) offered.add(APPS);
-  const held = guest ? [READ, GUEST] : scopes.filter((one) => offered.has(one));
+  // Only a guest whose link was for suggestions may make them.
+  const suggests = guest && features.includes('guest-proposals-v1');
+  const held = guest ? [READ, GUEST, ...(suggests ? [SUGGEST] : [])] : scopes.filter((one) => offered.has(one));
   return { sessionId: body.sessionId, permissions: held, expires };
 }
 

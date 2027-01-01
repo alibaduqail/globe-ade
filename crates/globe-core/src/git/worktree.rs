@@ -213,7 +213,10 @@ pub fn checkout_root(dir: &Path) -> Option<&Path> {
 /// it can't tell it says yes, and Git has the last word.
 pub fn has_commit(checkout: &Path) -> bool {
     let git = checkout.join(".git");
-    let Ok(head) = fs::read_to_string(git.join("HEAD")) else {
+    let Ok(Some(head)) = read_small(&git.join("HEAD"), 16 * 1024) else {
+        return true;
+    };
+    let Ok(head) = std::str::from_utf8(&head) else {
         return true;
     };
     let Some(name) = head.trim_end().strip_prefix("ref: ") else {
@@ -222,11 +225,16 @@ pub fn has_commit(checkout: &Path) -> bool {
     if git.join(name).exists() || git.join("reftable").exists() {
         return true;
     }
-    match fs::read_to_string(git.join("packed-refs")) {
-        Ok(refs) => refs
-            .lines()
-            .any(|line| line.split_once(' ').is_some_and(|(_, other)| other == name)),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    let packed = git.join("packed-refs");
+    match read_small(&packed, 1024 * 1024) {
+        Ok(Some(refs)) => std::str::from_utf8(&refs).map_or(true, |refs| {
+            refs.lines()
+                .any(|line| line.split_once(' ').is_some_and(|(_, other)| other == name))
+        }),
+        Ok(None) => {
+            !matches!(packed.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        }
+        Err(_) => true,
     }
 }
 
@@ -236,6 +244,9 @@ impl Checkout {
         let Some(marker) = checkout_root(&dir) else {
             return Ok(None);
         };
+        if super::guard::left().is_some() {
+            super::guard::check_head(marker)?;
+        }
         let output = run(
             &dir,
             &[

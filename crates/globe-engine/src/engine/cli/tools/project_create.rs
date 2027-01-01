@@ -356,7 +356,11 @@ cat >/dev/null
             .unwrap();
         block_on(
             async {
-                while caller(&handle).is_err() {
+                // The turn can be live before the provider opens its script.
+                // Renaming its source folder then would stop the caller itself.
+                while caller(&handle).is_err()
+                    || !handle.read(|thread| thread.record().session.info().is_some())
+                {
                     watch.pushes.recv().await.unwrap();
                 }
             }

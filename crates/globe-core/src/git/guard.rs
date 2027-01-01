@@ -25,8 +25,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-/// The most memory one Git command may use. A setting is not the only way to it:
-/// a link to `/dev/zero` in place of a branch is another.
+/// The most resident memory one guarded Git command may use.
 const MEMORY: u64 = 1 << 30;
 /// How often that is looked at.
 const LOOK: Duration = Duration::from_millis(50);
@@ -267,6 +266,57 @@ pub(super) fn open(path: &Path, also: OFlags) -> Option<File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
+/// Git resolves HEAD before any repository settings apply. Reject non-regular
+/// input before spawning it. A process reading a device can allocate hundreds
+/// of MiB between samples, and a busy OS can page it out before the next one.
+pub(super) fn check_head(checkout: &Path) -> Result<(), String> {
+    const INVALID: &str = "Git needs a regular file for the branch or checkout marker.";
+    fn control(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(info) if info.is_file() => read_small(path, 16 * 1024)?
+                .map(Some)
+                .ok_or_else(|| INVALID.into()),
+            _ => Err(INVALID.into()),
+        }
+    }
+    let marker = checkout.join(".git");
+    let admin = if marker.is_dir() {
+        marker
+    } else {
+        let pointer = control(&marker)?.ok_or(INVALID)?;
+        let path = pointer
+            .trim_ascii_end()
+            .strip_prefix(b"gitdir: ")
+            .ok_or(INVALID)?;
+        checkout.join(OsStr::from_bytes(path))
+    };
+    let common = control(&admin.join("commondir"))?.map_or_else(
+        || admin.clone(),
+        |path| admin.join(OsStr::from_bytes(path.trim_ascii_end())),
+    );
+    let mut file = admin.join("HEAD");
+    for _ in 0..=5 {
+        let Some(bytes) = control(&file)? else {
+            // An unborn or packed branch has no loose ref.
+            return Ok(());
+        };
+        let Some(name) = bytes.strip_prefix(b"ref:") else {
+            return Ok(());
+        };
+        let name = Path::new(OsStr::from_bytes(name.trim_ascii()));
+        if !name.starts_with("refs")
+            || !name
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(INVALID.into());
+        }
+        file = common.join(name);
+    }
+    Err("Git branch references form a loop or are too deeply nested.".into())
+}
+
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     let file = rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR);
@@ -278,13 +328,17 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Says when a command has to end because of its memory. There is no way to set
 /// a limit beforehand on a Mac, or anywhere without `unsafe`.
 pub(super) fn greedy() -> impl FnMut(Pid) -> bool {
-    let mut next = Instant::now() + LOOK;
+    monitor(MEMORY, LOOK)
+}
+
+fn monitor(ceiling: u64, interval: Duration) -> impl FnMut(Pid) -> bool {
+    let mut next = Instant::now() + interval;
     move |pid| {
         if Instant::now() < next || left().is_none() {
             return false;
         }
-        let greedy = memory(pid).is_some_and(|used| used > MEMORY);
-        next = Instant::now() + LOOK;
+        let greedy = memory(pid).is_some_and(|used| used > ceiling);
+        next = Instant::now() + interval;
         job(|job| job.greedy |= greedy);
         greedy
     }
@@ -314,4 +368,17 @@ fn memory(pid: Pid) -> Option<u64> {
 #[cfg(test)]
 pub(super) fn own_folder() -> Option<PathBuf> {
     job(|job| job.folder.as_ref().map(|f| f._held.path().to_owned())).flatten()
+}
+
+#[test]
+fn a_process_over_the_budget_stops_the_job_even_if_its_result_was_ok() {
+    // Exercise the real operating-system sampler with a small budget rather
+    // than deliberately making Git allocate over a GiB in the test suite.
+    let result = guarded(Duration::from_secs(10), || {
+        let mut check = monitor(1, Duration::ZERO);
+        assert!(check(rustix::process::getpid()));
+        Ok(())
+    });
+    assert!(result.is_err_and(|why| why.contains("too much memory")));
+    assert!(left().is_none());
 }

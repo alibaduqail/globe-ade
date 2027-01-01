@@ -1692,7 +1692,10 @@ fn a_repository_can_not_fill_the_memory() {
     fs::remove_file(&branch).expect("branch");
     symlink("/dev/zero", &branch).expect("link");
     let full = guarded(MINUTE, || changes(&target).map(|_| ()));
-    assert!(full.is_err_and(|why| why.contains("too much memory")));
+    assert!(
+        matches!(&full, Err(why) if why.contains("regular file")),
+        "{full:?}"
+    );
     fs::remove_file(&branch).expect("branch");
 
     // Globe reads this one itself.

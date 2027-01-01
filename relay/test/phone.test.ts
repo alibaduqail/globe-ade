@@ -276,8 +276,10 @@ test('the whole way, from signing in to removing a device', async () => {
   assert.equal(await first.connect.remove(other.id, [], 9), null);
   assert.equal((await phase(again, 'signed_out')).notice?.code, 'removed');
   assert.deepEqual([third.secrets.size, third.data.size], [0, 0]);
+  assert.equal(first.getState().computers[0]?.connection.phase, 'connected');
 
   // And the account, with everything the relay has.
   assert.equal(await first.connect.deleteAccount(), null);
   assert.equal((await phase(first, 'signed_out')).notice, null);
+  assert.equal((await laptop.control.closed).code, 4401);
 });

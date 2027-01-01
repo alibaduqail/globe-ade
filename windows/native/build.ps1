@@ -93,11 +93,16 @@ function Invoke-CliCheck([string]$ExePath, [string[]]$CliArgs, [string]$Forbidde
             $proc.Kill()
             throw 'GlobeNative.exe CLI check timed out.'
         }
-        if ($proc.ExitCode -ne $ExpectedCode) {
-            throw "Expected exit code $ExpectedCode from GlobeNative.exe CLI check, got $($proc.ExitCode)."
-        }
         if ($ForbiddenText -and (($stdout.Result + $stderr.Result).IndexOf($ForbiddenText, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
             throw 'GlobeNative.exe CLI error output leaked a pairing token.'
+        }
+        if ($proc.ExitCode -ne $ExpectedCode) {
+            $check = $CliArgs[1]
+            if ($check -eq '--check-version') {
+                $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
+                Write-Host "Published file $($info.FileVersion), product $($info.ProductVersion), managed version $($stdout.Result.Trim())"
+            }
+            throw "Expected exit code $ExpectedCode from GlobeNative.exe $check, got $($proc.ExitCode)."
         }
     } finally {
         $proc.Dispose()
@@ -121,11 +126,11 @@ try {
             -p:IncludeAllContentForSelfExtract=true `
             -p:DebugType=none `
             -p:DebugSymbols=false `
-            -p:Version=$version `
-            -p:FileVersion=$fileVersion `
-            -p:AssemblyVersion=$fileVersion `
-            -p:InformationalVersion=$version `
-            -p:ApplicationIcon=$icon
+            "-p:Version=$version" `
+            "-p:FileVersion=$fileVersion" `
+            "-p:AssemblyVersion=$fileVersion" `
+            "-p:InformationalVersion=$version" `
+            "-p:ApplicationIcon=$icon"
         if ($LASTEXITCODE -ne 0) { throw 'Could not publish GlobeNative.exe.' }
     }
 
@@ -134,6 +139,7 @@ try {
     }
     # The PE metadata can describe the bundled .NET apphost. Read the exact
     # informational version of the managed application inside it.
+    Write-Host "Verifying Globe ADE $version ($fileVersion)"
     Invoke-CliCheck $program @('--quiet', '--check-version', $version) '' 0
 
     if ($Test) {

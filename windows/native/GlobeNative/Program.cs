@@ -16,6 +16,7 @@ static class Program
             {
                 var actual = typeof(Program).Assembly
                     .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+                Console.WriteLine(actual);
                 return actual == expected ? 0 : 1;
             }
             if (args is ["--quiet", "--check-loader"])

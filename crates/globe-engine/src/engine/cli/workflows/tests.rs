@@ -1032,6 +1032,7 @@ fn a_failed_checkpoint_blocks_a_new_send_and_replays_only_the_saved_receipt() {
 }
 
 mod children;
+mod continuation;
 mod outcomes;
 mod pools;
 mod retry;

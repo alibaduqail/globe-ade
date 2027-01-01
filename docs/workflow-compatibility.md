@@ -25,7 +25,7 @@ workflow(
     const list = todos.map(({ file, line }) => `- ${file}:${line}`).join("\n");
     const answer = yield* ask("approve", { title: `Fix ${todos.length} TODOs?`, choices: ["Fix", "Skip"] });
     if (Option.getOrNull(answer)?.choice === "Fix") {
-      yield* agent("fix", { brief: `Fix these TODO comments:\n${list}` });
+      yield* agent("fix", { thread: audit.thread, brief: `Fix these TODO comments:\n${list}` });
     } else {
       yield* step("skipped", { returns: Schema.String }, Effect.succeed(list));
     }
@@ -97,6 +97,16 @@ A failed `step` pauses after its last attempt. The workflow option `resumeAfter:
 
 Use up to eight retries and eight resume delays. Write positive whole seconds, minutes, hours or days. Disabling automation suspends retries and resumes. Cancelling a run stops them permanently.
 
+## Continue an agent's thread
+
+`thread: audit.thread` sends the next brief to the same thread as the earlier `audit` agent of this run. Its reply becomes the step's value, as with a new agent.
+
+- Only the result of an earlier `agent` call in the same run can name a thread. A payload, a constant, a store value or `agent.try` can't.
+- The thread keeps its project, model, title, workspace and modes, so those options are refused beside `thread`.
+- Before it sends, Globe checks that the thread is still open, is in the same project, holds the receipt of the earlier step, runs with approval required and uses the provider that answered that step. If not, nothing is sent and the step fails. `agent.try` returns that failure. A plain `agent` pauses the run, and Resume checks again.
+- A continued thread that is busy with a reply of yours fails the same way.
+- If Globe can't confirm delivery, the run pauses and Resume only reads the original receipt, as for a new agent.
+
 ## Limit how many runs work at once
 
 ```ts
@@ -147,7 +157,7 @@ In the `Effect.gen` of a `within`, `return` gives the `within` its value and mus
 - `let`, assignment, `while`, `switch`, `try`, functions with a block body, your own helper functions, regular expressions, `sort`, `reduce`, `Object.keys` and date operations beyond the step timestamp
 - `Effect.gen` outside `within`, `Effect.promise`, `Effect.tryPromise`, `.pipe` outside a store read or update, `Duration` and `Schedule` outside retries
 - Node modules, commands, `fetch`, and any other access to the computer
-- `thread`, `quiet`, `environment` and `issue` on an agent, model options, and every `runtimeMode` except `approval-required`
+- `quiet`, `environment` and `issue` on an agent, `thread` from anything but an earlier `agent` result of the same run, model options, and every `runtimeMode` except `approval-required`
 - `issues`, `pullRequests`, `signal`, `signalAll`, `start`, `runs`, `cancel`, and `entries` and `transaction` on the store
 - Mixing schedules and webhook triggers, exporting multiple workflows from a file, and passing a workflow value to `invoke`. Name a registered child with `{ name, version }`.
 - Type annotations other than `as const`

@@ -13,7 +13,13 @@ impl Parser<'_> {
         let mut plan = false;
         let mut worktree = false;
         let mut shape = Schema::String;
+        let mut thread = None;
+        let mut fresh = false;
         self.fields(|p, key| {
+            fresh |= matches!(
+                key,
+                "title" | "project" | "model" | "runtimeMode" | "interactionMode" | "workspace"
+            );
             match key {
                 "brief" => brief = Some(Text::source(p.expr(0)?)),
                 "title" => title = Some(Text::source(p.expr(0)?)),
@@ -66,10 +72,14 @@ impl Parser<'_> {
                     };
                 }
                 "returns" => shape = p.schema(0)?,
+                "thread" => thread = Some(p.continued()?),
                 _ => return Err(format!("Unsupported agent option {key}.")),
             }
             Ok(())
         })?;
+        if thread.is_some() && fresh {
+            return Err("A continued thread keeps its project, model, title, workspace and modes. Leave those options out.".into());
+        }
         let returns = shape.agent_returns();
         let json = returns.is_none() && shape != Schema::String;
         let shape = if catch { Schema::attempt(shape) } else { shape };
@@ -86,7 +96,22 @@ impl Parser<'_> {
             returns,
             json,
             catch,
+            thread,
         })
+    }
+
+    // Only the result of an earlier plain agent call names a thread, so a
+    // payload, a constant or another run can never choose one.
+    fn continued(&mut self) -> Result<String> {
+        let variable = self.ident()?;
+        self.expect(".")?;
+        self.expect("thread")?;
+        match self.binding(&variable) {
+            Some(Binding::Agent(step)) => Ok(step.clone()),
+            _ => Err(format!(
+                "Pass the thread of an earlier agent result, such as {variable}.thread from const {variable} = yield* agent(…)."
+            )),
+        }
     }
 
     fn project(&mut self) -> Result<()> {

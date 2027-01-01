@@ -1,12 +1,13 @@
 use super::super::{Accepted, Pending, RunStatus, UNKNOWN, accepted, wait};
 use super::{
-    Book, Definition, Engine, Entry, Interrupt, PROJECT, Phase, Registry, Step,
+    Book, Definition, Engine, Entry, Interrupt, PROJECT, Phase, Registry, Step, StepStatus,
     definition::TEXT_LIMIT, lock, machine::done, returns::parse_json, store::FULL,
 };
 use crate::{
-    engine::{SupervisedId, SupervisedLaunch},
-    history::WorkspaceChoice,
-    models::Model,
+    engine::{Rejection, Space, SupervisedAction, SupervisedId, SupervisedLaunch, ThreadHandle},
+    history::{Visibility, WorkspaceChoice},
+    models::{Catalog, Model},
+    thread::Thread,
 };
 use globe_core::{
     runtime::InteractionMode,
@@ -24,6 +25,7 @@ use uuid::Uuid;
 const UNCERTAIN: &str =
     "Globe cannot confirm delivery. Check the agent thread. Resume only rechecks its receipt.";
 const TIMEOUT: &str = "The agent exceeded its time limit. Resume to retry this step.";
+const CONTINUED: &str = "The thread to continue is closed, archived, in another project or no longer supervised on the provider that answered it. Resume to check it again.";
 const CONCURRENT: usize = 4;
 
 struct Delivery {
@@ -34,9 +36,46 @@ struct Delivery {
     interaction: InteractionMode,
     workspace: WorkspaceChoice,
     deadline: Option<i64>,
+    continues: Option<Result<Continued, String>>,
+}
+
+// The thread of an earlier step and the receipt that proves the step ran there.
+#[derive(Clone)]
+struct Continued {
+    thread: String,
+    command: String,
+}
+
+struct Target {
+    handle: ThreadHandle,
+    model: Model,
+    command: String,
 }
 
 impl Entry {
+    fn command(&self, name: &str, attempts: u32) -> String {
+        format!("orbit.workflow.{}.{name}.{attempts}", self.run_id)
+    }
+
+    // Only a completed agent step of this run can be continued.
+    fn continued(&self, earlier: &str) -> Result<Continued, String> {
+        self.steps
+            .iter()
+            .find(|s| {
+                s.name == earlier
+                    && s.kind == "agent"
+                    && s.status == StepStatus::Completed
+                    && !s.skipped
+            })
+            .and_then(|step| {
+                Some(Continued {
+                    thread: step.thread_id.clone()?,
+                    command: self.command(earlier, step.attempts),
+                })
+            })
+            .ok_or_else(|| CONTINUED.into())
+    }
+
     fn delivery(&self, definition: &Definition) -> Result<Delivery, String> {
         let current = self.steps.last().ok_or(UNCERTAIN)?;
         let Some(Step::Agent {
@@ -48,6 +87,7 @@ impl Entry {
             plan,
             worktree,
             timeout_seconds,
+            thread,
             ..
         }) = definition.steps.get(self.steps.len() - 1)
         else {
@@ -59,10 +99,10 @@ impl Entry {
         let id = SupervisedId {
             launched_by: None,
             project,
-            command: format!("orbit.workflow.{key}"),
+            command: self.command(name, current.attempts),
             message: Some(format!("orbit.workflow.message.{key}")),
             fingerprint: Sha256::digest(text.as_bytes()).into(),
-            launch: true,
+            launch: thread.is_none(),
             images: Vec::new(),
         };
         let started = current
@@ -93,6 +133,7 @@ impl Entry {
             },
             deadline: timeout_seconds
                 .map(|seconds| started.as_millisecond() + i64::from(seconds) * 1000),
+            continues: thread.as_deref().map(|earlier| self.continued(earlier)),
         })
     }
 
@@ -336,7 +377,25 @@ impl Engine {
                         && space.root.is_dir()
                         && space.root.canonicalize().as_ref().ok() == Some(&space.root)
                     {
-                        let model = delivery.model.unwrap_or_else(|| space.model.clone());
+                        // A continued thread is checked here and again under its
+                        // lock as the prompt goes out. A refusal sent nothing.
+                        let target = match delivery
+                            .continues
+                            .clone()
+                            .map(|found| found.and_then(|found| self.continuation(space, found)))
+                            .transpose()
+                        {
+                            Ok(target) => target,
+                            Err(error) => {
+                                run.agent_failed(&definition, &error, now);
+                                lock(store).replace(&mut run, now)?;
+                                continue;
+                            }
+                        };
+                        let model = match &target {
+                            Some(target) => target.model.clone(),
+                            None => delivery.model.unwrap_or_else(|| space.model.clone()),
+                        };
                         // Both the project model and interpolated prompt can change
                         // between an approved start and a later agent step.
                         if run.actor.is_some()
@@ -356,18 +415,36 @@ impl Engine {
                         if !lock(store).replace(&mut run, now)? {
                             continue;
                         }
-                        let pending = self.launch_supervised(
-                            &delivery.id,
-                            SupervisedLaunch {
-                                text: &delivery.text,
-                                title: &delivery.title,
-                                group: None,
-                                model,
-                                interaction: delivery.interaction,
-                                workspace: delivery.workspace,
-                            },
-                            Vec::new(),
-                        );
+                        let pending = match &target {
+                            Some(target) => target.handle.act_supervised(
+                                space,
+                                &delivery.id,
+                                Vec::new(),
+                                |thread, catalog| {
+                                    if continuable(thread, catalog, &target.command, space)?
+                                        != target.model
+                                    {
+                                        return Err(Rejection::SettingsChanged);
+                                    }
+                                    Ok(SupervisedAction::Send {
+                                        text: &delivery.text,
+                                        model: target.model.clone(),
+                                    })
+                                },
+                            ),
+                            None => self.launch_supervised(
+                                &delivery.id,
+                                SupervisedLaunch {
+                                    text: &delivery.text,
+                                    title: &delivery.title,
+                                    group: None,
+                                    model,
+                                    interaction: delivery.interaction,
+                                    workspace: delivery.workspace,
+                                },
+                                Vec::new(),
+                            ),
+                        };
                         lock(store).pending.insert(delivery.id.command, pending);
                         continue;
                     }
@@ -385,7 +462,25 @@ impl Engine {
         Ok(())
     }
 
-    fn workflow_acknowledgement(&self, id: &SupervisedId) -> Result<Option<String>, String> {
+    fn continuation(&self, space: &Space, found: Continued) -> Result<Target, String> {
+        let handle = self
+            .thread(&found.thread)
+            .filter(|handle| handle.slot.space == space.id())
+            .ok_or(CONTINUED)?;
+        let _ = handle.opened().recv_blocking();
+        let model = handle
+            .read_open(|thread| continuable(thread, &self.catalog(), &found.command, space).ok())
+            .flatten()
+            .ok_or(CONTINUED)?;
+        Ok(Target {
+            handle,
+            model,
+            command: found.command,
+        })
+    }
+
+    fn workflow_acknowledgement(&self, delivery: &Delivery) -> Result<Option<String>, String> {
+        let id = &delivery.id;
         let store = self.workflow_store()?;
         let pending: Option<Pending> = lock(store).pending.remove(&id.command);
         let pending = pending
@@ -395,8 +490,9 @@ impl Engine {
             lock(store).pending.insert(id.command.clone(), pending);
             return Ok(None);
         }
-        match accepted(pending)? {
-            Accepted::ThreadStarted(id) => Ok(Some(id)),
+        match (accepted(pending)?, &delivery.continues) {
+            (Accepted::ThreadStarted(id), None) => Ok(Some(id)),
+            (Accepted::Started, Some(Ok(found))) => Ok(Some(found.thread.clone())),
             _ => Err(UNKNOWN.into()),
         }
     }
@@ -411,7 +507,7 @@ impl Engine {
         let step = run.steps.last_mut().expect("agent step");
         let first = step.thread_id.is_none();
         if first {
-            match self.workflow_acknowledgement(&delivery.id) {
+            match self.workflow_acknowledgement(&delivery) {
                 Ok(None) => return Ok(false),
                 Ok(Some(thread)) => step.thread_id = Some(thread),
                 Err(error) => {
@@ -536,4 +632,41 @@ impl Engine {
         }
         Ok(true)
     }
+}
+
+// The thread must still hold the receipt of the earlier step, and the next
+// prompt must go, under manual approval, to the provider that answered it.
+fn continuable(
+    thread: &Thread,
+    catalog: &Catalog,
+    command: &str,
+    space: &Space,
+) -> Result<Model, Rejection> {
+    let record = thread.record();
+    let project = space.id();
+    let answered = record
+        .deliveries
+        .iter()
+        .find_map(|delivery| {
+            let id = SupervisedId::from_delivery(&delivery.id)?;
+            (id.command == command && id.project == project && id.launched_by.is_none())
+                .then_some(delivery.turn?)
+        })
+        .and_then(|turn| record.sources.get(&turn))
+        .filter(|source| source.external_author.is_none());
+    let Some(answered) = answered else {
+        return Err(Rejection::NotFound);
+    };
+    if !record.opened() || record.project != space.root || record.visibility == Visibility::Archived
+    {
+        return Err(Rejection::NotFound);
+    }
+    let model = thread.model(catalog);
+    if !thread.supervised()
+        || !answered.model.same_provider(&model)
+        || !answered.model.same_provider(thread.choice())
+    {
+        return Err(Rejection::SettingsChanged);
+    }
+    Ok(model)
 }

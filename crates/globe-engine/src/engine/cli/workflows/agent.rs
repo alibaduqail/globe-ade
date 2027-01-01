@@ -183,6 +183,16 @@ fn call_summary(def: &Definition, steps: &[Step], agents: usize) -> String {
         1 => format!("{name} can start one supervised agent step."),
         n => format!("{name} can start {n} supervised agent steps."),
     };
+    for step in steps {
+        if let Step::Agent {
+            name,
+            thread: Some(earlier),
+            ..
+        } = step
+        {
+            message.push_str(&format!(" {name} continues the thread from {earlier}."));
+        }
+    }
     if def.has_input_loops() && def.calls().next().is_some() {
         let calls: Vec<_> = steps
             .iter()

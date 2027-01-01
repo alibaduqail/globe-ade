@@ -151,6 +151,9 @@ pub enum Step {
         json: bool,
         #[serde(skip)]
         catch: bool,
+        // The earlier agent step of this run whose thread this one continues.
+        #[serde(skip)]
+        thread: Option<String>,
     },
     Ask {
         name: String,

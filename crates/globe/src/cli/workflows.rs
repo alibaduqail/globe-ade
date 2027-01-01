@@ -74,7 +74,8 @@ Use only export const declarations with literal values in helper files.
 Globe saves the helpers with that version. Bump the version to update them.
 Use Schema for payloads and results, Effect.succeed for calculations,
 and ask or wait with Option.isNone for answers. Use if/else to choose steps,
-sleep for a delay or agent for a supervised turn. Use step.try or agent.try
+sleep for a delay or agent for a supervised turn. Pass thread: audit.thread
+to continue a prior agent step named audit in this run. Use step.try or agent.try
 to handle a known failure as a result. Limit how many runs work at once
 with concurrency or T3.within. Use retry on a calculation or store step
 and resumeAfter for pauses. The host never retries an agent automatically.
